@@ -57,7 +57,7 @@ app.get('/api/health', (_req, res) => {
     platform: 'cao-agent-platform',
     agents: ['operations', 'sportsbook', 'finance', 'workflows', 'reports', 'assistant', 'email'],
     agentLOBMap: Object.fromEntries(
-      Object.entries(AGENT_LOB_MAP).map(([agent, client]) => [agent, client.lobs]),
+      Object.entries(AGENT_LOB_MAP).map(([agent, client]) => [agent, 'lobs' in client ? client.lobs : ['GLOBAL']]),
     ),
     emailAccounts: ACTIVE_ACCOUNTS.map(a => ({ id: a.id, label: a.label, email: a.email, businessLine: a.businessLine })),
   });

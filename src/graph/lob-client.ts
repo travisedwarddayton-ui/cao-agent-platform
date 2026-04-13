@@ -2,6 +2,9 @@
 // Each agent gets an instance scoped to one or more LOBs.
 // All queries are automatically anchored to the LOB root node(s),
 // enforcing logical isolation between business lines.
+//
+// The email agent is special: it gets a GlobalClient with no LOB scoping,
+// because emails are cross-cutting and live outside any single LOB.
 
 import { query, write } from './driver.js';
 
@@ -54,6 +57,28 @@ export class LOBClient {
   }
 }
 
+/**
+ * Global client — no LOB scoping. Used by the email agent
+ * for cross-cutting access to all email data.
+ */
+export class GlobalClient {
+  /** Run a read query with no LOB scope */
+  async query<T = Record<string, any>>(
+    cypher: string,
+    params: Record<string, any> = {},
+  ): Promise<T[]> {
+    return query<T>(cypher, params);
+  }
+
+  /** Run a write query with no LOB scope */
+  async write(
+    cypher: string,
+    params: Record<string, any> = {},
+  ): Promise<void> {
+    return write(cypher, params);
+  }
+}
+
 // ─── Pre-built clients per agent ─────────────────────────────────────────────
 
 /** Operations agent — bakery only */
@@ -62,8 +87,8 @@ export const bakeryClient = new LOBClient('Bakery');
 /** Sportsbook agent — sportsbook only */
 export const sportsbookClient = new LOBClient('Sportsbook');
 
-/** Email agent — executive operations only */
-export const executiveClient = new LOBClient('Executive Operations');
+/** Email agent — global access, no LOB scoping */
+export const emailClient = new GlobalClient();
 
 /** Finance agent — bakery + sportsbook */
 export const financeClient = new LOBClient(['Bakery', 'Sportsbook']);
@@ -84,10 +109,10 @@ export const allLOBClient = new LOBClient([
 ]);
 
 // Map agent names to their scoped client
-export const AGENT_LOB_MAP: Record<string, LOBClient> = {
+export const AGENT_LOB_MAP: Record<string, LOBClient | GlobalClient> = {
   operations: bakeryClient,
   sportsbook: sportsbookClient,
-  email: executiveClient,
+  email: emailClient,
   finance: financeClient,
   workflows: allLOBClient,
   reports: allLOBClient,

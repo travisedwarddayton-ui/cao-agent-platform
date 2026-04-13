@@ -1,14 +1,20 @@
-// Master schema initializer — creates all LOB subgraphs in Neo4j
+// Master schema initializer — creates all LOB subgraphs + global email schema
 // Called once on server startup. Safe to re-run (all ops are MERGE/idempotent).
+// Schema is enforced via enforcer.ts — no ad-hoc labels or relationships allowed.
 
 import { initBakerySchema } from './schemas/bakery.js';
 import { initSportsbookSchema } from './schemas/sportsbook.js';
 import { initExecutiveSchema } from './schemas/executive.js';
 import { initPropertySchema } from './schemas/property.js';
 import { initFitnessSchema } from './schemas/fitness.js';
+import { initEmailSchema } from './schemas/email.js';
+import { getSchemaReport } from './enforcer.js';
 
 export async function initAllSchemas(): Promise<void> {
-  console.log('[schema] Initializing Neo4j LOB schemas...');
+  console.log('[schema] Initializing Neo4j schemas...');
+
+  // Global schemas (not LOB-scoped)
+  await initEmailSchema();
 
   // Phase 1 — active LOBs
   await initBakerySchema();
@@ -19,5 +25,6 @@ export async function initAllSchemas(): Promise<void> {
   await initPropertySchema();
   await initFitnessSchema();
 
-  console.log('[schema] All LOB schemas initialized.');
+  console.log('[schema] All schemas initialized.');
+  console.log(getSchemaReport());
 }
