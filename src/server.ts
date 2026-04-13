@@ -996,20 +996,20 @@ app.get('/api/finance/insights', async (req, res) => {
 
 app.use('/api/toast', requireAuth);
 
-// Sync today (or specific date) across all locations
+// Sync today (or specific date) across all locations — responds immediately, runs in background
 app.post('/api/toast/sync', async (req, res) => {
-  try {
-    const { businessDate } = req.body;
-    const date = businessDate || todayBusinessDate();
-    const results = await ingestAllLocations(date, true);
-    const total = Object.values(results).reduce((s: any, r: any) => ({
-      orders: s.orders + (r.orders || 0),
-      embedded: s.embedded + (r.embedded || 0),
-    }), { orders: 0, embedded: 0 });
-    res.json({ success: true, date, locations: Object.keys(results).length, ...total, results });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
+  const { businessDate } = req.body;
+  const date = businessDate || todayBusinessDate();
+  res.json({ status: 'sync started', date });
+  ingestAllLocations(date, true)
+    .then(results => {
+      const total = Object.values(results).reduce((s: any, r: any) => ({
+        orders: s.orders + (r.orders || 0),
+        embedded: s.embedded + (r.embedded || 0),
+      }), { orders: 0, embedded: 0 });
+      console.log(`[toast-sync] Complete: ${total.orders} orders, ${total.embedded} embedded`);
+    })
+    .catch(e => console.error('[toast-sync] error:', e.message));
 });
 
 // Revenue summary
