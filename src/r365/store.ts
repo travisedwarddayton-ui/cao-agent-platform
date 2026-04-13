@@ -3,6 +3,7 @@
 
 import { getDb } from '../db/mongo.js';
 import type { R365DailySalesResult } from './types.js';
+import { embedR365Rows } from './embeddings.js';
 
 const COLLECTION = 'r365_daily_sales';
 
@@ -43,6 +44,9 @@ export async function appendR365Rows(rows: R365DailySalesResult['rows']): Promis
   }));
   const result = await col.bulkWrite(ops, { ordered: false });
   console.log(`[r365-store] Upserted ${result.upsertedCount} new + ${result.modifiedCount} updated rows`);
+
+  // Embed all rows into Neo4j for semantic search — fire and forget on errors
+  embedR365Rows(rows).catch(e => console.warn('[r365-store] embedding error:', e.message));
 }
 
 /** Get R365 rows for last N days from the r365_rows collection */

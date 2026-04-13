@@ -8,6 +8,8 @@ import { initExecutiveSchema } from './schemas/executive.js';
 import { initPropertySchema } from './schemas/property.js';
 import { initFitnessSchema } from './schemas/fitness.js';
 import { initEmailSchema } from './schemas/email.js';
+import { initR365Schema } from '../r365/embeddings.js';
+import { initToastSchema } from '../toast/schema.js';
 import { getSchemaReport } from './enforcer.js';
 
 export async function initAllSchemas(): Promise<void> {
@@ -15,6 +17,8 @@ export async function initAllSchemas(): Promise<void> {
 
   // Global schemas (not LOB-scoped)
   await initEmailSchema();
+  await initToastSchema();
+  await initR365Schema();
 
   // Phase 1 — active LOBs
   await initBakerySchema();

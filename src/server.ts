@@ -11,6 +11,9 @@ dotenv.config({ override: true }); // override shell env — .env values take pr
 
 import { handleChat, handleTeamTask } from './orchestrator.js';
 import type { ChatRequest } from './orchestrator.js';
+import { runAgentWithTools } from './agents/loop.js';
+import { ALL_AGENTS } from './agents/index.js';
+import { AGENT_TOOLS } from './agents/tools.js';
 import { handleEmailQuery } from './email/agent.js';
 import { getInbox, getUserAccounts, searchInbox, invalidateCache } from './email/inbox.js';
 import { emailToAccountId } from './email/accounts.js';
@@ -155,6 +158,10 @@ app.get('/dashboard.html', (req, res, next) => {
   next();
 });
 
+// ─── Conversation history for tool-use loop ──────────────────────────────────
+// Keyed by userId:agent:conversationId
+const toolConversations = new Map<string, Array<{ role: string; content: string }>>();
+
 // ─── Chat endpoint ───────────────────────────────────────────────────────────
 
 app.post('/api/chat', async (req, res) => {
@@ -165,144 +172,59 @@ app.post('/api/chat', async (req, res) => {
       return;
     }
 
-    // Inject real data context for the Operations agent
-    let enrichedMessage = message;
-    if (agent === 'operations' || agent === 'reports') {
+    const user = req.session.user!;
+    const agentConfig = ALL_AGENTS[agent];
+    const agentTools  = AGENT_TOOLS[agent] || [];
+
+    // ── Agents with real tools: use Anthropic tool-use loop ──────────────────
+    if (agentConfig && agentTools.length > 0) {
+      const convId  = conversation_id || crypto.randomUUID();
+      const convKey = `${user.userId}:${agent}:${convId}`;
+      let history   = toolConversations.get(convKey) || [];
+
+      // Inject a brief orientation context so the LLM knows today's date & data availability
+      const today = todayBusinessDate();
+      const d7    = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+      const orientCtx = agent === 'finance'
+        ? `Today: ${today} (YYYYMMDD). Last 7 days: ${d7}–${today}. ` +
+          `You have tools for Toast POS (revenue, rankings, items, trend, semantic order search) ` +
+          `and R365 (labor, net sales, guest counts, semantic day-summary search). ` +
+          `Use tools to fetch precise data rather than guessing. Generate charts where helpful.`
+        : agent === 'operations' || agent === 'reports'
+        ? `Today: ${new Date().toISOString().slice(0, 10)}. ` +
+          `You have semantic email search available. Use search_emails to find relevant emails before answering.`
+        : `Today: ${new Date().toISOString().slice(0, 10)}.`;
+
+      const enriched = `${orientCtx}\n\nUser: ${message}`;
+
       try {
-        const user = req.session.user!;
-        const inbox = await getInbox(user.userId, user.name);
-        const allEmails = [...inbox.urgent, ...inbox.high, ...inbox.normal, ...inbox.low, ...inbox.junk];
+        const response = await runAgentWithTools(agentConfig, enriched, history, user.userId);
 
-        const priorityBreakdown = { urgent: inbox.urgent.length, high: inbox.high.length, normal: inbox.normal.length, low: inbox.low.length, junk: inbox.junk.length };
-        const categoryMap: Record<string, number> = {};
-        const businessLineMap: Record<string, number> = {};
-        const hourMap: Record<number, number> = {};
-        for (const e of allEmails) {
-          categoryMap[e.category] = (categoryMap[e.category] || 0) + 1;
-          businessLineMap[e.businessLine] = (businessLineMap[e.businessLine] || 0) + 1;
-          hourMap[new Date(e.receivedAt).getHours()] = (hourMap[new Date(e.receivedAt).getHours()] || 0) + 1;
-        }
-        const actionRequired = allEmails.filter(e => e.actionNeeded && e.actionNeeded !== 'None' && e.actionNeeded !== 'none').length;
+        // Update history
+        history = [...history,
+          { role: 'user',      content: enriched  },
+          { role: 'assistant', content: response  },
+        ];
+        if (history.length > 20) history = history.slice(-20);
+        toolConversations.set(convKey, history);
 
-        const dataContext = `
-AVAILABLE DATA (use this to answer the user's question and generate charts):
-- Total emails: ${allEmails.length}
-- Unread: ${inbox.totalUnread}
-- Action required: ${actionRequired}
-- Priority breakdown: ${JSON.stringify(priorityBreakdown)}
-- Category breakdown: ${JSON.stringify(categoryMap)}
-- Business line breakdown: ${JSON.stringify(businessLineMap)}
-- Activity by hour: ${JSON.stringify(hourMap)}
-- Top urgent emails: ${inbox.urgent.slice(0, 5).map(e => `"${e.subject}" from ${e.fromName || e.from} — ${e.actionNeeded}`).join('; ')}
-- Top high-priority emails: ${inbox.high.slice(0, 5).map(e => `"${e.subject}" from ${e.fromName || e.from}`).join('; ')}
-
-Use this data to create charts and answer the question. Do NOT ask the user where data is stored — you already have it above.`;
-
-        enrichedMessage = `${dataContext}\n\nUser request: ${message}`;
+        res.json({ response, conversation_id: convId, agent });
       } catch (err: any) {
-        console.warn('[chat] Could not enrich operations context:', err.message);
+        console.error(`[chat:tools] ${agent} error:`, err.message);
+        res.status(500).json({ detail: err.message });
       }
+      return;
     }
 
-    // Inject Toast POS data for finance agent
-    if (agent === 'finance') {
-      try {
-        const today = todayBusinessDate();
-        const d7 = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
-
-        let ranking: any[] = [], topItems: any[] = [], trend: any[] = [];
-
-        // Try Neo4j first (fast, pre-ingested)
-        [ranking, topItems, trend] = await Promise.all([
-          getLocationRanking(d7, today).catch(() => []),
-          getTopItems(d7, today, 15).catch(() => []),
-          getRevenueTrend(d7, today).catch(() => []),
-        ]);
-
-        // Neo4j empty — fetch directly from Toast API and trigger background sync
-        if (ranking.length === 0) {
-          console.log('[finance] Neo4j empty, fetching live from Toast API...');
-          const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
-          const locationData: any[] = [];
-          const allItems: Record<string, number> = {};
-
-          await Promise.all(
-            Object.entries(RESTAURANTS).map(async ([name, guid]) => {
-              try {
-                const orders = await fetchOrders(guid, String(today));
-                let rev = 0, tips = 0, orderCount = 0;
-                for (const o of orders) {
-                  if (o.voided || o.deleted) continue;
-                  orderCount++;
-                  for (const c of o.checks) {
-                    rev += c.totalAmount || 0;
-                    for (const p of c.payments) tips += p.tipAmount || 0;
-                    for (const s of c.selections) {
-                      if (!s.voided) allItems[s.displayName] = (allItems[s.displayName] || 0) + (s.quantity || 1);
-                    }
-                  }
-                }
-                locationData.push({ location: name, totalOrders: orderCount, totalRevenue: Math.round(rev * 100) / 100, totalTips: Math.round(tips * 100) / 100, avgCheck: orderCount > 0 ? Math.round(rev / orderCount * 100) / 100 : 0 });
-              } catch { /* skip failed locations */ }
-            })
-          );
-
-          ranking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
-          topItems = Object.entries(allItems).sort((a, b) => b[1] - a[1]).slice(0, 15).map(([item, qty]) => ({ item, totalQty: qty }));
-          trend = [{ date: today, orders: ranking.reduce((s, r) => s + r.totalOrders, 0), revenue: ranking.reduce((s, r) => s + r.totalRevenue, 0) }];
-
-          // Kick off background sync so Neo4j is populated for next time
-          ingestAllLocations(today, true).catch(e => console.warn('[finance] background sync failed:', e.message));
-        }
-
-        const totalRevenue = ranking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
-        const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
-
-        // Read R365 from MongoDB — instant, no browser
-        const r365Result = await getLatestSales().catch(e => {
-          console.warn('[finance] R365 read failed:', e.message);
-          return null;
-        });
-        const r365Context = r365Result
-          ? buildR365ContextString(r365Result, toastDateToIso(d7), toastDateToIso(today))
-          : 'R365 data unavailable.';
-
-        const toastContext = `
-LIVE TOAST POS DATA — CAO Bakery & Cafe (15 locations):
-
-Last 7 days (${d7}–${today}):
-- Total revenue: $${totalRevenue.toFixed(2)}
-- Total orders:  ${totalOrders}
-- Avg check:     $${totalOrders > 0 ? (totalRevenue / totalOrders).toFixed(2) : '0.00'}
-
-Location ranking:
-${ranking.map((r: any) => `  ${r.location}: ${r.totalOrders} orders  $${r.totalRevenue?.toFixed(2)}  avg $${r.avgCheck?.toFixed(2)}`).join('\n')}
-
-Daily trend:
-${trend.map((t: any) => `  ${t.date}: ${t.orders} orders  $${Number(t.revenue).toFixed(2)}`).join('\n')}
-
-Top 15 items:
-${topItems.map((i: any, n: number) => `  ${n + 1}. ${i.item}: ${i.totalQty} sold${i.totalRevenue ? `  $${i.totalRevenue?.toFixed(2)}` : ''}`).join('\n')}
-
----
-${r365Context}
----
-
-Use this data to answer the question. Generate charts where helpful.`;
-
-        enrichedMessage = `${toastContext}\n\nUser request: ${message}`;
-      } catch (err: any) {
-        console.warn('[chat] Could not enrich finance context:', err.message);
-      }
-    }
-
+    // ── Agents without tools: fall back to orchestrator ──────────────────────
     const result = await handleChat({
-      message: enrichedMessage,
+      message,
       agent,
       conversation_id: conversation_id || null,
-      user: req.session.user!.name,
+      user: user.name,
     });
     res.json(result);
+
   } catch (err: any) {
     console.error('[/api/chat] Error:', err.message);
     res.status(500).json({ detail: err.message });
