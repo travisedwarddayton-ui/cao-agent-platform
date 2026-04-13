@@ -60,11 +60,16 @@ export async function getLatestSales(): Promise<R365DailySalesResult | null> {
 /**
  * Incremental sync — exports and stores the most recent data.
  * Called by Cloud Scheduler hourly.
+ * Writes to both collections so both the snapshot and level-0 store stay current.
  */
 export async function runScrapeAndStore(): Promise<R365DailySalesResult> {
   const result = await scrapeCSV();
   if (result.rows.length > 0) {
+    // Write to snapshot collection (fast, replaces last result)
     await saveR365Result(result);
+    // Also upsert into the level-0 rows collection (keyed by location+date) so
+    // getRecentR365Rows() always has fresh data regardless of which sync ran first.
+    await appendR365Rows(result.rows);
     console.log(`[r365] Stored ${result.rows.length} rows (${result.reportDate})`);
   } else {
     console.warn('[r365] No rows stored. Errors:', result.errors);
