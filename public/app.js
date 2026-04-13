@@ -179,6 +179,10 @@ function switchAgent(btn) {
     document.getElementById('chat-agent-name').textContent = agent.name;
     document.getElementById('chat-agent-hint').textContent = agent.hint;
 
+    // Remove any stale typing indicator from a previous agent's async request
+    const staleTyping = document.getElementById('typing-indicator');
+    if (staleTyping && staleTyping.dataset.agentId !== agentId) staleTyping.remove();
+
     // Restore saved thread if we've been here before (must have real content)
     const hasSaved = agentThreads[agentId] && agentThreads[agentId].trim();
     if (hasSaved) {
@@ -225,7 +229,10 @@ function switchAgent(btn) {
 
 async function requestBriefing(agentId, prompt) {
     const agent = AGENTS[agentId];
-    appendTyping();
+    // Only touch the DOM if this agent is still active
+    const isActive = () => currentAgent === agentId;
+
+    if (isActive()) appendTyping();
 
     try {
         let data;
@@ -255,16 +262,30 @@ async function requestBriefing(agentId, prompt) {
             data = await resp.json();
             if (resp.ok) conversations[agentId] = data.conversation_id;
         }
-        removeTyping();
-        if (data.response || data.detail) {
-            appendMessage('agent', data.response || data.detail);
+
+        if (isActive()) removeTyping();
+        const text = data.response || data.detail || 'Could not load briefing.';
+        if (isActive()) {
+            appendMessage('agent', text);
         } else {
-            appendMessage('agent', 'Could not load briefing.');
+            // User switched away — cache silently so it's ready when they return
+            const icon = agent.icon;
+            const name = agent.name;
+            agentThreads[agentId] = (agentThreads[agentId] || '') + `
+                <div class="msg msg-agent">
+                    <div class="msg-avatar">${icon}</div>
+                    <div class="msg-body msg-body-md">
+                        <span class="msg-sender">${name} Agent</span>
+                        ${formatMarkdown(text)}
+                    </div>
+                </div>`;
         }
     } catch (err) {
         console.error('[briefing] Error:', err);
-        removeTyping();
-        appendMessage('agent', 'Could not reach the server.');
+        if (isActive()) {
+            removeTyping();
+            appendMessage('agent', 'Could not reach the server.');
+        }
     }
 }
 
@@ -295,12 +316,15 @@ function appendMessage(role, text) {
     thread.scrollTop = thread.scrollHeight;
 }
 
-function appendTyping() {
+function appendTyping(forAgentId) {
+    const agentId = forAgentId || currentAgent;
+    if (agentId !== currentAgent) return; // don't inject into wrong panel
     const thread = document.getElementById('chat-thread');
-    const agent = AGENTS[currentAgent];
+    const agent = AGENTS[agentId];
     const el = document.createElement('div');
     el.className = 'msg msg-agent msg-typing';
     el.id = 'typing-indicator';
+    el.dataset.agentId = agentId;
     el.innerHTML = `
         <div class="msg-avatar">${agent.icon}</div>
         <div class="msg-body">
