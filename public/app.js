@@ -679,10 +679,12 @@ async function pollEmailBadge() {
  * then fires the AI briefing in the background for deeper analysis.
  */
 async function renderCEOBriefing() {
+    const agentId = 'email';
+    const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
-    // Show loading state
+    // Show loading state (email is active at this point)
     thread.innerHTML = `
         <div class="msg msg-agent">
             <div class="msg-avatar">\u2709</div>
@@ -696,6 +698,8 @@ async function renderCEOBriefing() {
         const resp = await fetch('/api/email/inbox?refresh=true');
         if (!resp.ok) throw new Error('Failed to load inbox');
         const data = await resp.json();
+        // User may have switched away while fetch was in flight — bail out
+        if (!isActive()) { agentThreads[agentId] = ''; return; }
 
         const high = data.urgent || [];
         const medium = data.high || [];
@@ -749,23 +753,26 @@ async function renderCEOBriefing() {
         html += `<hr class="md-hr"><p style="opacity:0.5">Ask me to draft a reply, search for a sender, or dig into any email above.</p>`;
         html += `</div></div>`;
 
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
-
-        // Save to agentThreads so switching away and back restores this
         agentThreads['email'] = html;
         agentBriefed['email'] = true;
 
+        if (isActive()) {
+            thread.innerHTML = html;
+            thread.scrollTop = thread.scrollHeight;
+        }
+
     } catch (err) {
         console.error('[CEO briefing]', err);
-        thread.innerHTML = `
-            <div class="msg msg-agent">
-                <div class="msg-avatar">\u2709</div>
-                <div class="msg-body">
-                    <span class="msg-sender">Email Agent</span>
-                    <p>Could not load inbox. Try sending a message.</p>
-                </div>
-            </div>`;
+        if (isActive()) {
+            thread.innerHTML = `
+                <div class="msg msg-agent">
+                    <div class="msg-avatar">\u2709</div>
+                    <div class="msg-body">
+                        <span class="msg-sender">Email Agent</span>
+                        <p>Could not load inbox. Try sending a message.</p>
+                    </div>
+                </div>`;
+        }
     }
 }
 
@@ -773,6 +780,8 @@ async function renderCEOBriefing() {
  * Operations Dashboard — renders charts from /api/ops/stats data.
  */
 async function renderOpsDashboard() {
+    const agentId = 'operations';
+    const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
@@ -788,6 +797,7 @@ async function renderOpsDashboard() {
     try {
         const resp = await fetch('/api/ops/stats');
         if (!resp.ok) throw new Error('Failed to load ops stats');
+        if (!isActive()) return;
         const data = await resp.json();
 
         const priorityId = `chart-ops-${_chartCounter++}`;
@@ -823,10 +833,11 @@ async function renderOpsDashboard() {
         html += `<hr class="md-hr"><p style="opacity:0.5">Ask me to drill into any metric, compare time periods, or generate a custom chart.</p>`;
         html += `</div></div>`;
 
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
         agentThreads['operations'] = html;
         agentChartData['operations'] = {};
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
 
         // Build chart configs and save for re-rendering
         const pb = data.priorityBreakdown || {};
@@ -885,7 +896,7 @@ async function renderOpsDashboard() {
 
     } catch (err) {
         console.error('[ops dashboard]', err);
-        thread.innerHTML = `
+        if (isActive()) thread.innerHTML = `
             <div class="msg msg-agent">
                 <div class="msg-avatar">\uD83C\uDFED</div>
                 <div class="msg-body">
@@ -901,6 +912,8 @@ async function renderOpsDashboard() {
  * Adapts based on detected user role (executive vs individual).
  */
 async function renderReportsDashboard() {
+    const agentId = 'reports';
+    const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
@@ -916,6 +929,7 @@ async function renderReportsDashboard() {
     try {
         const resp = await fetch('/api/reports/topics');
         if (!resp.ok) throw new Error('Failed to load reports');
+        if (!isActive()) return;
         const data = await resp.json();
 
         const roleLabels = { executive: 'Executive View', manager: 'Manager View', individual: 'Personal View' };
@@ -1048,13 +1062,15 @@ async function renderReportsDashboard() {
         html += `<hr class="md-hr"><p style="opacity:0.5">Click any inbox or topic card to drill in. Ask me to compare periods, generate a PDF, or analyze a specific sender.</p>`;
         html += `</div></div>`;
 
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
         agentThreads['reports'] = html;
         agentBriefed['reports'] = true;
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
 
     } catch (err) {
         console.error('[reports dashboard]', err);
+        if (!isActive()) return;
         thread.innerHTML = `
             <div class="msg msg-agent">
                 <div class="msg-avatar">\uD83D\uDCCA</div>
@@ -1143,6 +1159,8 @@ async function backgroundWarmup() {
 // ─── Finance Dashboard ────────────────────────────────────────────────────────
 
 async function renderFinanceDashboard() {
+    const agentId = 'finance';
+    const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
@@ -1158,6 +1176,7 @@ async function renderFinanceDashboard() {
     try {
         const resp = await fetch('/api/finance/dashboard');
         if (!resp.ok) throw new Error('Failed to load finance data');
+        if (!isActive()) return;
         const data = await resp.json();
 
         const s = data.summary || {};
@@ -1261,10 +1280,11 @@ async function renderFinanceDashboard() {
         html += `<hr class="md-hr"><p style="opacity:0.45;font-size:0.8rem">Ask me to compare locations, drill into a specific date range, or analyze labor trends.</p>`;
         html += `</div></div>`;
 
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
         agentThreads['finance'] = html;
         agentChartData['finance'] = agentChartData['finance'] || {};
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
 
         // Build chart configs
         const revColors = ranking.map((_, i) => `hsl(${(i * 23) % 360}, 65%, 55%)`);
@@ -1317,7 +1337,7 @@ async function renderFinanceDashboard() {
 
     } catch (err) {
         console.error('[finance dashboard]', err);
-        thread.innerHTML = `
+        if (isActive()) thread.innerHTML = `
             <div class="msg msg-agent">
                 <div class="msg-avatar">\uD83D\uDCB0</div>
                 <div class="msg-body">
