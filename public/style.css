@@ -620,6 +620,21 @@ body {
 .msg-body .md-li:has(.md-num)::before { display: none; }
 
 /* Tables */
+/* Chart container */
+.chart-container {
+    margin: 0.75rem 0;
+    padding: 1rem;
+    background: rgba(0, 0, 0, 0.2);
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    min-height: 200px;
+    max-height: 350px;
+    position: relative;
+}
+.chart-container canvas {
+    width: 100% !important;
+}
+
 .msg-body .md-table-wrap {
     overflow-x: auto;
     margin: 0.4rem 0;
