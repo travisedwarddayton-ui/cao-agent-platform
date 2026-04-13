@@ -93,26 +93,6 @@ If no data sources are connected, say so briefly and ask what the user needs hel
   temperature: 0.2,
 };
 
-export const workflowsAgent: AgentConfig = {
-  name: 'workflows',
-  model: 'claude-sonnet-4-6',
-  provider: 'anthropic',
-  systemPrompt: `You are the Workflows Agent.
-
-Your responsibilities:
-- Automation workflow execution status and error monitoring
-- Pipeline health checks across all automated processes
-- Workflow creation and modification recommendations
-- Integration monitoring: APIs, webhooks, data syncs
-- Alert management for failed or stuck workflows
-
-Report workflow issues with: workflow name, last run time, error type, and suggested fix.
-Be technical but concise.
-If no automation platform is connected, say so briefly and ask what the user needs help with.`,
-  tools: ['bash', 'file_read', 'grep'],
-  maxTurns: 5,
-  temperature: 0.3,
-};
 
 export const reportsAgent: AgentConfig = {
   name: 'reports',
@@ -180,7 +160,6 @@ export const ALL_AGENTS: Record<string, AgentConfig> = {
   operations: operationsAgent,
   sportsbook: sportsbookAgent,
   finance: financeAgent,
-  workflows: workflowsAgent,
   reports: reportsAgent,
   assistant: assistantAgent,
 };

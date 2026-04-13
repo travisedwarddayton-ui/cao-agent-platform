@@ -17,8 +17,19 @@
     <!-- Top bar -->
     <div class="teams-topbar">
         <span class="teams-logo">agent</span>
-        <span class="teams-user" id="topbar-user"></span>
-        <a href="/auth/logout" class="teams-signout">Sign out</a>
+        <div class="topbar-account" id="topbar-account" onclick="toggleAccountMenu()">
+            <span class="teams-user" id="topbar-user"></span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.4"><polyline points="6 9 12 15 18 9"/></svg>
+            <div class="account-menu" id="account-menu">
+                <div class="account-menu-header">Email Accounts</div>
+                <div id="account-list">
+                    <div class="account-menu-empty">Loading...</div>
+                </div>
+                <a href="#" class="account-menu-add" id="add-account-btn" onclick="event.stopPropagation()">+ Add Gmail Account</a>
+                <div class="account-menu-divider"></div>
+                <a href="/auth/logout" class="account-menu-signout" onclick="event.stopPropagation()">Sign out</a>
+            </div>
+        </div>
     </div>
 
     <main class="teams-main">
@@ -46,13 +57,6 @@
                         <div class="agent-info">
                             <span class="agent-name">Finance</span>
                             <span class="agent-desc">Revenue, expenses & invoicing</span>
-                        </div>
-                    </button>
-                    <button class="agent-item" data-agent="workflows" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#9881;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Workflows</span>
-                            <span class="agent-desc">n8n automations & pipelines</span>
                         </div>
                     </button>
                     <button class="agent-item" data-agent="reports" onclick="switchAgent(this)">

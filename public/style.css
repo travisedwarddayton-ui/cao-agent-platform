@@ -248,17 +248,154 @@ body {
     background-clip: text;
 }
 .teams-user {
-    margin-left: auto;
     font-size: 0.8rem;
     color: rgba(255, 255, 255, 0.5);
 }
-.teams-signout {
-    font-size: 0.75rem;
-    color: rgba(255, 255, 255, 0.35);
-    text-decoration: none;
-    transition: color 0.2s;
+
+/* Account dropdown */
+.topbar-account {
+    margin-left: auto;
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    cursor: pointer;
+    padding: 4px 10px;
+    border-radius: 8px;
+    transition: background 0.15s;
 }
-.teams-signout:hover { color: var(--danger); }
+.topbar-account:hover {
+    background: rgba(255, 255, 255, 0.06);
+}
+.account-menu {
+    display: none;
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 300px;
+    background: #151a24;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+    z-index: 100;
+    overflow: hidden;
+}
+.account-menu.open {
+    display: block;
+    animation: fadeUp 0.15s ease;
+}
+.account-menu-header {
+    padding: 12px 16px 8px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: rgba(255, 255, 255, 0.3);
+}
+.account-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    transition: background 0.1s;
+}
+.account-menu-item:hover {
+    background: rgba(255, 255, 255, 0.04);
+}
+.account-menu-item-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: rgba(79, 143, 247, 0.15);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.85rem;
+    flex-shrink: 0;
+}
+.account-menu-item-connected .account-menu-item-icon {
+    background: rgba(52, 211, 153, 0.15);
+    color: var(--success);
+}
+.account-menu-item-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+.account-menu-item-label {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.85);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.account-menu-item-email {
+    font-size: 0.72rem;
+    color: rgba(255, 255, 255, 0.35);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.account-menu-item-biz {
+    font-size: 0.68rem;
+    color: var(--accent);
+    opacity: 0.7;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.account-menu-item-status {
+    margin-left: auto;
+    font-size: 0.65rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 10px;
+    flex-shrink: 0;
+}
+.account-menu-item-status.connected {
+    background: rgba(52, 211, 153, 0.15);
+    color: var(--success);
+}
+.account-menu-item-status.disconnected {
+    background: rgba(248, 113, 113, 0.15);
+    color: var(--danger);
+}
+.account-menu-add {
+    display: block;
+    padding: 10px 16px;
+    color: var(--accent);
+    text-decoration: none;
+    font-size: 0.82rem;
+    font-weight: 600;
+    transition: background 0.1s;
+}
+.account-menu-add:hover {
+    background: rgba(79, 143, 247, 0.08);
+}
+.account-menu-divider {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.06);
+    margin: 4px 0;
+}
+.account-menu-signout {
+    display: block;
+    padding: 10px 16px;
+    color: rgba(255, 255, 255, 0.4);
+    text-decoration: none;
+    font-size: 0.78rem;
+    transition: all 0.15s;
+}
+.account-menu-signout:hover {
+    color: var(--danger);
+    background: rgba(248, 113, 113, 0.06);
+}
+.account-menu-empty {
+    padding: 10px 16px;
+    font-size: 0.8rem;
+    color: rgba(255, 255, 255, 0.25);
+}
 
 /* Main layout */
 .teams-layout {

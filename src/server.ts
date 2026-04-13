@@ -49,17 +49,24 @@ app.use(session({
 }));
 app.use(express.static(join(__dirname, '..', 'public')));
 
-// Initialize Neo4j schemas on startup
-initAllSchemas().catch(err => {
-  console.error('[startup] Neo4j schema init failed (will retry on first query):', err.message);
-});
+// Initialize databases on startup
+import { getDb, ensureIndexes } from './db/mongo.js';
+
+Promise.all([
+  initAllSchemas().catch(err => {
+    console.error('[startup] Neo4j schema init failed (will retry on first query):', err.message);
+  }),
+  getDb().then(() => ensureIndexes()).catch(err => {
+    console.error('[startup] MongoDB init failed:', err.message);
+  }),
+]);
 
 // Health check (public)
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     platform: 'cao-agent-platform',
-    agents: ['operations', 'sportsbook', 'finance', 'workflows', 'reports', 'assistant', 'email'],
+    agents: ['operations', 'sportsbook', 'finance', 'reports', 'assistant', 'email'],
     emailSystem: 'dynamic',
     agentLOBMap: Object.fromEntries(
       Object.entries(AGENT_LOB_MAP).map(([agent, client]) => [agent, 'lobs' in client ? client.lobs : ['GLOBAL']]),
@@ -311,13 +318,13 @@ app.get('/api/reports/topics', async (req, res) => {
     }>;
     let clusteringMethod = 'category'; // track which method was used
 
-    const gdsCheck = await canRunCommunityDetection();
+    const gdsCheck = await canRunCommunityDetection(user.userId);
     if (gdsCheck.available) {
       // Try cached communities first, run detection if stale or missing
       const forceRefresh = req.query.refresh === '1';
-      let communityTopics = forceRefresh ? null : await getCachedCommunities();
+      let communityTopics = forceRefresh ? null : await getCachedCommunities(user.userId);
       if (!communityTopics) {
-        const result = await detectCommunities();
+        const result = await detectCommunities(user.userId);
         communityTopics = result.topics;
       }
 
@@ -410,11 +417,75 @@ app.get('/api/reports/topics', async (req, res) => {
       trends.push({ type: 'info', label: 'High Noise Ratio', detail: `${Math.round(inbox.junk.length / allEmails.length * 100)}% of inbox is junk/promo` });
     }
 
+    // ── Per-inbox breakdown ──
+    const inboxMap: Record<string, { label: string; emails: typeof allEmails }> = {};
+    for (const e of allEmails) {
+      const key = e.accountLabel || e.businessLine || 'Unknown';
+      if (!inboxMap[key]) inboxMap[key] = { label: key, emails: [] };
+      inboxMap[key].emails.push(e);
+    }
+
+    const inboxes = Object.entries(inboxMap).map(([key, data]) => {
+      const emails = data.emails;
+      const unread = emails.filter(e => !e.isRead).length;
+      const urgent = emails.filter(e => e.priority === 'urgent').length;
+      const high = emails.filter(e => e.priority === 'high').length;
+      const actions = emails.filter(e => e.actionNeeded && e.actionNeeded !== 'None').length;
+
+      // Category breakdown within this inbox
+      const cats: Record<string, number> = {};
+      for (const e of emails) {
+        const cat = e.category || 'other';
+        cats[cat] = (cats[cat] || 0) + 1;
+      }
+
+      // Top senders within this inbox
+      const senders: Record<string, number> = {};
+      for (const e of emails) {
+        const s = e.fromName || e.from;
+        if (s) senders[s] = (senders[s] || 0) + 1;
+      }
+      const inboxTopSenders = Object.entries(senders)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([name, count]) => ({ name, count }));
+
+      // Topics for this inbox (filter from global topics by matching emails)
+      const inboxUids = new Set(emails.map(e => e.uid));
+      const inboxTopics = topics
+        .map(t => {
+          // For community-based topics, we don't have uid lists — use businessLine match
+          // For category topics, filter by the emails in this inbox
+          return t;
+        })
+        .filter(t => t.count > 0);
+
+      return {
+        id: key,
+        label: data.label,
+        businessLine: emails[0]?.businessLine || key,
+        count: emails.length,
+        unread,
+        urgent,
+        high,
+        actionRequired: actions,
+        categories: cats,
+        topSenders: inboxTopSenders,
+        latestSubject: emails[0]?.subject || '',
+        latestFrom: emails[0]?.fromName || emails[0]?.from || '',
+      };
+    }).sort((a, b) => {
+      // Sort by urgency first, then count
+      if (a.urgent !== b.urgent) return b.urgent - a.urgent;
+      return b.count - a.count;
+    });
+
     res.json({
       userRole,
       ceoScore,
       totalEmails: allEmails.length,
       totalUnread: inbox.totalUnread,
+      inboxes,
       topics,
       topSenders,
       trends,
@@ -565,13 +636,23 @@ app.get('/auth/google/callback', async (req, res) => {
     const { saveToken } = await import('./email/oauth.js');
     saveToken(userId, accountId, token);
 
-    // Register the account in Neo4j
+    // Register the account in MongoDB (source of truth) + Neo4j (graph ref)
+    // Use the email as the business line so each inbox is grouped separately
+    const { upsertEmailAccount } = await import('./db/mongo.js');
+    await upsertEmailAccount({
+      _id: accountId,
+      userId,
+      address: actualEmail,
+      provider: 'gmail',
+      label: actualEmail.split('@')[0],
+      businessLine: actualEmail,
+    });
     await write(EMAIL_QUERIES.registerEmailAccount, {
       userId,
       accountId,
       address: actualEmail,
       label: actualEmail.split('@')[0],
-      businessLine: 'General',
+      businessLine: actualEmail,
     });
 
     invalidateCache(userId);
@@ -662,8 +743,55 @@ app.post('/api/email/refresh', (req, res) => {
 // User's registered email accounts
 app.get('/api/email/accounts', async (req, res) => {
   try {
-    const accounts = await getUserAccounts(req.session.user!.userId);
-    res.json({ accounts });
+    const user = req.session.user!;
+    const accounts = await getUserAccounts(user.userId);
+    const enriched = accounts.map(a => ({
+      ...a,
+      hasToken: hasToken(user.userId, a.id),
+    }));
+    res.json({
+      accounts: enriched,
+      addAccountUrl: getAuthUrl(user.userId),
+    });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// Update account label or business line
+app.patch('/api/email/accounts/:accountId', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const { accountId } = req.params;
+    const { label, businessLine } = req.body;
+
+    // Verify the account belongs to this user
+    const accounts = await getUserAccounts(user.userId);
+    const account = accounts.find(a => a.id === accountId);
+    if (!account) { res.status(404).json({ detail: 'Account not found' }); return; }
+
+    const updates: Record<string, any> = {};
+    if (label) updates.label = label;
+    if (businessLine) updates.businessLine = businessLine;
+
+    if (Object.keys(updates).length === 0) {
+      res.status(400).json({ detail: 'Nothing to update' });
+      return;
+    }
+
+    // Update MongoDB
+    const { accountsCol } = await import('./db/mongo.js');
+    const col = await accountsCol();
+    await col.updateOne({ _id: accountId }, { $set: updates });
+
+    // Update Neo4j ref
+    const setClauses = Object.entries(updates).map(([k, v]) => `ea.${k} = $${k}`).join(', ');
+    await write(`MATCH (ea:EmailAccount {accountId: $accountId}) SET ${setClauses}`, { accountId, ...updates });
+
+    // Invalidate inbox cache so next fetch uses new labels
+    invalidateCache(user.userId);
+
+    res.json({ ok: true, updated: updates });
   } catch (err: any) {
     res.status(500).json({ detail: err.message });
   }
