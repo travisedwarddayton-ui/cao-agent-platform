@@ -206,32 +206,53 @@ function parseNum(s: string | undefined): number {
 
 // ─── Context string for finance agent ────────────────────────────────────────
 
-export function buildR365ContextString(result: R365DailySalesResult): string {
+/**
+ * Aggregate R365 rows into a context string for the finance agent.
+ * windowStart / windowEnd are MM/DD/YYYY strings matching the Toast query window.
+ * If omitted all rows in the result are included.
+ */
+export function buildR365ContextString(
+  result: R365DailySalesResult,
+  windowStart?: string,
+  windowEnd?: string,
+): string {
   if (result.rows.length === 0) {
     return `R365 data unavailable.${result.errors.length ? ' Error: ' + result.errors[0] : ''}`;
   }
 
-  const byLoc: Record<string, { net: number; labor: number; guests: number; days: Set<string> }> = {};
+  const byLoc: Record<string, { net: number; labor: number; laborHours: number; guests: number; days: Set<string> }> = {};
   for (const r of result.rows) {
-    if (!byLoc[r.location]) byLoc[r.location] = { net: 0, labor: 0, guests: 0, days: new Set() };
-    byLoc[r.location].net    += r.netSales;
-    byLoc[r.location].labor  += r.laborCost;
-    byLoc[r.location].guests += r.guestCount;
-    byLoc[r.location].days.add(r.date);
+    // Filter to the same date window as Toast when bounds are provided
+    if (windowStart && r.date < windowStart) continue;
+    if (windowEnd   && r.date > windowEnd)   continue;
+
+    if (!byLoc[r.location]) byLoc[r.location] = { net: 0, labor: 0, laborHours: 0, guests: 0, days: new Set() };
+    const agg = byLoc[r.location];
+    agg.net         += r.netSales;
+    agg.labor       += r.laborCost;
+    agg.laborHours  += r.laborHours;
+    agg.guests      += r.guestCount;
+    agg.days.add(r.date);
   }
 
   const totalNet   = Object.values(byLoc).reduce((s, v) => s + v.net, 0);
+  const totalLabor = Object.values(byLoc).reduce((s, v) => s + v.labor, 0);
   const totalGuest = Object.values(byLoc).reduce((s, v) => s + v.guests, 0);
+  // Chain-wide labor % derived from totals, not average of daily %s
+  const chainLaborPct = totalNet > 0 ? ((totalLabor / totalNet) * 100).toFixed(1) + '%' : 'N/A';
+
+  const rangeLabel = windowStart && windowEnd ? `${windowStart}–${windowEnd}` : 'all available';
 
   return [
-    `R365 DSS (last 7 days, fetched ${result.fetchedAt}):`,
-    `- Total net sales: $${totalNet.toFixed(2)} | Total guests: ${totalGuest}`,
-    'By location:',
+    `R365 DSS (${rangeLabel}, fetched ${result.fetchedAt}):`,
+    `- Total net sales: $${totalNet.toFixed(2)} | Total guests: ${totalGuest} | Chain labor: ${chainLaborPct}`,
+    'By location (net sales | guests | labor %):',
     ...Object.entries(byLoc)
       .sort((a, b) => b[1].net - a[1].net)
       .map(([loc, d]) => {
+        // Derive labor % from period totals for this location
         const lp = d.net > 0 ? ((d.labor / d.net) * 100).toFixed(1) + '%' : 'N/A';
-        return `  ${loc}: $${d.net.toFixed(2)} net | ${d.guests} guests | labor ${lp}`;
+        return `  ${loc}: $${d.net.toFixed(2)} net | ${d.guests} guests | labor ${lp} (${d.days.size} days)`;
       }),
   ].join('\n');
 }
