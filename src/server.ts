@@ -259,11 +259,15 @@ Use this data to create charts and answer the question. Do NOT ask the user wher
         const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
 
         // Read R365 from MongoDB — instant, no browser
+        // Convert Toast YYYYMMDD bounds to R365 MM/DD/YYYY for date-aligned join
+        const toR365Str = (n: number) => { const s = String(n); return `${s.slice(4,6)}/${s.slice(6,8)}/${s.slice(0,4)}`; };
         const r365Result = await getLatestSales().catch(e => {
           console.warn('[finance] R365 read failed:', e.message);
           return null;
         });
-        const r365Context = r365Result ? buildR365ContextString(r365Result) : 'R365 data unavailable.';
+        const r365Context = r365Result
+          ? buildR365ContextString(r365Result, toR365Str(d7), toR365Str(today))
+          : 'R365 data unavailable.';
 
         const toastContext = `
 LIVE TOAST POS DATA — CAO Bakery & Cafe (15 locations):
@@ -989,24 +993,52 @@ app.get('/api/finance/dashboard', async (req, res) => {
     const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
     const totalTips    = ranking.reduce((s: number, r: any) => s + (r.totalTips || 0), 0);
 
-    // Merge R365 labor data into ranking
-    const r365ByLocation: Record<string, any> = {};
+    // Aggregate R365 rows over the same 7-day window as Toast, keyed by location.
+    // R365 dates are MM/DD/YYYY; Toast window bounds are YYYYMMDD integers.
+    // Convert once so we can compare strings directly.
+    const toR365DateStr = (yyyymmdd: number): string => {
+      const s = String(yyyymmdd);
+      return `${s.slice(4, 6)}/${s.slice(6, 8)}/${s.slice(0, 4)}`;
+    };
+    const windowStart = toR365DateStr(d7);
+    const windowEnd   = toR365DateStr(today);
+
+    const r365ByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number; laborHours: number; days: number }> = {};
     if (r365?.rows) {
       for (const row of r365.rows) {
-        r365ByLocation[row.location] = row;
+        // Only include rows whose date falls within the Toast query window
+        if (row.date < windowStart || row.date > windowEnd) continue;
+        if (!r365ByLocation[row.location]) {
+          r365ByLocation[row.location] = { laborCost: 0, netSales: 0, guestCount: 0, laborHours: 0, days: 0 };
+        }
+        const agg = r365ByLocation[row.location];
+        agg.laborCost  += row.laborCost  || 0;
+        agg.netSales   += row.netSales   || 0;
+        agg.guestCount += row.guestCount || 0;
+        agg.laborHours += row.laborHours || 0;
+        agg.days       += 1;
       }
     }
 
-    const enrichedRanking = ranking.map((r: any) => ({
-      ...r,
-      laborPct:   r365ByLocation[r.location]?.laborPct   ?? null,
-      laborCost:  r365ByLocation[r.location]?.laborCost  ?? null,
-      netSales:   r365ByLocation[r.location]?.netSales   ?? null,
-      guestCount: r365ByLocation[r.location]?.guestCount ?? null,
-    }));
+    const enrichedRanking = ranking.map((r: any) => {
+      const agg = r365ByLocation[r.location];
+      // Derive labor % from period totals — never average daily %s
+      const laborPct = agg && agg.netSales > 0 ? Math.round((agg.laborCost / agg.netSales) * 10000) / 100 : null;
+      return {
+        ...r,
+        laborPct,
+        laborCost:   agg?.laborCost   ?? null,
+        laborHours:  agg?.laborHours  ?? null,
+        netSales:    agg?.netSales    ?? null,
+        guestCount:  agg?.guestCount  ?? null,
+        r365Days:    agg?.days        ?? 0,
+      };
+    });
 
-    const laborPcts = enrichedRanking.filter((r: any) => r.laborPct !== null).map((r: any) => r.laborPct);
-    const avgLaborPct = laborPcts.length > 0 ? laborPcts.reduce((s: number, v: number) => s + v, 0) / laborPcts.length : null;
+    // avgLaborPct = chain-wide labor cost / chain-wide net sales (not average of per-location %s)
+    const chainLaborCost = enrichedRanking.reduce((s: number, r: any) => s + (r.laborCost || 0), 0);
+    const chainNetSales  = enrichedRanking.reduce((s: number, r: any) => s + (r.netSales  || 0), 0);
+    const avgLaborPct    = chainNetSales > 0 ? Math.round((chainLaborCost / chainNetSales) * 10000) / 100 : null;
 
     res.json({
       summary: {
