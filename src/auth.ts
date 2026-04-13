@@ -11,7 +11,7 @@ import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { upsertUser, upsertEmailAccount } from './db/mongo.js';
 
-// Combined scopes: profile + Gmail access
+// Combined scopes: profile + Gmail access in one consent screen
 const LOGIN_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
@@ -71,8 +71,6 @@ export async function handleLoginCallback(code: string): Promise<UserSession> {
   const userEmail = data.email;
   const userName = data.name || userEmail.split('@')[0];
   const accountId = emailToAccountId(userEmail);
-
-  // Use the email address as the business line so inboxes are grouped separately
   const businessLine = userEmail;
 
   // Primary store: MongoDB
@@ -103,7 +101,7 @@ export async function handleLoginCallback(code: string): Promise<UserSession> {
 
   console.log(`[auth] Registered user ${userName} (${userEmail}) → account ${accountId}`);
 
-  // Save OAuth token for Gmail API access
+  // Save OAuth token for immediate Gmail API access
   if (tokens.refresh_token) {
     const storedToken: StoredToken = {
       access_token: tokens.access_token || '',
