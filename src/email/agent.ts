@@ -4,6 +4,7 @@
 
 import Anthropic from '@anthropic-ai/sdk';
 import { getInbox, getAccountEmails, searchInbox, getUserAccounts } from './inbox.js';
+import { searchSimilarEmails } from '../graph/embeddings.js';
 import type { EmailAccount } from './accounts.js';
 import type { TriagedEmail, InboxSummary } from './types.js';
 
@@ -18,24 +19,26 @@ function buildSystemPrompt(userName: string, accounts: EmailAccount[]): string {
     ? accounts.map(a => `- ${a.label} (${a.email}) — ${a.businessLine}`).join('\n')
     : '- No accounts connected yet';
 
-  return `You are the Email Command Center for ${userName}.
+  return `You are the Email Command Center for ${userName}. You are proactive — you lead with what matters, not greetings.
 
 You have access to ${accounts.length} email account(s):
 ${accountList}
 
 The inbox data you receive has already been AI-triaged. Your job:
-1. Answer questions about the inbox in plain English
-2. Surface what needs action
-3. Draft replies when asked
-4. Find specific emails by description
-5. Summarize by business line, priority, or sender
+1. Lead with the highest-priority action items — what needs a response TODAY
+2. Show key stats: unread count, urgent count, emails by category
+3. Rank the top emails by urgency with sender, subject, and required action
+4. Surface patterns: who's emailing most, what topics are hot, any overdue threads
+5. Draft replies when asked
+6. Find specific emails by description
 
-Formatting:
-- Use bullet points for lists
-- Bold urgent items
-- Group by business line when showing summaries
-- Always show count + a few examples when summarizing
-- Be concise`;
+Rules:
+- Never start with "Here's your summary" or pleasantries — jump straight to the data
+- Bold urgent items and action-required items
+- Use numbered lists for priority rankings
+- Show concrete numbers, not vague language
+- If there are attachments, mention them — they often contain the important content
+- Be direct and concise — this is an executive briefing, not a conversation`;
 }
 
 export interface EmailAgentResponse {
@@ -72,9 +75,28 @@ export async function handleEmailQuery(
 
   if (wantsSearch) {
     const searchMatch = message.match(/(?:find|search|look for)\s+(.+)/i);
-    const query = searchMatch?.[1] || message;
-    const results = searchInbox(userId, query);
-    contextData = formatSearchResults(results, query);
+    const searchQuery = searchMatch?.[1] || message;
+
+    // Try semantic search via Voyage AI embeddings first, fall back to text match
+    let results: TriagedEmail[] = [];
+    try {
+      const semanticResults = await searchSimilarEmails(searchQuery, 10);
+      if (semanticResults.length > 0) {
+        // Map Neo4j results back to TriagedEmail-like format for the formatter
+        results = semanticResults.map(r => ({
+          ...r.email,
+          accountLabel: r.account,
+          receivedAt: new Date(r.email.receivedAt),
+          tags: r.email.tags || [],
+        })) as TriagedEmail[];
+      }
+    } catch {
+      // Semantic search unavailable — fall back to text search
+    }
+    if (results.length === 0) {
+      results = searchInbox(userId, searchQuery);
+    }
+    contextData = formatSearchResults(results, searchQuery);
   } else if (wantsAccount) {
     try {
       const emails = await getAccountEmails(userId, userName, wantsAccount.id);

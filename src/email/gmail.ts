@@ -18,9 +18,24 @@ export interface GmailMessage {
   isRead: boolean;
   hasAttachments: boolean;
   attachmentNames: string[];
+  attachmentTexts: string[]; // extracted text content from readable attachments
   threadId: string;
   labelIds: string[];
 }
+
+// File types we can extract text from
+const TEXT_MIME_TYPES = new Set([
+  'text/plain',
+  'text/csv',
+  'text/html',
+  'text/xml',
+  'application/json',
+  'application/xml',
+  'application/csv',
+]);
+
+// Max attachment size to extract (50KB — keeps embedding costs down)
+const MAX_ATTACHMENT_BYTES = 50 * 1024;
 
 /**
  * Fetch recent messages from a Gmail account using stored OAuth token.
@@ -95,6 +110,9 @@ async function fetchSingleMessage(
     const snippet = (msg.snippet || body.slice(0, 300)).replace(/\s+/g, ' ').trim();
     const attachmentNames = extractAttachmentNames(msg.payload);
 
+    // Extract text content from readable attachments
+    const attachmentTexts = await extractAttachmentTexts(gmail, messageId, msg.payload);
+
     return {
       uid: messageId,
       accountId: account.id,
@@ -108,6 +126,7 @@ async function fetchSingleMessage(
       isRead,
       hasAttachments: attachmentNames.length > 0,
       attachmentNames,
+      attachmentTexts,
       threadId: msg.threadId || '',
       labelIds,
     };
@@ -162,4 +181,80 @@ function extractAttachmentNames(payload: gmail_v1.Schema$MessagePart | undefined
     for (const part of payload.parts) names.push(...extractAttachmentNames(part));
   }
   return names;
+}
+
+/**
+ * Download and extract text from readable attachments (text, CSV, HTML, JSON).
+ * Skips binary files (images, PDFs, zips) and large attachments.
+ */
+async function extractAttachmentTexts(
+  gmail: gmail_v1.Gmail,
+  messageId: string,
+  payload: gmail_v1.Schema$MessagePart | undefined,
+): Promise<string[]> {
+  const texts: string[] = [];
+  if (!payload) return texts;
+
+  const parts = collectAttachmentParts(payload);
+
+  for (const part of parts) {
+    if (!part.body?.attachmentId || !part.mimeType) continue;
+
+    // Only extract text-based files
+    const isText = TEXT_MIME_TYPES.has(part.mimeType) ||
+      part.filename?.endsWith('.txt') ||
+      part.filename?.endsWith('.csv') ||
+      part.filename?.endsWith('.json') ||
+      part.filename?.endsWith('.xml') ||
+      part.filename?.endsWith('.md');
+
+    if (!isText) continue;
+
+    // Skip large attachments
+    if (part.body.size && part.body.size > MAX_ATTACHMENT_BYTES) continue;
+
+    try {
+      const attachment = await gmail.users.messages.attachments.get({
+        userId: 'me',
+        messageId,
+        id: part.body.attachmentId,
+      });
+
+      if (attachment.data.data) {
+        let content = Buffer.from(attachment.data.data, 'base64url').toString('utf-8');
+
+        // Strip HTML tags if it's an HTML attachment
+        if (part.mimeType === 'text/html') {
+          content = content.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        }
+
+        // Truncate to keep embedding size reasonable
+        if (content.length > 5000) {
+          content = content.slice(0, 5000) + '... [truncated]';
+        }
+
+        if (content.trim()) {
+          texts.push(`[Attachment: ${part.filename || 'unnamed'}]\n${content.trim()}`);
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[gmail] Failed to download attachment ${part.filename}:`, err.message);
+    }
+  }
+
+  return texts;
+}
+
+/** Recursively collect all attachment parts from a message payload */
+function collectAttachmentParts(payload: gmail_v1.Schema$MessagePart): gmail_v1.Schema$MessagePart[] {
+  const parts: gmail_v1.Schema$MessagePart[] = [];
+  if (payload.filename && payload.body?.attachmentId) {
+    parts.push(payload);
+  }
+  if (payload.parts) {
+    for (const part of payload.parts) {
+      parts.push(...collectAttachmentParts(part));
+    }
+  }
+  return parts;
 }

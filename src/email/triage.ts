@@ -19,6 +19,7 @@ export interface RawEmail {
   isRead: boolean;
   hasAttachments: boolean;
   attachmentNames: string[];
+  attachmentTexts: string[];
 }
 
 // Lazy init so dotenv has loaded by the time this is first called
@@ -179,6 +180,7 @@ async function triageBatch(
       isRead: email.isRead,
       hasAttachments: email.hasAttachments,
       attachmentNames: email.attachmentNames,
+      attachmentTexts: email.attachmentTexts || [],
       priority: triage.priority,
       category: triage.category,
       summary: triage.summary,
