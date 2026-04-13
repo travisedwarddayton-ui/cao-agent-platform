@@ -8,6 +8,7 @@ import { searchR365 } from '../r365/embeddings.js';
 import { searchSimilarEmails } from '../graph/embeddings.js';
 import { getLatestSales, buildR365ContextString, toastDateToIso } from '../r365/scraper.js';
 import { getRecentR365Rows } from '../r365/store.js';
+import { ingestAllLocations, todayBusinessDate } from '../toast/ingest.js';
 
 // ─── Tool schemas ─────────────────────────────────────────────────────────────
 
@@ -135,17 +136,80 @@ export async function executeTool(
     }
 
     case 'get_location_ranking': {
-      const rows = await getLocationRanking(input.startDate, input.endDate);
-      return { ranking: rows, dateRange: { from: input.startDate, to: input.endDate } };
+      let rows = await getLocationRanking(input.startDate, input.endDate);
+      // Neo4j empty — fall back to live Toast API and trigger background ingest
+      if (rows.length === 0) {
+        console.log('[tools] Neo4j empty for ranking, fetching live from Toast API...');
+        const { fetchOrders, RESTAURANTS } = await import('../toast/client.js');
+        const locationData: any[] = [];
+        await Promise.all(
+          Object.entries(RESTAURANTS).map(async ([name, guid]) => {
+            try {
+              const orders = await fetchOrders(guid, String(input.endDate));
+              let rev = 0, tips = 0, count = 0;
+              for (const o of orders) {
+                if (o.voided || o.deleted) continue;
+                count++;
+                for (const c of o.checks) {
+                  rev += c.totalAmount || 0;
+                  for (const p of c.payments) tips += p.tipAmount || 0;
+                }
+              }
+              if (count > 0) locationData.push({ location: name, totalOrders: count, totalRevenue: Math.round(rev * 100) / 100, totalTips: Math.round(tips * 100) / 100, avgCheck: Math.round(rev / count * 100) / 100 });
+            } catch { /* skip */ }
+          })
+        );
+        rows = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
+        // Kick off background ingest for next time
+        ingestAllLocations(todayBusinessDate(), true).catch(() => {});
+      }
+      return { ranking: rows, dateRange: { from: input.startDate, to: input.endDate }, source: rows.length > 0 ? 'live' : 'empty' };
     }
 
     case 'get_top_items': {
-      const items = await getTopItems(input.startDate, input.endDate, input.limit || 15);
+      let items = await getTopItems(input.startDate, input.endDate, input.limit || 15);
+      if (items.length === 0) {
+        // Fall back to live Toast API
+        const { fetchOrders, RESTAURANTS } = await import('../toast/client.js');
+        const allItems: Record<string, number> = {};
+        await Promise.all(
+          Object.entries(RESTAURANTS).map(async ([, guid]) => {
+            try {
+              const orders = await fetchOrders(guid, String(input.endDate));
+              for (const o of orders) {
+                if (o.voided || o.deleted) continue;
+                for (const c of o.checks)
+                  for (const s of c.selections)
+                    if (!s.voided) allItems[s.displayName] = (allItems[s.displayName] || 0) + (s.quantity || 1);
+              }
+            } catch { /* skip */ }
+          })
+        );
+        items = Object.entries(allItems).sort((a, b) => b[1] - a[1]).slice(0, input.limit || 15).map(([item, totalQty]) => ({ item, totalQty }));
+      }
       return { items, dateRange: { from: input.startDate, to: input.endDate } };
     }
 
     case 'get_revenue_trend': {
-      const trend = await getRevenueTrend(input.startDate, input.endDate);
+      let trend = await getRevenueTrend(input.startDate, input.endDate);
+      if (trend.length === 0) {
+        // Single-day fallback from live API
+        const { fetchOrders, RESTAURANTS } = await import('../toast/client.js');
+        let rev = 0, orders = 0;
+        await Promise.all(
+          Object.entries(RESTAURANTS).map(async ([, guid]) => {
+            try {
+              const o = await fetchOrders(guid, String(input.endDate));
+              for (const ord of o) {
+                if (ord.voided || ord.deleted) continue;
+                orders++;
+                for (const c of ord.checks) rev += c.totalAmount || 0;
+              }
+            } catch { /* skip */ }
+          })
+        );
+        trend = [{ date: input.endDate, orders, revenue: Math.round(rev * 100) / 100 }];
+      }
       return { trend, dateRange: { from: input.startDate, to: input.endDate } };
     }
 

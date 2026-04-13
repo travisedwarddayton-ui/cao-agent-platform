@@ -1198,8 +1198,9 @@ async function renderFinanceDashboard() {
         html += `<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">`;
         html += `<div class="md-h2" style="margin:0">Financial Dashboard — ${today}</div>`;
         html += `<div style="display:flex;gap:8px">`;
-        html += `<button onclick="r365IncrementalSync(this)" style="background:rgba(0,184,148,0.15);border:1px solid rgba(0,184,148,0.3);color:#00b894;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">↻ Sync Today</button>`;
-        html += `<button onclick="r365Level0Sync(this)" style="background:rgba(74,144,217,0.15);border:1px solid rgba(74,144,217,0.3);color:#4a90d9;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">⬇ Full History Sync</button>`;
+        html += `<button onclick="toastSync(this)" style="background:rgba(240,165,0,0.15);border:1px solid rgba(240,165,0,0.3);color:#f0a500;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">🍞 Sync Toast</button>`;
+        html += `<button onclick="r365IncrementalSync(this)" style="background:rgba(0,184,148,0.15);border:1px solid rgba(0,184,148,0.3);color:#00b894;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">↻ Sync R365</button>`;
+        html += `<button onclick="r365Level0Sync(this)" style="background:rgba(74,144,217,0.15);border:1px solid rgba(74,144,217,0.3);color:#4a90d9;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">⬇ R365 Full History</button>`;
         html += `</div></div>`;
         html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations · Last 7 days</p>`;
 
@@ -1425,6 +1426,30 @@ async function renderFinanceDashboard() {
 }
 
 // ─── R365 sync controls ───────────────────────────────────────────────────────
+
+async function toastSync(btn) {
+    const orig = btn.textContent;
+    btn.textContent = '⏳ Syncing…';
+    btn.disabled = true;
+    try {
+        const resp = await fetch('/api/toast/sync', { method: 'POST' });
+        const data = await resp.json();
+        btn.textContent = '✓ Synced';
+        btn.style.color = '#f0a500';
+        setTimeout(() => {
+            btn.textContent = orig;
+            btn.disabled = false;
+            btn.style.color = '';
+            agentBriefed['finance'] = false;
+            agentThreads['finance'] = '';
+            renderFinanceDashboard();
+        }, 3000);
+    } catch {
+        btn.textContent = '✗ Failed';
+        btn.style.color = '#ff6b6b';
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; btn.style.color = ''; }, 3000);
+    }
+}
 
 async function r365IncrementalSync(btn) {
     const orig = btn.textContent;
