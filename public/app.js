@@ -42,12 +42,13 @@ const AGENTS = {
     },
 };
 
-let currentAgent = 'email';
+let currentAgent = 'finance';
 let conversations = {};
 let emailConversationHistory = [];
 let agentThreads = {};       // preserve chat thread HTML per agent
 let agentBriefed = {};       // track which agents have already been briefed
 let agentChartData = {};     // preserve chart configs per agent for re-rendering
+let _financeRefreshScheduled = false;  // prevent duplicate auto-refresh timers
 let userName = 'User';
 let userPicture = null;
 
@@ -72,14 +73,13 @@ let userPicture = null;
             }
         }
 
-        // Session loaded — load accounts, activate email agent, render briefing
+        // Session loaded — Finance is the default view; everything else pre-loads in background
         loadAccountMenu();
-        const defaultAgent = document.querySelector('[data-agent="email"]');
+        const defaultAgent = document.querySelector('[data-agent="finance"]');
         if (defaultAgent) switchAgent(defaultAgent);
-        renderCEOBriefing();
         pollEmailBadge();
 
-        // Kick off background data ingestion for all agents immediately on login
+        // Pre-load all other agent dashboards silently into agentThreads
         backgroundWarmup();
     } catch {
         window.location.href = '/';
@@ -1148,11 +1148,9 @@ function drillIntoInbox(inboxId) {
 // ─── Background warmup — fires on login, no user interaction needed ──────────
 
 async function backgroundWarmup() {
-    // Render all dashboards immediately on login into agentThreads.
-    // Each render function guards DOM writes with isActive() so they never
-    // clobber the active email thread — they just silently pre-populate
-    // agentThreads so switching is instant.
-    renderFinanceDashboard().catch(() => {});
+    // Finance is already rendering as the active default agent.
+    // Pre-render everything else into agentThreads so tab switches are instant.
+    renderCEOBriefing().catch(() => {});
     renderOpsDashboard().catch(() => {});
     renderReportsDashboard().catch(() => {});
 }
@@ -1194,15 +1192,11 @@ async function renderFinanceDashboard() {
 
         const today = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
 
+        const fetchedLabel = data.fetchedAt ? new Date(data.fetchedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : '';
+
         let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCB0</div><div class="msg-body msg-body-md"><span class="msg-sender">Finance Agent</span>`;
-        html += `<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">`;
-        html += `<div class="md-h2" style="margin:0">Financial Dashboard — ${today}</div>`;
-        html += `<div style="display:flex;gap:8px">`;
-        html += `<button onclick="toastSync(this)" style="background:rgba(240,165,0,0.15);border:1px solid rgba(240,165,0,0.3);color:#f0a500;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">🍞 Sync Toast</button>`;
-        html += `<button onclick="r365IncrementalSync(this)" style="background:rgba(0,184,148,0.15);border:1px solid rgba(0,184,148,0.3);color:#00b894;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">↻ Sync R365</button>`;
-        html += `<button onclick="r365Level0Sync(this)" style="background:rgba(74,144,217,0.15);border:1px solid rgba(74,144,217,0.3);color:#4a90d9;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">⬇ R365 Full History</button>`;
-        html += `</div></div>`;
-        html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations · Last 7 days</p>`;
+        html += `<div class="md-h2">Financial Dashboard — ${today}</div>`;
+        html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations · Last 7 days${fetchedLabel ? ' &nbsp;·&nbsp; updated ' + fetchedLabel : ''}</p>`;
 
         // ── KPI tiles ─────────────────────────────────────────────────────────
         html += `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;margin:16px 0">`;
@@ -1412,6 +1406,22 @@ async function renderFinanceDashboard() {
 
         setTimeout(() => reRenderCharts('finance'), 100);
 
+        // Silent background refresh — trigger server-side syncs, then re-render once with fresh data
+        if (!_financeRefreshScheduled) {
+            _financeRefreshScheduled = true;
+            Promise.all([
+                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {}),
+                fetch('/api/r365/sync',  { method: 'POST' }).catch(() => {}),
+            ]);
+            setTimeout(() => {
+                _financeRefreshScheduled = false;
+                // Only re-render if user is still on Finance; otherwise just clear cache so next visit is fresh
+                agentThreads['finance'] = '';
+                agentBriefed['finance'] = false;
+                if (currentAgent === 'finance') renderFinanceDashboard().catch(() => {});
+            }, 45000);
+        }
+
     } catch (err) {
         console.error('[finance dashboard]', err);
         if (isActive()) thread.innerHTML = `
@@ -1425,85 +1435,6 @@ async function renderFinanceDashboard() {
     }
 }
 
-// ─── R365 sync controls ───────────────────────────────────────────────────────
-
-async function toastSync(btn) {
-    const orig = btn.textContent;
-    btn.textContent = '⏳ Syncing…';
-    btn.disabled = true;
-    try {
-        const resp = await fetch('/api/toast/sync', { method: 'POST' });
-        const data = await resp.json();
-        btn.textContent = '✓ Synced';
-        btn.style.color = '#f0a500';
-        setTimeout(() => {
-            btn.textContent = orig;
-            btn.disabled = false;
-            btn.style.color = '';
-            agentBriefed['finance'] = false;
-            agentThreads['finance'] = '';
-            renderFinanceDashboard();
-        }, 3000);
-    } catch {
-        btn.textContent = '✗ Failed';
-        btn.style.color = '#ff6b6b';
-        setTimeout(() => { btn.textContent = orig; btn.disabled = false; btn.style.color = ''; }, 3000);
-    }
-}
-
-async function r365IncrementalSync(btn) {
-    const orig = btn.textContent;
-    btn.textContent = '⏳ Syncing…';
-    btn.disabled = true;
-    try {
-        const resp = await fetch('/api/r365/sync', { method: 'POST' });
-        const data = await resp.json();
-        btn.textContent = '✓ Synced';
-        btn.style.color = '#00b894';
-        setTimeout(() => {
-            btn.textContent = orig;
-            btn.disabled = false;
-            btn.style.color = '';
-            // Refresh the dashboard to show new data
-            agentBriefed['finance'] = false;
-            agentThreads['finance'] = '';
-            renderFinanceDashboard();
-        }, 3000);
-    } catch {
-        btn.textContent = '✗ Failed';
-        btn.style.color = '#ff6b6b';
-        setTimeout(() => { btn.textContent = orig; btn.disabled = false; btn.style.color = ''; }, 3000);
-    }
-}
-
-async function r365Level0Sync(btn) {
-    const orig = btn.textContent;
-    btn.textContent = '⏳ Starting…';
-    btn.disabled = true;
-    try {
-        const resp = await fetch('/api/r365/level0', { method: 'POST' });
-        const data = await resp.json();
-        btn.textContent = '⏳ Running (few mins)';
-        btn.style.color = '#f0a500';
-        // Re-enable after 3 min — the sync runs server-side in background
-        setTimeout(() => {
-            btn.textContent = '✓ Done — refresh';
-            btn.disabled = false;
-            btn.style.color = '#00b894';
-            setTimeout(() => {
-                btn.textContent = orig;
-                btn.style.color = '';
-                agentBriefed['finance'] = false;
-                agentThreads['finance'] = '';
-                renderFinanceDashboard();
-            }, 4000);
-        }, 180000);
-    } catch {
-        btn.textContent = '✗ Failed';
-        btn.style.color = '#ff6b6b';
-        setTimeout(() => { btn.textContent = orig; btn.disabled = false; btn.style.color = ''; }, 3000);
-    }
-}
 
 // Default agent + badge poll are triggered inside loadSession() after auth is confirmed
 document.getElementById('chat-input')?.focus();

@@ -106,11 +106,17 @@ app.get('/auth/login/callback', async (req, res) => {
     req.session.user = user;
     res.redirect('/dashboard.html');
 
-    // Background warmup — kick off all agent data ingestion immediately on login
-    Promise.all([
-      ingestAllLocations(todayBusinessDate(), true).catch(e => console.warn('[warmup] Toast ingest:', e.message)),
-      runScrapeAndStore().catch(e => console.warn('[warmup] R365 scrape:', e.message)),
-    ]).then(() => console.log('[warmup] Login background sync complete'))
+    // Background warmup — kick off all data ingestion immediately on login
+    // If MongoDB is empty (first ever login), run full R365 level-0 backfill; otherwise incremental
+    getLatestSales()
+      .then(existing => {
+        const r365Sync = existing ? runScrapeAndStore() : runLevel0Sync().then(() => {});
+        return Promise.all([
+          ingestAllLocations(todayBusinessDate(), true).catch(e => console.warn('[warmup] Toast ingest:', e.message)),
+          r365Sync.catch(e => console.warn('[warmup] R365 sync:', e.message)),
+        ]);
+      })
+      .then(() => console.log('[warmup] Login background sync complete'))
       .catch(() => {});
   } catch (err: any) {
     res.status(500).send(`
