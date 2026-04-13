@@ -1,0 +1,395 @@
+{
+  "items": [
+    {
+      "id": "7a6943de-4d7f-41df-af4b-c7f4f7b754f1",
+      "title": "Restaurant365 API Integration Plan",
+      "type": "h1",
+      "order": 0
+    },
+    {
+      "id": "0cf847cb-57a3-4cce-b282-4e1c53286bfc",
+      "title": "Target: https://caobakerycafe.restaurant365.com/react/admin/integrations",
+      "type": "quote",
+      "order": 1
+    },
+    {
+      "id": "c9e9bc96-5a7d-4d74-b35f-052051605bfc",
+      "title": "Goal: Connect the Bakery & Sportsbook Automation Suite to Restaurant365 to sync sales, inventory, labor, and financial data in real time or on a schedule.",
+      "type": "text",
+      "order": 2
+    },
+    {
+      "id": "9d1ad7fa-bfe3-4d25-868e-d55b2e1fd561",
+      "title": "Phase 1 — Discovery & Research",
+      "type": "h1",
+      "order": 3
+    },
+    {
+      "id": "c74c5782-8740-4461-953d-18a10d28ddae",
+      "title": "Log into the R365 admin panel and navigate to the Integrations section",
+      "type": "check",
+      "parentId": "tpl-1c",
+      "order": 4
+    },
+    {
+      "id": "ede8ca8f-545a-45fa-8136-36a867f89801",
+      "title": "Identify available API endpoints (sales, inventory, labor, GL, vendors, recipes, etc.)",
+      "type": "check",
+      "parentId": "tpl-1c",
+      "order": 5
+    },
+    {
+      "id": "6e32e852-b6e9-4dbd-af15-a42419a892ba",
+      "title": "Locate and read the R365 API documentation (check for OpenAPI/Swagger spec)",
+      "type": "check",
+      "parentId": "tpl-1c",
+      "order": 6
+    },
+    {
+      "id": "a8da413b-0656-45af-a941-38febff1d5ac",
+      "title": "Understand the authentication mechanism: API key, OAuth 2.0, or session token",
+      "type": "check",
+      "parentId": "tpl-1c",
+      "order": 7
+    },
+    {
+      "id": "3dac33ce-bb9a-49ae-ba7f-0c4ac1c4bb29",
+      "title": "Note rate limits, pagination strategy (cursor vs offset), and response formats (JSON/XML)",
+      "type": "check",
+      "parentId": "tpl-1c",
+      "order": 8
+    },
+    {
+      "id": "49b46d3e-294d-4280-aedf-983396cf0f79",
+      "title": "Identify which R365 data we need: what entities map to our bakery/sportsbook workflows?",
+      "type": "check",
+      "parentId": "tpl-1c",
+      "order": 9
+    },
+    {
+      "id": "3328f435-e642-4cbb-bee2-9b8abfcdb52b",
+      "title": "Document the R365 data model: entity relationships, primary keys, timestamp fields",
+      "type": "check",
+      "parentId": "tpl-1c",
+      "order": 10
+    },
+    {
+      "id": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "title": "",
+      "type": "divider",
+      "order": 11
+    },
+    {
+      "id": "5c20f744-1dc5-4780-9d2d-6dedcb0fb3b8",
+      "title": "Phase 2 — Authentication & Access Setup",
+      "type": "h1",
+      "order": 12
+    },
+    {
+      "id": "8bf4cbfd-5844-4050-ae26-d871172b1781",
+      "title": "Request or generate API credentials from the R365 admin integration panel",
+      "type": "check",
+      "parentId": "tpl-3a",
+      "order": 13
+    },
+    {
+      "id": "e5b77187-ef4e-4bec-b7f9-dc0d6e052660",
+      "title": "Store credentials securely: environment variables or secrets manager (never hardcode)",
+      "type": "check",
+      "parentId": "tpl-3a",
+      "order": 14
+    },
+    {
+      "id": "0f10a74f-65df-48a2-901c-4d0a6685bc26",
+      "title": "Implement an auth client that injects credentials into every request (header, bearer token, etc.)",
+      "type": "check",
+      "parentId": "tpl-3a",
+      "order": 15
+    },
+    {
+      "id": "5c1b18ff-d9e9-4d65-94b2-80ca83341248",
+      "title": "Validate auth with a simple GET request (e.g. fetch company info or current user)",
+      "type": "check",
+      "parentId": "tpl-3a",
+      "order": 16
+    },
+    {
+      "id": "c3d2db2f-d790-47d1-97fe-2bbf15ae8b99",
+      "title": "Handle token expiry and refresh logic if using OAuth",
+      "type": "check",
+      "parentId": "tpl-3a",
+      "order": 17
+    },
+    {
+      "id": "cc698b8b-bcb8-474c-a6ca-2d3d23fb9e0d",
+      "title": "",
+      "type": "divider",
+      "order": 18
+    },
+    {
+      "id": "8fd59046-4571-4166-9d08-a8eb9e7f84db",
+      "title": "Phase 3 — Data Mapping & Schema Design",
+      "type": "h1",
+      "order": 19
+    },
+    {
+      "id": "9d7dc7c7-bf0a-4ef9-a88f-a37e4f69bbac",
+      "title": "Map R365 entities to our internal data models (sales → orders, items → products, etc.)",
+      "type": "check",
+      "parentId": "c74c5782-8740-4461-953d-18a10d28ddae",
+      "order": 20
+    },
+    {
+      "id": "ff75dfd6-2ba7-4103-8830-cc2cd47bfe4d",
+      "title": "Define sync direction: pull from R365, push to R365, or bidirectional",
+      "type": "check",
+      "parentId": "c74c5782-8740-4461-953d-18a10d28ddae",
+      "order": 21
+    },
+    {
+      "id": "296e876c-3b2e-4a07-a9fd-f536b949012e",
+      "title": "Define sync frequency per entity type: real-time, hourly, or nightly batch",
+      "type": "check",
+      "parentId": "c74c5782-8740-4461-953d-18a10d28ddae",
+      "order": 22
+    },
+    {
+      "id": "4e773129-b13c-4873-bc9c-3aaeb4e3f35d",
+      "title": "Design a transformation/normalization layer to convert R365 formats to our schema",
+      "type": "check",
+      "parentId": "c74c5782-8740-4461-953d-18a10d28ddae",
+      "order": 23
+    },
+    {
+      "id": "d20267aa-5e81-4c1f-93f0-fd526aa777a2",
+      "title": "Handle edge cases: null fields, missing required data, type mismatches, timezone differences",
+      "type": "check",
+      "parentId": "c74c5782-8740-4461-953d-18a10d28ddae",
+      "order": 24
+    },
+    {
+      "id": "6b4ea266-dcca-448c-b95e-f629c540e83c",
+      "title": "Define conflict resolution strategy for bidirectional sync (last-write-wins, manual review, etc.)",
+      "type": "check",
+      "parentId": "c74c5782-8740-4461-953d-18a10d28ddae",
+      "order": 25
+    },
+    {
+      "id": "f86c0c8b-cc60-42d7-a0fb-3c603b3318bc",
+      "title": "",
+      "type": "divider",
+      "order": 26
+    },
+    {
+      "id": "36d59b85-dcf6-4890-8c9e-5b1dc3dbf232",
+      "title": "Phase 4 — Integration Implementation",
+      "type": "h1",
+      "order": 27
+    },
+    {
+      "id": "2c29d3a7-36e9-4a1d-9dd0-82749bb82883",
+      "title": "Build a reusable R365 API client module with retry logic and error handling",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 28
+    },
+    {
+      "id": "414cb0d8-c8ec-46ac-966f-5e742a1ac3c8",
+      "title": "Implement sales data sync endpoint (fetch daily/hourly sales from R365)",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 29
+    },
+    {
+      "id": "c108abcb-0be3-4527-a0ba-c63f47eff02b",
+      "title": "Implement inventory sync (pull stock levels, adjust on order completion)",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 30
+    },
+    {
+      "id": "78399105-85e1-4c03-af68-2927d7477f45",
+      "title": "Implement labor/scheduling sync if applicable",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 31
+    },
+    {
+      "id": "bcb9576a-947c-4f87-918f-7abb400d689b",
+      "title": "Implement vendor/purchase order sync if needed",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 32
+    },
+    {
+      "id": "9bd005f8-2a6e-43f4-9038-2f8f12339fa2",
+      "title": "Add webhook support if R365 pushes events (register endpoints in the R365 admin)",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 33
+    },
+    {
+      "id": "a0b6ffb2-e50a-446c-9372-9850da3b6648",
+      "title": "Log all API requests and responses for auditability and debugging",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 34
+    },
+    {
+      "id": "2fa96051-0695-441a-b41e-ca0b1fcfe5a2",
+      "title": "Add circuit breaker: disable sync gracefully if R365 API is down",
+      "type": "check",
+      "parentId": "e86f804b-5312-4d8a-9ff9-0bc72e21647f",
+      "order": 35
+    },
+    {
+      "id": "ad9f01d2-b48a-4c9f-9ad6-4339772f9c81",
+      "title": "",
+      "type": "divider",
+      "order": 36
+    },
+    {
+      "id": "781f67ac-3b35-4d8d-8319-a1d1b30b0490",
+      "title": "Phase 5 — Testing & Validation",
+      "type": "h1",
+      "order": 37
+    },
+    {
+      "id": "88f75445-d0d4-4ece-8238-34ead29c9e69",
+      "title": "Unit test: data transformation functions (R365 format → internal schema)",
+      "type": "check",
+      "parentId": "9d7dc7c7-bf0a-4ef9-a88f-a37e4f69bbac",
+      "order": 38
+    },
+    {
+      "id": "bccbad19-4674-4add-a658-511c9ed6de7d",
+      "title": "Integration test: connect to R365 staging/sandbox and verify all endpoints respond correctly",
+      "type": "check",
+      "parentId": "9d7dc7c7-bf0a-4ef9-a88f-a37e4f69bbac",
+      "order": 39
+    },
+    {
+      "id": "65aadf88-95e0-40e8-9532-c4316c752904",
+      "title": "Validate data accuracy: cross-check synced records against R365 UI for a sample day",
+      "type": "check",
+      "parentId": "9d7dc7c7-bf0a-4ef9-a88f-a37e4f69bbac",
+      "order": 40
+    },
+    {
+      "id": "5f1de504-20ff-44cf-8d1f-2351f15ffbe3",
+      "title": "Load test: simulate production-volume data and measure sync performance",
+      "type": "check",
+      "parentId": "9d7dc7c7-bf0a-4ef9-a88f-a37e4f69bbac",
+      "order": 41
+    },
+    {
+      "id": "db6d7477-292e-4a83-8fe0-112f754c1846",
+      "title": "Test failure scenarios: expired token, rate limit hit, malformed response, network timeout",
+      "type": "check",
+      "parentId": "9d7dc7c7-bf0a-4ef9-a88f-a37e4f69bbac",
+      "order": 42
+    },
+    {
+      "id": "81d5d3d1-fead-4672-9d28-c326dbd3facd",
+      "title": "",
+      "type": "divider",
+      "order": 43
+    },
+    {
+      "id": "86ab5050-b0d6-4923-bcc1-71227ea92552",
+      "title": "Phase 6 — Monitoring & Maintenance",
+      "type": "h1",
+      "order": 44
+    },
+    {
+      "id": "3eb90dd3-3c70-42c0-9f41-ecb415d52854",
+      "title": "Set up alerting for sync failures, API errors, and data gaps",
+      "type": "check",
+      "parentId": "f86c0c8b-cc60-42d7-a0fb-3c603b3318bc",
+      "order": 45
+    },
+    {
+      "id": "55e21ce8-7df7-4df1-98b8-361b608432ab",
+      "title": "Dashboard: track sync status, last successful run, and record counts per entity",
+      "type": "check",
+      "parentId": "f86c0c8b-cc60-42d7-a0fb-3c603b3318bc",
+      "order": 46
+    },
+    {
+      "id": "b9f45a75-c3da-4945-a7fa-56b1700f293c",
+      "title": "Monitor rate limit consumption and add backoff if approaching thresholds",
+      "type": "check",
+      "parentId": "f86c0c8b-cc60-42d7-a0fb-3c603b3318bc",
+      "order": 47
+    },
+    {
+      "id": "05daf869-2aa1-4c14-8850-e04e6751a773",
+      "title": "Schedule periodic full re-syncs as a safety net for missed incremental updates",
+      "type": "check",
+      "parentId": "f86c0c8b-cc60-42d7-a0fb-3c603b3318bc",
+      "order": 48
+    },
+    {
+      "id": "33d8e88e-de4c-4dfd-a621-318a8f2d2836",
+      "title": "Write an ops runbook: how to restart sync, debug failures, rotate credentials",
+      "type": "check",
+      "parentId": "f86c0c8b-cc60-42d7-a0fb-3c603b3318bc",
+      "order": 49
+    },
+    {
+      "id": "6a6855f4-c1ed-42f3-9040-0256c7f9ba8a",
+      "title": "Plan for R365 API version upgrades: subscribe to their changelog or developer newsletter",
+      "type": "check",
+      "parentId": "f86c0c8b-cc60-42d7-a0fb-3c603b3318bc",
+      "order": 50
+    },
+    {
+      "id": "203f9fab-bb27-431d-a796-3eb8d291e90f",
+      "title": "",
+      "type": "divider",
+      "order": 51
+    },
+    {
+      "id": "3e0da7e5-8bc1-48a9-8b70-9029bfbe6400",
+      "title": "Open Questions",
+      "type": "h1",
+      "order": 52
+    },
+    {
+      "id": "3f50c2d2-8131-4282-aff5-4bd973191f75",
+      "title": "Does R365 provide a sandbox/staging environment for testing?",
+      "type": "bullet",
+      "parentId": "9bd005f8-2a6e-43f4-9038-2f8f12339fa2",
+      "order": 53
+    },
+    {
+      "id": "04436c92-2e03-4adb-8f3c-10ecc6c744b4",
+      "title": "What authentication method does this specific R365 account use (API key vs OAuth)?",
+      "type": "bullet",
+      "parentId": "9bd005f8-2a6e-43f4-9038-2f8f12339fa2",
+      "order": 54
+    },
+    {
+      "id": "2e94723d-3336-4a37-974c-3f0e2b95953c",
+      "title": "Are there any existing integrations in the R365 admin panel we can reference or extend?",
+      "type": "bullet",
+      "parentId": "9bd005f8-2a6e-43f4-9038-2f8f12339fa2",
+      "order": 55
+    },
+    {
+      "id": "22a2c552-07f3-4a1a-9312-388f60d1cb96",
+      "title": "Which data entities are highest priority for the automation workflows?",
+      "type": "bullet",
+      "parentId": "9bd005f8-2a6e-43f4-9038-2f8f12339fa2",
+      "order": 56
+    },
+    {
+      "id": "fe67b17c-61ea-4246-8803-0381861eacd6",
+      "title": "Is data sync read-only from R365, or do we need to write back (e.g. create orders)?",
+      "type": "bullet",
+      "parentId": "9bd005f8-2a6e-43f4-9038-2f8f12339fa2",
+      "order": 57
+    }
+  ],
+  "updatedAt": "2026-04-06T17:19:55.144Z"
+}

@@ -3,14 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <meta name="theme-color" content="#0f0a1e">
+    <meta name="theme-color" content="#0f0404">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <title>Cao Holdings — Command Center</title>
+    <title>CAO Holdings — Command Center</title>
     <link rel="stylesheet" href="/style.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;900&display=swap" rel="stylesheet">
 </head>
 <body class="teams-body">
     <!-- Top bar -->
@@ -61,6 +61,14 @@
                             <span class="agent-desc">Dashboards & business analytics</span>
                         </div>
                     </button>
+                    <button class="agent-item" data-agent="email" onclick="switchAgent(this)">
+                        <span class="agent-icon">&#9993;</span>
+                        <div class="agent-info">
+                            <span class="agent-name">Email</span>
+                            <span class="agent-desc">Unified inbox &middot; 6 accounts</span>
+                        </div>
+                        <span class="agent-badge" id="email-badge" style="display:none"></span>
+                    </button>
                     <button class="agent-item" data-agent="assistant" onclick="switchAgent(this)">
                         <span class="agent-icon">&#9889;</span>
                         <div class="agent-info">
@@ -72,6 +80,7 @@
                 <div class="sidebar-footer">
                     <button class="btn-sync" onclick="triggerSync()">Sync Now</button>
                     <span class="sync-badge sync-complete" id="sync-badge">ready</span>
+                    <a href="/auth/setup" class="btn-setup" title="Connect email accounts" target="_blank">&#9881;</a>
                 </div>
             </aside>
 

@@ -1,6 +1,14 @@
 // Cao Holdings — Command Center Chat Logic
 
 const AGENTS = {
+    email: {
+        name: 'Email',
+        icon: '\u2709',
+        hint: 'Unified inbox across all 6 accounts — triaged, prioritized, searchable',
+        greeting: null,
+        autoBrief: "Give me an inbox summary: how many unread, what's urgent, and what needs my attention today. Group by business line.",
+        useEmailApi: true,
+    },
     operations: {
         name: 'Operations',
         icon: '\uD83C\uDFED',
@@ -42,6 +50,7 @@ const AGENTS = {
 
 let currentAgent = 'operations';
 let conversations = {};
+let emailConversationHistory = [];
 const userName = sessionStorage.getItem('cao_user') || 'Carlos';
 
 // Redirect to login if no user
@@ -92,21 +101,36 @@ async function requestBriefing(agentId, prompt) {
     appendTyping();
 
     try {
-        const resp = await fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                message: prompt,
-                agent: agentId,
-                conversation_id: conversations[agentId] || null,
-                user: userName,
-            }),
-        });
-        const data = await resp.json();
+        let data;
+        if (agent.useEmailApi) {
+            const resp = await fetch('/api/email/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: prompt, history: [] }),
+            });
+            data = await resp.json();
+            if (resp.ok) {
+                emailConversationHistory.push({ role: 'user', content: prompt });
+                emailConversationHistory.push({ role: 'assistant', content: data.response });
+                updateEmailBadge(data.urgentCount);
+            }
+        } else {
+            const resp = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    message: prompt,
+                    agent: agentId,
+                    conversation_id: conversations[agentId] || null,
+                    user: userName,
+                }),
+            });
+            data = await resp.json();
+            if (resp.ok) conversations[agentId] = data.conversation_id;
+        }
         removeTyping();
-        if (resp.ok) {
-            conversations[agentId] = data.conversation_id;
-            appendMessage('agent', data.response);
+        if (data.response || data.detail) {
+            appendMessage('agent', data.response || data.detail);
         } else {
             appendMessage('agent', 'Could not load briefing.');
         }
@@ -252,20 +276,42 @@ async function sendMessage(e) {
     sendBtn.disabled = true;
 
     try {
-        const resp = await fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                message: msg,
-                agent: currentAgent,
-                conversation_id: conversations[currentAgent] || null,
-                user: userName,
-            }),
-        });
-        const data = await resp.json();
+        const agent = AGENTS[currentAgent];
+        let data;
+
+        if (agent.useEmailApi) {
+            // Email agent uses its own endpoint with rolling history
+            emailConversationHistory.push({ role: 'user', content: msg });
+            const resp = await fetch('/api/email/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    message: msg,
+                    history: emailConversationHistory.slice(-10),
+                }),
+            });
+            data = await resp.json();
+            if (resp.ok) {
+                emailConversationHistory.push({ role: 'assistant', content: data.response });
+                updateEmailBadge(data.urgentCount);
+            }
+        } else {
+            const resp = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    message: msg,
+                    agent: currentAgent,
+                    conversation_id: conversations[currentAgent] || null,
+                    user: userName,
+                }),
+            });
+            data = await resp.json();
+            if (resp.ok) conversations[currentAgent] = data.conversation_id;
+        }
+
         removeTyping();
-        if (resp.ok) {
-            conversations[currentAgent] = data.conversation_id;
+        if (data.response) {
             appendMessage('agent', data.response);
         } else {
             appendMessage('agent', `Error: ${data.detail || 'Something went wrong.'}`);
@@ -290,8 +336,33 @@ function triggerSync() {
     }, 2000);
 }
 
+function updateEmailBadge(urgentCount) {
+    const badge = document.getElementById('email-badge');
+    if (!badge) return;
+    if (urgentCount > 0) {
+        badge.textContent = urgentCount;
+        badge.style.display = 'inline-flex';
+    } else {
+        badge.style.display = 'none';
+    }
+}
+
+// Poll inbox stats silently on load to show badge
+async function pollEmailBadge() {
+    try {
+        const resp = await fetch('/api/email/inbox');
+        if (resp.ok) {
+            const data = await resp.json();
+            updateEmailBadge(data.urgentCount || 0);
+        }
+    } catch { /* silent */ }
+}
+
 // Auto-brief operations agent on load
 document.getElementById('chat-input')?.focus();
 if (AGENTS.operations.autoBrief) {
     requestBriefing('operations', AGENTS.operations.autoBrief);
 }
+
+// Silently load email badge count
+pollEmailBadge();

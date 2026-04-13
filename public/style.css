@@ -1,23 +1,23 @@
 /* Cao Holdings — Operations Command Center */
 
 :root {
-    --bg-dark: #0f0a1e;
+    --bg-dark: #0f0404;
     --bg-card: rgba(255, 255, 255, 0.06);
     --glass: rgba(255, 255, 255, 0.08);
     --glass-border: rgba(255, 255, 255, 0.12);
-    --accent: #6c5ce7;
-    --accent-light: #a29bfe;
-    --accent-glow: rgba(108, 92, 231, 0.3);
-    --text: #1a1a2e;
-    --text-light: #f0f0f5;
-    --text-muted: #8b8b9e;
+    --accent: #dd3333;
+    --accent-light: #f47a7a;
+    --accent-glow: rgba(221, 51, 51, 0.3);
+    --text: #1a0808;
+    --text-light: #f5f0f0;
+    --text-muted: #9e8b8b;
     --success: #00b894;
     --danger: #ff6b6b;
     --radius: 16px;
     --radius-sm: 10px;
     --shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
     --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.2);
-    --font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font: 'Nunito', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -66,19 +66,19 @@ body {
 }
 .orb-1 {
     width: 300px; height: 300px;
-    background: var(--accent);
+    background: #dd3333;
     top: -80px; left: -60px;
     animation: drift 12s ease-in-out infinite alternate;
 }
 .orb-2 {
     width: 200px; height: 200px;
-    background: #fd79a8;
+    background: #a50c00;
     bottom: 10%; right: -40px;
     animation: drift 10s ease-in-out infinite alternate-reverse;
 }
 .orb-3 {
     width: 160px; height: 160px;
-    background: #00cec9;
+    background: #f59c3d;
     top: 40%; left: 60%;
     animation: drift 14s ease-in-out infinite alternate;
 }
@@ -186,7 +186,7 @@ body {
    ========================================================================= */
 
 .teams-body {
-    background: #1e1e2e;
+    background: #160808;
     overflow: hidden;
     height: 100dvh;
 }
@@ -205,8 +205,8 @@ body {
     gap: 1rem;
     padding: 0 1rem;
     height: 44px;
-    background: #1a1a2e;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    background: #0f0404;
+    border-bottom: 1px solid rgba(221, 51, 51, 0.15);
     color: white;
 }
 .teams-logo {
@@ -241,8 +241,8 @@ body {
 .teams-sidebar {
     width: 280px;
     min-width: 280px;
-    background: #252536;
-    border-right: 1px solid rgba(255, 255, 255, 0.06);
+    background: #1c0a0a;
+    border-right: 1px solid rgba(221, 51, 51, 0.12);
     display: flex;
     flex-direction: column;
 }
@@ -320,6 +320,22 @@ body {
     overflow: hidden;
     text-overflow: ellipsis;
 }
+.agent-badge {
+    margin-left: auto;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    background: var(--danger);
+    color: white;
+    font-size: 0.65rem;
+    font-weight: 700;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
 .agent-item.active .agent-desc {
     color: rgba(255, 255, 255, 0.7);
 }
@@ -348,6 +364,25 @@ body {
     background: rgba(255, 255, 255, 0.12);
     color: white;
 }
+.btn-setup {
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 6px;
+    color: rgba(255, 255, 255, 0.4);
+    text-decoration: none;
+    font-size: 0.85rem;
+    flex-shrink: 0;
+    transition: all 0.2s;
+}
+.btn-setup:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: white;
+}
+
 .sync-badge {
     font-size: 0.65rem;
     font-weight: 600;
@@ -365,7 +400,7 @@ body {
     flex: 1;
     display: flex;
     flex-direction: column;
-    background: #2a2a3d;
+    background: #1e0e0e;
     min-width: 0;
 }
 

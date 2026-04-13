@@ -1,0 +1,76 @@
+{
+  "nodes": [
+    {
+      "id": "start",
+      "type": "workflow",
+      "position": {
+        "x": 400,
+        "y": 300
+      },
+      "data": {
+        "label": "Start Here",
+        "color": "#374151"
+      },
+      "style": {
+        "background": "transparent",
+        "color": "#f8fafc",
+        "border": "none",
+        "boxShadow": "none",
+        "borderRadius": 0,
+        "padding": 0,
+        "fontSize": 12,
+        "fontWeight": 500,
+        "lineHeight": 1.35
+      },
+      "measured": {
+        "width": 120,
+        "height": 38
+      },
+      "selected": false
+    },
+    {
+      "id": "3075a075",
+      "type": "workflow",
+      "position": {
+        "x": 400,
+        "y": 422
+      },
+      "data": {
+        "label": "New step",
+        "kind": "flow",
+        "color": "#374151"
+      },
+      "style": {
+        "background": "transparent",
+        "color": "#f8fafc",
+        "border": "none",
+        "boxShadow": "none",
+        "borderRadius": 0,
+        "padding": 0,
+        "fontSize": 12,
+        "fontWeight": 500,
+        "lineHeight": 1.35
+      },
+      "measured": {
+        "width": 120,
+        "height": 38
+      },
+      "selected": false,
+      "dragging": false
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-start-3075a075",
+      "source": "start",
+      "target": "3075a075",
+      "sourceHandle": "bottom-out",
+      "targetHandle": "top-in",
+      "type": "smoothstep",
+      "style": {
+        "stroke": "var(--muted-foreground)"
+      }
+    }
+  ],
+  "updatedAt": "2026-04-04T10:05:38.584Z"
+}
