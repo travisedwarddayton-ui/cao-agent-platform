@@ -30,6 +30,7 @@ import { searchR365 } from './r365/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString, toastDateToIso } from './r365/scraper.js';
+import { getRecentR365Rows } from './r365/store.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -107,10 +108,11 @@ app.get('/auth/login/callback', async (req, res) => {
     res.redirect('/dashboard.html');
 
     // Background warmup — kick off all data ingestion immediately on login
-    // If MongoDB is empty (first ever login), run full R365 level-0 backfill; otherwise incremental
-    getLatestSales()
-      .then(existing => {
-        const r365Sync = existing ? runScrapeAndStore() : runLevel0Sync().then(() => {});
+    // Check r365_rows (level-0 store) to detect first login; getLatestSales reads the snapshot
+    // which is empty if only level-0 ran, so we can't use it as a first-login sentinel.
+    getRecentR365Rows(1)
+      .then(rows => {
+        const r365Sync = rows.length > 0 ? runScrapeAndStore() : runLevel0Sync().then(() => {});
         return Promise.all([
           ingestAllLocations(todayBusinessDate(), true).catch(e => console.warn('[warmup] Toast ingest:', e.message)),
           r365Sync.catch(e => console.warn('[warmup] R365 sync:', e.message)),
@@ -875,12 +877,12 @@ app.get('/api/finance/dashboard', async (req, res) => {
     const d7  = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
     const d30 = dateToBusinessDate(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
 
-    const [ranking7, topItems7, trend7, ranking30, r365] = await Promise.all([
+    const [ranking7, topItems7, trend7, ranking30, r365Rows] = await Promise.all([
       getLocationRanking(d7, today).catch(() => []),
       getTopItems(d7, today, 10).catch(() => []),
       getRevenueTrend(d7, today).catch(() => []),
       getLocationRanking(d30, today).catch(() => []),
-      getLatestSales().catch(() => null),
+      getRecentR365Rows(7).catch(() => []),  // level-0 store; populated by both level-0 and incremental syncs
     ]);
 
     // If Neo4j empty, fall back to live Toast API
@@ -926,20 +928,18 @@ app.get('/api/finance/dashboard', async (req, res) => {
     const windowEnd   = toastDateToIso(today);
 
     const r365ByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number; laborHours: number; days: number }> = {};
-    if (r365?.rows) {
-      for (const row of r365.rows) {
-        // Only include rows whose date falls within the Toast query window
-        if (row.date < windowStart || row.date > windowEnd) continue;
-        if (!r365ByLocation[row.location]) {
-          r365ByLocation[row.location] = { laborCost: 0, netSales: 0, guestCount: 0, laborHours: 0, days: 0 };
-        }
-        const agg = r365ByLocation[row.location];
-        agg.laborCost  += row.laborCost  || 0;
-        agg.netSales   += row.netSales   || 0;
-        agg.guestCount += row.guestCount || 0;
-        agg.laborHours += row.laborHours || 0;
-        agg.days       += 1;
+    for (const row of r365Rows) {
+      // getRecentR365Rows(7) already filters by date; belt-and-suspenders window check
+      if (row.date < windowStart || row.date > windowEnd) continue;
+      if (!r365ByLocation[row.location]) {
+        r365ByLocation[row.location] = { laborCost: 0, netSales: 0, guestCount: 0, laborHours: 0, days: 0 };
       }
+      const agg = r365ByLocation[row.location];
+      agg.laborCost  += row.laborCost  || 0;
+      agg.netSales   += row.netSales   || 0;
+      agg.guestCount += row.guestCount || 0;
+      agg.laborHours += row.laborHours || 0;
+      agg.days       += 1;
     }
 
     const enrichedRanking = ranking.map((r: any) => {
@@ -975,7 +975,7 @@ app.get('/api/finance/dashboard', async (req, res) => {
       ranking: enrichedRanking,
       trend,
       topItems,
-      r365: r365 ? { fetchedAt: r365.fetchedAt, reportDate: r365.reportDate, rows: r365.rows } : null,
+      r365RowCount: r365Rows.length,
       fetchedAt: new Date().toISOString(),
     });
   } catch (err: any) {
