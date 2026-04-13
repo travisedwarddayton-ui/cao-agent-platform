@@ -1,33 +1,52 @@
 // R365 headless browser scraper
 // Logs into caobakerycafe.restaurant365.com and extracts daily sales data
-// Uses Playwright with bundled Chromium (works on Cloud Run)
+// URL: /react/sales-and-forecasting/daily-sales
+// Table columns: Status | Location | Date | Attachments | Net Sales | Total Labor $ | Total Labor Hours | Labor % | Total Deposit | Over/Short | Guest Count
 
 import { chromium } from 'playwright';
 import type { R365DailySalesResult, R365DailySalesRow } from './types.js';
 import { saveR365Result, getLatestR365Result } from './store.js';
 
-const R365_URL = 'https://caobakerycafe.restaurant365.com';
-const DAILY_SALES_PATH = '/react/sales-and-forecasting/daily-sales';
-const USERNAME = process.env.R365_USERNAME || 'Travis';
-const PASSWORD = process.env.R365_PASSWORD || 'Ireneis110%sexy';
+const R365_URL        = 'https://caobakerycafe.restaurant365.com';
+const DAILY_SALES_URL = `${R365_URL}/react/sales-and-forecasting/daily-sales`;
+const USERNAME        = process.env.R365_USERNAME || 'Travis';
+const PASSWORD        = process.env.R365_PASSWORD || 'Ireneis110%sexy';
 
-/**
- * Read from MongoDB (instant — no browser).
- * Call this from the finance agent context injection.
- */
+// R365 location names → Toast location names
+const LOCATION_MAP: Record<string, string> = {
+  'town and country tampa': 'Tampa',
+  'fort lauderdale':        'Ft Lauderdale',
+  'south beach':            'Miami Beach',
+  'north miami beach':      'N Miami Beach',
+  'quail roost':            'Quail Roost',
+  'bird road':              'Bird Road',
+  'coral way':              'Coral Way',
+  'kendall':                'Kendall',
+  'hallandale':             'Hallandale',
+  'hollywood':              'Hollywood',
+  'miramar':                'Miramar',
+  'pinecrest':              'Pinecrest',
+  'islamorada':             'Islamorada',
+  'flagler':                'Flagler',
+  'sunset':                 'Sunset',
+};
+
+function normalizeLocation(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  return LOCATION_MAP[key] || raw.trim();
+}
+
 export async function getLatestSales(): Promise<R365DailySalesResult | null> {
   return getLatestR365Result();
 }
 
-/**
- * Run a full scrape and persist to MongoDB.
- * Called by POST /api/r365/sync on a Cloud Scheduler schedule — never inline per request.
- */
 export async function runScrapeAndStore(): Promise<R365DailySalesResult> {
   const result = await scrapeR365();
   if (result.rows.length > 0) {
     await saveR365Result(result);
     console.log(`[r365] Stored ${result.rows.length} rows for ${result.reportDate}`);
+  } else {
+    console.warn('[r365] No rows extracted:', result.errors);
   }
   return result;
 }
@@ -50,124 +69,98 @@ async function scrapeR365(): Promise<R365DailySalesResult> {
   const page = await context.newPage();
 
   try {
-    // ── Step 1: Navigate to login ──────────────────────────────────────────
+    // ── Login ──────────────────────────────────────────────────────────────
     console.log('[r365] Navigating to login...');
-    await page.goto(`${R365_URL}/`, { waitUntil: 'networkidle', timeout: 30000 });
+    await page.goto(`${R365_URL}/`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.waitForSelector('input[type="password"]', { timeout: 20000 });
 
-    // ── Step 2: Fill login form ────────────────────────────────────────────
-    // R365 uses a standard username/password form
-    const usernameSelector = 'input[name="username"], input[id="username"], input[type="text"][placeholder*="user" i], input[type="email"]';
-    const passwordSelector = 'input[name="password"], input[id="password"], input[type="password"]';
+    await page.fill('input[type="text"], input[type="email"]', USERNAME);
+    await page.fill('input[type="password"]', PASSWORD);
+    await page.click('button[type="submit"]');
 
-    await page.waitForSelector(passwordSelector, { timeout: 15000 });
+    // Wait until we land back on restaurant365.com/react (past all OAuth redirects)
+    console.log('[r365] Waiting for post-login redirect...');
+    await page.waitForURL('**/react/**', { timeout: 30000 });
+    console.log('[r365] Logged in, at:', page.url());
 
-    // Clear and fill username
-    const usernameField = await page.$(usernameSelector);
-    if (usernameField) {
-      await usernameField.click({ clickCount: 3 });
-      await usernameField.type(USERNAME, { delay: 50 });
-    }
-
-    // Clear and fill password
-    const passwordField = await page.$(passwordSelector);
-    if (passwordField) {
-      await passwordField.click({ clickCount: 3 });
-      await passwordField.type(PASSWORD, { delay: 50 });
-    }
-
-    // Submit
-    const submitBtn = await page.$('button[type="submit"], input[type="submit"], button:has-text("Sign in"), button:has-text("Login"), button:has-text("Log in")');
-    if (submitBtn) {
-      await submitBtn.click();
-    } else {
-      await page.keyboard.press('Enter');
-    }
-
-    console.log('[r365] Waiting for post-login navigation...');
-    await page.waitForNavigation({ waitUntil: 'networkidle', timeout: 30000 });
-
-    // Check for login errors
-    const errorText = await page.$eval(
-      '[class*="error" i], [class*="alert" i], [role="alert"]',
-      el => el.textContent?.trim() ?? '',
-    ).catch(() => '');
-    if (errorText && errorText.length < 200) {
-      errors.push(`Login error: ${errorText}`);
-    }
-
-    // ── Step 3: Navigate to daily sales ───────────────────────────────────
+    // ── Navigate to daily sales ────────────────────────────────────────────
     console.log('[r365] Navigating to daily sales...');
-    await page.goto(`${R365_URL}${DAILY_SALES_PATH}`, { waitUntil: 'networkidle', timeout: 30000 });
+    await page.goto(DAILY_SALES_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-    // Wait for the data table / grid to appear
-    const gridSelector = 'table, [class*="grid" i], [class*="datagrid" i], [class*="ag-root" i], [role="grid"]';
-    await page.waitForSelector(gridSelector, { timeout: 20000 });
-
-    // Small extra wait for React to finish rendering data
+    // Wait for the data table — we know it's a real <table> element
+    console.log('[r365] Waiting for data table...');
+    await page.waitForSelector('table tbody tr', { timeout: 45000 });
+    // Extra settle time for all rows to render
     await page.waitForTimeout(2000);
 
-    // ── Step 4: Extract table data ─────────────────────────────────────────
+    // ── Extract table ──────────────────────────────────────────────────────
     console.log('[r365] Extracting table data...');
     const extracted = await page.evaluate(() => {
-      const results: any[] = [];
+      const table = document.querySelector('table');
+      if (!table) return { headers: [], rows: [] };
 
-      // Try standard HTML table first
-      const tables = document.querySelectorAll('table');
-      for (const table of tables) {
-        const headers: string[] = [];
-        const headerCells = table.querySelectorAll('thead th, thead td');
-        headerCells.forEach(th => headers.push(th.textContent?.trim().toLowerCase() ?? ''));
+      const headers = Array.from(table.querySelectorAll('thead th, thead [role="columnheader"]'))
+        .map(th => th.textContent?.trim() ?? '');
 
-        if (headers.length === 0) continue;
+      const dataRows = Array.from(table.querySelectorAll('tbody tr')).map(tr => {
+        return Array.from(tr.querySelectorAll('td, [role="cell"]'))
+          .map(td => td.textContent?.trim() ?? '');
+      }).filter(r => r.length >= 4);
 
-        const rows = table.querySelectorAll('tbody tr');
-        rows.forEach(tr => {
-          const cells = tr.querySelectorAll('td');
-          if (cells.length < 3) return;
-          const row: Record<string, string> = {};
-          cells.forEach((td, i) => {
-            if (headers[i]) row[headers[i]] = td.textContent?.trim() ?? '';
-          });
-          results.push(row);
-        });
-        if (results.length > 0) break;
-      }
-
-      // Fallback: try ag-Grid rows (R365 uses ag-Grid)
-      if (results.length === 0) {
-        const agHeaders: string[] = [];
-        document.querySelectorAll('.ag-header-cell-text').forEach(el => {
-          agHeaders.push(el.textContent?.trim().toLowerCase() ?? '');
-        });
-
-        document.querySelectorAll('.ag-row').forEach(row => {
-          const cells = row.querySelectorAll('.ag-cell');
-          if (cells.length < 3) return;
-          const rowData: Record<string, string> = {};
-          cells.forEach((cell, i) => {
-            const colId = cell.getAttribute('col-id') || agHeaders[i] || `col_${i}`;
-            rowData[colId] = cell.textContent?.trim() ?? '';
-          });
-          results.push(rowData);
-        });
-      }
-
-      return results;
+      return { headers, rows: dataRows };
     });
 
-    // ── Step 5: Parse extracted rows ───────────────────────────────────────
-    for (const raw of extracted) {
-      const row = parseRow(raw);
-      if (row) rows.push(row);
+    console.log(`[r365] Headers: ${extracted.headers.join(' | ')}`);
+    console.log(`[r365] Raw rows: ${extracted.rows.length}`);
+
+    // Map column indices by header name
+    const h = extracted.headers.map(s => s.toLowerCase());
+    const col = (names: string[]): number =>
+      h.findIndex(header => names.some(n => header.includes(n)));
+
+    const iStatus   = col(['status']);
+    const iLocation = col(['location']);
+    const iDate     = col(['date']);
+    const iNetSales = col(['net sales', 'net sale']);
+    const iLaborDol = col(['total labor $', 'labor $', 'labor cost']);
+    const iLaborHrs = col(['labor hours', 'labor hrs']);
+    const iLaborPct = col(['labor %', 'labor%']);
+    const iDeposit  = col(['deposit']);
+    const iOverShrt = col(['over/short', 'over short']);
+    const iGuests   = col(['guest count', 'guests', 'covers']);
+
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+
+    for (const cells of extracted.rows) {
+      const locationRaw = iLocation >= 0 ? cells[iLocation] : '';
+      if (!locationRaw || locationRaw.toLowerCase() === 'total') continue;
+
+      const dateStr = iDate >= 0 ? cells[iDate] : '';
+      // Filter to last 7 days
+      if (dateStr) {
+        const rowDate = new Date(dateStr);
+        if (!isNaN(rowDate.getTime()) && rowDate < sevenDaysAgo) continue;
+      }
+
+      rows.push({
+        location:   normalizeLocation(locationRaw),
+        date:       dateStr,
+        status:     iStatus >= 0 ? cells[iStatus] : '',
+        netSales:   parseNum(iNetSales >= 0 ? cells[iNetSales] : ''),
+        laborCost:  parseNum(iLaborDol >= 0 ? cells[iLaborDol] : ''),
+        laborHours: parseNum(iLaborHrs >= 0 ? cells[iLaborHrs] : ''),
+        laborPct:   parseNum(iLaborPct >= 0 ? cells[iLaborPct] : ''),
+        deposit:    parseNum(iDeposit >= 0 ? cells[iDeposit] : ''),
+        overShort:  parseNum(iOverShrt >= 0 ? cells[iOverShrt] : ''),
+        guestCount: parseNum(iGuests >= 0 ? cells[iGuests] : ''),
+      });
     }
 
+    console.log(`[r365] Parsed ${rows.length} rows (last 7 days)`);
+
     if (rows.length === 0) {
-      // Capture page source for debugging
-      const pageText = await page.evaluate(() => document.body.innerText.slice(0, 2000));
-      errors.push(`No data rows found. Page snippet: ${pageText}`);
-      console.warn('[r365] No rows extracted. Raw sample:', extracted.slice(0, 3));
-    } else {
-      console.log(`[r365] Extracted ${rows.length} rows`);
+      const snippet = await page.evaluate(() => document.body.innerText.slice(0, 500));
+      errors.push(`No rows parsed. Page: ${snippet}`);
     }
 
   } catch (err: any) {
@@ -180,65 +173,42 @@ async function scrapeR365(): Promise<R365DailySalesResult> {
   return { rows, fetchedAt: new Date().toISOString(), reportDate, errors };
 }
 
-function parseNumber(s: string | undefined): number {
+function parseNum(s: string): number {
   if (!s) return 0;
-  return parseFloat(s.replace(/[$,%\s]/g, '')) || 0;
+  return parseFloat(s.replace(/[$,%\s]/g, '').replace(/[()]/g, '-')) || 0;
 }
 
-function parseRow(raw: Record<string, string>): R365DailySalesRow | null {
-  // Normalize keys — R365 columns vary; match by substring
-  const get = (keys: string[]): string => {
-    for (const key of Object.keys(raw)) {
-      if (keys.some(k => key.includes(k))) return raw[key] ?? '';
-    }
-    return '';
-  };
-
-  const location = get(['location', 'store', 'restaurant', 'site']);
-  if (!location || location.toLowerCase() === 'total') return null;
-
-  return {
-    location,
-    date:       get(['date', 'period', 'day']),
-    netSales:   parseNumber(get(['net sale', 'net_sale', 'netsale'])),
-    grossSales: parseNumber(get(['gross sale', 'gross_sale', 'grosssale', 'total sale'])),
-    laborCost:  parseNumber(get(['labor cost', 'labor_cost', 'laborcost'])),
-    laborPct:   parseNumber(get(['labor %', 'labor pct', 'labor_pct'])),
-    guestCount: parseNumber(get(['guest', 'cover', 'pax'])),
-    checkAvg:   parseNumber(get(['check avg', 'check_avg', 'avg check', 'avg_check'])),
-    voids:      parseNumber(get(['void'])),
-    discounts:  parseNumber(get(['discount'])),
-    taxes:      parseNumber(get(['tax'])),
-  };
-}
-
-/**
- * Summarize R365 data into a string for finance agent context injection.
- */
 export function buildR365ContextString(result: R365DailySalesResult): string {
   if (result.rows.length === 0) {
-    const errNote = result.errors.length > 0 ? ` Errors: ${result.errors.join('; ')}` : '';
-    return `R365 daily sales data unavailable.${errNote}`;
+    return `R365 data unavailable.${result.errors.length ? ' Error: ' + result.errors[0] : ''}`;
   }
 
-  const totalNetSales   = result.rows.reduce((s, r) => s + r.netSales, 0);
-  const totalGuests     = result.rows.reduce((s, r) => s + r.guestCount, 0);
-  const totalLaborCost  = result.rows.reduce((s, r) => s + r.laborCost, 0);
-  const avgLaborPct     = totalNetSales > 0 ? (totalLaborCost / totalNetSales) * 100 : 0;
+  // Aggregate per location (sum across dates)
+  const byLocation: Record<string, { netSales: number; laborCost: number; laborPct: number[]; guestCount: number; days: number }> = {};
+  for (const r of result.rows) {
+    if (!byLocation[r.location]) byLocation[r.location] = { netSales: 0, laborCost: 0, laborPct: [], guestCount: 0, days: 0 };
+    byLocation[r.location].netSales   += r.netSales;
+    byLocation[r.location].laborCost  += r.laborCost;
+    byLocation[r.location].guestCount += r.guestCount;
+    byLocation[r.location].days++;
+    if (r.laborPct > 0) byLocation[r.location].laborPct.push(r.laborPct);
+  }
 
-  const ranked = [...result.rows].sort((a, b) => b.netSales - a.netSales);
+  const totalNet   = Object.values(byLocation).reduce((s, v) => s + v.netSales, 0);
+  const totalGuest = Object.values(byLocation).reduce((s, v) => s + v.guestCount, 0);
 
   const lines = [
-    `R365 DAILY SALES — ${result.reportDate} (fetched ${result.fetchedAt}):`,
-    `- Total net sales: $${totalNetSales.toFixed(2)}`,
-    `- Total guests: ${totalGuests}`,
-    `- Total labor cost: $${totalLaborCost.toFixed(2)} (${avgLaborPct.toFixed(1)}% of sales)`,
+    `R365 DAILY SALES (last 7 days, fetched ${result.fetchedAt}):`,
+    `- Total net sales: $${totalNet.toFixed(2)}`,
+    `- Total guests: ${totalGuest}`,
     '',
-    'By location (ranked by net sales):',
-    ...ranked.map(r =>
-      `  ${r.location}: $${r.netSales.toFixed(2)} net | ${r.guestCount} guests | avg check $${r.checkAvg.toFixed(2)} | labor ${r.laborPct.toFixed(1)}%`
-    ),
+    'By location:',
+    ...Object.entries(byLocation)
+      .sort((a, b) => b[1].netSales - a[1].netSales)
+      .map(([loc, d]) => {
+        const avgLaborPct = d.laborPct.length > 0 ? (d.laborPct.reduce((s, v) => s + v, 0) / d.laborPct.length).toFixed(1) + '%' : 'N/A';
+        return `  ${loc}: $${d.netSales.toFixed(2)} net | ${d.guestCount} guests | labor ${avgLaborPct}`;
+      }),
   ];
-
   return lines.join('\n');
 }
