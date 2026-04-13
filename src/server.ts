@@ -20,6 +20,9 @@ import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { getLoginUrl, handleLoginCallback } from './auth.js';
 import type { UserSession } from './auth.js';
+import { ingestAllLocations, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
+import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } from './toast/schema.js';
+import { searchOrders } from './toast/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
 
@@ -190,6 +193,47 @@ Use this data to create charts and answer the question. Do NOT ask the user wher
         enrichedMessage = `${dataContext}\n\nUser request: ${message}`;
       } catch (err: any) {
         console.warn('[chat] Could not enrich operations context:', err.message);
+      }
+    }
+
+    // Inject Toast POS data for finance agent
+    if (agent === 'finance') {
+      try {
+        const today = todayBusinessDate();
+        const d7 = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+        const d30 = dateToBusinessDate(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
+
+        const [ranking, topItems, trend] = await Promise.all([
+          getLocationRanking(d7, today).catch(() => []),
+          getTopItems(d7, today, 15).catch(() => []),
+          getRevenueTrend(d7, today).catch(() => []),
+        ]);
+
+        const totalRevenue7d = (ranking as any[]).reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
+        const totalOrders7d  = (ranking as any[]).reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
+
+        const toastContext = `
+LIVE TOAST POS DATA — CAO Bakery & Cafe (15 locations):
+
+Last 7 days (${d7}–${today}):
+- Total revenue: $${totalRevenue7d.toFixed(2)}
+- Total orders:  ${totalOrders7d}
+- Avg check:     $${totalOrders7d > 0 ? (totalRevenue7d / totalOrders7d).toFixed(2) : '0.00'}
+
+Location ranking (7d):
+${(ranking as any[]).map((r: any) => `  ${r.location}: ${r.totalOrders} orders  $${r.totalRevenue?.toFixed(2)}  avg $${r.avgCheck?.toFixed(2)}`).join('\n')}
+
+Daily trend (7d):
+${(trend as any[]).map((t: any) => `  ${t.date}: ${t.orders} orders  $${t.revenue?.toFixed(2)}`).join('\n')}
+
+Top 15 items (7d):
+${(topItems as any[]).map((i: any, n: number) => `  ${n + 1}. ${i.item}: ${i.totalQty} sold  $${i.totalRevenue?.toFixed(2)}`).join('\n')}
+
+Use this data to answer the question. Generate charts where helpful.`;
+
+        enrichedMessage = `${toastContext}\n\nUser request: ${message}`;
+      } catch (err: any) {
+        console.warn('[chat] Could not enrich finance context:', err.message);
       }
     }
 
@@ -830,6 +874,56 @@ app.post('/api/team', async (req, res) => {
   } catch (err: any) {
     console.error('[/api/team] Error:', err.message);
     res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Toast POS routes ────────────────────────────────────────────────────────
+
+app.use('/api/toast', requireAuth);
+
+// Sync today (or specific date) across all locations
+app.post('/api/toast/sync', async (req, res) => {
+  try {
+    const { businessDate } = req.body;
+    const date = businessDate || todayBusinessDate();
+    const results = await ingestAllLocations(date, true);
+    const total = Object.values(results).reduce((s: any, r: any) => ({
+      orders: s.orders + (r.orders || 0),
+      embedded: s.embedded + (r.embedded || 0),
+    }), { orders: 0, embedded: 0 });
+    res.json({ success: true, date, locations: Object.keys(results).length, ...total, results });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Revenue summary
+app.get('/api/toast/revenue', async (req, res) => {
+  try {
+    const today = todayBusinessDate();
+    const d7 = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+    const startDate = Number(req.query.startDate) || d7;
+    const endDate = Number(req.query.endDate) || today;
+    const [ranking, trend, topItems] = await Promise.all([
+      getLocationRanking(startDate, endDate),
+      getRevenueTrend(startDate, endDate),
+      getTopItems(startDate, endDate, 20),
+    ]);
+    res.json({ startDate, endDate, ranking, trend, topItems });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Semantic search
+app.get('/api/toast/search', async (req, res) => {
+  try {
+    const q = String(req.query.q || '');
+    if (!q) { res.status(400).json({ error: 'q is required' }); return; }
+    const results = await searchOrders(q, 20);
+    res.json({ query: q, results });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 
