@@ -99,7 +99,7 @@ export const propertyClient = new LOBClient('Property Management');
 /** Fitness agent (Phase 2) */
 export const fitnessClient = new LOBClient('Fitness Studios');
 
-/** Cross-LOB clients for workflows, reports, assistant */
+/** Cross-LOB clients for reports, assistant */
 export const allLOBClient = new LOBClient([
   'Bakery',
   'Sportsbook',
@@ -114,7 +114,6 @@ export const AGENT_LOB_MAP: Record<string, LOBClient | GlobalClient> = {
   sportsbook: sportsbookClient,
   email: emailClient,
   finance: financeClient,
-  workflows: allLOBClient,
   reports: allLOBClient,
   assistant: allLOBClient,
 };

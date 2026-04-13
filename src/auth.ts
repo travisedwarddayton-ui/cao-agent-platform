@@ -1,14 +1,15 @@
 // Google OAuth login — handles user auth + Gmail access in one flow
-// On login: registers User node in Neo4j, creates EmailAccount,
-// links via OWNS_ACCOUNT, saves Gmail token. Fully dynamic.
+// On login: registers user in MongoDB (document store), creates lightweight
+// Neo4j User node (for graph traversals), saves Gmail token.
 
 import { google } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
 import { emailToAccountId } from './email/accounts.js';
 import { saveToken } from './email/oauth.js';
 import type { StoredToken } from './email/oauth.js';
-import { write, query } from './graph/driver.js';
+import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
+import { upsertUser, upsertEmailAccount } from './db/mongo.js';
 
 // Combined scopes: profile + Gmail access
 const LOGIN_SCOPES = [
@@ -71,21 +72,33 @@ export async function handleLoginCallback(code: string): Promise<UserSession> {
   const userName = data.name || userEmail.split('@')[0];
   const accountId = emailToAccountId(userEmail);
 
-  // Register user in Neo4j
+  // Use the email address as the business line so inboxes are grouped separately
+  const businessLine = userEmail;
+
+  // Primary store: MongoDB
+  await upsertUser({ _id: userId, email: userEmail, name: userName, picture: data.picture || '' });
+  await upsertEmailAccount({
+    _id: accountId,
+    userId,
+    address: userEmail,
+    provider: 'gmail',
+    label: userName,
+    businessLine,
+  });
+
+  // Lightweight Neo4j node for graph traversals (User → Account → Email refs)
   await write(EMAIL_QUERIES.registerUser, {
     userId,
     email: userEmail,
     name: userName,
     picture: data.picture || '',
   });
-
-  // Register their Gmail as an EmailAccount + link via OWNS_ACCOUNT
   await write(EMAIL_QUERIES.registerEmailAccount, {
     userId,
     accountId,
     address: userEmail,
     label: userName,
-    businessLine: 'General',
+    businessLine,
   });
 
   console.log(`[auth] Registered user ${userName} (${userEmail}) → account ${accountId}`);

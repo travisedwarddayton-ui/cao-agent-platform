@@ -1,6 +1,6 @@
 // Unified inbox — orchestrates Gmail API fetch + AI triage across a user's accounts
-// Accounts are loaded dynamically from Neo4j, not hardcoded.
-// Caches results per user with a TTL, supports force-refresh.
+// Emails are stored in MongoDB (document store). Lightweight reference nodes
+// with embeddings are written to Neo4j for GDS community detection + vector search.
 
 import type { EmailAccount } from './accounts.js';
 import { fetchGmailMessages } from './gmail.js';
@@ -8,9 +8,11 @@ import type { GmailMessage } from './gmail.js';
 import { hasToken } from './oauth.js';
 import { triageEmails } from './triage.js';
 import type { TriagedEmail, InboxSummary } from './types.js';
-import { query, write } from '../graph/driver.js';
+import { write, query } from '../graph/driver.js';
 import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 import { embedEmailsBatch } from '../graph/embeddings.js';
+import { getUserAccountsMongo, upsertEmails } from '../db/mongo.js';
+import type { EmailDoc } from '../db/mongo.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_EMAILS_PER_ACCOUNT = 10; // rate limit for cost control
@@ -24,18 +26,15 @@ interface CacheEntry {
 const cacheMap: Map<string, CacheEntry> = new Map();
 
 /**
- * Get a user's registered email accounts from Neo4j.
+ * Get a user's registered email accounts from MongoDB.
  */
 export async function getUserAccounts(userId: string): Promise<EmailAccount[]> {
-  const rows = await query<{ id: string; email: string; label: string; businessLine: string }>(
-    EMAIL_QUERIES.getUserAccounts,
-    { userId },
-  );
-  return rows.map(r => ({
-    id: r.id,
-    email: r.email,
-    label: r.label,
-    businessLine: r.businessLine || 'General',
+  const docs = await getUserAccountsMongo(userId);
+  return docs.map(d => ({
+    id: d._id,
+    email: d.address,
+    label: d.label,
+    businessLine: d.businessLine || 'General',
     active: true,
   }));
 }
@@ -74,7 +73,7 @@ export async function getInbox(
     return cached.summary;
   }
 
-  // Load user's accounts from Neo4j
+  // Load user's accounts from MongoDB
   const accounts = await getUserAccounts(userId);
 
   if (accounts.length === 0) {
@@ -130,8 +129,8 @@ export async function getInbox(
             const triaged = await triageEmails(rawEmails, accountMap, userName);
             allEmails.push(...triaged);
 
-            // Persist triaged emails to Neo4j + generate embeddings
-            await persistToGraph(triaged);
+            // Persist: MongoDB (full docs) + Neo4j (lightweight refs) + embeddings
+            await persistEmails(userId, triaged);
           } catch (err: any) {
             console.error(`[inbox] Triage failed for ${account.id}:`, err.message);
           }
@@ -219,14 +218,47 @@ export function invalidateCache(userId?: string): void {
   }
 }
 
-// ─── Neo4j persistence + Voyage AI embeddings ────────────────────────────────
+// ─── Persistence: MongoDB (documents) + Neo4j (graph refs) + Voyage AI ──────
 
 /**
- * Store triaged emails in Neo4j and generate Voyage AI embeddings.
- * Called after each batch of emails is triaged.
+ * Store triaged emails in MongoDB and sync lightweight refs to Neo4j.
+ * MongoDB is the source of truth; Neo4j holds only what GDS/vector search needs.
  */
-async function persistToGraph(emails: TriagedEmail[]): Promise<void> {
-  // Check which emails already exist in Neo4j to avoid duplicate work
+async function persistEmails(userId: string, emails: TriagedEmail[]): Promise<void> {
+  // 1. Upsert full email documents into MongoDB
+  const docs: EmailDoc[] = emails.map(e => ({
+    _id: e.uid,
+    accountId: e.accountId,
+    userId,
+    from: e.from,
+    fromName: e.fromName,
+    to: e.to,
+    subject: e.subject,
+    snippet: e.snippet,
+    receivedAt: e.receivedAt,
+    isRead: e.isRead,
+    hasAttachments: e.hasAttachments,
+    attachmentNames: e.attachmentNames,
+    attachmentTexts: e.attachmentTexts,
+    priority: e.priority,
+    category: e.category,
+    businessLine: e.businessLine,
+    summary: e.summary,
+    actionNeeded: e.actionNeeded,
+    suggestedReply: e.suggestedReply,
+    tags: e.tags,
+    notifyWhatsApp: e.notifyWhatsApp,
+    updatedAt: new Date(),
+  }));
+
+  try {
+    const count = await upsertEmails(docs);
+    console.log(`[inbox] MongoDB: upserted ${count} emails`);
+  } catch (err: any) {
+    console.error(`[inbox] MongoDB persist failed:`, err.message);
+  }
+
+  // 2. Check which emails already exist in Neo4j to avoid duplicate graph writes
   const existingUids = new Set<string>();
   try {
     const existing = await query<{ uid: string }>(
@@ -236,16 +268,16 @@ async function persistToGraph(emails: TriagedEmail[]): Promise<void> {
       { uids: emails.map(e => e.uid) },
     );
     for (const r of existing) existingUids.add(r.uid);
-  } catch { /* proceed — worst case we re-MERGE which is idempotent */ }
+  } catch { /* proceed */ }
 
   const newEmails = emails.filter(e => !existingUids.has(e.uid));
   if (newEmails.length === 0) {
-    console.log(`[inbox] All ${emails.length} emails already in Neo4j — skipping persist`);
+    console.log(`[inbox] Neo4j: all ${emails.length} refs already exist`);
     return;
   }
-  console.log(`[inbox] Persisting ${newEmails.length} new emails (${existingUids.size} already exist)`);
+  console.log(`[inbox] Neo4j: writing ${newEmails.length} new refs (${existingUids.size} exist)`);
 
-  // 1. Store each new email in Neo4j
+  // 3. Write lightweight Neo4j reference nodes (for GDS + vector search)
   for (const e of newEmails) {
     try {
       await write(EMAIL_QUERIES.recordEmail, {
@@ -263,18 +295,16 @@ async function persistToGraph(emails: TriagedEmail[]): Promise<void> {
         isRead: e.isRead,
       });
 
-      // Link to matching LOB if business line maps to one
       const lobName = mapBusinessLineToLOB(e.businessLine);
       if (lobName) {
         await write(EMAIL_QUERIES.linkToLOB, { uid: e.uid, lobName });
       }
     } catch (err: any) {
-      // Don't fail the whole inbox fetch if one email fails to persist
-      console.error(`[inbox] Failed to persist email ${e.uid}:`, err.message);
+      console.error(`[inbox] Neo4j ref write failed for ${e.uid}:`, err.message);
     }
   }
 
-  // 2. Generate and store Voyage AI embeddings
+  // 4. Generate and store Voyage AI embeddings (on Neo4j nodes for vector index)
   try {
     await embedEmailsBatch(newEmails.map(e => ({
       uid: e.uid,
@@ -286,10 +316,9 @@ async function persistToGraph(emails: TriagedEmail[]): Promise<void> {
       businessLine: e.businessLine,
       actionRequired: e.actionNeeded,
       tags: e.tags,
-      attachmentTexts: (e as any).attachmentTexts,
+      attachmentTexts: e.attachmentTexts,
     })));
   } catch (err: any) {
-    // Embeddings are best-effort — don't break inbox if Voyage AI is down
     console.error(`[inbox] Embedding generation failed:`, err.message);
   }
 }

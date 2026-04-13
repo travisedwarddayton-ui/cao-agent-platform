@@ -28,12 +28,6 @@ const AGENTS = {
         hint: 'Revenue, expenses, invoicing, and financial reporting',
         greeting: "I can pull financials — revenue by location, expense breakdowns, invoice status, and cash flow projections. What are you looking at?",
     },
-    workflows: {
-        name: 'Workflows',
-        icon: '\u2699',
-        hint: 'n8n automations, pipeline status, and workflow management',
-        greeting: "I manage your n8n automation workflows — execution status, error logs, and pipeline health. What do you want to check?",
-    },
     reports: {
         name: 'Reports',
         icon: '\uD83D\uDCCA',
@@ -78,7 +72,8 @@ let userPicture = null;
             }
         }
 
-        // Session loaded — activate email agent and render CEO briefing
+        // Session loaded — load accounts, activate email agent, render briefing
+        loadAccountMenu();
         const defaultAgent = document.querySelector('[data-agent="email"]');
         if (defaultAgent) switchAgent(defaultAgent);
         renderCEOBriefing();
@@ -87,6 +82,80 @@ let userPicture = null;
         window.location.href = '/';
     }
 })();
+
+// ─── Account menu ────────────────────────────────────────────────────────────
+
+function toggleAccountMenu() {
+    const menu = document.getElementById('account-menu');
+    if (menu) menu.classList.toggle('open');
+}
+
+// Close menu when clicking outside
+document.addEventListener('click', (e) => {
+    const menu = document.getElementById('account-menu');
+    const trigger = document.getElementById('topbar-account');
+    if (menu && trigger && !trigger.contains(e.target)) {
+        menu.classList.remove('open');
+    }
+});
+
+async function editAccountLabel(accountId, el) {
+    const bizEl = el.querySelector('.account-menu-item-biz');
+    if (!bizEl) return;
+    const current = bizEl.textContent;
+    const newLabel = prompt('Business line label for this inbox:', current);
+    if (!newLabel || newLabel === current) return;
+
+    try {
+        const resp = await fetch(`/api/email/accounts/${accountId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ businessLine: newLabel }),
+        });
+        if (resp.ok) {
+            bizEl.textContent = newLabel;
+        }
+    } catch (err) {
+        console.error('[accounts] Update failed:', err);
+    }
+}
+
+async function loadAccountMenu() {
+    try {
+        const resp = await fetch('/api/email/accounts');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const accounts = data.accounts || [];
+
+        const list = document.getElementById('account-list');
+        if (!list) return;
+
+        if (accounts.length === 0) {
+            list.innerHTML = '<div class="account-menu-empty">No accounts connected</div>';
+        } else {
+            list.innerHTML = accounts.map(a => {
+                const connected = a.hasToken !== false;
+                return `<div class="account-menu-item ${connected ? 'account-menu-item-connected' : ''}" onclick="event.stopPropagation(); editAccountLabel('${a.id}', this)">
+                    <div class="account-menu-item-icon">${connected ? '&#9993;' : '&#10060;'}</div>
+                    <div class="account-menu-item-info">
+                        <div class="account-menu-item-label">${a.label || a.email}</div>
+                        <div class="account-menu-item-email">${a.email}</div>
+                        <div class="account-menu-item-biz">${a.businessLine || 'General'}</div>
+                    </div>
+                    <span class="account-menu-item-status ${connected ? 'connected' : 'disconnected'}">${connected ? 'Active' : 'No token'}</span>
+                </div>`;
+            }).join('');
+        }
+
+        // Set the add account URL
+        const addBtn = document.getElementById('add-account-btn');
+        if (addBtn && data.addAccountUrl) {
+            addBtn.href = data.addAccountUrl;
+        }
+    } catch (err) {
+        console.error('[accounts] Failed to load:', err);
+    }
+}
 
 function switchAgent(btn) {
     const thread = document.getElementById('chat-thread');
@@ -825,7 +894,7 @@ async function renderReportsDashboard() {
 
         // Role badge + header
         html += `<div class="md-h2">Intelligence Report — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
-        html += `<p><span style="background:${roleColors[data.userRole] || '#8b8b8b'};color:#000;padding:2px 10px;border-radius:12px;font-size:0.8rem;font-weight:700">${roleLabels[data.userRole] || 'User'}</span> &nbsp; ${data.totalEmails} emails analyzed &nbsp;|&nbsp; ${data.totalUnread} unread</p>`;
+        html += `<p><span style="background:${roleColors[data.userRole] || '#8b8b8b'};color:#000;padding:2px 10px;border-radius:12px;font-size:0.8rem;font-weight:700">${roleLabels[data.userRole] || 'User'}</span> &nbsp; ${data.totalEmails} emails analyzed &nbsp;|&nbsp; ${data.totalUnread} unread &nbsp;|&nbsp; ${(data.inboxes || []).length} inboxes</p>`;
 
         // Trend alerts
         if (data.trends && data.trends.length > 0) {
@@ -837,40 +906,100 @@ async function renderReportsDashboard() {
             }
         }
 
-        // Topic cards grid
-        html += `<div class="md-h3">Key Topics</div>`;
-        html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(260px, 1fr));gap:12px;margin:12px 0">`;
+        // ── Per-inbox cards ──
+        const inboxColors = ['#4f8ff7', '#34d399', '#f0a500', '#a78bfa', '#f87171', '#22d3ee'];
+        const inboxes = data.inboxes || [];
 
-        for (const topic of data.topics) {
-            const urgencyColors = { urgent: '#ff6b6b', high: '#f0a500', normal: '#4a90d9', low: '#00b894' };
-            const borderColor = urgencyColors[topic.urgency] || '#8b8b8b';
-            const urgencyBadge = topic.urgency === 'urgent' || topic.urgency === 'high'
-                ? `<span style="background:${borderColor};color:#000;padding:1px 8px;border-radius:10px;font-size:0.7rem;font-weight:700;margin-left:6px">${topic.urgency.toUpperCase()}</span>`
-                : '';
+        if (inboxes.length > 0) {
+            html += `<div class="md-h3">Inboxes</div>`;
+            html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(300px, 1fr));gap:14px;margin:12px 0">`;
 
-            html += `<div class="report-card" style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${borderColor};border-radius:12px;padding:14px 16px;cursor:pointer" onclick="drillIntoTopic('${topic.id}', '${topic.name}')">`;
-            html += `<div style="font-weight:700;font-size:0.95rem;margin-bottom:6px">${topic.name}${urgencyBadge}</div>`;
-            html += `<div style="display:flex;gap:16px;font-size:0.8rem;opacity:0.6;margin-bottom:8px">`;
-            html += `<span>${topic.count} emails</span>`;
-            if (topic.unread > 0) html += `<span>${topic.unread} unread</span>`;
-            if (topic.actionRequired > 0) html += `<span style="color:#ff6b6b">${topic.actionRequired} action</span>`;
+            for (let i = 0; i < inboxes.length; i++) {
+                const inbox = inboxes[i];
+                const color = inboxColors[i % inboxColors.length];
+                const hasUrgent = inbox.urgent > 0;
+                const hasActions = inbox.actionRequired > 0;
+
+                html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-left:4px solid ${color};border-radius:12px;padding:16px 18px;cursor:pointer" onclick="drillIntoInbox('${inbox.id}')">`;
+
+                // Header: label + counts
+                html += `<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">`;
+                html += `<div style="width:36px;height:36px;border-radius:10px;background:${color}22;color:${color};display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex-shrink:0">&#9993;</div>`;
+                html += `<div style="flex:1;min-width:0">`;
+                html += `<div style="font-weight:700;font-size:0.95rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${inbox.label}</div>`;
+                html += `<div style="font-size:0.72rem;opacity:0.4">${inbox.businessLine}</div>`;
+                html += `</div>`;
+                if (hasUrgent) html += `<span style="background:#ff6b6b;color:#000;padding:2px 8px;border-radius:10px;font-size:0.65rem;font-weight:700">${inbox.urgent} URGENT</span>`;
+                html += `</div>`;
+
+                // Stats row
+                html += `<div style="display:flex;gap:12px;font-size:0.78rem;margin-bottom:10px">`;
+                html += `<span style="opacity:0.6">${inbox.count} emails</span>`;
+                html += `<span style="opacity:0.6">${inbox.unread} unread</span>`;
+                if (inbox.high > 0) html += `<span style="color:#f0a500">${inbox.high} high</span>`;
+                if (hasActions) html += `<span style="color:#ff6b6b">${inbox.actionRequired} actions</span>`;
+                html += `</div>`;
+
+                // Category mini-breakdown
+                const cats = inbox.categories || {};
+                const catEntries = Object.entries(cats).sort((a, b) => b[1] - a[1]).slice(0, 4);
+                if (catEntries.length > 0) {
+                    html += `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">`;
+                    for (const [cat, count] of catEntries) {
+                        const catName = cat.replace(/_/g, ' ');
+                        html += `<span style="background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:8px;font-size:0.68rem;opacity:0.5">${catName}: ${count}</span>`;
+                    }
+                    html += `</div>`;
+                }
+
+                // Top senders
+                if (inbox.topSenders && inbox.topSenders.length > 0) {
+                    html += `<div style="font-size:0.72rem;opacity:0.35">Top: ${inbox.topSenders.map(s => s.name).join(', ')}</div>`;
+                }
+
+                // Latest email
+                if (inbox.latestSubject) {
+                    html += `<div style="font-size:0.75rem;opacity:0.4;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Latest: ${inbox.latestSubject}</div>`;
+                }
+
+                html += `</div>`;
+            }
             html += `</div>`;
-            if (topic.latestSubject) {
-                html += `<div style="font-size:0.8rem;opacity:0.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px">${topic.latestSubject}</div>`;
-            }
-            if (topic.topSenders.length > 0) {
-                html += `<div style="font-size:0.75rem;opacity:0.4">From: ${topic.topSenders.join(', ')}</div>`;
-            }
-            if (topic.tags.length > 0) {
-                html += `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">`;
-                for (const tag of topic.tags.slice(0, 4)) {
-                    html += `<span style="background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:8px;font-size:0.7rem;opacity:0.5">${tag}</span>`;
+        }
+
+        // ── Key Topics (below inboxes) ──
+        if (data.topics && data.topics.length > 0) {
+            html += `<div class="md-h3">Key Topics (across all inboxes)</div>`;
+            html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(260px, 1fr));gap:12px;margin:12px 0">`;
+
+            for (const topic of data.topics) {
+                const urgencyColors = { urgent: '#ff6b6b', high: '#f0a500', normal: '#4a90d9', low: '#00b894' };
+                const borderColor = urgencyColors[topic.urgency] || '#8b8b8b';
+                const urgencyBadge = topic.urgency === 'urgent' || topic.urgency === 'high'
+                    ? `<span style="background:${borderColor};color:#000;padding:1px 8px;border-radius:10px;font-size:0.7rem;font-weight:700;margin-left:6px">${topic.urgency.toUpperCase()}</span>`
+                    : '';
+
+                html += `<div class="report-card" style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${borderColor};border-radius:12px;padding:14px 16px;cursor:pointer" onclick="drillIntoTopic('${topic.id}', '${topic.name}')">`;
+                html += `<div style="font-weight:700;font-size:0.95rem;margin-bottom:6px">${topic.name}${urgencyBadge}</div>`;
+                html += `<div style="display:flex;gap:16px;font-size:0.8rem;opacity:0.6;margin-bottom:8px">`;
+                html += `<span>${topic.count} emails</span>`;
+                if (topic.unread > 0) html += `<span>${topic.unread} unread</span>`;
+                if (topic.actionRequired > 0) html += `<span style="color:#ff6b6b">${topic.actionRequired} action</span>`;
+                html += `</div>`;
+                if (topic.latestSubject) {
+                    html += `<div style="font-size:0.8rem;opacity:0.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px">${topic.latestSubject}</div>`;
+                }
+                if (topic.tags && topic.tags.length > 0) {
+                    html += `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">`;
+                    for (const tag of topic.tags.slice(0, 4)) {
+                        html += `<span style="background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:8px;font-size:0.7rem;opacity:0.5">${tag}</span>`;
+                    }
+                    html += `</div>`;
                 }
                 html += `</div>`;
             }
             html += `</div>`;
         }
-        html += `</div>`;
 
         // Top senders
         if (data.topSenders && data.topSenders.length > 0) {
@@ -885,21 +1014,7 @@ async function renderReportsDashboard() {
             html += `</div>`;
         }
 
-        // Executive-specific section
-        if (data.userRole === 'executive') {
-            html += `<div class="md-h3">Executive Actions</div>`;
-            html += `<p style="opacity:0.6">Based on your email patterns, you manage multiple business lines with financial, vendor, and operational responsibilities. Focus areas today:</p>`;
-            const urgentTopics = data.topics.filter(t => t.urgency === 'urgent' || t.actionRequired > 0);
-            if (urgentTopics.length > 0) {
-                for (const t of urgentTopics) {
-                    html += `<div class="md-li"><strong>${t.name}</strong> — ${t.actionRequired} action(s) required. Latest: ${t.latestSubject}</div>`;
-                }
-            } else {
-                html += `<p style="opacity:0.5">No urgent executive actions identified.</p>`;
-            }
-        }
-
-        html += `<hr class="md-hr"><p style="opacity:0.5">Click any topic card to drill in. Ask me to compare periods, generate a PDF, or analyze a specific sender.</p>`;
+        html += `<hr class="md-hr"><p style="opacity:0.5">Click any inbox or topic card to drill in. Ask me to compare periods, generate a PDF, or analyze a specific sender.</p>`;
         html += `</div></div>`;
 
         thread.innerHTML = html;
@@ -950,6 +1065,36 @@ function drillIntoTopic(topicId, topicName) {
     .catch(() => {
         removeTyping();
         appendMessage('agent', 'Could not load topic details.');
+    });
+}
+
+function drillIntoInbox(inboxId) {
+    if (currentAgent !== 'reports') return;
+    const input = document.getElementById('chat-input');
+    const msg = `Deep dive into the "${inboxId}" inbox — show me a full breakdown: priority distribution, top categories, key senders, action items, and any patterns. Include charts.`;
+    input.value = '';
+    appendMessage('user', msg);
+    appendTyping();
+
+    fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            message: msg,
+            agent: 'reports',
+            conversation_id: conversations['reports'] || null,
+            user: userName,
+        }),
+    })
+    .then(r => r.json())
+    .then(data => {
+        removeTyping();
+        if (data.conversation_id) conversations['reports'] = data.conversation_id;
+        appendMessage('agent', data.response || data.detail || 'No response.');
+    })
+    .catch(() => {
+        removeTyping();
+        appendMessage('agent', 'Could not load inbox details.');
     });
 }
 
