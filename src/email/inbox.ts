@@ -8,8 +8,9 @@ import type { GmailMessage } from './gmail.js';
 import { hasToken } from './oauth.js';
 import { triageEmails } from './triage.js';
 import type { TriagedEmail, InboxSummary } from './types.js';
-import { query } from '../graph/driver.js';
+import { query, write } from '../graph/driver.js';
 import { EMAIL_QUERIES } from '../graph/schemas/email.js';
+import { embedEmailsBatch } from '../graph/embeddings.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_EMAILS_PER_ACCOUNT = 10; // rate limit for cost control
@@ -54,6 +55,7 @@ function toRawEmail(msg: GmailMessage) {
     isRead: msg.isRead,
     hasAttachments: msg.hasAttachments,
     attachmentNames: msg.attachmentNames,
+    attachmentTexts: msg.attachmentTexts,
   };
 }
 
@@ -127,6 +129,9 @@ export async function getInbox(
             const rawEmails = msgs.map(toRawEmail);
             const triaged = await triageEmails(rawEmails, accountMap, userName);
             allEmails.push(...triaged);
+
+            // Persist triaged emails to Neo4j + generate embeddings
+            await persistToGraph(triaged);
           } catch (err: any) {
             console.error(`[inbox] Triage failed for ${account.id}:`, err.message);
           }
@@ -212,4 +217,89 @@ export function invalidateCache(userId?: string): void {
   } else {
     cacheMap.clear();
   }
+}
+
+// ─── Neo4j persistence + Voyage AI embeddings ────────────────────────────────
+
+/**
+ * Store triaged emails in Neo4j and generate Voyage AI embeddings.
+ * Called after each batch of emails is triaged.
+ */
+async function persistToGraph(emails: TriagedEmail[]): Promise<void> {
+  // Check which emails already exist in Neo4j to avoid duplicate work
+  const existingUids = new Set<string>();
+  try {
+    const existing = await query<{ uid: string }>(
+      `UNWIND $uids AS uid
+       MATCH (e:Email {uid: uid})
+       RETURN e.uid AS uid`,
+      { uids: emails.map(e => e.uid) },
+    );
+    for (const r of existing) existingUids.add(r.uid);
+  } catch { /* proceed — worst case we re-MERGE which is idempotent */ }
+
+  const newEmails = emails.filter(e => !existingUids.has(e.uid));
+  if (newEmails.length === 0) {
+    console.log(`[inbox] All ${emails.length} emails already in Neo4j — skipping persist`);
+    return;
+  }
+  console.log(`[inbox] Persisting ${newEmails.length} new emails (${existingUids.size} already exist)`);
+
+  // 1. Store each new email in Neo4j
+  for (const e of newEmails) {
+    try {
+      await write(EMAIL_QUERIES.recordEmail, {
+        accountId: e.accountId,
+        uid: e.uid,
+        subject: e.subject,
+        from: e.from,
+        fromName: e.fromName,
+        receivedAt: e.receivedAt.toISOString(),
+        urgency: e.priority,
+        category: e.category,
+        businessLine: e.businessLine,
+        actionRequired: e.actionNeeded,
+        summary: e.summary,
+        isRead: e.isRead,
+      });
+
+      // Link to matching LOB if business line maps to one
+      const lobName = mapBusinessLineToLOB(e.businessLine);
+      if (lobName) {
+        await write(EMAIL_QUERIES.linkToLOB, { uid: e.uid, lobName });
+      }
+    } catch (err: any) {
+      // Don't fail the whole inbox fetch if one email fails to persist
+      console.error(`[inbox] Failed to persist email ${e.uid}:`, err.message);
+    }
+  }
+
+  // 2. Generate and store Voyage AI embeddings
+  try {
+    await embedEmailsBatch(newEmails.map(e => ({
+      uid: e.uid,
+      subject: e.subject,
+      from: e.from,
+      fromName: e.fromName,
+      summary: e.summary,
+      category: e.category,
+      businessLine: e.businessLine,
+      actionRequired: e.actionNeeded,
+      tags: e.tags,
+      attachmentTexts: (e as any).attachmentTexts,
+    })));
+  } catch (err: any) {
+    // Embeddings are best-effort — don't break inbox if Voyage AI is down
+    console.error(`[inbox] Embedding generation failed:`, err.message);
+  }
+}
+
+/** Map a business line string to an LOB name, if one exists */
+function mapBusinessLineToLOB(businessLine: string): string | null {
+  const bl = businessLine.toLowerCase();
+  if (bl.includes('bakery')) return 'Bakery';
+  if (bl.includes('sportsbook')) return 'Sportsbook';
+  if (bl.includes('property')) return 'Property Management';
+  if (bl.includes('fitness') || bl.includes('gym') || bl.includes('wellness')) return 'Fitness Studios';
+  return null;
 }

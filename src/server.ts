@@ -117,7 +117,8 @@ app.get('/api/me', (req, res) => {
 
 function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   if (req.session.user) return next();
-  if (req.path.startsWith('/api/')) {
+  // Always return 401 JSON for API routes (req.originalUrl has the full path)
+  if (req.originalUrl.startsWith('/api/')) {
     res.status(401).json({ detail: 'Not authenticated. Sign in at /' });
     return;
   }

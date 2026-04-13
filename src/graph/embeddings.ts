@@ -64,6 +64,7 @@ export function buildEmbeddingText(email: {
   businessLine?: string;
   actionRequired?: string;
   tags?: string[];
+  attachmentTexts?: string[];
 }): string {
   const parts: string[] = [];
 
@@ -74,6 +75,11 @@ export function buildEmbeddingText(email: {
   if (email.summary) parts.push(`Summary: ${email.summary}`);
   if (email.actionRequired) parts.push(`Action: ${email.actionRequired}`);
   if (email.tags?.length) parts.push(`Tags: ${email.tags.join(', ')}`);
+  if (email.attachmentTexts?.length) {
+    // Include attachment content — truncate total to keep embedding input reasonable
+    const attachmentContent = email.attachmentTexts.join('\n').slice(0, 3000);
+    parts.push(`Attachments: ${attachmentContent}`);
+  }
 
   return parts.join(' | ');
 }
@@ -125,6 +131,7 @@ export async function embedEmail(uid: string, emailData: {
   businessLine?: string;
   actionRequired?: string;
   tags?: string[];
+  attachmentTexts?: string[];
 }): Promise<void> {
   const text = buildEmbeddingText(emailData);
   const embedding = await generateEmbedding(text);
@@ -146,6 +153,7 @@ export async function embedEmailsBatch(emails: Array<{
   businessLine?: string;
   actionRequired?: string;
   tags?: string[];
+  attachmentTexts?: string[];
 }>): Promise<number> {
   if (emails.length === 0) return 0;
 

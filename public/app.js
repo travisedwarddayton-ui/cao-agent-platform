@@ -6,21 +6,20 @@ const AGENTS = {
         icon: '\u2709',
         hint: 'Unified inbox — triaged, prioritized, searchable',
         greeting: null,
-        autoBrief: "Give me an inbox summary: how many unread, what's urgent, and what needs my attention today. Group by business line.",
+        autoBrief: "Proactively brief me. Show: 1) Total unread count and urgent count. 2) My top 5 highest priority emails with sender, subject, and what action I need to take — ranked by urgency. 3) Any emails requiring a response today. 4) Key stats: emails by category, attachment count. Be direct — lead with what matters most, not a greeting.",
         useEmailApi: true,
     },
     operations: {
         name: 'Operations',
         icon: '\uD83C\uDFED',
-        hint: 'Store operations, inventory, scheduling across all locations',
-        greeting: null,
-        autoBrief: "Give me a quick status briefing on bakery operations: what needs attention today, any inventory alerts, and staffing gaps across locations. Be concise.",
+        hint: 'Operations, inventory, scheduling',
+        greeting: "I'm the Operations Agent. I can help with operational status, inventory, scheduling, and production planning. What do you need?",
     },
     sportsbook: {
         name: 'Sportsbook',
         icon: '\uD83C\uDFC6',
-        hint: 'Winin analytics, betting performance, Puerto Rico operations',
-        greeting: "I track Winin sportsbook performance — odds analysis, betting volume, player activity, and Puerto Rico compliance. What do you need?",
+        hint: 'Betting analytics, performance, compliance',
+        greeting: "I'm the Sportsbook Agent. I track betting performance, odds analysis, player activity, and regulatory compliance. What do you need?",
     },
     finance: {
         name: 'Finance',
@@ -48,9 +47,11 @@ const AGENTS = {
     },
 };
 
-let currentAgent = 'operations';
+let currentAgent = 'email';
 let conversations = {};
 let emailConversationHistory = [];
+let agentThreads = {};       // preserve chat thread HTML per agent
+let agentBriefed = {};       // track which agents have already been briefed
 let userName = 'User';
 let userPicture = null;
 
@@ -74,12 +75,24 @@ let userPicture = null;
                 topbarUser.textContent = userName;
             }
         }
+
+        // Session loaded — now safe to fire the default agent auto-brief
+        const defaultAgent = document.querySelector('[data-agent="email"]');
+        if (defaultAgent) switchAgent(defaultAgent);
+        pollEmailBadge();
     } catch {
         window.location.href = '/';
     }
 })();
 
 function switchAgent(btn) {
+    const thread = document.getElementById('chat-thread');
+
+    // Save current agent's thread before switching (only if it has content)
+    if (currentAgent && thread.innerHTML.trim()) {
+        agentThreads[currentAgent] = thread.innerHTML;
+    }
+
     document.querySelectorAll('.agent-item').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
 
@@ -91,9 +104,19 @@ function switchAgent(btn) {
     document.getElementById('chat-agent-name').textContent = agent.name;
     document.getElementById('chat-agent-hint').textContent = agent.hint;
 
-    const thread = document.getElementById('chat-thread');
-
-    if (agent.greeting) {
+    // Restore saved thread if we've been here before (must have real content)
+    const hasSaved = agentThreads[agentId] && agentThreads[agentId].trim();
+    console.log(`[switchAgent] ${agentId}: hasSaved=${!!hasSaved}, autoBrief=${!!agent.autoBrief}, briefed=${!!agentBriefed[agentId]}`);
+    if (hasSaved) {
+        thread.innerHTML = agentThreads[agentId];
+    } else if (agent.autoBrief && !agentBriefed[agentId]) {
+        // First visit + has autoBrief — run it once
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        console.log(`[switchAgent] Firing autoBrief for ${agentId}`);
+        requestBriefing(agentId, agent.autoBrief);
+    } else if (agent.greeting && !agentBriefed[agentId]) {
+        // First visit + has greeting — show it once
         thread.innerHTML = `
             <div class="msg msg-agent">
                 <div class="msg-avatar">${agent.icon}</div>
@@ -103,13 +126,12 @@ function switchAgent(btn) {
                 </div>
             </div>
         `;
+        agentBriefed[agentId] = true;
     } else {
         thread.innerHTML = '';
-        if (agent.autoBrief) {
-            requestBriefing(agentId, agent.autoBrief);
-        }
     }
 
+    thread.scrollTop = thread.scrollHeight;
     document.getElementById('chat-input').focus();
 }
 
@@ -152,6 +174,7 @@ async function requestBriefing(agentId, prompt) {
             appendMessage('agent', 'Could not load briefing.');
         }
     } catch (err) {
+        console.error('[briefing] Error:', err);
         removeTyping();
         appendMessage('agent', 'Could not reach the server.');
     }
@@ -375,11 +398,5 @@ async function pollEmailBadge() {
     } catch { /* silent */ }
 }
 
-// Auto-brief operations agent on load
+// Default agent + badge poll are triggered inside loadSession() after auth is confirmed
 document.getElementById('chat-input')?.focus();
-if (AGENTS.operations.autoBrief) {
-    requestBriefing('operations', AGENTS.operations.autoBrief);
-}
-
-// Silently load email badge count
-pollEmailBadge();

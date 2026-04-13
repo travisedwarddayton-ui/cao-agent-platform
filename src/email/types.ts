@@ -29,6 +29,7 @@ export interface TriagedEmail {
   isRead: boolean;
   hasAttachments: boolean;
   attachmentNames: string[];
+  attachmentTexts: string[];   // extracted text from readable attachments
 
   // AI triage fields
   priority: EmailPriority;
