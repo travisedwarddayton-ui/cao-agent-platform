@@ -6,7 +6,7 @@ import { write } from '../driver.js';
 const BAKERY_SCHEMA = `
 // ── LOB Root ──
 MERGE (lob:LOB {name: 'Bakery'})
-SET lob.description = 'Cao Bakery & Café — ~20 store locations',
+SET lob.description = 'Bakery Chain — ~20 store locations',
     lob.phase = 1,
     lob.updatedAt = datetime()
 

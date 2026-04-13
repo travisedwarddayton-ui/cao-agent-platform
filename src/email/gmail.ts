@@ -26,11 +26,12 @@ export interface GmailMessage {
  * Fetch recent messages from a Gmail account using stored OAuth token.
  */
 export async function fetchGmailMessages(
+  userId: string,
   account: EmailAccount,
   limit = 50,
   onlyUnread = false,
 ): Promise<GmailMessage[]> {
-  const auth = getAuthenticatedClient(account.id);
+  const auth = getAuthenticatedClient(userId, account.id);
   const gmail = google.gmail({ version: 'v1', auth });
 
   const q = onlyUnread ? 'is:unread in:inbox' : 'in:inbox';

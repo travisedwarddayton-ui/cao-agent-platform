@@ -1,10 +1,10 @@
-// Cao Holdings — Command Center Chat Logic
+// Agent Platform — Command Center Chat Logic
 
 const AGENTS = {
     email: {
         name: 'Email',
         icon: '\u2709',
-        hint: 'Unified inbox across all 6 accounts — triaged, prioritized, searchable',
+        hint: 'Unified inbox — triaged, prioritized, searchable',
         greeting: null,
         autoBrief: "Give me an inbox summary: how many unread, what's urgent, and what needs my attention today. Group by business line.",
         useEmailApi: true,
@@ -41,10 +41,10 @@ const AGENTS = {
         greeting: "I can generate reports on any part of the business — store performance, revenue trends, campaign ROI, and more. What report do you need?",
     },
     assistant: {
-        name: 'Carlos AI',
+        name: 'Assistant',
         icon: '\u26A1',
-        hint: 'General assistant for Cao Holdings',
-        greeting: "I'm your general assistant for Cao Holdings. I can coordinate across all agents or help with anything else. What's on your mind?",
+        hint: 'General assistant',
+        greeting: "I'm your general assistant. I can coordinate across all agents or help with anything else. What's on your mind?",
     },
 };
 

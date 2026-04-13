@@ -1,9 +1,10 @@
 // Email Command Center Agent
 // Handles natural-language queries against the unified inbox
+// System prompt is built dynamically from the user's registered accounts
 
 import Anthropic from '@anthropic-ai/sdk';
-import { getInbox, getAccountEmails, searchInbox } from './inbox.js';
-import { ACTIVE_ACCOUNTS } from './accounts.js';
+import { getInbox, getAccountEmails, searchInbox, getUserAccounts } from './inbox.js';
+import type { EmailAccount } from './accounts.js';
 import type { TriagedEmail, InboxSummary } from './types.js';
 
 let _anthropic: Anthropic | null = null;
@@ -12,19 +13,19 @@ function getAnthropic() {
   return _anthropic;
 }
 
-const AGENT_SYSTEM_PROMPT = `You are the Email Command Center for Carlos de Varona, CEO of Cao Holdings.
+function buildSystemPrompt(userName: string, accounts: EmailAccount[]): string {
+  const accountList = accounts.length > 0
+    ? accounts.map(a => `- ${a.label} (${a.email}) — ${a.businessLine}`).join('\n')
+    : '- No accounts connected yet';
 
-You have access to Carlos's 6 active email accounts:
-- Personal (Cdevarona5@gmail.com)
-- Duo Recovery (Carlos@duorecovery.com) — Wellness/Gym
-- RPM Miami (Carlos@rpmmiami.com) — Property Management
-- Winin PR / Carlos (Cdevarona@wininpr.com) — Sportsbook
-- Winin PR / Accounting (Accounting@wininpr.com) — Sportsbook
-- Cao Bakery & Café (Caorlos@caobakerycafe.com) — Bakery
+  return `You are the Email Command Center for ${userName}.
+
+You have access to ${accounts.length} email account(s):
+${accountList}
 
 The inbox data you receive has already been AI-triaged. Your job:
 1. Answer questions about the inbox in plain English
-2. Surface what Carlos needs to act on
+2. Surface what needs action
 3. Draft replies when asked
 4. Find specific emails by description
 5. Summarize by business line, priority, or sender
@@ -34,7 +35,8 @@ Formatting:
 - Bold urgent items
 - Group by business line when showing summaries
 - Always show count + a few examples when summarizing
-- Be concise — Carlos is busy`;
+- Be concise`;
+}
 
 export interface EmailAgentResponse {
   response: string;
@@ -44,18 +46,23 @@ export interface EmailAgentResponse {
 
 /**
  * Handle a natural-language query to the email agent.
- * Fetches inbox if needed, then answers the query.
+ * User-scoped: fetches only the authenticated user's inbox.
  */
 export async function handleEmailQuery(
+  userId: string,
+  userName: string,
   message: string,
   conversationHistory: Array<{ role: string; content: string }> = [],
 ): Promise<EmailAgentResponse> {
   const lowerMsg = message.toLowerCase();
 
+  // Load user's accounts
+  const accounts = await getUserAccounts(userId);
+
   // Determine what data to load
   const wantsRefresh = lowerMsg.includes('refresh') || lowerMsg.includes('check') || lowerMsg.includes('fetch');
   const wantsSearch = lowerMsg.includes('find') || lowerMsg.includes('search') || lowerMsg.includes('look for');
-  const wantsAccount = ACTIVE_ACCOUNTS.find(a =>
+  const wantsAccount = accounts.find(a =>
     lowerMsg.includes(a.label.toLowerCase()) ||
     lowerMsg.includes(a.businessLine.toLowerCase()) ||
     lowerMsg.includes(a.email.toLowerCase()),
@@ -64,26 +71,24 @@ export async function handleEmailQuery(
   let contextData: string;
 
   if (wantsSearch) {
-    // Extract search query (rough heuristic)
     const searchMatch = message.match(/(?:find|search|look for)\s+(.+)/i);
     const query = searchMatch?.[1] || message;
-    const results = searchInbox(query);
+    const results = searchInbox(userId, query);
     contextData = formatSearchResults(results, query);
   } else if (wantsAccount) {
-    // Focus on a specific account
     try {
-      const emails = await getAccountEmails(wantsAccount.id);
+      const emails = await getAccountEmails(userId, userName, wantsAccount.id);
       contextData = formatAccountEmails(emails, wantsAccount.label);
     } catch (err: any) {
       contextData = `Failed to load ${wantsAccount.label}: ${err.message}`;
     }
   } else {
-    // Load the unified inbox
-    const inbox = await getInbox({ force: wantsRefresh });
+    const inbox = await getInbox(userId, userName, { force: wantsRefresh });
     contextData = formatInboxForAgent(inbox);
   }
 
   // Build messages for Claude
+  const systemPrompt = buildSystemPrompt(userName, accounts);
   const messages: Anthropic.MessageParam[] = [
     ...conversationHistory.map(m => ({
       role: m.role as 'user' | 'assistant',
@@ -98,7 +103,7 @@ export async function handleEmailQuery(
   const response = await getAnthropic().messages.create({
     model: 'claude-sonnet-4-6',
     max_tokens: 2048,
-    system: AGENT_SYSTEM_PROMPT,
+    system: systemPrompt,
     messages,
   });
 
@@ -108,7 +113,7 @@ export async function handleEmailQuery(
   let urgentCount = 0;
   let unreadCount = 0;
   try {
-    const inbox = await getInbox();
+    const inbox = await getInbox(userId, userName);
     urgentCount = inbox.urgent.length;
     unreadCount = inbox.totalUnread;
   } catch {
@@ -157,8 +162,7 @@ function formatInboxForAgent(inbox: InboxSummary): string {
 function formatEmailLine(e: TriagedEmail): string {
   const date = e.receivedAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
   const read = e.isRead ? '' : '[UNREAD] ';
-  const attach = e.hasAttachments ? ' 📎' : '';
-  return `[${e.accountLabel}][${e.businessLine}] ${read}${date} | From: ${e.fromName || e.from} | Subject: ${e.subject}${attach}
+  return `[${e.accountLabel}][${e.businessLine}] ${read}${date} | From: ${e.fromName || e.from} | Subject: ${e.subject}
   → ${e.summary} | Action: ${e.actionNeeded} | Tags: ${e.tags.join(', ')}`;
 }
 

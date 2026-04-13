@@ -1,4 +1,4 @@
-// Email types for the Cao Holdings unified inbox
+// Email types for the unified inbox
 
 export type EmailPriority = 'urgent' | 'high' | 'normal' | 'low' | 'junk';
 export type EmailCategory =
@@ -34,7 +34,7 @@ export interface TriagedEmail {
   priority: EmailPriority;
   category: EmailCategory;
   summary: string;          // 1-2 sentence AI summary
-  actionNeeded: string;     // what Carlos needs to do, if anything
+  actionNeeded: string;     // what the user needs to do, if anything
   suggestedReply?: string;  // AI-drafted reply, if applicable
   tags: string[];           // e.g. ['lease', 'urgent', 'rent']
   notifyWhatsApp: boolean;  // true for urgent items

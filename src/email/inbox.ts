@@ -1,25 +1,43 @@
-// Unified inbox — orchestrates Gmail API fetch + AI triage across all active accounts
-// Caches results in memory with a TTL, supports force-refresh
+// Unified inbox — orchestrates Gmail API fetch + AI triage across a user's accounts
+// Accounts are loaded dynamically from Neo4j, not hardcoded.
+// Caches results per user with a TTL, supports force-refresh.
 
-import { ACTIVE_ACCOUNTS, EMAIL_ACCOUNTS } from './accounts.js';
 import type { EmailAccount } from './accounts.js';
 import { fetchGmailMessages } from './gmail.js';
 import type { GmailMessage } from './gmail.js';
+import { hasToken } from './oauth.js';
 import { triageEmails } from './triage.js';
 import type { TriagedEmail, InboxSummary } from './types.js';
+import { query } from '../graph/driver.js';
+import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_EMAILS_PER_ACCOUNT = 10; // rate limit for cost control
 
 interface CacheEntry {
   summary: InboxSummary;
   fetchedAt: number;
 }
 
-let cache: CacheEntry | null = null;
+// Per-user cache
+const cacheMap: Map<string, CacheEntry> = new Map();
 
-const accountMap: Record<string, EmailAccount> = Object.fromEntries(
-  EMAIL_ACCOUNTS.map(a => [a.id, a]),
-);
+/**
+ * Get a user's registered email accounts from Neo4j.
+ */
+export async function getUserAccounts(userId: string): Promise<EmailAccount[]> {
+  const rows = await query<{ id: string; email: string; label: string; businessLine: string }>(
+    EMAIL_QUERIES.getUserAccounts,
+    { userId },
+  );
+  return rows.map(r => ({
+    id: r.id,
+    email: r.email,
+    label: r.label,
+    businessLine: r.businessLine || 'General',
+    active: true,
+  }));
+}
 
 // Adapter: GmailMessage → RawEmail shape expected by triage
 function toRawEmail(msg: GmailMessage) {
@@ -40,30 +58,52 @@ function toRawEmail(msg: GmailMessage) {
 }
 
 /**
- * Get the unified inbox. Uses cache unless force=true or cache is stale.
+ * Get the unified inbox for a user. Uses cache unless force=true or cache is stale.
  */
 export async function getInbox(
+  userId: string,
+  userName: string,
   opts: { force?: boolean; onlyUnread?: boolean; limit?: number } = {},
 ): Promise<InboxSummary> {
   const now = Date.now();
+  const cached = cacheMap.get(userId);
 
-  if (!opts.force && cache && now - cache.fetchedAt < CACHE_TTL_MS) {
-    return cache.summary;
+  if (!opts.force && cached && now - cached.fetchedAt < CACHE_TTL_MS) {
+    return cached.summary;
   }
+
+  // Load user's accounts from Neo4j
+  const accounts = await getUserAccounts(userId);
+
+  if (accounts.length === 0) {
+    console.warn(`[inbox] No accounts registered for user ${userId}`);
+  }
+
+  // Filter to accounts that have OAuth tokens
+  const authorizedAccounts = accounts.filter(a => {
+    if (!hasToken(userId, a.id)) {
+      console.log(`[inbox] Skipping ${a.label} — no OAuth token`);
+      return false;
+    }
+    return true;
+  });
 
   const allEmails: TriagedEmail[] = [];
   const byAccount: InboxSummary['byAccount'] = {};
+  const accountMap: Record<string, EmailAccount> = Object.fromEntries(
+    accounts.map(a => [a.id, a]),
+  );
 
-  // Fetch from all active accounts — 3 at a time to avoid rate limits
+  // Fetch from authorized accounts — 3 at a time to avoid rate limits
   const CONCURRENCY = 3;
-  const accounts = ACTIVE_ACCOUNTS;
+  const perAccountLimit = Math.min(opts.limit || MAX_EMAILS_PER_ACCOUNT, MAX_EMAILS_PER_ACCOUNT);
 
-  for (let i = 0; i < accounts.length; i += CONCURRENCY) {
-    const chunk = accounts.slice(i, i + CONCURRENCY);
+  for (let i = 0; i < authorizedAccounts.length; i += CONCURRENCY) {
+    const chunk = authorizedAccounts.slice(i, i + CONCURRENCY);
 
     const results = await Promise.allSettled(
       chunk.map(account =>
-        fetchGmailMessages(account, opts.limit || 50, opts.onlyUnread || false)
+        fetchGmailMessages(userId, account, perAccountLimit, opts.onlyUnread || false)
           .then(msgs => ({ account, msgs }))
           .catch(err => {
             console.error(`[inbox] Failed to fetch ${account.id}:`, err.message);
@@ -85,7 +125,7 @@ export async function getInbox(
         if (msgs.length > 0) {
           try {
             const rawEmails = msgs.map(toRawEmail);
-            const triaged = await triageEmails(rawEmails, accountMap);
+            const triaged = await triageEmails(rawEmails, accountMap, userName);
             allEmails.push(...triaged);
           } catch (err: any) {
             console.error(`[inbox] Triage failed for ${account.id}:`, err.message);
@@ -109,39 +149,49 @@ export async function getInbox(
     junk: allEmails.filter(e => e.priority === 'junk'),
   };
 
-  cache = { summary, fetchedAt: now };
+  cacheMap.set(userId, { summary, fetchedAt: now });
   return summary;
 }
 
 /**
- * Get emails for a specific account only.
+ * Get emails for a specific account (must belong to user).
  */
-export async function getAccountEmails(accountId: string): Promise<TriagedEmail[]> {
-  const account = accountMap[accountId];
-  if (!account || !account.active || !account.email) {
-    throw new Error(`Account ${accountId} not available`);
+export async function getAccountEmails(
+  userId: string,
+  userName: string,
+  accountId: string,
+): Promise<TriagedEmail[]> {
+  const accounts = await getUserAccounts(userId);
+  const account = accounts.find(a => a.id === accountId);
+  if (!account) {
+    throw new Error(`Account ${accountId} not found for this user`);
   }
 
-  const msgs = await fetchGmailMessages(account, 100, false);
+  const accountMap: Record<string, EmailAccount> = Object.fromEntries(
+    accounts.map(a => [a.id, a]),
+  );
+
+  const msgs = await fetchGmailMessages(userId, account, MAX_EMAILS_PER_ACCOUNT, false);
   if (msgs.length === 0) return [];
 
-  return triageEmails(msgs.map(toRawEmail), accountMap);
+  return triageEmails(msgs.map(toRawEmail), accountMap, userName);
 }
 
 /**
- * Search across cached inbox.
+ * Search across cached inbox for a user.
  */
-export function searchInbox(query: string): TriagedEmail[] {
-  if (!cache) return [];
+export function searchInbox(userId: string, searchQuery: string): TriagedEmail[] {
+  const cached = cacheMap.get(userId);
+  if (!cached) return [];
 
   const all = [
-    ...cache.summary.urgent,
-    ...cache.summary.high,
-    ...cache.summary.normal,
-    ...cache.summary.low,
+    ...cached.summary.urgent,
+    ...cached.summary.high,
+    ...cached.summary.normal,
+    ...cached.summary.low,
   ];
 
-  const q = query.toLowerCase();
+  const q = searchQuery.toLowerCase();
   return all.filter(e =>
     e.subject.toLowerCase().includes(q) ||
     e.from.toLowerCase().includes(q) ||
@@ -154,8 +204,12 @@ export function searchInbox(query: string): TriagedEmail[] {
 }
 
 /**
- * Invalidate cache (e.g. after sending reply, marking read).
+ * Invalidate cache for a user, or all caches.
  */
-export function invalidateCache(): void {
-  cache = null;
+export function invalidateCache(userId?: string): void {
+  if (userId) {
+    cacheMap.delete(userId);
+  } else {
+    cacheMap.clear();
+  }
 }

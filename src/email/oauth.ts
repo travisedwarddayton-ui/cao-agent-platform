@@ -1,5 +1,5 @@
-// Gmail OAuth2 — per-account token storage and refresh
-// Tokens live in tokens/<accountId>.json (gitignored)
+// Gmail OAuth2 — per-user, per-account token storage and refresh
+// Tokens live in tokens/<userId>/<accountId>.json (gitignored)
 // One-time browser consent flow, then fully automatic forever
 
 import { google } from 'googleapis';
@@ -7,7 +7,6 @@ import { OAuth2Client } from 'google-auth-library';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import type { EmailAccount } from './accounts.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TOKENS_DIR = join(__dirname, '../../tokens');
@@ -28,13 +27,14 @@ export interface StoredToken {
   email?: string;
 }
 
-function tokenPath(accountId: string): string {
-  return join(TOKENS_DIR, `${accountId}.token.json`);
+function tokenPath(userId: string, accountId: string): string {
+  return join(TOKENS_DIR, userId, `${accountId}.token.json`);
 }
 
-function ensureTokensDir() {
-  if (!existsSync(TOKENS_DIR)) {
-    mkdirSync(TOKENS_DIR, { recursive: true });
+function ensureTokensDir(userId: string) {
+  const userDir = join(TOKENS_DIR, userId);
+  if (!existsSync(userDir)) {
+    mkdirSync(userDir, { recursive: true });
   }
 }
 
@@ -51,24 +51,24 @@ export function buildOAuthClient(): OAuth2Client {
 }
 
 /**
- * Generate the Google OAuth consent URL for a specific account.
- * The `state` param encodes which accountId we're authorizing.
+ * Generate the Google OAuth consent URL for adding an email account.
+ * State encodes userId:accountId for the callback.
  */
-export function getAuthUrl(accountId: string, loginHint?: string): string {
+export function getAuthUrl(userId: string, loginHint?: string): string {
   const client = buildOAuthClient();
   return client.generateAuthUrl({
     access_type: 'offline',
-    prompt: 'consent',   // always show consent screen to get refresh_token
+    prompt: 'consent',
     scope: GMAIL_SCOPES,
-    state: accountId,
-    login_hint: loginHint, // pre-fills the email on Google's consent screen
+    state: `add:${userId}`,
+    login_hint: loginHint,
   });
 }
 
 /**
  * Exchange an authorization code for tokens and persist them.
  */
-export async function handleCallback(code: string, accountId: string): Promise<StoredToken> {
+export async function handleCallback(code: string, userId: string, accountId: string): Promise<StoredToken> {
   const client = buildOAuthClient();
   const { tokens } = await client.getToken(code);
 
@@ -83,21 +83,21 @@ export async function handleCallback(code: string, accountId: string): Promise<S
     token_type: tokens.token_type || 'Bearer',
   };
 
-  // Fetch the actual email address to verify it matches the account
+  // Fetch the actual email address to verify
   client.setCredentials(tokens);
   const oauth2 = google.oauth2({ version: 'v2', auth: client });
   const userInfo = await oauth2.userinfo.get();
   stored.email = userInfo.data.email || '';
 
-  saveToken(accountId, stored);
+  saveToken(userId, accountId, stored);
   return stored;
 }
 
 /**
  * Get an authenticated OAuth2 client for an account (auto-refreshes if needed).
  */
-export function getAuthenticatedClient(accountId: string): OAuth2Client {
-  const token = loadToken(accountId);
+export function getAuthenticatedClient(userId: string, accountId: string): OAuth2Client {
+  const token = loadToken(userId, accountId);
   if (!token) {
     throw new Error(`No token for account ${accountId}. Visit /auth/setup to authorize.`);
   }
@@ -113,14 +113,14 @@ export function getAuthenticatedClient(accountId: string): OAuth2Client {
   // Auto-save refreshed tokens
   client.on('tokens', (newTokens) => {
     const updated = { ...token, ...newTokens };
-    saveToken(accountId, updated as StoredToken);
+    saveToken(userId, accountId, updated as StoredToken);
   });
 
   return client;
 }
 
-export function loadToken(accountId: string): StoredToken | null {
-  const path = tokenPath(accountId);
+export function loadToken(userId: string, accountId: string): StoredToken | null {
+  const path = tokenPath(userId, accountId);
   if (!existsSync(path)) return null;
   try {
     return JSON.parse(readFileSync(path, 'utf-8'));
@@ -129,33 +129,11 @@ export function loadToken(accountId: string): StoredToken | null {
   }
 }
 
-export function saveToken(accountId: string, token: StoredToken): void {
-  ensureTokensDir();
-  writeFileSync(tokenPath(accountId), JSON.stringify(token, null, 2));
+export function saveToken(userId: string, accountId: string, token: StoredToken): void {
+  ensureTokensDir(userId);
+  writeFileSync(tokenPath(userId, accountId), JSON.stringify(token, null, 2));
 }
 
-export function hasToken(accountId: string): boolean {
-  return existsSync(tokenPath(accountId));
-}
-
-/**
- * Status of all accounts: which have tokens, which need auth.
- */
-export function getTokenStatus(accounts: EmailAccount[]): Array<{
-  id: string;
-  label: string;
-  email: string;
-  authorized: boolean;
-  tokenEmail?: string;
-}> {
-  return accounts.map(a => {
-    const token = loadToken(a.id);
-    return {
-      id: a.id,
-      label: a.label,
-      email: a.email,
-      authorized: !!token,
-      tokenEmail: token?.email,
-    };
-  });
+export function hasToken(userId: string, accountId: string): boolean {
+  return existsSync(tokenPath(userId, accountId));
 }

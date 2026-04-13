@@ -22,6 +22,12 @@ export interface RelationshipSchema {
 
 export const NODE_SCHEMAS: Record<string, NodeSchema> = {
   // ── Core ──
+  User: {
+    label: 'User',
+    required: ['userId'],
+    optional: ['email', 'name', 'picture', 'createdAt', 'lastLoginAt'],
+    uniqueKey: 'userId',
+  },
   LOB: {
     label: 'LOB',
     required: ['name'],
@@ -213,6 +219,9 @@ export const RELATIONSHIP_SCHEMAS: RelationshipSchema[] = [
   { type: 'MADE_DEPOSIT', fromLabels: ['Customer'], toLabels: ['Deposit'] },
   { type: 'HAS_DEPOSIT_RULE', fromLabels: ['LOB'], toLabels: ['ValidationRule'] },
   { type: 'HAS_OPERATIONS_LOG', fromLabels: ['LOB'], toLabels: ['OpsLog'] },
+
+  // User → EmailAccount ownership
+  { type: 'OWNS_ACCOUNT', fromLabels: ['User'], toLabels: ['EmailAccount'] },
 
   // Email (global)
   { type: 'HAS_EMAIL', fromLabels: ['EmailAccount'], toLabels: ['Email'] },

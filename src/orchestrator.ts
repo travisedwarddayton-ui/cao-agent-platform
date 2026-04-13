@@ -1,4 +1,4 @@
-// Cao Holdings — Open Multi-Agent Orchestrator
+// Open Multi-Agent Orchestrator
 // Wraps open-multi-agent for single-agent chat and multi-agent team tasks
 
 import { OpenMultiAgent } from '@jackchen_me/open-multi-agent';
@@ -91,8 +91,8 @@ export async function handleChat(req: ChatRequest): Promise<ChatResponse> {
 
 // Multi-agent team task — for complex cross-functional requests
 export async function handleTeamTask(goal: string, user: string): Promise<string> {
-  const team = orchestrator.createTeam('cao-team', {
-    name: 'cao-team',
+  const team = orchestrator.createTeam('platform-team', {
+    name: 'platform-team',
     agents: Object.values(ALL_AGENTS),
     sharedMemory: true,
     maxConcurrency: 3,
