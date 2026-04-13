@@ -2,6 +2,7 @@
 // Express server: serves Teams-style UI + /api/chat backed by open-multi-agent
 
 import express from 'express';
+import session from 'express-session';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import dotenv from 'dotenv';
@@ -15,6 +16,15 @@ import { getInbox, searchInbox, invalidateCache } from './email/inbox.js';
 import { ACTIVE_ACCOUNTS } from './email/accounts.js';
 import { getAuthUrl, handleCallback, getTokenStatus } from './email/oauth.js';
 import { initAllSchemas, AGENT_LOB_MAP } from './graph/index.js';
+import { getLoginUrl, handleLoginCallback } from './auth.js';
+import type { UserSession } from './auth.js';
+
+// Extend express-session with our user data
+declare module 'express-session' {
+  interface SessionData {
+    user?: UserSession;
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -23,6 +33,16 @@ const PORT = parseInt(process.env.PORT || '3100', 10);
 
 // Middleware
 app.use(express.json());
+app.use(session({
+  secret: process.env.SESSION_SECRET || 'cao-platform-secret-change-me',
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    secure: false, // set to true behind HTTPS
+    httpOnly: true,
+    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+  },
+}));
 app.use(express.static(join(__dirname, '..', 'public')));
 
 // Initialize Neo4j schemas on startup
@@ -30,7 +50,7 @@ initAllSchemas().catch(err => {
   console.error('[startup] Neo4j schema init failed (will retry on first query):', err.message);
 });
 
-// Health check
+// Health check (public)
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
@@ -41,6 +61,91 @@ app.get('/api/health', (_req, res) => {
     ),
     emailAccounts: ACTIVE_ACCOUNTS.map(a => ({ id: a.id, label: a.label, email: a.email, businessLine: a.businessLine })),
   });
+});
+
+// ─── Google Login ────────────────────────────────────────────────────────────
+
+// Redirect to Google sign-in
+app.get('/auth/login', (_req, res) => {
+  try {
+    const url = getLoginUrl();
+    res.redirect(url);
+  } catch (err: any) {
+    res.status(500).send(`
+      <body style="font-family:sans-serif;background:#1e1e2e;color:white;padding:2rem">
+        <h2>Login unavailable</h2>
+        <p>${err.message}</p>
+      </body>`);
+  }
+});
+
+// Google OAuth callback for user login
+app.get('/auth/login/callback', async (req, res) => {
+  const code = String(req.query.code || '');
+  if (!code) {
+    res.status(400).send('Missing authorization code');
+    return;
+  }
+
+  try {
+    const user = await handleLoginCallback(code);
+    req.session.user = user;
+    res.redirect('/dashboard.html');
+  } catch (err: any) {
+    res.status(500).send(`
+      <body style="font-family:Nunito,sans-serif;background:#1e1e2e;color:white;display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:1rem">
+        <div style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:2rem 2.5rem;text-align:center;max-width:440px">
+          <div style="font-size:2.5rem;margin-bottom:1rem">&#10060;</div>
+          <h2 style="font-size:1.3rem;margin-bottom:0.5rem">Sign-in failed</h2>
+          <p style="color:rgba(255,255,255,0.5);font-size:0.9rem">${err.message}</p>
+          <a href="/" style="display:inline-block;margin-top:1.5rem;background:#dd3333;color:white;padding:8px 20px;border-radius:8px;text-decoration:none;font-weight:600">Try again</a>
+        </div>
+      </body>`);
+  }
+});
+
+// Sign out
+app.get('/auth/logout', (req, res) => {
+  req.session.destroy(() => {
+    res.redirect('/');
+  });
+});
+
+// Session check endpoint — frontend calls this to verify auth
+app.get('/api/me', (req, res) => {
+  if (req.session.user) {
+    res.json({ authenticated: true, user: req.session.user });
+  } else {
+    res.status(401).json({ authenticated: false });
+  }
+});
+
+// ─── Auth guard — protects /api/* and /dashboard.html ────────────────────────
+
+function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (req.session.user) return next();
+
+  // API requests get 401 JSON
+  if (req.path.startsWith('/api/')) {
+    res.status(401).json({ detail: 'Not authenticated. Sign in at /' });
+    return;
+  }
+  // Page requests redirect to login
+  res.redirect('/');
+}
+
+// Apply auth guard to all /api routes except health and /api/me
+app.use('/api/chat', requireAuth);
+app.use('/api/email', requireAuth);
+app.use('/api/team', requireAuth);
+
+// Protect dashboard page
+app.get('/dashboard.html', (req, res, next) => {
+  if (!req.session.user) {
+    res.redirect('/');
+    return;
+  }
+  next();
 });
 
 // Chat endpoint — single agent interaction
@@ -272,11 +377,15 @@ app.post('/api/team', async (req, res) => {
   }
 });
 
-// Catch-all: serve index.html for any non-API, non-auth route
+// Catch-all: serve login page for unauthenticated, or redirect to dashboard if already logged in
 app.get('*', (req, res) => {
-  // Don't catch auth routes — let them 404 properly if something went wrong
   if (req.path.startsWith('/auth/')) {
     res.status(404).send('Not found');
+    return;
+  }
+  // If user is already authenticated and hits /, send them to dashboard
+  if (req.path === '/' && req.session.user) {
+    res.redirect('/dashboard.html');
     return;
   }
   res.sendFile(join(__dirname, '..', 'public', 'index.html'));
