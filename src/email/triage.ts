@@ -28,13 +28,8 @@ function getAnthropic() {
   return _anthropic;
 }
 
-const TRIAGE_SYSTEM_PROMPT = `You are an executive email triage assistant for Carlos de Varona, CEO of Cao Holdings.
-Carlos manages these business lines:
-- Personal (gmail)
-- Duo Recovery (wellness/gym)
-- RPM Miami (property management)
-- Winin PR (sportsbook, Puerto Rico)
-- Cao Bakery & Café (~20 locations)
+function buildTriagePrompt(userName: string): string {
+  return `You are an email triage assistant for ${userName}.
 
 Your job: analyze each email and return structured JSON triage data.
 
@@ -52,10 +47,11 @@ Rules:
 - notifyWhatsApp = true only for urgent items
 - suggestedReply only if action_required or if a quick response clearly helps
 - summary must be 1-2 sentences max, plain English
-- actionNeeded: what Carlos specifically needs to do (or "None" if no action needed)
+- actionNeeded: what the user specifically needs to do (or "None" if no action needed)
 - tags: 3-5 lowercase keywords relevant to this email
 
 Respond ONLY with a JSON array, one object per email, in the same order as input.`;
+}
 
 interface TriageInput {
   idx: number;
@@ -84,13 +80,14 @@ const BATCH_SIZE = 20;
 export async function triageEmails(
   emails: RawEmail[],
   accountMap: Record<string, EmailAccount>,
+  userName: string = 'User',
 ): Promise<TriagedEmail[]> {
   const results: TriagedEmail[] = [];
 
   // Process in batches
   for (let i = 0; i < emails.length; i += BATCH_SIZE) {
     const batch = emails.slice(i, i + BATCH_SIZE);
-    const triaged = await triageBatch(batch, accountMap, i);
+    const triaged = await triageBatch(batch, accountMap, i, userName);
     results.push(...triaged);
   }
 
@@ -101,6 +98,7 @@ async function triageBatch(
   batch: RawEmail[],
   accountMap: Record<string, EmailAccount>,
   offset: number,
+  userName: string,
 ): Promise<TriagedEmail[]> {
   const inputs: TriageInput[] = batch.map((email, idx) => {
     const account = accountMap[email.accountId];
@@ -124,7 +122,7 @@ async function triageBatch(
     const response = await getAnthropic().messages.create({
       model: 'claude-haiku-4-5',
       max_tokens: 4096,
-      system: TRIAGE_SYSTEM_PROMPT,
+      system: buildTriagePrompt(userName),
       messages: [
         {
           role: 'user',

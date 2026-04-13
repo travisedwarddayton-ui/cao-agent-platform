@@ -1,19 +1,29 @@
-// Google OAuth login — user authentication (separate from email account OAuth)
-// Signs the user in with their Google account and stores identity in session.
+// Google OAuth login — handles user auth + Gmail access in one flow
+// On login: registers User node in Neo4j, creates EmailAccount,
+// links via OWNS_ACCOUNT, saves Gmail token. Fully dynamic.
 
 import { google } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
+import { emailToAccountId } from './email/accounts.js';
+import { saveToken } from './email/oauth.js';
+import type { StoredToken } from './email/oauth.js';
+import { write, query } from './graph/driver.js';
+import { EMAIL_QUERIES } from './graph/schemas/email.js';
 
+// Combined scopes: profile + Gmail access
 const LOGIN_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/gmail.send',
 ];
 
 export interface UserSession {
+  userId: string;
   email: string;
   name: string;
   picture?: string;
-  googleId: string;
   authenticatedAt: string;
 }
 
@@ -31,35 +41,75 @@ function buildLoginClient(): OAuth2Client {
   return new google.auth.OAuth2(clientId, clientSecret, redirectUri);
 }
 
-/** Generate the Google consent URL for user login */
+/** Generate the Google consent URL for user login + Gmail access */
 export function getLoginUrl(): string {
   const client = buildLoginClient();
   return client.generateAuthUrl({
-    access_type: 'online',
+    access_type: 'offline',
+    prompt: 'consent',
     scope: LOGIN_SCOPES,
-    prompt: 'select_account',
     state: 'login',
   });
 }
 
-/** Exchange the auth code for user info */
+/** Exchange the auth code for user info, register in Neo4j, save Gmail token */
 export async function handleLoginCallback(code: string): Promise<UserSession> {
   const client = buildLoginClient();
   const { tokens } = await client.getToken(code);
   client.setCredentials(tokens);
 
+  // Get user identity
   const oauth2 = google.oauth2({ version: 'v2', auth: client });
   const { data } = await oauth2.userinfo.get();
 
-  if (!data.email) {
-    throw new Error('Could not retrieve email from Google account');
+  if (!data.email || !data.id) {
+    throw new Error('Could not retrieve email/ID from Google account');
+  }
+
+  const userId = data.id;
+  const userEmail = data.email;
+  const userName = data.name || userEmail.split('@')[0];
+  const accountId = emailToAccountId(userEmail);
+
+  // Register user in Neo4j
+  await write(EMAIL_QUERIES.registerUser, {
+    userId,
+    email: userEmail,
+    name: userName,
+    picture: data.picture || '',
+  });
+
+  // Register their Gmail as an EmailAccount + link via OWNS_ACCOUNT
+  await write(EMAIL_QUERIES.registerEmailAccount, {
+    userId,
+    accountId,
+    address: userEmail,
+    label: userName,
+    businessLine: 'General',
+  });
+
+  console.log(`[auth] Registered user ${userName} (${userEmail}) → account ${accountId}`);
+
+  // Save OAuth token for Gmail API access
+  if (tokens.refresh_token) {
+    const storedToken: StoredToken = {
+      access_token: tokens.access_token || '',
+      refresh_token: tokens.refresh_token,
+      expiry_date: tokens.expiry_date || 0,
+      token_type: tokens.token_type || 'Bearer',
+      email: userEmail,
+    };
+    saveToken(userId, accountId, storedToken);
+    console.log(`[auth] Saved Gmail token for ${accountId}`);
+  } else {
+    console.warn(`[auth] No refresh_token received for ${userEmail} — Gmail access may not persist`);
   }
 
   return {
-    email: data.email,
-    name: data.name || data.email.split('@')[0],
+    userId,
+    email: userEmail,
+    name: userName,
     picture: data.picture || undefined,
-    googleId: data.id || '',
     authenticatedAt: new Date().toISOString(),
   };
 }

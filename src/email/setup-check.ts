@@ -1,17 +1,18 @@
 #!/usr/bin/env node
-// Run: npx tsx src/email/setup-check.ts
-// Checks OAuth token status for all active accounts and tests Gmail API access
+// Run: npx tsx src/email/setup-check.ts <userId>
+// Checks OAuth token status for a user's accounts
 
 import { google } from 'googleapis';
-import { ACTIVE_ACCOUNTS } from './accounts.js';
-import { getAuthenticatedClient, hasToken, loadToken } from './oauth.js';
+import { getAuthenticatedClient, hasToken } from './oauth.js';
+import { query } from '../graph/driver.js';
+import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 
-async function checkAccount(accountId: string, email: string) {
-  if (!hasToken(accountId)) {
+async function checkAccount(userId: string, accountId: string) {
+  if (!hasToken(userId, accountId)) {
     return { ok: false, error: 'No token — needs authorization at /auth/setup' };
   }
   try {
-    const auth = getAuthenticatedClient(accountId);
+    const auth = getAuthenticatedClient(userId, accountId);
     const gmail = google.gmail({ version: 'v1', auth });
     const profile = await gmail.users.getProfile({ userId: 'me' });
     return {
@@ -25,22 +26,35 @@ async function checkAccount(accountId: string, email: string) {
 }
 
 async function main() {
-  console.log('\n=== Cao Holdings — Gmail OAuth Setup Check ===\n');
+  const userId = process.argv[2];
+  if (!userId) {
+    console.log('Usage: npx tsx src/email/setup-check.ts <userId>');
+    process.exit(1);
+  }
 
-  for (const account of ACTIVE_ACCOUNTS) {
+  console.log(`\n=== Email Setup Check for user ${userId} ===\n`);
+
+  const accounts = await query<{ id: string; email: string; label: string }>(
+    EMAIL_QUERIES.getUserAccounts,
+    { userId },
+  );
+
+  if (accounts.length === 0) {
+    console.log('  No accounts registered. Sign in at the web UI first.\n');
+    return;
+  }
+
+  for (const account of accounts) {
     process.stdout.write(`  ${account.label.padEnd(22)} (${account.email}) ... `);
-    const result = await checkAccount(account.id, account.email);
+    const result = await checkAccount(userId, account.id);
     if (result.ok) {
-      console.log(`✅  ${result.authorizedEmail} | ${result.totalMessages} messages`);
+      console.log(`OK  ${result.authorizedEmail} | ${result.totalMessages} messages`);
     } else {
-      console.log(`❌  ${result.error}`);
+      console.log(`FAIL  ${result.error}`);
     }
   }
 
-  console.log('\n--- To authorize missing accounts ---');
-  console.log('1. Start the server: npm run dev');
-  console.log('2. Open: http://localhost:3100/auth/setup');
-  console.log('3. Click "Connect with Google" for each account\n');
+  console.log('');
 }
 
 main().catch(console.error);

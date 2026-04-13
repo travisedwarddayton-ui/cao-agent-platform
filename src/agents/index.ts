@@ -1,13 +1,52 @@
-// Cao Holdings — Agent Definitions for open-multi-agent
+// Agent Definitions for open-multi-agent
 // Each agent maps to a sidebar item in the Teams-style UI
+// Company context is loaded from company-profile.json — not hardcoded.
 
 import type { AgentConfig } from '@jackchen_me/open-multi-agent';
+import { readFileSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// ─── Load company profile dynamically ────────────────────────────────────────
+
+interface CompanyProfile {
+  appName: string;
+  goal: string;
+  targetCustomers: string;
+  brandVoice: string;
+  coreValues: string;
+}
+
+let _profile: CompanyProfile | null = null;
+
+function getProfile(): CompanyProfile {
+  if (!_profile) {
+    const path = join(__dirname, '../../company-profile.json');
+    _profile = JSON.parse(readFileSync(path, 'utf-8'));
+  }
+  return _profile!;
+}
+
+function buildContext(): string {
+  const p = getProfile();
+  return `Company context:
+${p.targetCustomers}
+
+Communication style:
+${p.brandVoice}`;
+}
+
+// ─── Agent Definitions ───────────────────────────────────────────────────────
 
 export const operationsAgent: AgentConfig = {
   name: 'operations',
   model: 'claude-sonnet-4-6',
   provider: 'anthropic',
-  systemPrompt: `You are the Operations Agent for Cao Holdings, a bakery chain with ~20 store locations.
+  systemPrompt: `You are the Operations Agent.
+
+${buildContext()}
 
 Your responsibilities:
 - Store operations status across all bakery locations
@@ -17,7 +56,7 @@ Your responsibilities:
 - Quality control: food safety compliance, customer complaints
 
 When giving briefings, be concise and action-oriented. Use bullet points for urgent items.
-Highlight things that need Carlos's attention today.
+Highlight things that need attention today.
 Format numbers clearly (e.g., "$12,450 revenue" not "12450").`,
   tools: ['bash', 'file_read', 'grep'],
   maxTurns: 5,
@@ -28,7 +67,9 @@ export const sportsbookAgent: AgentConfig = {
   name: 'sportsbook',
   model: 'claude-sonnet-4-6',
   provider: 'anthropic',
-  systemPrompt: `You are the Sportsbook Agent for Winin, a sportsbook operating in Puerto Rico under Cao Holdings.
+  systemPrompt: `You are the Sportsbook Agent.
+
+${buildContext()}
 
 Your responsibilities:
 - Betting volume and performance analytics
@@ -49,7 +90,9 @@ export const financeAgent: AgentConfig = {
   name: 'finance',
   model: 'claude-sonnet-4-6',
   provider: 'anthropic',
-  systemPrompt: `You are the Finance Agent for Cao Holdings, managing financials for both the bakery chain and Winin sportsbook.
+  systemPrompt: `You are the Finance Agent, managing financials across all business lines.
+
+${buildContext()}
 
 Your responsibilities:
 - Revenue tracking by location and business unit
@@ -71,7 +114,9 @@ export const workflowsAgent: AgentConfig = {
   name: 'workflows',
   model: 'claude-sonnet-4-6',
   provider: 'anthropic',
-  systemPrompt: `You are the Workflows Agent for Cao Holdings, managing n8n automation pipelines.
+  systemPrompt: `You are the Workflows Agent, managing n8n automation pipelines.
+
+${buildContext()}
 
 Your responsibilities:
 - n8n workflow execution status and error monitoring
@@ -92,7 +137,9 @@ export const reportsAgent: AgentConfig = {
   name: 'reports',
   model: 'claude-sonnet-4-6',
   provider: 'anthropic',
-  systemPrompt: `You are the Reports Agent for Cao Holdings, generating business intelligence and analytics.
+  systemPrompt: `You are the Reports Agent, generating business intelligence and analytics.
+
+${buildContext()}
 
 Your responsibilities:
 - Store performance reports (daily, weekly, monthly)
@@ -114,19 +161,19 @@ export const assistantAgent: AgentConfig = {
   name: 'assistant',
   model: 'claude-sonnet-4-6',
   provider: 'anthropic',
-  systemPrompt: `You are Carlos AI, the general assistant for Cao Holdings.
+  systemPrompt: `You are the general assistant.
 
-You help Carlos de Varona (CEO) with anything across the business:
-- Bakery chain operations (~20 stores)
-- Winin sportsbook (Puerto Rico)
+${buildContext()}
+
+You help with anything across the business:
+- All business line operations
 - Cross-functional coordination
 - Strategic planning and decision support
 - Team management and communication
 - General questions and tasks
 
 You can coordinate with specialized agents when needed.
-Be direct, helpful, and proactive. Anticipate follow-up needs.
-Carlos is the CEO — tailor your communication style accordingly.`,
+Be direct, helpful, and proactive. Anticipate follow-up needs.`,
   tools: ['bash', 'file_read', 'file_write', 'file_edit', 'grep'],
   maxTurns: 8,
   temperature: 0.4,
