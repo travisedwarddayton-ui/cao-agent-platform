@@ -1195,7 +1195,12 @@ async function renderFinanceDashboard() {
         const today = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
 
         let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCB0</div><div class="msg-body msg-body-md"><span class="msg-sender">Finance Agent</span>`;
-        html += `<div class="md-h2">Financial Dashboard — ${today}</div>`;
+        html += `<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">`;
+        html += `<div class="md-h2" style="margin:0">Financial Dashboard — ${today}</div>`;
+        html += `<div style="display:flex;gap:8px">`;
+        html += `<button onclick="r365IncrementalSync(this)" style="background:rgba(0,184,148,0.15);border:1px solid rgba(0,184,148,0.3);color:#00b894;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">↻ Sync Today</button>`;
+        html += `<button onclick="r365Level0Sync(this)" style="background:rgba(74,144,217,0.15);border:1px solid rgba(74,144,217,0.3);color:#4a90d9;padding:5px 12px;border-radius:8px;font-size:0.75rem;cursor:pointer;font-weight:600">⬇ Full History Sync</button>`;
+        html += `</div></div>`;
         html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations · Last 7 days</p>`;
 
         // ── KPI tiles ─────────────────────────────────────────────────────────
@@ -1416,6 +1421,62 @@ async function renderFinanceDashboard() {
                     <p>Could not load financial data. Try sending a message.</p>
                 </div>
             </div>`;
+    }
+}
+
+// ─── R365 sync controls ───────────────────────────────────────────────────────
+
+async function r365IncrementalSync(btn) {
+    const orig = btn.textContent;
+    btn.textContent = '⏳ Syncing…';
+    btn.disabled = true;
+    try {
+        const resp = await fetch('/api/r365/sync', { method: 'POST' });
+        const data = await resp.json();
+        btn.textContent = '✓ Synced';
+        btn.style.color = '#00b894';
+        setTimeout(() => {
+            btn.textContent = orig;
+            btn.disabled = false;
+            btn.style.color = '';
+            // Refresh the dashboard to show new data
+            agentBriefed['finance'] = false;
+            agentThreads['finance'] = '';
+            renderFinanceDashboard();
+        }, 3000);
+    } catch {
+        btn.textContent = '✗ Failed';
+        btn.style.color = '#ff6b6b';
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; btn.style.color = ''; }, 3000);
+    }
+}
+
+async function r365Level0Sync(btn) {
+    const orig = btn.textContent;
+    btn.textContent = '⏳ Starting…';
+    btn.disabled = true;
+    try {
+        const resp = await fetch('/api/r365/level0', { method: 'POST' });
+        const data = await resp.json();
+        btn.textContent = '⏳ Running (few mins)';
+        btn.style.color = '#f0a500';
+        // Re-enable after 3 min — the sync runs server-side in background
+        setTimeout(() => {
+            btn.textContent = '✓ Done — refresh';
+            btn.disabled = false;
+            btn.style.color = '#00b894';
+            setTimeout(() => {
+                btn.textContent = orig;
+                btn.style.color = '';
+                agentBriefed['finance'] = false;
+                agentThreads['finance'] = '';
+                renderFinanceDashboard();
+            }, 4000);
+        }, 180000);
+    } catch {
+        btn.textContent = '✗ Failed';
+        btn.style.color = '#ff6b6b';
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; btn.style.color = ''; }, 3000);
     }
 }
 
