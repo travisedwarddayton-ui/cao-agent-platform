@@ -25,7 +25,7 @@ import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } fro
 import { searchOrders } from './toast/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
-import { fetchDailySales, buildR365ContextString } from './r365/scraper.js';
+import { getLatestSales, runScrapeAndStore, buildR365ContextString } from './r365/scraper.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -251,9 +251,9 @@ Use this data to create charts and answer the question. Do NOT ask the user wher
         const totalRevenue = ranking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
         const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
 
-        // Fetch R365 daily sales concurrently with the Toast data assembly
-        const r365Result = await fetchDailySales().catch(e => {
-          console.warn('[finance] R365 fetch failed:', e.message);
+        // Read R365 from MongoDB — instant, no browser
+        const r365Result = await getLatestSales().catch(e => {
+          console.warn('[finance] R365 read failed:', e.message);
           return null;
         });
         const r365Context = r365Result ? buildR365ContextString(r365Result) : 'R365 data unavailable.';
@@ -981,25 +981,21 @@ app.get('/api/toast/search', async (req, res) => {
 
 app.use('/api/r365', requireAuth);
 
-// Fetch (and cache) R365 daily sales
+// Read latest R365 data from MongoDB
 app.get('/api/r365/data', async (req, res) => {
   try {
-    const forceRefresh = req.query.refresh === '1';
-    const result = await fetchDailySales(forceRefresh);
+    const result = await getLatestSales();
+    if (!result) { res.status(404).json({ error: 'No R365 data yet — trigger /api/r365/sync first' }); return; }
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// Trigger a fresh R365 scrape in background
+// Trigger a fresh R365 scrape — called by Cloud Scheduler, not by users
 app.post('/api/r365/sync', async (req, res) => {
-  try {
-    fetchDailySales(true).catch(e => console.warn('[r365] background sync error:', e.message));
-    res.json({ status: 'sync started' });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
+  res.json({ status: 'sync started' }); // respond immediately
+  runScrapeAndStore().catch(e => console.error('[r365] sync error:', e.message));
 });
 
 // Catch-all
