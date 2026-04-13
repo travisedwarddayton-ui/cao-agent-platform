@@ -25,7 +25,7 @@ import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } fro
 import { searchOrders } from './toast/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
-import { getLatestSales, runScrapeAndStore, buildR365ContextString } from './r365/scraper.js';
+import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString } from './r365/scraper.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -1094,10 +1094,17 @@ app.get('/api/r365/data', async (req, res) => {
   }
 });
 
-// Trigger a fresh R365 scrape — called by Cloud Scheduler, not by users
+// Incremental sync — called by Cloud Scheduler hourly
 app.post('/api/r365/sync', async (req, res) => {
-  res.json({ status: 'sync started' }); // respond immediately
+  res.json({ status: 'sync started' });
   runScrapeAndStore().catch(e => console.error('[r365] sync error:', e.message));
+});
+
+// Level-0 sync — scrape ALL 26k+ historical rows into MongoDB once
+// Hit this once manually to seed; agents always read from DB after that
+app.post('/api/r365/level0', requireAuth, async (req, res) => {
+  res.json({ status: 'level-0 sync started — this takes several minutes' });
+  runLevel0Sync().catch(e => console.error('[r365-l0] error:', e.message));
 });
 
 // Catch-all

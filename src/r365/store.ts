@@ -25,3 +25,33 @@ export async function getLatestR365Result(): Promise<R365DailySalesResult | null
   const { _id, savedAt, ...rest } = doc as any;
   return rest as R365DailySalesResult;
 }
+
+/**
+ * Level-0 sync: upsert every row into r365_rows keyed by (location + date).
+ * Used for full historical backfill — agents query this collection for recent data.
+ */
+export async function appendR365Rows(rows: R365DailySalesResult['rows']): Promise<void> {
+  if (rows.length === 0) return;
+  const db = await getDb();
+  const col = db.collection('r365_rows');
+  const ops = rows.map(r => ({
+    updateOne: {
+      filter: { location: r.location, date: r.date },
+      update: { $set: { ...r, updatedAt: new Date() } },
+      upsert: true,
+    },
+  }));
+  const result = await col.bulkWrite(ops, { ordered: false });
+  console.log(`[r365-store] Upserted ${result.upsertedCount} new + ${result.modifiedCount} updated rows`);
+}
+
+/** Get R365 rows for last N days from the r365_rows collection */
+export async function getRecentR365Rows(days = 7): Promise<R365DailySalesResult['rows']> {
+  const db = await getDb();
+  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const cutoffStr = `${(cutoff.getMonth() + 1).toString().padStart(2, '0')}/${cutoff.getDate().toString().padStart(2, '0')}/${cutoff.getFullYear()}`;
+  return db.collection('r365_rows')
+    .find({ date: { $gte: cutoffStr } })
+    .sort({ date: -1 })
+    .toArray() as any;
+}
