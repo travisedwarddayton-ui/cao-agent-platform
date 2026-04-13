@@ -4,26 +4,30 @@
 
 import { chromium } from 'playwright';
 import type { R365DailySalesResult, R365DailySalesRow } from './types.js';
+import { saveR365Result, getLatestR365Result } from './store.js';
 
 const R365_URL = 'https://caobakerycafe.restaurant365.com';
 const DAILY_SALES_PATH = '/react/sales-and-forecasting/daily-sales';
 const USERNAME = process.env.R365_USERNAME || 'Travis';
 const PASSWORD = process.env.R365_PASSWORD || 'Ireneis110%sexy';
 
-// Simple in-memory cache — data is expensive to scrape
-let cachedResult: R365DailySalesResult | null = null;
-let cacheExpiry = 0;
-const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+/**
+ * Read from MongoDB (instant — no browser).
+ * Call this from the finance agent context injection.
+ */
+export async function getLatestSales(): Promise<R365DailySalesResult | null> {
+  return getLatestR365Result();
+}
 
-export async function fetchDailySales(forceRefresh = false): Promise<R365DailySalesResult> {
-  if (!forceRefresh && cachedResult && Date.now() < cacheExpiry) {
-    return cachedResult;
-  }
-
+/**
+ * Run a full scrape and persist to MongoDB.
+ * Called by POST /api/r365/sync on a Cloud Scheduler schedule — never inline per request.
+ */
+export async function runScrapeAndStore(): Promise<R365DailySalesResult> {
   const result = await scrapeR365();
   if (result.rows.length > 0) {
-    cachedResult = result;
-    cacheExpiry = Date.now() + CACHE_TTL_MS;
+    await saveR365Result(result);
+    console.log(`[r365] Stored ${result.rows.length} rows for ${result.reportDate}`);
   }
   return result;
 }
