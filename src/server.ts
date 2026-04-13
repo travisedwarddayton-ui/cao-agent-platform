@@ -127,6 +127,7 @@ function requireAuth(req: express.Request, res: express.Response, next: express.
 
 app.use('/api/chat', requireAuth);
 app.use('/api/email', requireAuth);
+app.use('/api/ops', requireAuth);
 app.use('/api/team', requireAuth);
 
 app.get('/dashboard.html', (req, res, next) => {
@@ -143,8 +144,48 @@ app.post('/api/chat', async (req, res) => {
       res.status(400).json({ detail: 'message and agent are required' });
       return;
     }
+
+    // Inject real data context for the Operations agent
+    let enrichedMessage = message;
+    if (agent === 'operations') {
+      try {
+        const user = req.session.user!;
+        const inbox = await getInbox(user.userId, user.name);
+        const allEmails = [...inbox.urgent, ...inbox.high, ...inbox.normal, ...inbox.low, ...inbox.junk];
+
+        const priorityBreakdown = { urgent: inbox.urgent.length, high: inbox.high.length, normal: inbox.normal.length, low: inbox.low.length, junk: inbox.junk.length };
+        const categoryMap: Record<string, number> = {};
+        const businessLineMap: Record<string, number> = {};
+        const hourMap: Record<number, number> = {};
+        for (const e of allEmails) {
+          categoryMap[e.category] = (categoryMap[e.category] || 0) + 1;
+          businessLineMap[e.businessLine] = (businessLineMap[e.businessLine] || 0) + 1;
+          hourMap[new Date(e.receivedAt).getHours()] = (hourMap[new Date(e.receivedAt).getHours()] || 0) + 1;
+        }
+        const actionRequired = allEmails.filter(e => e.actionNeeded && e.actionNeeded !== 'None' && e.actionNeeded !== 'none').length;
+
+        const dataContext = `
+AVAILABLE DATA (use this to answer the user's question and generate charts):
+- Total emails: ${allEmails.length}
+- Unread: ${inbox.totalUnread}
+- Action required: ${actionRequired}
+- Priority breakdown: ${JSON.stringify(priorityBreakdown)}
+- Category breakdown: ${JSON.stringify(categoryMap)}
+- Business line breakdown: ${JSON.stringify(businessLineMap)}
+- Activity by hour: ${JSON.stringify(hourMap)}
+- Top urgent emails: ${inbox.urgent.slice(0, 5).map(e => `"${e.subject}" from ${e.fromName || e.from} — ${e.actionNeeded}`).join('; ')}
+- Top high-priority emails: ${inbox.high.slice(0, 5).map(e => `"${e.subject}" from ${e.fromName || e.from}`).join('; ')}
+
+Use this data to create charts and answer the question. Do NOT ask the user where data is stored — you already have it above.`;
+
+        enrichedMessage = `${dataContext}\n\nUser request: ${message}`;
+      } catch (err: any) {
+        console.warn('[chat] Could not enrich operations context:', err.message);
+      }
+    }
+
     const result = await handleChat({
-      message,
+      message: enrichedMessage,
       agent,
       conversation_id: conversation_id || null,
       user: req.session.user!.name,
@@ -152,6 +193,78 @@ app.post('/api/chat', async (req, res) => {
     res.json(result);
   } catch (err: any) {
     console.error('[/api/chat] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Operations data endpoint ────────────────────────────────────────────────
+
+app.get('/api/ops/stats', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const inbox = await getInbox(user.userId, user.name);
+
+    // Build stats from triaged emails
+    const allEmails = [
+      ...inbox.urgent,
+      ...inbox.high,
+      ...inbox.normal,
+      ...inbox.low,
+      ...inbox.junk,
+    ];
+
+    // Priority breakdown
+    const priorityBreakdown = {
+      urgent: inbox.urgent.length,
+      high: inbox.high.length,
+      normal: inbox.normal.length,
+      low: inbox.low.length,
+      junk: inbox.junk.length,
+    };
+
+    // Category breakdown
+    const categoryMap: Record<string, number> = {};
+    for (const e of allEmails) {
+      categoryMap[e.category] = (categoryMap[e.category] || 0) + 1;
+    }
+
+    // By account
+    const accountBreakdown: Record<string, number> = {};
+    for (const e of allEmails) {
+      accountBreakdown[e.accountLabel] = (accountBreakdown[e.accountLabel] || 0) + 1;
+    }
+
+    // By business line
+    const businessLineMap: Record<string, number> = {};
+    for (const e of allEmails) {
+      businessLineMap[e.businessLine] = (businessLineMap[e.businessLine] || 0) + 1;
+    }
+
+    // Emails by hour (for activity timeline)
+    const hourMap: Record<number, number> = {};
+    for (const e of allEmails) {
+      const hour = new Date(e.receivedAt).getHours();
+      hourMap[hour] = (hourMap[hour] || 0) + 1;
+    }
+
+    // Action required count
+    const actionRequired = allEmails.filter(e =>
+      e.actionNeeded && e.actionNeeded !== 'None' && e.actionNeeded !== 'none',
+    ).length;
+
+    res.json({
+      totalEmails: allEmails.length,
+      totalUnread: inbox.totalUnread,
+      actionRequired,
+      priorityBreakdown,
+      categoryBreakdown: categoryMap,
+      accountBreakdown,
+      businessLineBreakdown: businessLineMap,
+      activityByHour: hourMap,
+      fetchedAt: inbox.fetchedAt,
+    });
+  } catch (err: any) {
+    console.error('[/api/ops/stats] Error:', err.message);
     res.status(500).json({ detail: err.message });
   }
 });

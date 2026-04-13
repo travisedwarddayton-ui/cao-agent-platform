@@ -12,8 +12,9 @@ const AGENTS = {
     operations: {
         name: 'Operations',
         icon: '\uD83C\uDFED',
-        hint: 'Operations, inventory, scheduling',
-        greeting: "I'm the Operations Agent. I can help with operational status, inventory, scheduling, and production planning. What do you need?",
+        hint: 'Visual dashboards, charts, KPI analytics',
+        greeting: null,
+        autoBrief: "Show me an operations dashboard. Include charts for: 1) Email priority breakdown (pie chart), 2) Emails by category (bar chart), 3) Activity by hour (line chart). Use the data available and create clear, visually distinct charts. Lead with key metrics.",
     },
     sportsbook: {
         name: 'Sportsbook',
@@ -76,9 +77,10 @@ let userPicture = null;
             }
         }
 
-        // Session loaded — now safe to fire the default agent auto-brief
+        // Session loaded — activate email agent and render CEO briefing
         const defaultAgent = document.querySelector('[data-agent="email"]');
         if (defaultAgent) switchAgent(defaultAgent);
+        renderCEOBriefing();
         pollEmailBadge();
     } catch {
         window.location.href = '/';
@@ -109,6 +111,11 @@ function switchAgent(btn) {
     console.log(`[switchAgent] ${agentId}: hasSaved=${!!hasSaved}, autoBrief=${!!agent.autoBrief}, briefed=${!!agentBriefed[agentId]}`);
     if (hasSaved) {
         thread.innerHTML = agentThreads[agentId];
+    } else if (agentId === 'operations' && !agentBriefed[agentId]) {
+        // Operations gets a direct chart dashboard
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderOpsDashboard();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         // First visit + has autoBrief — run it once
         thread.innerHTML = '';
@@ -235,7 +242,18 @@ function escapeHtml(text) {
     return d.innerHTML;
 }
 
+// Global chart counter for unique canvas IDs
+let _chartCounter = 0;
+
 function formatMarkdown(text) {
+    // Extract chart blocks before processing markdown
+    const chartPlaceholders = [];
+    text = text.replace(/```chart\s*\n([\s\S]*?)```/g, (match, json) => {
+        const id = `chart-${_chartCounter++}`;
+        chartPlaceholders.push({ id, json: json.trim() });
+        return `<!--CHART:${id}-->`;
+    });
+
     const lines = text.split('\n');
     let html = '';
     let inTable = false;
@@ -267,6 +285,14 @@ function formatMarkdown(text) {
     for (const line of lines) {
         const trimmed = line.trim();
 
+        // Chart placeholder
+        const chartMatch = trimmed.match(/<!--CHART:(chart-\d+)-->/);
+        if (chartMatch) {
+            if (inTable) flushTable();
+            html += `<div class="chart-container"><canvas id="${chartMatch[1]}" style="max-height:300px"></canvas></div>`;
+            continue;
+        }
+
         if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
             inTable = true;
             tableRows.push(trimmed);
@@ -293,7 +319,76 @@ function formatMarkdown(text) {
         html += `<p>${inlineFormat(trimmed)}</p>`;
     }
     if (inTable) flushTable();
+
+    // Schedule chart rendering after DOM update
+    if (chartPlaceholders.length > 0) {
+        setTimeout(() => {
+            for (const { id, json } of chartPlaceholders) {
+                renderChart(id, json);
+            }
+        }, 50);
+    }
+
     return html;
+}
+
+/**
+ * Render a Chart.js chart from JSON config into a canvas element.
+ */
+function renderChart(canvasId, jsonStr) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    try {
+        const config = JSON.parse(jsonStr);
+        const chartType = config.type || 'bar';
+
+        new Chart(canvas.getContext('2d'), {
+            type: chartType,
+            data: {
+                labels: config.labels || [],
+                datasets: (config.datasets || []).map(ds => ({
+                    label: ds.label || '',
+                    data: ds.data || [],
+                    backgroundColor: ds.backgroundColor || '#dd3333',
+                    borderColor: ds.borderColor || ds.backgroundColor || '#dd3333',
+                    borderWidth: ds.borderWidth || (chartType === 'line' ? 2 : 0),
+                    fill: ds.fill !== undefined ? ds.fill : (chartType === 'line' ? false : undefined),
+                    tension: ds.tension || 0.3,
+                })),
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    title: {
+                        display: !!config.title,
+                        text: config.title || '',
+                        color: 'rgba(255,255,255,0.8)',
+                        font: { size: 14, family: 'Nunito', weight: '600' },
+                    },
+                    legend: {
+                        display: (config.datasets || []).length > 1 || ['pie', 'doughnut', 'polarArea'].includes(chartType),
+                        labels: { color: 'rgba(255,255,255,0.6)', font: { family: 'Nunito' } },
+                    },
+                },
+                scales: ['pie', 'doughnut', 'polarArea', 'radar'].includes(chartType) ? {} : {
+                    x: {
+                        ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } },
+                        grid: { color: 'rgba(255,255,255,0.06)' },
+                    },
+                    y: {
+                        ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } },
+                        grid: { color: 'rgba(255,255,255,0.06)' },
+                        beginAtZero: true,
+                    },
+                },
+            },
+        });
+    } catch (err) {
+        console.error(`[chart] Failed to render ${canvasId}:`, err);
+        canvas.parentElement.innerHTML = `<p style="color:#ff6b6b;font-size:0.85rem">Chart render error</p>`;
+    }
 }
 
 function inlineFormat(text) {
@@ -396,6 +491,259 @@ async function pollEmailBadge() {
             updateEmailBadge(data.urgentCount || 0);
         }
     } catch { /* silent */ }
+}
+
+/**
+ * CEO Briefing — auto-renders on load with 3-tier priority system.
+ * Fetches inbox summary directly (no LLM call) for instant display,
+ * then fires the AI briefing in the background for deeper analysis.
+ */
+async function renderCEOBriefing() {
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    // Show loading state
+    thread.innerHTML = `
+        <div class="msg msg-agent">
+            <div class="msg-avatar">\u2709</div>
+            <div class="msg-body">
+                <span class="msg-sender">Email Agent</span>
+                <div class="typing-dots"><span></span><span></span><span></span></div>
+            </div>
+        </div>`;
+
+    try {
+        const resp = await fetch('/api/email/inbox?refresh=true');
+        if (!resp.ok) throw new Error('Failed to load inbox');
+        const data = await resp.json();
+
+        const high = data.urgent || [];
+        const medium = data.high || [];
+        const totalUnread = data.totalUnread || 0;
+        const urgentCount = data.urgentCount || 0;
+        const highCount = data.highCount || 0;
+        const normalCount = data.normalCount || 0;
+
+        updateEmailBadge(urgentCount);
+
+        // Build the 3-tier briefing
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\u2709</div><div class="msg-body msg-body-md"><span class="msg-sender">Email Agent</span>`;
+
+        // Stats bar
+        html += `<div class="md-h2">Dashboard — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
+        html += `<p><strong>${totalUnread}</strong> unread &nbsp;|&nbsp; <strong style="color:#ff6b6b">${urgentCount}</strong> urgent &nbsp;|&nbsp; <strong>${highCount}</strong> high &nbsp;|&nbsp; <strong>${normalCount}</strong> normal</p>`;
+
+        // Tier 1: HIGH PRIORITY (urgent)
+        html += `<div class="md-h3" style="color:#ff6b6b">HIGH PRIORITY — Action Required Today</div>`;
+        if (high.length > 0) {
+            high.forEach((e, i) => {
+                html += `<div class="md-li"><strong>${i+1}. ${e.subject}</strong><br><span style="opacity:0.6">From: ${e.fromName || e.from} &nbsp;|&nbsp; ${e.accountLabel}</span><br>${e.summary || ''} ${e.actionNeeded && e.actionNeeded !== 'None' ? '<br><strong>Action:</strong> ' + e.actionNeeded : ''}</div>`;
+            });
+        } else {
+            html += `<p style="opacity:0.5">No urgent items.</p>`;
+        }
+
+        // Tier 2: MEDIUM PRIORITY (high)
+        html += `<div class="md-h3" style="color:#f0a500">MEDIUM PRIORITY — Needs Attention</div>`;
+        if (medium.length > 0) {
+            medium.forEach((e, i) => {
+                html += `<div class="md-li"><strong>${i+1}. ${e.subject}</strong><br><span style="opacity:0.6">From: ${e.fromName || e.from} &nbsp;|&nbsp; ${e.accountLabel}</span><br>${e.summary || ''}</div>`;
+            });
+        } else {
+            html += `<p style="opacity:0.5">Nothing at medium priority.</p>`;
+        }
+
+        // Tier 3: LOW PRIORITY (summary only)
+        html += `<div class="md-h3" style="color:#00b894">LOW PRIORITY — Informational</div>`;
+        html += `<p>${normalCount} normal emails in queue. Ask me to summarize or search for specifics.</p>`;
+
+        // Accounts summary
+        if (data.byAccount) {
+            html += `<div class="md-h3">By Account</div>`;
+            for (const [id, acct] of Object.entries(data.byAccount)) {
+                const a = acct;
+                html += `<div class="md-li">${a.label}: <strong>${a.unread}</strong> unread / ${a.total} total</div>`;
+            }
+        }
+
+        html += `<hr class="md-hr"><p style="opacity:0.5">Ask me to draft a reply, search for a sender, or dig into any email above.</p>`;
+        html += `</div></div>`;
+
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
+
+        // Save to agentThreads so switching away and back restores this
+        agentThreads['email'] = html;
+        agentBriefed['email'] = true;
+
+    } catch (err) {
+        console.error('[CEO briefing]', err);
+        thread.innerHTML = `
+            <div class="msg msg-agent">
+                <div class="msg-avatar">\u2709</div>
+                <div class="msg-body">
+                    <span class="msg-sender">Email Agent</span>
+                    <p>Could not load inbox. Try sending a message.</p>
+                </div>
+            </div>`;
+    }
+}
+
+/**
+ * Operations Dashboard — renders charts from /api/ops/stats data.
+ */
+async function renderOpsDashboard() {
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    thread.innerHTML = `
+        <div class="msg msg-agent">
+            <div class="msg-avatar">\uD83C\uDFED</div>
+            <div class="msg-body">
+                <span class="msg-sender">Operations Agent</span>
+                <div class="typing-dots"><span></span><span></span><span></span></div>
+            </div>
+        </div>`;
+
+    try {
+        const resp = await fetch('/api/ops/stats');
+        if (!resp.ok) throw new Error('Failed to load ops stats');
+        const data = await resp.json();
+
+        const priorityId = `chart-ops-${_chartCounter++}`;
+        const categoryId = `chart-ops-${_chartCounter++}`;
+        const hourlyId = `chart-ops-${_chartCounter++}`;
+
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83C\uDFED</div><div class="msg-body msg-body-md"><span class="msg-sender">Operations Agent</span>`;
+
+        html += `<div class="md-h2">Operations Dashboard — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
+
+        // KPI cards
+        html += `<p>`;
+        html += `<strong>${data.totalEmails}</strong> total emails &nbsp;|&nbsp; `;
+        html += `<strong>${data.totalUnread}</strong> unread &nbsp;|&nbsp; `;
+        html += `<strong style="color:#ff6b6b">${data.actionRequired}</strong> action required`;
+        html += `</p>`;
+
+        // Priority breakdown chart
+        html += `<div class="md-h3">Priority Breakdown</div>`;
+        html += `<div class="chart-container"><canvas id="${priorityId}" style="max-height:280px"></canvas></div>`;
+
+        // Category breakdown chart
+        html += `<div class="md-h3">By Category</div>`;
+        html += `<div class="chart-container"><canvas id="${categoryId}" style="max-height:280px"></canvas></div>`;
+
+        // Activity by hour chart
+        const hours = Object.keys(data.activityByHour || {});
+        if (hours.length > 0) {
+            html += `<div class="md-h3">Activity Timeline</div>`;
+            html += `<div class="chart-container"><canvas id="${hourlyId}" style="max-height:250px"></canvas></div>`;
+        }
+
+        html += `<hr class="md-hr"><p style="opacity:0.5">Ask me to drill into any metric, compare time periods, or generate a custom chart.</p>`;
+        html += `</div></div>`;
+
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
+        agentThreads['operations'] = html;
+
+        // Render charts after DOM update
+        setTimeout(() => {
+            // Priority pie chart
+            const pb = data.priorityBreakdown || {};
+            new Chart(document.getElementById(priorityId).getContext('2d'), {
+                type: 'doughnut',
+                data: {
+                    labels: ['Urgent', 'High', 'Normal', 'Low', 'Junk'],
+                    datasets: [{
+                        data: [pb.urgent || 0, pb.high || 0, pb.normal || 0, pb.low || 0, pb.junk || 0],
+                        backgroundColor: ['#ff6b6b', '#f0a500', '#4a90d9', '#00b894', '#8b8b8b'],
+                    }],
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    plugins: {
+                        title: { display: true, text: 'Email Priority Distribution', color: 'rgba(255,255,255,0.8)', font: { size: 14, family: 'Nunito', weight: '600' } },
+                        legend: { labels: { color: 'rgba(255,255,255,0.6)', font: { family: 'Nunito' } } },
+                    },
+                },
+            });
+
+            // Category bar chart
+            const cats = data.categoryBreakdown || {};
+            const catLabels = Object.keys(cats).map(c => c.replace(/_/g, ' '));
+            const catValues = Object.values(cats);
+            new Chart(document.getElementById(categoryId).getContext('2d'), {
+                type: 'bar',
+                data: {
+                    labels: catLabels,
+                    datasets: [{
+                        label: 'Emails',
+                        data: catValues,
+                        backgroundColor: '#dd3333',
+                        borderRadius: 6,
+                    }],
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    plugins: {
+                        title: { display: true, text: 'Emails by Category', color: 'rgba(255,255,255,0.8)', font: { size: 14, family: 'Nunito', weight: '600' } },
+                        legend: { display: false },
+                    },
+                    scales: {
+                        x: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito', size: 11 } }, grid: { color: 'rgba(255,255,255,0.06)' } },
+                        y: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } }, grid: { color: 'rgba(255,255,255,0.06)' }, beginAtZero: true },
+                    },
+                },
+            });
+
+            // Hourly activity line chart
+            if (hours.length > 0) {
+                const sortedHours = Array.from({ length: 24 }, (_, i) => i);
+                const hourLabels = sortedHours.map(h => `${h}:00`);
+                const hourValues = sortedHours.map(h => data.activityByHour[h] || 0);
+                new Chart(document.getElementById(hourlyId).getContext('2d'), {
+                    type: 'line',
+                    data: {
+                        labels: hourLabels,
+                        datasets: [{
+                            label: 'Emails',
+                            data: hourValues,
+                            borderColor: '#4a90d9',
+                            backgroundColor: 'rgba(74,144,217,0.1)',
+                            fill: true,
+                            tension: 0.4,
+                            borderWidth: 2,
+                            pointRadius: 3,
+                            pointBackgroundColor: '#4a90d9',
+                        }],
+                    },
+                    options: {
+                        responsive: true, maintainAspectRatio: false,
+                        plugins: {
+                            title: { display: true, text: 'Email Activity by Hour', color: 'rgba(255,255,255,0.8)', font: { size: 14, family: 'Nunito', weight: '600' } },
+                            legend: { display: false },
+                        },
+                        scales: {
+                            x: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito', size: 10 }, maxRotation: 0 }, grid: { color: 'rgba(255,255,255,0.06)' } },
+                            y: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' }, stepSize: 1 }, grid: { color: 'rgba(255,255,255,0.06)' }, beginAtZero: true },
+                        },
+                    },
+                });
+            }
+        }, 100);
+
+    } catch (err) {
+        console.error('[ops dashboard]', err);
+        thread.innerHTML = `
+            <div class="msg msg-agent">
+                <div class="msg-avatar">\uD83C\uDFED</div>
+                <div class="msg-body">
+                    <span class="msg-sender">Operations Agent</span>
+                    <p>Could not load operations data. Try sending a message.</p>
+                </div>
+            </div>`;
+    }
 }
 
 // Default agent + badge poll are triggered inside loadSession() after auth is confirmed
