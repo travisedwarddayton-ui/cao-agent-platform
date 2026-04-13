@@ -1,22 +1,21 @@
-// R365 (Restaurant365) daily sales types
+// R365 daily sales types — columns from /react/sales-and-forecasting/daily-sales
 
 export interface R365DailySalesRow {
-  location: string;
-  date: string;           // YYYY-MM-DD
-  netSales: number;
-  grossSales: number;
-  laborCost: number;
-  laborPct: number;       // labor as % of net sales
+  location:   string;   // normalized to match Toast location names
+  date:       string;   // MM/DD/YYYY as shown in R365
+  status:     string;   // Approved | In Progress
+  netSales:   number;
+  laborCost:  number;   // Total Labor $ (0 if payroll not connected)
+  laborHours: number;
+  laborPct:   number;   // Labor % (0 if payroll not connected)
+  deposit:    number;   // Total Deposit
+  overShort:  number;   // Over/Short
   guestCount: number;
-  checkAvg: number;
-  voids: number;
-  discounts: number;
-  taxes: number;
 }
 
 export interface R365DailySalesResult {
-  rows: R365DailySalesRow[];
-  fetchedAt: string;
-  reportDate: string;     // date the report was pulled for
-  errors: string[];
+  rows:       R365DailySalesRow[];
+  fetchedAt:  string;
+  reportDate: string;
+  errors:     string[];
 }
