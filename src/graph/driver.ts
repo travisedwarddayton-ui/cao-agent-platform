@@ -47,6 +47,20 @@ export async function write(
   }
 }
 
+/** Run a query in WRITE mode that also returns results (needed for GDS procedures). */
+export async function writeQuery<T = Record<string, any>>(
+  cypher: string,
+  params: Record<string, any> = {},
+): Promise<T[]> {
+  const session = getSession('WRITE');
+  try {
+    const result = await session.run(cypher, params);
+    return result.records.map(r => r.toObject()) as T[];
+  } finally {
+    await session.close();
+  }
+}
+
 export async function closeDriver(): Promise<void> {
   if (_driver) {
     await _driver.close();

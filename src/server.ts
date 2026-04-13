@@ -20,6 +20,8 @@ import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { getLoginUrl, handleLoginCallback } from './auth.js';
 import type { UserSession } from './auth.js';
+import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
+import type { CommunityTopic } from './graph/communities.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -147,7 +149,7 @@ app.post('/api/chat', async (req, res) => {
 
     // Inject real data context for the Operations agent
     let enrichedMessage = message;
-    if (agent === 'operations') {
+    if (agent === 'operations' || agent === 'reports') {
       try {
         const user = req.session.user!;
         const inbox = await getInbox(user.userId, user.name);
@@ -268,6 +270,217 @@ app.get('/api/ops/stats', async (req, res) => {
     res.status(500).json({ detail: err.message });
   }
 });
+
+// ─── Reports / Topics endpoint ───────────────────────────────────────────────
+
+app.use('/api/reports', requireAuth);
+
+app.get('/api/reports/topics', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const inbox = await getInbox(user.userId, user.name);
+    const allEmails = [...inbox.urgent, ...inbox.high, ...inbox.normal, ...inbox.low, ...inbox.junk];
+
+    // ── Role detection: analyze email patterns ──
+    const categories = new Set(allEmails.map(e => e.category));
+    const businessLines = new Set(allEmails.map(e => e.businessLine));
+    const hasFinancial = allEmails.some(e => e.category === 'financial');
+    const hasLegal = allEmails.some(e => e.category === 'legal_compliance');
+    const hasHR = allEmails.some(e => e.category === 'hr_staffing');
+    const hasVendor = allEmails.some(e => e.category === 'vendor_supplier');
+    const actionCount = allEmails.filter(e => e.actionNeeded && e.actionNeeded !== 'None').length;
+    const accountCount = Object.keys(inbox.byAccount).length;
+
+    const ceoScore =
+      (businessLines.size > 1 ? 2 : 0) +
+      (accountCount > 2 ? 2 : 0) +
+      (hasFinancial ? 1 : 0) +
+      (hasLegal ? 2 : 0) +
+      (hasHR ? 1 : 0) +
+      (hasVendor ? 1 : 0) +
+      (categories.size > 4 ? 2 : 0) +
+      (actionCount > allEmails.length * 0.3 ? 1 : 0);
+
+    const userRole = ceoScore >= 5 ? 'executive' : ceoScore >= 3 ? 'manager' : 'individual';
+
+    // ── Topic clustering: try graph communities, fall back to category grouping ──
+    let topics: Array<{
+      id: string; name: string; count: number; unread: number;
+      urgency: string; topSenders: string[]; tags: string[];
+      actionRequired: number; latestSubject: string;
+    }>;
+    let clusteringMethod = 'category'; // track which method was used
+
+    const gdsCheck = await canRunCommunityDetection();
+    if (gdsCheck.available) {
+      // Try cached communities first, run detection if stale or missing
+      const forceRefresh = req.query.refresh === '1';
+      let communityTopics = forceRefresh ? null : await getCachedCommunities();
+      if (!communityTopics) {
+        const result = await detectCommunities();
+        communityTopics = result.topics;
+      }
+
+      if (communityTopics && communityTopics.length > 0) {
+        clusteringMethod = 'gds-louvain';
+        // Build an inbox email lookup by uid for enrichment
+        const emailLookup = new Map(allEmails.map(e => [e.uid, e]));
+
+        topics = communityTopics.map(ct => {
+          const senders = new Set<string>();
+          const tags = new Set<string>();
+          let urgency = 'low';
+          let unread = 0;
+          let actionRequired = 0;
+          let latestSubject = '';
+
+          for (const ge of ct.emails) {
+            // Try to match back to inbox email for live priority/read state
+            const inboxEmail = emailLookup.get(ge.uid);
+            const sender = ge.fromName || ge.from;
+            if (sender) senders.add(sender);
+
+            const emailTags = ge.tags || (inboxEmail as any)?.tags || [];
+            for (const tag of emailTags) tags.add(tag);
+
+            const emailUrgency = ge.urgency || (inboxEmail as any)?.priority;
+            if (emailUrgency === 'urgent') urgency = 'urgent';
+            else if (emailUrgency === 'high' && urgency !== 'urgent') urgency = 'high';
+            else if (emailUrgency === 'normal' && urgency === 'low') urgency = 'normal';
+
+            if (ge.isRead === false || (inboxEmail && !(inboxEmail as any).isRead)) unread++;
+
+            const action = ge.actionRequired || (inboxEmail as any)?.actionNeeded;
+            if (action && action !== 'None') actionRequired++;
+
+            if (!latestSubject) latestSubject = ge.subject || '';
+          }
+
+          return {
+            id: `community-${ct.communityId}`,
+            name: ct.label,
+            count: ct.emails.length,
+            unread,
+            urgency,
+            topSenders: [...senders].slice(0, 3),
+            tags: [...tags].slice(0, 5),
+            actionRequired,
+            latestSubject,
+          };
+        })
+        .filter(t => t.count > 0)
+        .sort((a, b) => {
+          const urgencyOrder: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
+          return (urgencyOrder[a.urgency] || 3) - (urgencyOrder[b.urgency] || 3) || b.count - a.count;
+        });
+      } else {
+        // GDS ran but produced no communities — fall through to category grouping
+        topics = buildCategoryTopics(allEmails);
+      }
+    } else {
+      // GDS not available — use category grouping
+      topics = buildCategoryTopics(allEmails);
+    }
+
+    // ── Sender analysis ──
+    const senderMap: Record<string, { count: number; urgent: number; categories: Set<string> }> = {};
+    for (const e of allEmails) {
+      const sender = e.fromName || e.from;
+      if (!senderMap[sender]) senderMap[sender] = { count: 0, urgent: 0, categories: new Set() };
+      senderMap[sender].count++;
+      if (e.priority === 'urgent' || e.priority === 'high') senderMap[sender].urgent++;
+      senderMap[sender].categories.add(e.category);
+    }
+
+    const topSenders = Object.entries(senderMap)
+      .map(([name, s]) => ({ name, count: s.count, urgent: s.urgent, categories: [...s.categories] }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 5);
+
+    // ── Trend detection ──
+    const trends: Array<{ type: string; label: string; detail: string }> = [];
+    if (inbox.urgent.length > 0) {
+      trends.push({ type: 'alert', label: 'Urgent Items', detail: `${inbox.urgent.length} email(s) need immediate action` });
+    }
+    const pendingActions = allEmails.filter(e => e.actionNeeded && e.actionNeeded !== 'None');
+    if (pendingActions.length > 2) {
+      trends.push({ type: 'warning', label: 'Action Backlog', detail: `${pendingActions.length} emails awaiting your response` });
+    }
+    if (inbox.junk.length > allEmails.length * 0.3) {
+      trends.push({ type: 'info', label: 'High Noise Ratio', detail: `${Math.round(inbox.junk.length / allEmails.length * 100)}% of inbox is junk/promo` });
+    }
+
+    res.json({
+      userRole,
+      ceoScore,
+      totalEmails: allEmails.length,
+      totalUnread: inbox.totalUnread,
+      topics,
+      topSenders,
+      trends,
+      clusteringMethod,
+      fetchedAt: inbox.fetchedAt,
+    });
+  } catch (err: any) {
+    console.error('[/api/reports/topics] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Category-based topic fallback (used when GDS is not available) ──────────
+
+function buildCategoryTopics(allEmails: Array<any>) {
+  const topicMap: Record<string, { emails: typeof allEmails; urgency: string; senders: Set<string>; tags: Set<string> }> = {};
+
+  for (const e of allEmails) {
+    const topicKey = e.category || 'other';
+    if (!topicMap[topicKey]) {
+      topicMap[topicKey] = { emails: [], urgency: 'low', senders: new Set(), tags: new Set() };
+    }
+    topicMap[topicKey].emails.push(e);
+
+    const senderName = e.fromName || e.from;
+    if (senderName) topicMap[topicKey].senders.add(senderName);
+    for (const tag of e.tags || []) topicMap[topicKey].tags.add(tag);
+
+    if (e.priority === 'urgent') topicMap[topicKey].urgency = 'urgent';
+    else if (e.priority === 'high' && topicMap[topicKey].urgency !== 'urgent') topicMap[topicKey].urgency = 'high';
+    else if (e.priority === 'normal' && topicMap[topicKey].urgency === 'low') topicMap[topicKey].urgency = 'normal';
+  }
+
+  const topicNames: Record<string, string> = {
+    action_required: 'Action Required',
+    financial: 'Financial',
+    legal_compliance: 'Legal & Compliance',
+    operations: 'Operations',
+    hr_staffing: 'HR & Staffing',
+    vendor_supplier: 'Vendors & Suppliers',
+    customer: 'Customer Communications',
+    newsletter_promo: 'Newsletters & Promos',
+    internal: 'Internal',
+    notification: 'Notifications',
+    spam_junk: 'Spam & Junk',
+    other: 'Other',
+  };
+
+  return Object.entries(topicMap)
+    .map(([key, t]) => ({
+      id: key,
+      name: topicNames[key] || key.replace(/_/g, ' '),
+      count: t.emails.length,
+      unread: t.emails.filter(e => !e.isRead).length,
+      urgency: t.urgency,
+      topSenders: [...t.senders].slice(0, 3),
+      tags: [...t.tags].slice(0, 5),
+      actionRequired: t.emails.filter(e => e.actionNeeded && e.actionNeeded !== 'None').length,
+      latestSubject: t.emails[0]?.subject || '',
+    }))
+    .filter(t => t.count > 0)
+    .sort((a, b) => {
+      const urgencyOrder: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
+      return (urgencyOrder[a.urgency] || 3) - (urgencyOrder[b.urgency] || 3) || b.count - a.count;
+    });
+}
 
 // ─── Add additional Gmail account ────────────────────────────────────────────
 

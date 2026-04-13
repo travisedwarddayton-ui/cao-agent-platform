@@ -1,7 +1,7 @@
 // Graph module — public API
 // Re-exports driver, LOB client, global client, enforcer, embeddings, and schema init
 
-export { getDriver, getSession, query, write, closeDriver } from './driver.js';
+export { getDriver, getSession, query, write, writeQuery, closeDriver } from './driver.js';
 export { LOBClient, GlobalClient, AGENT_LOB_MAP, bakeryClient, sportsbookClient, emailClient, financeClient, propertyClient, fitnessClient, allLOBClient } from './lob-client.js';
 export type { LOBName } from './lob-client.js';
 export { initAllSchemas } from './schema.js';
@@ -12,6 +12,10 @@ export type { NodeSchema, RelationshipSchema } from './enforcer.js';
 
 // Embeddings
 export { embedEmail, embedEmailsBatch, searchSimilarEmails, backfillEmbeddings, generateEmbedding, buildEmbeddingText } from './embeddings.js';
+
+// Community detection
+export { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './communities.js';
+export type { CommunityTopic } from './communities.js';
 
 // Schema query constants
 export { BAKERY_QUERIES } from './schemas/bakery.js';
