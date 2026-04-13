@@ -5,7 +5,7 @@ export interface R365DailySalesRow {
   status:       string;   // Approved | In Progress
   location:     string;   // normalized to match Toast names
   name:         string;   // "Coral Way Monday, 4/13/2026"
-  date:         string;   // MM/DD/YYYY
+  date:         string;   // YYYY-MM-DD (normalized on ingest for correct string sort)
 
   // Financials
   netSales:     number;
