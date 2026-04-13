@@ -101,6 +101,13 @@ app.get('/auth/login/callback', async (req, res) => {
     const user = await handleLoginCallback(code);
     req.session.user = user;
     res.redirect('/dashboard.html');
+
+    // Background warmup — kick off all agent data ingestion immediately on login
+    Promise.all([
+      ingestAllLocations(todayBusinessDate(), true).catch(e => console.warn('[warmup] Toast ingest:', e.message)),
+      runScrapeAndStore().catch(e => console.warn('[warmup] R365 scrape:', e.message)),
+    ]).then(() => console.log('[warmup] Login background sync complete'))
+      .catch(() => {});
   } catch (err: any) {
     res.status(500).send(`
       <body style="font-family:Nunito,sans-serif;background:#1e1e2e;color:white;display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:1rem">
@@ -924,6 +931,101 @@ app.post('/api/team', async (req, res) => {
   } catch (err: any) {
     console.error('[/api/team] Error:', err.message);
     res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Finance Dashboard API ───────────────────────────────────────────────────
+
+app.use('/api/finance', requireAuth);
+
+app.get('/api/finance/dashboard', async (req, res) => {
+  try {
+    const today = todayBusinessDate();
+    const d7  = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
+    const d30 = dateToBusinessDate(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
+
+    const [ranking7, topItems7, trend7, ranking30, r365] = await Promise.all([
+      getLocationRanking(d7, today).catch(() => []),
+      getTopItems(d7, today, 10).catch(() => []),
+      getRevenueTrend(d7, today).catch(() => []),
+      getLocationRanking(d30, today).catch(() => []),
+      getLatestSales().catch(() => null),
+    ]);
+
+    // If Neo4j empty, fall back to live Toast API
+    let ranking = ranking7, topItems = topItems7, trend = trend7;
+    if (ranking.length === 0) {
+      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
+      const locationData: any[] = [];
+      const allItems: Record<string, number> = {};
+      await Promise.all(
+        Object.entries(RESTAURANTS).map(async ([name, guid]) => {
+          try {
+            const orders = await fetchOrders(guid, String(today));
+            let rev = 0, tips = 0, count = 0;
+            for (const o of orders) {
+              if (o.voided || o.deleted) continue;
+              count++;
+              for (const c of o.checks) {
+                rev += c.totalAmount || 0;
+                for (const p of c.payments) tips += p.tipAmount || 0;
+                for (const s of c.selections) {
+                  if (!s.voided) allItems[s.displayName] = (allItems[s.displayName] || 0) + (s.quantity || 1);
+                }
+              }
+            }
+            locationData.push({ location: name, totalOrders: count, totalRevenue: Math.round(rev * 100) / 100, totalTips: Math.round(tips * 100) / 100, avgCheck: count > 0 ? Math.round(rev / count * 100) / 100 : 0 });
+          } catch { /* skip */ }
+        })
+      );
+      ranking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
+      topItems = Object.entries(allItems).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([item, totalQty]) => ({ item, totalQty }));
+      trend = [{ date: today, orders: ranking.reduce((s: number, r: any) => s + r.totalOrders, 0), revenue: ranking.reduce((s: number, r: any) => s + r.totalRevenue, 0) }];
+      // Kick off background ingest
+      ingestAllLocations(today, true).catch(() => {});
+    }
+
+    const totalRevenue = ranking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
+    const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
+    const totalTips    = ranking.reduce((s: number, r: any) => s + (r.totalTips || 0), 0);
+
+    // Merge R365 labor data into ranking
+    const r365ByLocation: Record<string, any> = {};
+    if (r365?.rows) {
+      for (const row of r365.rows) {
+        r365ByLocation[row.location] = row;
+      }
+    }
+
+    const enrichedRanking = ranking.map((r: any) => ({
+      ...r,
+      laborPct:   r365ByLocation[r.location]?.laborPct   ?? null,
+      laborCost:  r365ByLocation[r.location]?.laborCost  ?? null,
+      netSales:   r365ByLocation[r.location]?.netSales   ?? null,
+      guestCount: r365ByLocation[r.location]?.guestCount ?? null,
+    }));
+
+    const laborPcts = enrichedRanking.filter((r: any) => r.laborPct !== null).map((r: any) => r.laborPct);
+    const avgLaborPct = laborPcts.length > 0 ? laborPcts.reduce((s: number, v: number) => s + v, 0) / laborPcts.length : null;
+
+    res.json({
+      summary: {
+        totalRevenue,
+        totalOrders,
+        avgCheck:    totalOrders > 0 ? Math.round(totalRevenue / totalOrders * 100) / 100 : 0,
+        totalTips,
+        avgLaborPct,
+        locations:   ranking.length,
+        dateRange:   { from: d7, to: today },
+      },
+      ranking: enrichedRanking,
+      trend,
+      topItems,
+      r365: r365 ? { fetchedAt: r365.fetchedAt, reportDate: r365.reportDate, rows: r365.rows } : null,
+      fetchedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 });
 
