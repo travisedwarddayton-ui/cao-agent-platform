@@ -37,8 +37,8 @@ const AGENTS = {
     reports: {
         name: 'Reports',
         icon: '\uD83D\uDCCA',
-        hint: 'Generate dashboards, business analytics, and performance reports',
-        greeting: "I can generate reports on any part of the business — store performance, revenue trends, campaign ROI, and more. What report do you need?",
+        hint: 'Topic insights, sender intelligence, trend analysis',
+        greeting: null,
     },
     assistant: {
         name: 'Assistant',
@@ -53,6 +53,7 @@ let conversations = {};
 let emailConversationHistory = [];
 let agentThreads = {};       // preserve chat thread HTML per agent
 let agentBriefed = {};       // track which agents have already been briefed
+let agentChartData = {};     // preserve chart configs per agent for re-rendering
 let userName = 'User';
 let userPicture = null;
 
@@ -108,14 +109,18 @@ function switchAgent(btn) {
 
     // Restore saved thread if we've been here before (must have real content)
     const hasSaved = agentThreads[agentId] && agentThreads[agentId].trim();
-    console.log(`[switchAgent] ${agentId}: hasSaved=${!!hasSaved}, autoBrief=${!!agent.autoBrief}, briefed=${!!agentBriefed[agentId]}`);
     if (hasSaved) {
         thread.innerHTML = agentThreads[agentId];
+        // Re-render any charts that were in the saved thread
+        reRenderCharts(agentId);
     } else if (agentId === 'operations' && !agentBriefed[agentId]) {
-        // Operations gets a direct chart dashboard
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderOpsDashboard();
+    } else if (agentId === 'reports' && !agentBriefed[agentId]) {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderReportsDashboard();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         // First visit + has autoBrief — run it once
         thread.innerHTML = '';
@@ -333,6 +338,77 @@ function formatMarkdown(text) {
 }
 
 /**
+ * Re-render all charts for an agent after restoring saved thread HTML.
+ * Chart.js instances are destroyed when innerHTML is replaced — this rebuilds them.
+ */
+function reRenderCharts(agentId) {
+    const configs = agentChartData[agentId];
+    if (!configs) return;
+
+    setTimeout(() => {
+        for (const [canvasId, config] of Object.entries(configs)) {
+            const canvas = document.getElementById(canvasId);
+            if (!canvas || typeof Chart === 'undefined') continue;
+
+            renderChartFromConfig(canvas, config);
+        }
+    }, 50);
+}
+
+/**
+ * Render a Chart.js chart from a parsed config object onto a canvas.
+ */
+function renderChartFromConfig(canvas, config) {
+    const chartType = config.type || 'bar';
+
+    new Chart(canvas.getContext('2d'), {
+        type: chartType,
+        data: {
+            labels: config.labels || [],
+            datasets: (config.datasets || []).map(ds => ({
+                label: ds.label || '',
+                data: ds.data || [],
+                backgroundColor: ds.backgroundColor || '#4f8ff7',
+                borderColor: ds.borderColor || ds.backgroundColor || '#4f8ff7',
+                borderWidth: ds.borderWidth || (chartType === 'line' ? 2 : 0),
+                fill: ds.fill !== undefined ? ds.fill : (chartType === 'line' ? false : undefined),
+                tension: ds.tension || 0.3,
+                borderRadius: ds.borderRadius || 0,
+                pointRadius: ds.pointRadius || 3,
+                pointBackgroundColor: ds.pointBackgroundColor || ds.borderColor || '#4f8ff7',
+            })),
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                title: {
+                    display: !!config.title,
+                    text: config.title || '',
+                    color: 'rgba(255,255,255,0.8)',
+                    font: { size: 14, family: 'Nunito', weight: '600' },
+                },
+                legend: {
+                    display: (config.datasets || []).length > 1 || ['pie', 'doughnut', 'polarArea'].includes(chartType),
+                    labels: { color: 'rgba(255,255,255,0.6)', font: { family: 'Nunito' } },
+                },
+            },
+            scales: ['pie', 'doughnut', 'polarArea', 'radar'].includes(chartType) ? {} : {
+                x: {
+                    ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } },
+                    grid: { color: 'rgba(255,255,255,0.06)' },
+                },
+                y: {
+                    ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } },
+                    grid: { color: 'rgba(255,255,255,0.06)' },
+                    beginAtZero: true,
+                },
+            },
+        },
+    });
+}
+
+/**
  * Render a Chart.js chart from JSON config into a canvas element.
  */
 function renderChart(canvasId, jsonStr) {
@@ -341,6 +417,10 @@ function renderChart(canvasId, jsonStr) {
 
     try {
         const config = JSON.parse(jsonStr);
+
+        // Save config for re-rendering when switching back to this agent
+        if (!agentChartData[currentAgent]) agentChartData[currentAgent] = {};
+        agentChartData[currentAgent][canvasId] = config;
         const chartType = config.type || 'bar';
 
         new Chart(canvas.getContext('2d'), {
@@ -350,8 +430,8 @@ function renderChart(canvasId, jsonStr) {
                 datasets: (config.datasets || []).map(ds => ({
                     label: ds.label || '',
                     data: ds.data || [],
-                    backgroundColor: ds.backgroundColor || '#dd3333',
-                    borderColor: ds.borderColor || ds.backgroundColor || '#dd3333',
+                    backgroundColor: ds.backgroundColor || '#4f8ff7',
+                    borderColor: ds.borderColor || ds.backgroundColor || '#4f8ff7',
                     borderWidth: ds.borderWidth || (chartType === 'line' ? 2 : 0),
                     fill: ds.fill !== undefined ? ds.fill : (chartType === 'line' ? false : undefined),
                     tension: ds.tension || 0.3,
@@ -646,92 +726,62 @@ async function renderOpsDashboard() {
         thread.innerHTML = html;
         thread.scrollTop = thread.scrollHeight;
         agentThreads['operations'] = html;
+        agentChartData['operations'] = {};
 
-        // Render charts after DOM update
-        setTimeout(() => {
-            // Priority pie chart
-            const pb = data.priorityBreakdown || {};
-            new Chart(document.getElementById(priorityId).getContext('2d'), {
-                type: 'doughnut',
-                data: {
-                    labels: ['Urgent', 'High', 'Normal', 'Low', 'Junk'],
-                    datasets: [{
-                        data: [pb.urgent || 0, pb.high || 0, pb.normal || 0, pb.low || 0, pb.junk || 0],
-                        backgroundColor: ['#ff6b6b', '#f0a500', '#4a90d9', '#00b894', '#8b8b8b'],
-                    }],
-                },
-                options: {
-                    responsive: true, maintainAspectRatio: false,
-                    plugins: {
-                        title: { display: true, text: 'Email Priority Distribution', color: 'rgba(255,255,255,0.8)', font: { size: 14, family: 'Nunito', weight: '600' } },
-                        legend: { labels: { color: 'rgba(255,255,255,0.6)', font: { family: 'Nunito' } } },
-                    },
-                },
-            });
+        // Build chart configs and save for re-rendering
+        const pb = data.priorityBreakdown || {};
+        const cats = data.categoryBreakdown || {};
+        const catLabels = Object.keys(cats).map(c => c.replace(/_/g, ' '));
+        const catValues = Object.values(cats);
 
-            // Category bar chart
-            const cats = data.categoryBreakdown || {};
-            const catLabels = Object.keys(cats).map(c => c.replace(/_/g, ' '));
-            const catValues = Object.values(cats);
-            new Chart(document.getElementById(categoryId).getContext('2d'), {
-                type: 'bar',
-                data: {
-                    labels: catLabels,
-                    datasets: [{
-                        label: 'Emails',
-                        data: catValues,
-                        backgroundColor: '#dd3333',
-                        borderRadius: 6,
-                    }],
-                },
-                options: {
-                    responsive: true, maintainAspectRatio: false,
-                    plugins: {
-                        title: { display: true, text: 'Emails by Category', color: 'rgba(255,255,255,0.8)', font: { size: 14, family: 'Nunito', weight: '600' } },
-                        legend: { display: false },
-                    },
-                    scales: {
-                        x: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito', size: 11 } }, grid: { color: 'rgba(255,255,255,0.06)' } },
-                        y: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } }, grid: { color: 'rgba(255,255,255,0.06)' }, beginAtZero: true },
-                    },
-                },
-            });
+        const priorityConfig = {
+            type: 'doughnut',
+            title: 'Email Priority Distribution',
+            labels: ['Urgent', 'High', 'Normal', 'Low', 'Junk'],
+            datasets: [{
+                data: [pb.urgent || 0, pb.high || 0, pb.normal || 0, pb.low || 0, pb.junk || 0],
+                backgroundColor: ['#ff6b6b', '#f0a500', '#4a90d9', '#00b894', '#8b8b8b'],
+            }],
+        };
 
-            // Hourly activity line chart
-            if (hours.length > 0) {
-                const sortedHours = Array.from({ length: 24 }, (_, i) => i);
-                const hourLabels = sortedHours.map(h => `${h}:00`);
-                const hourValues = sortedHours.map(h => data.activityByHour[h] || 0);
-                new Chart(document.getElementById(hourlyId).getContext('2d'), {
-                    type: 'line',
-                    data: {
-                        labels: hourLabels,
-                        datasets: [{
-                            label: 'Emails',
-                            data: hourValues,
-                            borderColor: '#4a90d9',
-                            backgroundColor: 'rgba(74,144,217,0.1)',
-                            fill: true,
-                            tension: 0.4,
-                            borderWidth: 2,
-                            pointRadius: 3,
-                            pointBackgroundColor: '#4a90d9',
-                        }],
-                    },
-                    options: {
-                        responsive: true, maintainAspectRatio: false,
-                        plugins: {
-                            title: { display: true, text: 'Email Activity by Hour', color: 'rgba(255,255,255,0.8)', font: { size: 14, family: 'Nunito', weight: '600' } },
-                            legend: { display: false },
-                        },
-                        scales: {
-                            x: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito', size: 10 }, maxRotation: 0 }, grid: { color: 'rgba(255,255,255,0.06)' } },
-                            y: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' }, stepSize: 1 }, grid: { color: 'rgba(255,255,255,0.06)' }, beginAtZero: true },
-                        },
-                    },
-                });
-            }
-        }, 100);
+        const categoryConfig = {
+            type: 'bar',
+            title: 'Emails by Category',
+            labels: catLabels,
+            datasets: [{
+                label: 'Emails',
+                data: catValues,
+                backgroundColor: '#4f8ff7',
+                borderRadius: 6,
+            }],
+        };
+
+        agentChartData['operations'][priorityId] = priorityConfig;
+        agentChartData['operations'][categoryId] = categoryConfig;
+
+        if (hours.length > 0) {
+            const sortedHours = Array.from({ length: 24 }, (_, i) => i);
+            const hourlyConfig = {
+                type: 'line',
+                title: 'Email Activity by Hour',
+                labels: sortedHours.map(h => `${h}:00`),
+                datasets: [{
+                    label: 'Emails',
+                    data: sortedHours.map(h => data.activityByHour[h] || 0),
+                    borderColor: '#4a90d9',
+                    backgroundColor: 'rgba(74,144,217,0.1)',
+                    fill: true,
+                    tension: 0.4,
+                    borderWidth: 2,
+                    pointRadius: 3,
+                    pointBackgroundColor: '#4a90d9',
+                }],
+            };
+            agentChartData['operations'][hourlyId] = hourlyConfig;
+        }
+
+        // Render all charts
+        setTimeout(() => reRenderCharts('operations'), 100);
 
     } catch (err) {
         console.error('[ops dashboard]', err);
@@ -744,6 +794,163 @@ async function renderOpsDashboard() {
                 </div>
             </div>`;
     }
+}
+
+/**
+ * Reports Dashboard — auto-discovers topics, renders as interactive cards.
+ * Adapts based on detected user role (executive vs individual).
+ */
+async function renderReportsDashboard() {
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    thread.innerHTML = `
+        <div class="msg msg-agent">
+            <div class="msg-avatar">\uD83D\uDCCA</div>
+            <div class="msg-body">
+                <span class="msg-sender">Reports Agent</span>
+                <div class="typing-dots"><span></span><span></span><span></span></div>
+            </div>
+        </div>`;
+
+    try {
+        const resp = await fetch('/api/reports/topics');
+        if (!resp.ok) throw new Error('Failed to load reports');
+        const data = await resp.json();
+
+        const roleLabels = { executive: 'Executive View', manager: 'Manager View', individual: 'Personal View' };
+        const roleColors = { executive: '#f0a500', manager: '#4a90d9', individual: '#00b894' };
+
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCCA</div><div class="msg-body msg-body-md"><span class="msg-sender">Reports Agent</span>`;
+
+        // Role badge + header
+        html += `<div class="md-h2">Intelligence Report — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
+        html += `<p><span style="background:${roleColors[data.userRole] || '#8b8b8b'};color:#000;padding:2px 10px;border-radius:12px;font-size:0.8rem;font-weight:700">${roleLabels[data.userRole] || 'User'}</span> &nbsp; ${data.totalEmails} emails analyzed &nbsp;|&nbsp; ${data.totalUnread} unread</p>`;
+
+        // Trend alerts
+        if (data.trends && data.trends.length > 0) {
+            html += `<div class="md-h3">Alerts & Trends</div>`;
+            for (const t of data.trends) {
+                const icon = t.type === 'alert' ? '\uD83D\uDED1' : t.type === 'warning' ? '\u26A0\uFE0F' : '\u2139\uFE0F';
+                const color = t.type === 'alert' ? '#ff6b6b' : t.type === 'warning' ? '#f0a500' : '#4a90d9';
+                html += `<div style="background:rgba(255,255,255,0.04);border-left:3px solid ${color};padding:8px 12px;margin:6px 0;border-radius:0 8px 8px 0">${icon} <strong>${t.label}</strong> — ${t.detail}</div>`;
+            }
+        }
+
+        // Topic cards grid
+        html += `<div class="md-h3">Key Topics</div>`;
+        html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(260px, 1fr));gap:12px;margin:12px 0">`;
+
+        for (const topic of data.topics) {
+            const urgencyColors = { urgent: '#ff6b6b', high: '#f0a500', normal: '#4a90d9', low: '#00b894' };
+            const borderColor = urgencyColors[topic.urgency] || '#8b8b8b';
+            const urgencyBadge = topic.urgency === 'urgent' || topic.urgency === 'high'
+                ? `<span style="background:${borderColor};color:#000;padding:1px 8px;border-radius:10px;font-size:0.7rem;font-weight:700;margin-left:6px">${topic.urgency.toUpperCase()}</span>`
+                : '';
+
+            html += `<div class="report-card" style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${borderColor};border-radius:12px;padding:14px 16px;cursor:pointer" onclick="drillIntoTopic('${topic.id}', '${topic.name}')">`;
+            html += `<div style="font-weight:700;font-size:0.95rem;margin-bottom:6px">${topic.name}${urgencyBadge}</div>`;
+            html += `<div style="display:flex;gap:16px;font-size:0.8rem;opacity:0.6;margin-bottom:8px">`;
+            html += `<span>${topic.count} emails</span>`;
+            if (topic.unread > 0) html += `<span>${topic.unread} unread</span>`;
+            if (topic.actionRequired > 0) html += `<span style="color:#ff6b6b">${topic.actionRequired} action</span>`;
+            html += `</div>`;
+            if (topic.latestSubject) {
+                html += `<div style="font-size:0.8rem;opacity:0.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px">${topic.latestSubject}</div>`;
+            }
+            if (topic.topSenders.length > 0) {
+                html += `<div style="font-size:0.75rem;opacity:0.4">From: ${topic.topSenders.join(', ')}</div>`;
+            }
+            if (topic.tags.length > 0) {
+                html += `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">`;
+                for (const tag of topic.tags.slice(0, 4)) {
+                    html += `<span style="background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:8px;font-size:0.7rem;opacity:0.5">${tag}</span>`;
+                }
+                html += `</div>`;
+            }
+            html += `</div>`;
+        }
+        html += `</div>`;
+
+        // Top senders
+        if (data.topSenders && data.topSenders.length > 0) {
+            html += `<div class="md-h3">Top Senders</div>`;
+            html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(200px, 1fr));gap:8px;margin:8px 0">`;
+            for (const s of data.topSenders) {
+                html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">`;
+                html += `<div style="font-weight:600;font-size:0.85rem">${s.name}</div>`;
+                html += `<div style="font-size:0.8rem;opacity:0.5">${s.count} emails${s.urgent > 0 ? ` · <span style="color:#ff6b6b">${s.urgent} urgent</span>` : ''}</div>`;
+                html += `</div>`;
+            }
+            html += `</div>`;
+        }
+
+        // Executive-specific section
+        if (data.userRole === 'executive') {
+            html += `<div class="md-h3">Executive Actions</div>`;
+            html += `<p style="opacity:0.6">Based on your email patterns, you manage multiple business lines with financial, vendor, and operational responsibilities. Focus areas today:</p>`;
+            const urgentTopics = data.topics.filter(t => t.urgency === 'urgent' || t.actionRequired > 0);
+            if (urgentTopics.length > 0) {
+                for (const t of urgentTopics) {
+                    html += `<div class="md-li"><strong>${t.name}</strong> — ${t.actionRequired} action(s) required. Latest: ${t.latestSubject}</div>`;
+                }
+            } else {
+                html += `<p style="opacity:0.5">No urgent executive actions identified.</p>`;
+            }
+        }
+
+        html += `<hr class="md-hr"><p style="opacity:0.5">Click any topic card to drill in. Ask me to compare periods, generate a PDF, or analyze a specific sender.</p>`;
+        html += `</div></div>`;
+
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
+        agentThreads['reports'] = html;
+        agentBriefed['reports'] = true;
+
+    } catch (err) {
+        console.error('[reports dashboard]', err);
+        thread.innerHTML = `
+            <div class="msg msg-agent">
+                <div class="msg-avatar">\uD83D\uDCCA</div>
+                <div class="msg-body">
+                    <span class="msg-sender">Reports Agent</span>
+                    <p>Could not load reports. Try sending a message.</p>
+                </div>
+            </div>`;
+    }
+}
+
+/**
+ * Drill into a topic card — sends a chat message to the Reports agent.
+ */
+function drillIntoTopic(topicId, topicName) {
+    if (currentAgent !== 'reports') return;
+    const input = document.getElementById('chat-input');
+    const msg = `Deep dive into "${topicName}" — show me all emails in this topic, key senders, urgency breakdown, and any patterns. Include a chart.`;
+    input.value = '';
+    appendMessage('user', msg);
+    appendTyping();
+
+    fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            message: msg,
+            agent: 'reports',
+            conversation_id: conversations['reports'] || null,
+            user: userName,
+        }),
+    })
+    .then(r => r.json())
+    .then(data => {
+        removeTyping();
+        if (data.conversation_id) conversations['reports'] = data.conversation_id;
+        appendMessage('agent', data.response || data.detail || 'No response.');
+    })
+    .catch(() => {
+        removeTyping();
+        appendMessage('agent', 'Could not load topic details.');
+    });
 }
 
 // Default agent + badge poll are triggered inside loadSession() after auth is confirmed
