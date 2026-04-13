@@ -38,32 +38,32 @@
             <aside class="teams-sidebar">
                 <div class="sidebar-header">Agents</div>
                 <div class="agent-list">
-                    <button class="agent-item" data-agent="operations" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#127981;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Operations</span>
-                            <span class="agent-desc">Store ops, inventory & scheduling</span>
-                        </div>
-                    </button>
-                    <button class="agent-item" data-agent="sportsbook" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#127942;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Sportsbook</span>
-                            <span class="agent-desc">Winin analytics & betting ops</span>
-                        </div>
-                    </button>
                     <button class="agent-item" data-agent="finance" onclick="switchAgent(this)">
                         <span class="agent-icon">&#128176;</span>
                         <div class="agent-info">
                             <span class="agent-name">Finance</span>
-                            <span class="agent-desc">Revenue, expenses & invoicing</span>
+                            <span class="agent-desc">Revenue, expenses &amp; labor — all 15 locations</span>
+                        </div>
+                    </button>
+                    <button class="agent-item" data-agent="operations" onclick="switchAgent(this)">
+                        <span class="agent-icon">&#127981;</span>
+                        <div class="agent-info">
+                            <span class="agent-name">Operations</span>
+                            <span class="agent-desc">Store ops, inventory &amp; scheduling</span>
                         </div>
                     </button>
                     <button class="agent-item" data-agent="reports" onclick="switchAgent(this)">
                         <span class="agent-icon">&#128202;</span>
                         <div class="agent-info">
                             <span class="agent-name">Reports</span>
-                            <span class="agent-desc">Dashboards & business analytics</span>
+                            <span class="agent-desc">Dashboards &amp; business analytics</span>
+                        </div>
+                    </button>
+                    <button class="agent-item" data-agent="sportsbook" onclick="switchAgent(this)">
+                        <span class="agent-icon">&#127942;</span>
+                        <div class="agent-info">
+                            <span class="agent-name">Sportsbook</span>
+                            <span class="agent-desc">Winning analytics &amp; betting ops</span>
                         </div>
                     </button>
                     <button class="agent-item" data-agent="email" onclick="switchAgent(this)">
@@ -83,9 +83,7 @@
                     </button>
                 </div>
                 <div class="sidebar-footer">
-                    <button class="btn-sync" onclick="triggerSync()">Sync Now</button>
-                    <span class="sync-badge sync-complete" id="sync-badge">ready</span>
-                    <a href="/auth/setup" class="btn-setup" title="Connect email accounts" target="_blank">&#9881;</a>
+                    <a href="/auth/setup" class="btn-setup" title="Connect email accounts" target="_blank">&#9881; Connect accounts</a>
                 </div>
             </aside>
 
