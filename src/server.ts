@@ -26,6 +26,7 @@ import type { UserSession } from './auth.js';
 import { ingestAllLocations, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
 import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } from './toast/schema.js';
 import { searchOrders } from './toast/embeddings.js';
+import { searchR365 } from './r365/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString, toastDateToIso } from './r365/scraper.js';
@@ -971,6 +972,21 @@ app.get('/api/finance/dashboard', async (req, res) => {
       r365: r365 ? { fetchedAt: r365.fetchedAt, reportDate: r365.reportDate, rows: r365.rows } : null,
       fetchedAt: new Date().toISOString(),
     });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// AI semantic insights — pre-canned VoyageAI vector queries for the finance dashboard
+app.get('/api/finance/insights', async (req, res) => {
+  try {
+    const [laborAlerts, bestDays, revenuePatterns, topOrderPatterns] = await Promise.all([
+      searchR365('high labor cost over 35 percent inefficient day', 5).catch(() => []),
+      searchR365('high guest count busy weekend peak day', 5).catch(() => []),
+      searchOrders('high revenue large order busy weekend morning', 5).catch(() => []),
+      searchOrders('high tip dine-in large group premium order', 5).catch(() => []),
+    ]);
+    res.json({ laborAlerts, bestDays, revenuePatterns, topOrderPatterns });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
