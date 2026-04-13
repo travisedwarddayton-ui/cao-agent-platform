@@ -1,21 +1,36 @@
-// R365 daily sales types — columns from /react/sales-and-forecasting/daily-sales
+// R365 daily sales — all 20 columns from DSS export
 
 export interface R365DailySalesRow {
-  location:   string;   // normalized to match Toast location names
-  date:       string;   // MM/DD/YYYY as shown in R365
-  status:     string;   // Approved | In Progress
-  netSales:   number;
-  laborCost:  number;   // Total Labor $ (0 if payroll not connected)
-  laborHours: number;
-  laborPct:   number;   // Labor % (0 if payroll not connected)
-  deposit:    number;   // Total Deposit
-  overShort:  number;   // Over/Short
-  guestCount: number;
+  // Identity
+  status:       string;   // Approved | In Progress
+  location:     string;   // normalized to match Toast names
+  name:         string;   // "Coral Way Monday, 4/13/2026"
+  date:         string;   // MM/DD/YYYY
+
+  // Financials
+  netSales:     number;
+  laborCost:    number;   // Total Labor $ (0 if payroll not connected)
+  laborHours:   number;   // Total Labor Hours
+  laborPct:     number;   // Labor %
+  totalDeposit: number;
+  overShort:    number;
+  guestCount:   number;
+
+  // Audit
+  createdBy:    string;
+  createdOn:    string;
+  modifiedBy:   string;
+  modifiedOn:   string;
+  completedBy:  string;
+  completedOn:  string;
+  approvedBy:   string;
+  approvedOn:   string;
 }
 
 export interface R365DailySalesResult {
   rows:       R365DailySalesRow[];
   fetchedAt:  string;
   reportDate: string;
+  totalRows:  number;   // total in R365 (may be > rows.length for recent-only pulls)
   errors:     string[];
 }
