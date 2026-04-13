@@ -1,0 +1,92 @@
+// Semantic embeddings for Toast orders
+// Each order gets a rich text representation → Voyage AI 512-dim vector → Neo4j vector index
+// Enables queries like: "busy weekend mornings", "high-tip dine-in orders", "slow Mondays"
+
+import { generateEmbedding, generateQueryEmbedding } from '../graph/embeddings.js';
+import { write, query } from '../graph/driver.js';
+import { TOAST_QUERIES } from './schema.js';
+import type { ToastOrder } from './client.js';
+
+/**
+ * Build a rich text description of an order for embedding.
+ * Captures: location, date/time, amount, items, dining type, payment, server.
+ */
+export function buildOrderEmbeddingText(order: {
+  locationName: string;
+  businessDate: number;
+  openedDate: string;
+  totalAmount: number;
+  tipAmount: number;
+  discountAmount: number;
+  source: string;
+  diningOption: string;
+  topItems: string[];
+  itemCount: number;
+  guestCount: number;
+  paymentTypes: string[];
+  serverName?: string;
+}): string {
+  const date = String(order.businessDate);
+  const dateStr = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
+  const hour = new Date(order.openedDate).getHours();
+  const timeOfDay = hour < 11 ? 'morning' : hour < 14 ? 'lunch' : hour < 17 ? 'afternoon' : 'evening';
+  const dayOfWeek = new Date(order.openedDate).toLocaleDateString('en-US', { weekday: 'long' });
+
+  const parts = [
+    `Location: ${order.locationName}`,
+    `Date: ${dateStr} ${dayOfWeek} ${timeOfDay}`,
+    `Revenue: $${order.totalAmount.toFixed(2)}`,
+    `Tips: $${order.tipAmount.toFixed(2)}`,
+    order.discountAmount > 0 ? `Discount: $${order.discountAmount.toFixed(2)}` : null,
+    `Items: ${order.topItems.slice(0, 8).join(', ')}`,
+    `Item count: ${order.itemCount}`,
+    order.guestCount > 1 ? `Guests: ${order.guestCount}` : null,
+    `Dining: ${order.diningOption}`,
+    `Source: ${order.source}`,
+    `Payment: ${order.paymentTypes.join('+')}`,
+    order.serverName ? `Server: ${order.serverName}` : null,
+  ].filter(Boolean);
+
+  return parts.join(' | ');
+}
+
+export async function embedOrder(orderGuid: string, text: string): Promise<void> {
+  const embedding = await generateEmbedding(text);
+  await write(TOAST_QUERIES.setOrderEmbedding, { guid: orderGuid, embedding });
+}
+
+export async function embedOrdersBatch(
+  orders: Array<{ guid: string; embeddingText: string }>
+): Promise<number> {
+  if (orders.length === 0) return 0;
+
+  // Batch embed in groups of 128 (Voyage limit)
+  const { generateEmbeddingsBatch } = await import('../graph/embeddings.js');
+  const BATCH = 128;
+  let stored = 0;
+
+  for (let i = 0; i < orders.length; i += BATCH) {
+    const slice = orders.slice(i, i + BATCH);
+    const texts = slice.map(o => o.embeddingText);
+    const vectors = await generateEmbeddingsBatch(texts);
+    for (let j = 0; j < slice.length; j++) {
+      await write(TOAST_QUERIES.setOrderEmbedding, { guid: slice[j].guid, embedding: vectors[j] });
+      stored++;
+    }
+  }
+
+  console.log(`[toast-embeddings] Stored ${stored} order embeddings`);
+  return stored;
+}
+
+/**
+ * Semantic search across all orders.
+ * Examples: "busy Saturday mornings in Islamorada", "large group dine-in orders"
+ */
+export async function searchOrders(
+  queryText: string,
+  topK = 20
+): Promise<Array<{ guid: string; location: string; date: number; revenue: number; items: string[]; score: number }>> {
+  const queryVector = await generateQueryEmbedding(queryText);
+  return query(TOAST_QUERIES.semanticSearchOrders, { topK, queryVector });
+}
