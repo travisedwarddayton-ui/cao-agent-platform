@@ -7,6 +7,19 @@ import { parse as parseCsv } from 'csv-parse/sync';
 import type { R365DailySalesResult, R365DailySalesRow } from './types.js';
 import { saveR365Result, getLatestR365Result, appendR365Rows } from './store.js';
 
+/** Convert MM/DD/YYYY → YYYY-MM-DD. Returns empty string if unparseable. */
+function toIsoDate(mmddyyyy: string): string {
+  const m = mmddyyyy.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!m) return '';
+  return `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+}
+
+/** Convert Toast YYYYMMDD integer → YYYY-MM-DD string */
+export function toastDateToIso(yyyymmdd: number): string {
+  const s = String(yyyymmdd);
+  return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+}
+
 const R365_URL        = 'https://caobakerycafe.restaurant365.com';
 const DAILY_SALES_URL = `${R365_URL}/react/sales-and-forecasting/daily-sales`;
 const USERNAME        = process.env.R365_USERNAME || 'Travis';
@@ -152,10 +165,11 @@ async function scrapeCSV(allHistory = false): Promise<R365DailySalesResult> {
     const cutoff = allHistory ? null : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
     for (const r of records) {
-      const dateStr = r['Date'] || '';
+      const rawDate = r['Date'] || '';
+      // Normalize MM/DD/YYYY → YYYY-MM-DD so string comparisons sort correctly
+      const dateStr = toIsoDate(rawDate);
       if (cutoff && dateStr) {
-        const d = new Date(dateStr);
-        if (!isNaN(d.getTime()) && d < cutoff) continue;
+        if (dateStr < cutoff.toISOString().slice(0, 10)) continue;
       }
 
       rows.push({
@@ -208,7 +222,7 @@ function parseNum(s: string | undefined): number {
 
 /**
  * Aggregate R365 rows into a context string for the finance agent.
- * windowStart / windowEnd are MM/DD/YYYY strings matching the Toast query window.
+ * windowStart / windowEnd are YYYY-MM-DD strings (ISO, sortable).
  * If omitted all rows in the result are included.
  */
 export function buildR365ContextString(

@@ -25,7 +25,7 @@ import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } fro
 import { searchOrders } from './toast/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
-import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString } from './r365/scraper.js';
+import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString, toastDateToIso } from './r365/scraper.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -259,14 +259,12 @@ Use this data to create charts and answer the question. Do NOT ask the user wher
         const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
 
         // Read R365 from MongoDB — instant, no browser
-        // Convert Toast YYYYMMDD bounds to R365 MM/DD/YYYY for date-aligned join
-        const toR365Str = (n: number) => { const s = String(n); return `${s.slice(4,6)}/${s.slice(6,8)}/${s.slice(0,4)}`; };
         const r365Result = await getLatestSales().catch(e => {
           console.warn('[finance] R365 read failed:', e.message);
           return null;
         });
         const r365Context = r365Result
-          ? buildR365ContextString(r365Result, toR365Str(d7), toR365Str(today))
+          ? buildR365ContextString(r365Result, toastDateToIso(d7), toastDateToIso(today))
           : 'R365 data unavailable.';
 
         const toastContext = `
@@ -994,14 +992,9 @@ app.get('/api/finance/dashboard', async (req, res) => {
     const totalTips    = ranking.reduce((s: number, r: any) => s + (r.totalTips || 0), 0);
 
     // Aggregate R365 rows over the same 7-day window as Toast, keyed by location.
-    // R365 dates are MM/DD/YYYY; Toast window bounds are YYYYMMDD integers.
-    // Convert once so we can compare strings directly.
-    const toR365DateStr = (yyyymmdd: number): string => {
-      const s = String(yyyymmdd);
-      return `${s.slice(4, 6)}/${s.slice(6, 8)}/${s.slice(0, 4)}`;
-    };
-    const windowStart = toR365DateStr(d7);
-    const windowEnd   = toR365DateStr(today);
+    // Both sides now use YYYY-MM-DD so string comparison is correct across year boundaries.
+    const windowStart = toastDateToIso(d7);
+    const windowEnd   = toastDateToIso(today);
 
     const r365ByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number; laborHours: number; days: number }> = {};
     if (r365?.rows) {

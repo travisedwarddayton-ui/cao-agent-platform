@@ -49,7 +49,8 @@ export async function appendR365Rows(rows: R365DailySalesResult['rows']): Promis
 export async function getRecentR365Rows(days = 7): Promise<R365DailySalesResult['rows']> {
   const db = await getDb();
   const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-  const cutoffStr = `${(cutoff.getMonth() + 1).toString().padStart(2, '0')}/${cutoff.getDate().toString().padStart(2, '0')}/${cutoff.getFullYear()}`;
+  // ISO YYYY-MM-DD sorts correctly as a string — no cross-year comparison bugs
+  const cutoffStr = cutoff.toISOString().slice(0, 10);
   return db.collection('r365_rows')
     .find({ date: { $gte: cutoffStr } })
     .sort({ date: -1 })
