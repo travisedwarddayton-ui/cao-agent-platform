@@ -25,8 +25,8 @@ const AGENTS = {
     finance: {
         name: 'Finance',
         icon: '\uD83D\uDCB0',
-        hint: 'Revenue, expenses, invoicing, and financial reporting',
-        greeting: "I can pull financials — revenue by location, expense breakdowns, invoice status, and cash flow projections. What are you looking at?",
+        hint: 'Revenue, expenses & labor — all 15 locations',
+        greeting: null,
     },
     reports: {
         name: 'Reports',
@@ -78,6 +78,9 @@ let userPicture = null;
         if (defaultAgent) switchAgent(defaultAgent);
         renderCEOBriefing();
         pollEmailBadge();
+
+        // Kick off background data ingestion for all agents immediately on login
+        backgroundWarmup();
     } catch {
         window.location.href = '/';
     }
@@ -186,6 +189,10 @@ function switchAgent(btn) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderOpsDashboard();
+    } else if (agentId === 'finance' && !agentBriefed[agentId]) {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderFinanceDashboard();
     } else if (agentId === 'reports' && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -1096,6 +1103,205 @@ function drillIntoInbox(inboxId) {
         removeTyping();
         appendMessage('agent', 'Could not load inbox details.');
     });
+}
+
+// ─── Background warmup — fires on login, no user interaction needed ──────────
+
+async function backgroundWarmup() {
+    // Pre-fetch finance data so the dashboard is instant when user clicks Finance
+    fetch('/api/finance/dashboard').catch(() => {});
+    // Pre-fetch reports topics
+    fetch('/api/reports/topics').catch(() => {});
+    // Pre-fetch ops stats
+    fetch('/api/ops/stats').catch(() => {});
+}
+
+// ─── Finance Dashboard ────────────────────────────────────────────────────────
+
+async function renderFinanceDashboard() {
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    thread.innerHTML = `
+        <div class="msg msg-agent">
+            <div class="msg-avatar">\uD83D\uDCB0</div>
+            <div class="msg-body">
+                <span class="msg-sender">Finance Agent</span>
+                <div class="typing-dots"><span></span><span></span><span></span></div>
+            </div>
+        </div>`;
+
+    try {
+        const resp = await fetch('/api/finance/dashboard');
+        if (!resp.ok) throw new Error('Failed to load finance data');
+        const data = await resp.json();
+
+        const s = data.summary || {};
+        const fmt = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const fmtN = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
+        const fmtPct = (n) => n == null ? '—' : Number(n).toFixed(1) + '%';
+        const laborColor = (pct) => pct == null ? '#8b8b8b' : pct > 35 ? '#ff6b6b' : pct > 30 ? '#f0a500' : '#00b894';
+
+        const today = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCB0</div><div class="msg-body msg-body-md"><span class="msg-sender">Finance Agent</span>`;
+        html += `<div class="md-h2">Financial Dashboard — ${today}</div>`;
+        html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations · Last 7 days</p>`;
+
+        // ── KPI tiles ─────────────────────────────────────────────────────────
+        html += `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;margin:16px 0">`;
+
+        const tiles = [
+            { label: 'Total Revenue', value: fmt(s.totalRevenue), color: '#00b894', icon: '💰' },
+            { label: 'Total Orders',  value: fmtN(s.totalOrders),  color: '#4a90d9', icon: '🧾' },
+            { label: 'Avg Check',     value: fmt(s.avgCheck),      color: '#a78bfa', icon: '📊' },
+            { label: 'Total Tips',    value: fmt(s.totalTips),     color: '#34d399', icon: '⭐' },
+            { label: 'Avg Labor %',   value: fmtPct(s.avgLaborPct), color: laborColor(s.avgLaborPct), icon: '👥' },
+            { label: 'Locations',     value: s.locations || 15,    color: '#f0a500', icon: '📍' },
+        ];
+
+        for (const t of tiles) {
+            html += `
+            <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${t.color};border-radius:12px;padding:14px 16px">
+                <div style="font-size:1.2rem;margin-bottom:6px">${t.icon}</div>
+                <div style="font-size:1.4rem;font-weight:800;color:${t.color};letter-spacing:-0.5px">${t.value}</div>
+                <div style="font-size:0.72rem;opacity:0.45;margin-top:4px">${t.label}</div>
+            </div>`;
+        }
+        html += `</div>`;
+
+        // ── Revenue by location chart ─────────────────────────────────────────
+        const ranking = (data.ranking || []).slice(0, 15);
+        const revChartId = 'fin-rev-' + Date.now();
+        html += `<div class="md-h3">Revenue by Location (7-day)</div>`;
+        html += `<div class="chart-container"><canvas id="${revChartId}" style="max-height:300px"></canvas></div>`;
+
+        // ── Labor % by location ───────────────────────────────────────────────
+        const laborData = ranking.filter(r => r.laborPct !== null);
+        const laborChartId = 'fin-labor-' + Date.now();
+        if (laborData.length > 0) {
+            html += `<div class="md-h3">Labor % by Location <span style="font-size:0.75rem;opacity:0.5;font-weight:400">(target &lt; 35%)</span></div>`;
+            html += `<div class="chart-container"><canvas id="${laborChartId}" style="max-height:260px"></canvas></div>`;
+        }
+
+        // ── Revenue trend ─────────────────────────────────────────────────────
+        const trend = data.trend || [];
+        const trendChartId = 'fin-trend-' + Date.now();
+        if (trend.length > 1) {
+            html += `<div class="md-h3">Daily Revenue Trend</div>`;
+            html += `<div class="chart-container"><canvas id="${trendChartId}" style="max-height:240px"></canvas></div>`;
+        }
+
+        // ── Top items ─────────────────────────────────────────────────────────
+        const topItems = data.topItems || [];
+        if (topItems.length > 0) {
+            const itemChartId = 'fin-items-' + Date.now();
+            html += `<div class="md-h3">Top Selling Items</div>`;
+            html += `<div class="chart-container"><canvas id="${itemChartId}" style="max-height:260px"></canvas></div>`;
+
+            agentChartData['finance'] = agentChartData['finance'] || {};
+            agentChartData['finance'][itemChartId] = {
+                type: 'bar',
+                title: 'Top Items',
+                labels: topItems.map(i => i.item),
+                datasets: [{ label: 'Units Sold', data: topItems.map(i => i.totalQty), backgroundColor: '#a78bfa', borderRadius: 6 }],
+                options: { indexAxis: 'y' },
+            };
+        }
+
+        // ── Location performance table ────────────────────────────────────────
+        html += `<div class="md-h3">Location Performance</div>`;
+        html += `<div style="overflow-x:auto;margin:8px 0"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">`;
+        html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+            <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Location</th>
+            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue</th>
+            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Orders</th>
+            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Avg Check</th>
+            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Labor %</th>
+        </tr></thead><tbody>`;
+
+        for (let i = 0; i < ranking.length; i++) {
+            const r = ranking[i];
+            const lc = laborColor(r.laborPct);
+            const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
+            html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
+                <td style="padding:7px 10px;font-weight:600">${i + 1}. ${r.location}</td>
+                <td style="padding:7px 10px;text-align:right;color:#00b894">${fmt(r.totalRevenue)}</td>
+                <td style="padding:7px 10px;text-align:right;opacity:0.7">${fmtN(r.totalOrders)}</td>
+                <td style="padding:7px 10px;text-align:right;opacity:0.7">${fmt(r.avgCheck)}</td>
+                <td style="padding:7px 10px;text-align:right;color:${lc};font-weight:700">${fmtPct(r.laborPct)}</td>
+            </tr>`;
+        }
+        html += `</tbody></table></div>`;
+
+        html += `<hr class="md-hr"><p style="opacity:0.45;font-size:0.8rem">Ask me to compare locations, drill into a specific date range, or analyze labor trends.</p>`;
+        html += `</div></div>`;
+
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
+        agentThreads['finance'] = html;
+        agentChartData['finance'] = agentChartData['finance'] || {};
+
+        // Build chart configs
+        const revColors = ranking.map((_, i) => `hsl(${(i * 23) % 360}, 65%, 55%)`);
+
+        agentChartData['finance'][revChartId] = {
+            type: 'bar',
+            title: 'Revenue by Location (7-day)',
+            labels: ranking.map(r => r.location),
+            datasets: [{ label: 'Revenue', data: ranking.map(r => r.totalRevenue || 0), backgroundColor: revColors, borderRadius: 6 }],
+        };
+
+        if (laborData.length > 0) {
+            agentChartData['finance'][laborChartId] = {
+                type: 'bar',
+                title: 'Labor % by Location',
+                labels: laborData.map(r => r.location),
+                datasets: [{
+                    label: 'Labor %',
+                    data: laborData.map(r => r.laborPct),
+                    backgroundColor: laborData.map(r => laborColor(r.laborPct)),
+                    borderRadius: 6,
+                }],
+            };
+        }
+
+        if (trend.length > 1) {
+            const trendLabels = trend.map(t => {
+                const s = String(t.date);
+                return `${s.slice(4,6)}/${s.slice(6,8)}`;
+            });
+            agentChartData['finance'][trendChartId] = {
+                type: 'line',
+                title: 'Daily Revenue',
+                labels: trendLabels,
+                datasets: [{
+                    label: 'Revenue',
+                    data: trend.map(t => Number(t.revenue)),
+                    borderColor: '#00b894',
+                    backgroundColor: 'rgba(0,184,148,0.1)',
+                    fill: true,
+                    tension: 0.4,
+                    borderWidth: 2,
+                    pointRadius: 4,
+                    pointBackgroundColor: '#00b894',
+                }],
+            };
+        }
+
+        setTimeout(() => reRenderCharts('finance'), 100);
+
+    } catch (err) {
+        console.error('[finance dashboard]', err);
+        thread.innerHTML = `
+            <div class="msg msg-agent">
+                <div class="msg-avatar">\uD83D\uDCB0</div>
+                <div class="msg-body">
+                    <span class="msg-sender">Finance Agent</span>
+                    <p>Could not load financial data. Try sending a message.</p>
+                </div>
+            </div>`;
+    }
 }
 
 // Default agent + badge poll are triggered inside loadSession() after auth is confirmed
