@@ -201,33 +201,71 @@ Use this data to create charts and answer the question. Do NOT ask the user wher
       try {
         const today = todayBusinessDate();
         const d7 = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
-        const d30 = dateToBusinessDate(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
 
-        const [ranking, topItems, trend] = await Promise.all([
+        let ranking: any[] = [], topItems: any[] = [], trend: any[] = [];
+
+        // Try Neo4j first (fast, pre-ingested)
+        [ranking, topItems, trend] = await Promise.all([
           getLocationRanking(d7, today).catch(() => []),
           getTopItems(d7, today, 15).catch(() => []),
           getRevenueTrend(d7, today).catch(() => []),
         ]);
 
-        const totalRevenue7d = (ranking as any[]).reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
-        const totalOrders7d  = (ranking as any[]).reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
+        // Neo4j empty — fetch directly from Toast API and trigger background sync
+        if (ranking.length === 0) {
+          console.log('[finance] Neo4j empty, fetching live from Toast API...');
+          const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
+          const locationData: any[] = [];
+          const allItems: Record<string, number> = {};
+
+          await Promise.all(
+            Object.entries(RESTAURANTS).map(async ([name, guid]) => {
+              try {
+                const orders = await fetchOrders(guid, String(today));
+                let rev = 0, tips = 0, orderCount = 0;
+                for (const o of orders) {
+                  if (o.voided || o.deleted) continue;
+                  orderCount++;
+                  for (const c of o.checks) {
+                    rev += c.totalAmount || 0;
+                    for (const p of c.payments) tips += p.tipAmount || 0;
+                    for (const s of c.selections) {
+                      if (!s.voided) allItems[s.displayName] = (allItems[s.displayName] || 0) + (s.quantity || 1);
+                    }
+                  }
+                }
+                locationData.push({ location: name, totalOrders: orderCount, totalRevenue: Math.round(rev * 100) / 100, totalTips: Math.round(tips * 100) / 100, avgCheck: orderCount > 0 ? Math.round(rev / orderCount * 100) / 100 : 0 });
+              } catch { /* skip failed locations */ }
+            })
+          );
+
+          ranking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
+          topItems = Object.entries(allItems).sort((a, b) => b[1] - a[1]).slice(0, 15).map(([item, qty]) => ({ item, totalQty: qty }));
+          trend = [{ date: today, orders: ranking.reduce((s, r) => s + r.totalOrders, 0), revenue: ranking.reduce((s, r) => s + r.totalRevenue, 0) }];
+
+          // Kick off background sync so Neo4j is populated for next time
+          ingestAllLocations(today, true).catch(e => console.warn('[finance] background sync failed:', e.message));
+        }
+
+        const totalRevenue = ranking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
+        const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
 
         const toastContext = `
 LIVE TOAST POS DATA — CAO Bakery & Cafe (15 locations):
 
 Last 7 days (${d7}–${today}):
-- Total revenue: $${totalRevenue7d.toFixed(2)}
-- Total orders:  ${totalOrders7d}
-- Avg check:     $${totalOrders7d > 0 ? (totalRevenue7d / totalOrders7d).toFixed(2) : '0.00'}
+- Total revenue: $${totalRevenue.toFixed(2)}
+- Total orders:  ${totalOrders}
+- Avg check:     $${totalOrders > 0 ? (totalRevenue / totalOrders).toFixed(2) : '0.00'}
 
-Location ranking (7d):
-${(ranking as any[]).map((r: any) => `  ${r.location}: ${r.totalOrders} orders  $${r.totalRevenue?.toFixed(2)}  avg $${r.avgCheck?.toFixed(2)}`).join('\n')}
+Location ranking:
+${ranking.map((r: any) => `  ${r.location}: ${r.totalOrders} orders  $${r.totalRevenue?.toFixed(2)}  avg $${r.avgCheck?.toFixed(2)}`).join('\n')}
 
-Daily trend (7d):
-${(trend as any[]).map((t: any) => `  ${t.date}: ${t.orders} orders  $${t.revenue?.toFixed(2)}`).join('\n')}
+Daily trend:
+${trend.map((t: any) => `  ${t.date}: ${t.orders} orders  $${Number(t.revenue).toFixed(2)}`).join('\n')}
 
-Top 15 items (7d):
-${(topItems as any[]).map((i: any, n: number) => `  ${n + 1}. ${i.item}: ${i.totalQty} sold  $${i.totalRevenue?.toFixed(2)}`).join('\n')}
+Top 15 items:
+${topItems.map((i: any, n: number) => `  ${n + 1}. ${i.item}: ${i.totalQty} sold${i.totalRevenue ? `  $${i.totalRevenue?.toFixed(2)}` : ''}`).join('\n')}
 
 Use this data to answer the question. Generate charts where helpful.`;
 
