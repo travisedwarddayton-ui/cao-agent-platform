@@ -51,16 +51,33 @@ const AGENTS = {
 let currentAgent = 'operations';
 let conversations = {};
 let emailConversationHistory = [];
-const userName = sessionStorage.getItem('cao_user') || 'Carlos';
+let userName = 'User';
+let userPicture = null;
 
-// Redirect to login if no user
-if (!sessionStorage.getItem('cao_user') && !window.location.pathname.includes('index')) {
-    // Allow access anyway for demo — just use default name
-}
+// Load user session from server
+(async function loadSession() {
+    try {
+        const resp = await fetch('/api/me');
+        if (!resp.ok) {
+            window.location.href = '/';
+            return;
+        }
+        const data = await resp.json();
+        userName = data.user.name;
+        userPicture = data.user.picture || null;
 
-// Set topbar user name
-const topbarUser = document.getElementById('topbar-user');
-if (topbarUser) topbarUser.textContent = userName;
+        const topbarUser = document.getElementById('topbar-user');
+        if (topbarUser) {
+            if (userPicture) {
+                topbarUser.innerHTML = `<img src="${userPicture}" alt="" style="width:24px;height:24px;border-radius:50%;vertical-align:middle;margin-right:6px">${userName}`;
+            } else {
+                topbarUser.textContent = userName;
+            }
+        }
+    } catch {
+        window.location.href = '/';
+    }
+})();
 
 function switchAgent(btn) {
     document.querySelectorAll('.agent-item').forEach(b => b.classList.remove('active'));
