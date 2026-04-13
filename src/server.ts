@@ -25,6 +25,7 @@ import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } fro
 import { searchOrders } from './toast/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
+import { fetchDailySales, buildR365ContextString } from './r365/scraper.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -250,6 +251,13 @@ Use this data to create charts and answer the question. Do NOT ask the user wher
         const totalRevenue = ranking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
         const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
 
+        // Fetch R365 daily sales concurrently with the Toast data assembly
+        const r365Result = await fetchDailySales().catch(e => {
+          console.warn('[finance] R365 fetch failed:', e.message);
+          return null;
+        });
+        const r365Context = r365Result ? buildR365ContextString(r365Result) : 'R365 data unavailable.';
+
         const toastContext = `
 LIVE TOAST POS DATA — CAO Bakery & Cafe (15 locations):
 
@@ -266,6 +274,10 @@ ${trend.map((t: any) => `  ${t.date}: ${t.orders} orders  $${Number(t.revenue).t
 
 Top 15 items:
 ${topItems.map((i: any, n: number) => `  ${n + 1}. ${i.item}: ${i.totalQty} sold${i.totalRevenue ? `  $${i.totalRevenue?.toFixed(2)}` : ''}`).join('\n')}
+
+---
+${r365Context}
+---
 
 Use this data to answer the question. Generate charts where helpful.`;
 
@@ -960,6 +972,31 @@ app.get('/api/toast/search', async (req, res) => {
     if (!q) { res.status(400).json({ error: 'q is required' }); return; }
     const results = await searchOrders(q, 20);
     res.json({ query: q, results });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── R365 routes ─────────────────────────────────────────────────────────────
+
+app.use('/api/r365', requireAuth);
+
+// Fetch (and cache) R365 daily sales
+app.get('/api/r365/data', async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1';
+    const result = await fetchDailySales(forceRefresh);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Trigger a fresh R365 scrape in background
+app.post('/api/r365/sync', async (req, res) => {
+  try {
+    fetchDailySales(true).catch(e => console.warn('[r365] background sync error:', e.message));
+    res.json({ status: 'sync started' });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
