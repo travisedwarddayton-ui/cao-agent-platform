@@ -785,7 +785,7 @@ async function renderOpsDashboard() {
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
-    thread.innerHTML = `
+    if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
             <div class="msg-avatar">\uD83C\uDFED</div>
             <div class="msg-body">
@@ -917,7 +917,7 @@ async function renderReportsDashboard() {
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
-    thread.innerHTML = `
+    if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
             <div class="msg-avatar">\uD83D\uDCCA</div>
             <div class="msg-body">
@@ -1148,12 +1148,13 @@ function drillIntoInbox(inboxId) {
 // ─── Background warmup — fires on login, no user interaction needed ──────────
 
 async function backgroundWarmup() {
-    // Pre-fetch finance data so the dashboard is instant when user clicks Finance
-    fetch('/api/finance/dashboard').catch(() => {});
-    // Pre-fetch reports topics
-    fetch('/api/reports/topics').catch(() => {});
-    // Pre-fetch ops stats
-    fetch('/api/ops/stats').catch(() => {});
+    // Render all dashboards immediately on login into agentThreads.
+    // Each render function guards DOM writes with isActive() so they never
+    // clobber the active email thread — they just silently pre-populate
+    // agentThreads so switching is instant.
+    renderFinanceDashboard().catch(() => {});
+    renderOpsDashboard().catch(() => {});
+    renderReportsDashboard().catch(() => {});
 }
 
 // ─── Finance Dashboard ────────────────────────────────────────────────────────
@@ -1164,7 +1165,7 @@ async function renderFinanceDashboard() {
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
-    thread.innerHTML = `
+    if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
             <div class="msg-avatar">\uD83D\uDCB0</div>
             <div class="msg-body">
@@ -1174,10 +1175,16 @@ async function renderFinanceDashboard() {
         </div>`;
 
     try {
-        const resp = await fetch('/api/finance/dashboard');
+        const [resp, insightsResp] = await Promise.all([
+            fetch('/api/finance/dashboard'),
+            fetch('/api/finance/insights').catch(() => null),
+        ]);
         if (!resp.ok) throw new Error('Failed to load finance data');
         if (!isActive()) return;
-        const data = await resp.json();
+        const [data, insights] = await Promise.all([
+            resp.json(),
+            insightsResp?.ok ? insightsResp.json() : Promise.resolve(null),
+        ]);
 
         const s = data.summary || {};
         const fmt = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1276,6 +1283,70 @@ async function renderFinanceDashboard() {
             </tr>`;
         }
         html += `</tbody></table></div>`;
+
+        // ── AI Semantic Insights ──────────────────────────────────────────────
+        if (insights) {
+            html += `<div class="md-h3">🧠 AI Semantic Insights</div>`;
+            html += `<p style="opacity:0.4;font-size:0.78rem;margin-top:-8px">VoyageAI vector search across R365 daily summaries and Toast orders</p>`;
+            html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0">`;
+
+            // Labor concern card
+            if (insights.laborAlerts && insights.laborAlerts.length > 0) {
+                html += `<div style="background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.2);border-top:3px solid #ff6b6b;border-radius:12px;padding:14px 16px">`;
+                html += `<div style="font-weight:700;font-size:0.85rem;color:#ff6b6b;margin-bottom:8px">⚠️ Labor Concerns (R365)</div>`;
+                for (const r of insights.laborAlerts.slice(0, 3)) {
+                    const lp = r.laborPct ? r.laborPct.toFixed(1) + '%' : '—';
+                    const score = r.score ? Math.round(r.score * 100) + '%' : '';
+                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
+                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>`;
+                    html += `<span style="float:right;color:#ff6b6b">${lp} labor</span>`;
+                    html += `</div>`;
+                }
+                html += `</div>`;
+            }
+
+            // Revenue patterns card
+            if (insights.revenuePatterns && insights.revenuePatterns.length > 0) {
+                html += `<div style="background:rgba(0,184,148,0.08);border:1px solid rgba(0,184,148,0.2);border-top:3px solid #00b894;border-radius:12px;padding:14px 16px">`;
+                html += `<div style="font-weight:700;font-size:0.85rem;color:#00b894;margin-bottom:8px">📈 Strong Order Patterns (Toast)</div>`;
+                for (const r of insights.revenuePatterns.slice(0, 3)) {
+                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
+                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>`;
+                    html += `<span style="float:right;color:#00b894">$${Number(r.revenue).toFixed(0)}</span>`;
+                    html += `</div>`;
+                }
+                html += `</div>`;
+            }
+
+            // R365 best performers card
+            if (insights.bestDays && insights.bestDays.length > 0) {
+                html += `<div style="background:rgba(74,144,217,0.08);border:1px solid rgba(74,144,217,0.2);border-top:3px solid #4a90d9;border-radius:12px;padding:14px 16px">`;
+                html += `<div style="font-weight:700;font-size:0.85rem;color:#4a90d9;margin-bottom:8px">🏆 High Guest-Count Days (R365)</div>`;
+                for (const r of insights.bestDays.slice(0, 3)) {
+                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
+                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>`;
+                    html += `<span style="float:right;color:#4a90d9">${r.guestCount} guests</span>`;
+                    html += `</div>`;
+                }
+                html += `</div>`;
+            }
+
+            // High-tip orders card
+            if (insights.topOrderPatterns && insights.topOrderPatterns.length > 0) {
+                html += `<div style="background:rgba(167,139,250,0.08);border:1px solid rgba(167,139,250,0.2);border-top:3px solid #a78bfa;border-radius:12px;padding:14px 16px">`;
+                html += `<div style="font-weight:700;font-size:0.85rem;color:#a78bfa;margin-bottom:8px">💡 High-Value Orders (Toast)</div>`;
+                for (const r of insights.topOrderPatterns.slice(0, 3)) {
+                    const items = (r.items || []).slice(0, 2).join(', ');
+                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
+                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${items}</span>`;
+                    html += `<span style="float:right;color:#a78bfa">$${Number(r.revenue).toFixed(0)}</span>`;
+                    html += `</div>`;
+                }
+                html += `</div>`;
+            }
+
+            html += `</div>`;
+        }
 
         html += `<hr class="md-hr"><p style="opacity:0.45;font-size:0.8rem">Ask me to compare locations, drill into a specific date range, or analyze labor trends.</p>`;
         html += `</div></div>`;
