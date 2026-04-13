@@ -1,0 +1,48 @@
+import neo4j, { Driver } from 'neo4j-driver';
+
+let _driver: Driver | null = null;
+
+function getDriver(): Driver {
+  if (!_driver) {
+    _driver = neo4j.driver(
+      process.env.NEO4J_URI || 'bolt://localhost:7687',
+      neo4j.auth.basic(
+        process.env.NEO4J_USER || 'neo4j',
+        process.env.NEO4J_PASSWORD || 'REDACTED_NEO4J_PASSWORD'
+      )
+    );
+  }
+  return _driver;
+}
+
+export async function query<T = Record<string, any>>(
+  cypher: string,
+  params: Record<string, any> = {}
+): Promise<T[]> {
+  const session = getDriver().session();
+  try {
+    const result = await session.run(cypher, params);
+    return result.records.map(r => r.toObject()) as T[];
+  } finally {
+    await session.close();
+  }
+}
+
+export async function write(
+  cypher: string,
+  params: Record<string, any> = {}
+): Promise<void> {
+  const session = getDriver().session({ defaultAccessMode: neo4j.session.WRITE });
+  try {
+    await session.run(cypher, params);
+  } finally {
+    await session.close();
+  }
+}
+
+export async function closeDriver(): Promise<void> {
+  if (_driver) {
+    await _driver.close();
+    _driver = null;
+  }
+}
