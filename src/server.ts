@@ -14,6 +14,7 @@ import { handleEmailQuery } from './email/agent.js';
 import { getInbox, searchInbox, invalidateCache } from './email/inbox.js';
 import { ACTIVE_ACCOUNTS } from './email/accounts.js';
 import { getAuthUrl, handleCallback, getTokenStatus } from './email/oauth.js';
+import { initAllSchemas, AGENT_LOB_MAP } from './graph/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -24,12 +25,20 @@ const PORT = parseInt(process.env.PORT || '3100', 10);
 app.use(express.json());
 app.use(express.static(join(__dirname, '..', 'public')));
 
+// Initialize Neo4j schemas on startup
+initAllSchemas().catch(err => {
+  console.error('[startup] Neo4j schema init failed (will retry on first query):', err.message);
+});
+
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     platform: 'cao-agent-platform',
     agents: ['operations', 'sportsbook', 'finance', 'workflows', 'reports', 'assistant', 'email'],
+    agentLOBMap: Object.fromEntries(
+      Object.entries(AGENT_LOB_MAP).map(([agent, client]) => [agent, client.lobs]),
+    ),
     emailAccounts: ACTIVE_ACCOUNTS.map(a => ({ id: a.id, label: a.label, email: a.email, businessLine: a.businessLine })),
   });
 });
