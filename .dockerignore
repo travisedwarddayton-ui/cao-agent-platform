@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+tokens/
+._*
+**/._.*
+*.duckdb
+*.duckdb.wal
+.git/

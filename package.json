@@ -16,6 +16,7 @@
     "googleapis": "^171.4.0",
     "imapflow": "^1.2.18",
     "mailparser": "^3.9.6",
+    "neo4j-driver": "^5.28.1",
     "uuid": "^10.0.0"
   },
   "devDependencies": {
