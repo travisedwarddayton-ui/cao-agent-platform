@@ -1,0 +1,5 @@
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['build', '--no-cache', '-t', 'gcr.io/spring-iris-316216/cao-agent-platform', '.']
+images:
+  - 'gcr.io/spring-iris-316216/cao-agent-platform'

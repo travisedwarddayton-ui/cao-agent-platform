@@ -8,13 +8,15 @@ export interface R365DailySalesRow {
   date:         string;   // YYYY-MM-DD (normalized on ingest for correct string sort)
 
   // Financials
-  netSales:     number;
-  laborCost:    number;   // Total Labor $ (0 if payroll not connected)
-  laborHours:   number;   // Total Labor Hours
-  laborPct:     number;   // Labor %
-  totalDeposit: number;
-  overShort:    number;
-  guestCount:   number;
+  netSales:       number;
+  laborCost:      number;   // Total Labor $ (0 if payroll not connected)
+  laborHours:     number;   // Total Labor Hours
+  laborPct:       number;   // Labor %
+  totalDeposit:   number;
+  overShort:      number;
+  guestCount:     number;
+  paidoutTotal?:   number;   // Cash paid out at register (comps, voids, petty cash)
+  locationNumber?: string;   // R365 numeric location ID (e.g. "1", "21")
 
   // Audit
   createdBy:    string;
