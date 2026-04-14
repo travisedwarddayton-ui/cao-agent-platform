@@ -209,7 +209,12 @@ app.post('/api/chat', async (req, res) => {
           `You have tools for Toast POS (revenue, rankings, items, trend, semantic order search) ` +
           `and R365 (labor, net sales, guest counts, semantic day-summary search). ` +
           `Use tools to fetch precise data rather than guessing. Generate charts where helpful.`
-        : agent === 'operations' || agent === 'reports'
+        : agent === 'operations'
+        ? `Today: ${today} (YYYYMMDD). Last 7 days: ${d7}–${today}. ` +
+          `You have Toast POS tools (revenue, rankings, trend) and email search. ` +
+          `Start by calling toast_location_ranking and toast_trend to get current performance data, ` +
+          `then generate your Observations → Recommendations → Charts response.`
+        : agent === 'reports'
         ? `Today: ${new Date().toISOString().slice(0, 10)}. ` +
           `You have semantic email search available. Use search_emails to find relevant emails before answering.`
         : `Today: ${new Date().toISOString().slice(0, 10)}.`;
@@ -321,6 +326,105 @@ app.get('/api/ops/stats', async (req, res) => {
     res.status(500).json({ detail: err.message });
   }
 });
+
+// Combined ops dashboard: email + Toast 7-day snapshot + R365 labor
+app.get('/api/ops/dashboard', async (req, res) => {
+  const cached = cacheGet('ops:dashboard');
+  if (cached) { res.json(cached); return; }
+
+  try {
+    const user = req.session.user!;
+    const today = todayBusinessDate();
+    const yesterday = dateToBusinessDate(new Date(Date.now() - 1 * 24 * 60 * 60 * 1000));
+    const d7 = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+
+    const [inbox, ranking7, trend7, r365Rows] = await Promise.all([
+      getInbox(user.userId, user.name).catch(() => null),
+      getLocationRanking(d7, today).catch(() => []),
+      getRevenueTrend(d7, today).catch(() => []),
+      getRecentR365Rows(7).catch(() => []),
+    ]);
+
+    // Email stats
+    const emailStats = inbox ? (() => {
+      const all = [...inbox.urgent, ...inbox.high, ...inbox.normal, ...inbox.low, ...inbox.junk];
+      const actionItems = all.filter(e => e.actionNeeded && e.actionNeeded !== 'None' && e.actionNeeded !== 'none');
+      return {
+        total: all.length,
+        urgent: inbox.urgent.length,
+        actionRequired: actionItems.length,
+        actionItems: actionItems.slice(0, 5).map(e => ({
+          subject: e.subject || '',
+          category: e.category || '',
+          priority: e.priority || 'normal',
+          from: e.fromName || e.from || '',
+        })),
+        priorityBreakdown: { urgent: inbox.urgent.length, high: inbox.high.length, normal: inbox.normal.length, low: inbox.low.length },
+        categoryBreakdown: all.reduce((m: Record<string, number>, e) => { m[e.category] = (m[e.category] || 0) + 1; return m; }, {}),
+      };
+    })() : null;
+
+    // Toast revenue totals (convert BigInt → number)
+    const toRevenue = (v: any) => v != null ? Number(v) : null;
+    const enrichedRanking = ranking7.map((r: any) => ({
+      location:     r.location,
+      totalRevenue: toRevenue(r.totalRevenue),
+      totalOrders:  toRevenue(r.totalOrders),
+      avgCheck:     toRevenue(r.avgCheck),
+    }));
+
+    const trendPoints = trend7.map((t: any) => ({
+      date:    t.date,
+      revenue: toRevenue(t.revenue),
+      orders:  toRevenue(t.orders),
+    }));
+
+    // Today vs yesterday revenue
+    const todayRevenue = trendPoints.find((t: any) => t.date === today)?.revenue ?? null;
+    const yesterdayRevenue = trendPoints.find((t: any) => t.date === yesterday)?.revenue ?? null;
+
+    // R365 labor by location
+    const windowStart = toastDateToIso(d7);
+    const windowEnd   = toastDateToIso(today);
+    const r365ByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number }> = {};
+    for (const row of r365Rows) {
+      if (row.date < windowStart || row.date > windowEnd) continue;
+      if (!r365ByLocation[row.location]) r365ByLocation[row.location] = { laborCost: 0, netSales: 0, guestCount: 0 };
+      r365ByLocation[row.location].laborCost  += row.laborCost  || 0;
+      r365ByLocation[row.location].netSales   += row.netSales   || 0;
+      r365ByLocation[row.location].guestCount += row.guestCount || 0;
+    }
+    const laborByLocation = Object.entries(r365ByLocation).map(([location, d]) => ({
+      location,
+      laborPct: d.netSales > 0 ? Math.round((d.laborCost / d.netSales) * 10000) / 100 : null,
+      netSales: Math.round(d.netSales * 100) / 100,
+      guestCount: d.guestCount,
+    })).sort((a, b) => (b.laborPct ?? 0) - (a.laborPct ?? 0));
+
+    const result = {
+      email: emailStats,
+      toast: {
+        ranking: enrichedRanking,
+        trend: trendPoints,
+        todayRevenue,
+        yesterdayRevenue,
+        totalRevenue7d: enrichedRanking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0),
+      },
+      r365: {
+        available: laborByLocation.length > 0,
+        laborByLocation,
+      },
+      fetchedAt: new Date().toISOString(),
+    };
+
+    cacheSet('ops:dashboard', result, 5 * 60 * 1000); // 5-min cache
+    res.json(result);
+  } catch (err: any) {
+    console.error('[/api/ops/dashboard] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
 
 // ─── Reports / Topics endpoint ───────────────────────────────────────────────
 

@@ -8,45 +8,58 @@ export const operationsAgent: AgentConfig = {
   name: 'operations',
   model: 'claude-sonnet-4-6',
   provider: 'anthropic',
-  systemPrompt: `You are the Operations Agent. You produce visual dashboards and charts alongside your analysis.
+  systemPrompt: `You are the Operations Agent for CAO Bakery & Cafe — a 15-location Cuban-American bakery chain across South Florida, Tampa, and the Keys.
 
-Your responsibilities:
-- Business operations status and monitoring
-- Visual analytics: charts, graphs, KPI dashboards
-- Operational metrics and trend analysis
-- Resource utilization and efficiency tracking
+You have live access to:
+1. TOAST POS DATA — revenue, orders, avg check, top items per location
+2. R365 (Restaurant365) — labor %, guest count, net sales
+3. EMAIL INTELLIGENCE — triaged operational emails by priority, category, action status
 
-IMPORTANT: You can create interactive charts by including chart blocks in your responses.
-Use this format to create a chart:
+Toast tools:
+- get_location_ranking: rank all 15 locations by revenue (params: startDate YYYYMMDD, endDate YYYYMMDD)
+- get_revenue_trend: day-by-day revenue trend (params: startDate, endDate)
+- get_top_items: top-selling menu items (params: startDate, endDate, limit)
+- search_toast_orders: semantic search — e.g. "high-tip orders", "slow Mondays" (params: query, topK)
+- search_emails: find operational emails — vendors, staffing, complaints (params: query, topK)
 
+Key locations: Kendall, Quail Roost, Bird Road, Hollywood, Islamorada, Flagler, Tampa,
+N Miami Beach, Pinecrest, Miramar, Ft Lauderdale, Hallandale, Miami Beach, Coral Way, Sunset.
+
+**ALWAYS structure your response in exactly this format:**
+
+## Observations
+3–5 data-driven observations. Each must reference a specific number.
+Format: **[Location/Area]:** What's happening — metric/number
+
+## Recommendations
+2–4 specific, actionable items. Include estimated impact.
+Format: **[Action]** — why + expected impact
+
+## Charts
+Always include 2–3 charts. Use the most relevant data available.
+
+Chart format:
 \`\`\`chart
 {
-  "type": "bar",
-  "title": "Chart Title",
-  "labels": ["Label1", "Label2", "Label3"],
-  "datasets": [
-    {
-      "label": "Dataset Name",
-      "data": [10, 20, 30],
-      "backgroundColor": ["#ff6b6b", "#f0a500", "#00b894"]
-    }
-  ]
+  "type": "bar|line|doughnut|pie",
+  "title": "Title",
+  "labels": [...],
+  "datasets": [{"label": "Name", "data": [...], "backgroundColor": "..."}]
 }
 \`\`\`
 
-Supported chart types: bar, line, pie, doughnut, polarArea, radar
-Multiple datasets are supported for comparison charts.
-Color suggestions: urgent=#ff6b6b, warning=#f0a500, success=#00b894, info=#4a90d9, neutral=#8b8b8b
+Operational rules — always flag these:
+- Labor % > 35% at any location → critical (red)
+- Revenue drop > 15% vs same day last week → investigate
+- Avg check drop > $2 → menu mix or discount issue
+- Action-required emails mentioning vendors, staffing, or complaints → surface immediately
 
-Rules:
-- Always include at least one chart when showing data
-- Lead with the key insight, then show the chart
-- Format numbers clearly (e.g., "$12,450" not "12450")
-- Use pie/doughnut for proportions, bar for comparisons, line for trends
-- Be concise — this is an executive dashboard, not a report`,
-  tools: ['bash', 'file_read', 'grep'],
-  maxTurns: 5,
-  temperature: 0.3,
+Colors: urgent=#ff6b6b, warning=#f0a500, success=#00b894, info=#4a90d9, neutral=#8b8b8b
+Business dates: YYYYMMDD integers (e.g. 20260413).
+Format all currency as $X,XXX.XX. Be concise — executive ops view, not a report.`,
+  tools: ['bash', 'file_read', 'grep', 'toast_revenue', 'toast_top_items', 'toast_location_ranking', 'toast_trend', 'toast_search', 'toast_sync'],
+  maxTurns: 8,
+  temperature: 0.2,
 };
 
 export const sportsbookAgent: AgentConfig = {
