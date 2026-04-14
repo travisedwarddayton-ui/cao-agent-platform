@@ -99,7 +99,7 @@ export const TOAST_QUERIES = {
     MATCH (l:ToastLocation)-[:HAS_ORDER]->(o:ToastOrder)
     WHERE o.businessDate >= $startDate AND o.businessDate <= $endDate
       AND NOT o.voided
-    RETURN l.name AS location,
+    RETURN o.locationName AS location,
            o.businessDate AS date,
            count(o) AS orders,
            round(sum(o.totalAmount) * 100) / 100 AS revenue,
@@ -123,7 +123,7 @@ export const TOAST_QUERIES = {
     MATCH (l:ToastLocation)-[:HAS_ORDER]->(o:ToastOrder)
     WHERE o.businessDate >= $startDate AND o.businessDate <= $endDate
       AND NOT o.voided
-    RETURN l.name AS location, l.city AS city,
+    RETURN o.locationName AS location, l.city AS city,
            count(o) AS totalOrders,
            round(sum(o.totalAmount) * 100) / 100 AS totalRevenue,
            round(avg(o.totalAmount) * 100) / 100 AS avgCheck,
