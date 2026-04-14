@@ -24,7 +24,7 @@ export function buildOrderEmbeddingText(order: {
   itemCount: number;
   guestCount: number;
   paymentTypes: string[];
-  serverName?: string;
+  serverName?: string | null;
 }): string {
   const date = String(order.businessDate);
   const dateStr = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
