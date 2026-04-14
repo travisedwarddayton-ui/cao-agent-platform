@@ -12,9 +12,9 @@ const AGENTS = {
     operations: {
         name: 'Operations',
         icon: '\uD83C\uDFED',
-        hint: 'Visual dashboards, charts, KPI analytics',
+        hint: 'Observations, recommendations & impact — all 15 locations',
         greeting: null,
-        autoBrief: "Show me an operations dashboard. Include charts for: 1) Email priority breakdown (pie chart), 2) Emails by category (bar chart), 3) Activity by hour (line chart). Use the data available and create clear, visually distinct charts. Lead with key metrics.",
+        autoBrief: null, // renderOpsDashboard handles briefing
     },
     sportsbook: {
         name: 'Sportsbook',
@@ -278,6 +278,8 @@ async function requestBriefing(agentId, prompt) {
         const text = data.response || data.detail || 'Could not load briefing.';
         if (isActive()) {
             appendMessage('agent', text);
+            // Re-render any chart blocks injected by the agent response
+            setTimeout(() => reRenderCharts(agentId), 80);
         } else {
             // User switched away — cache silently so it's ready when they return
             const icon = agent.icon;
@@ -304,17 +306,18 @@ function appendMessage(role, text) {
     const thread = document.getElementById('chat-thread');
     const agent = AGENTS[currentAgent];
 
+    // Use insertAdjacentHTML to avoid destroying existing canvas elements (chart.js)
     if (role === 'user') {
-        thread.innerHTML += `
+        thread.insertAdjacentHTML('beforeend', `
             <div class="msg msg-user">
                 <div class="msg-body">
                     <p>${escapeHtml(text)}</p>
                 </div>
                 <div class="msg-avatar msg-avatar-user">${userName[0].toUpperCase()}</div>
             </div>
-        `;
+        `);
     } else {
-        thread.innerHTML += `
+        thread.insertAdjacentHTML('beforeend', `
             <div class="msg msg-agent">
                 <div class="msg-avatar">${agent.icon}</div>
                 <div class="msg-body msg-body-md">
@@ -322,7 +325,7 @@ function appendMessage(role, text) {
                     ${formatMarkdown(text)}
                 </div>
             </div>
-        `;
+        `);
     }
     thread.scrollTop = thread.scrollHeight;
 }
@@ -790,14 +793,14 @@ async function renderCEOBriefing() {
 }
 
 /**
- * Operations Dashboard — renders charts from /api/ops/stats data.
+ * Operations Dashboard — KPI cards, revenue trend, location ranking, email intel, then AI analysis.
  */
 async function renderOpsDashboard() {
     const agentId = 'operations';
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
-    if (agentRendering[agentId]) return;  // already in-flight
+    if (agentRendering[agentId]) return;
     agentRendering[agentId] = true;
 
     if (isActive()) thread.innerHTML = `
@@ -810,87 +813,183 @@ async function renderOpsDashboard() {
         </div>`;
 
     try {
-        const resp = await fetch('/api/ops/stats');
-        if (!resp.ok) throw new Error('Failed to load ops stats');
+        const resp = await fetch('/api/ops/dashboard');
+        if (!resp.ok) throw new Error('Failed to load ops dashboard');
         const data = await resp.json();
 
+        const toast  = data.toast  || {};
+        const email  = data.email  || {};
+        const r365   = data.r365   || {};
+        const ranking = toast.ranking || [];
+        const trend   = toast.trend   || [];
+
+        const trendId    = `chart-ops-${_chartCounter++}`;
+        const rankingId  = `chart-ops-${_chartCounter++}`;
+        const laborId    = `chart-ops-${_chartCounter++}`;
         const priorityId = `chart-ops-${_chartCounter++}`;
-        const categoryId = `chart-ops-${_chartCounter++}`;
-        const hourlyId = `chart-ops-${_chartCounter++}`;
+
+        const fmt = v => v != null ? '$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
+        const pct = v => v != null ? v.toFixed(1) + '%' : '—';
+        const delta = (now, prev) => {
+            if (now == null || prev == null || prev === 0) return '';
+            const d = ((now - prev) / prev) * 100;
+            const sign = d >= 0 ? '▲' : '▼';
+            const color = d >= 0 ? '#00b894' : '#ff6b6b';
+            return ` <span style="color:${color};font-size:0.78rem">${sign}${Math.abs(d).toFixed(1)}%</span>`;
+        };
+
+        // Total 7d revenue across all locations
+        const total7d = toast.totalRevenue7d || ranking.reduce((s, r) => s + (r.totalRevenue || 0), 0);
+        const totalOrders7d = ranking.reduce((s, r) => s + (r.totalOrders || 0), 0);
+        const avgCheck7d = totalOrders7d > 0 ? total7d / totalOrders7d : null;
+        const todayRev = toast.todayRevenue;
+        const yestRev  = toast.yesterdayRevenue;
 
         let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83C\uDFED</div><div class="msg-body msg-body-md"><span class="msg-sender">Operations Agent</span>`;
+        html += `<div class="md-h2">Operations — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
 
-        html += `<div class="md-h2">Operations Dashboard — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
+        // ── KPI metric cards ──
+        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0">`;
 
-        // KPI cards
-        html += `<p>`;
-        html += `<strong>${data.totalEmails}</strong> total emails &nbsp;|&nbsp; `;
-        html += `<strong>${data.totalUnread}</strong> unread &nbsp;|&nbsp; `;
-        html += `<strong style="color:#ff6b6b">${data.actionRequired}</strong> action required`;
-        html += `</p>`;
+        // Today's revenue
+        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+            <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Today Revenue</div>
+            <div style="font-size:1.35rem;font-weight:700">${fmt(todayRev)}${delta(todayRev, yestRev)}</div>
+            <div style="font-size:0.72rem;opacity:.45;margin-top:3px">vs. yesterday</div>
+        </div>`;
 
-        // Priority breakdown chart
-        html += `<div class="md-h3">Priority Breakdown</div>`;
-        html += `<div class="chart-container"><canvas id="${priorityId}" style="max-height:280px"></canvas></div>`;
+        // 7-day total
+        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+            <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">7-Day Revenue</div>
+            <div style="font-size:1.35rem;font-weight:700">${fmt(total7d)}</div>
+            <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${totalOrders7d.toLocaleString()} orders</div>
+        </div>`;
 
-        // Category breakdown chart
-        html += `<div class="md-h3">By Category</div>`;
-        html += `<div class="chart-container"><canvas id="${categoryId}" style="max-height:280px"></canvas></div>`;
+        // Avg check
+        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+            <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Avg Check (7d)</div>
+            <div style="font-size:1.35rem;font-weight:700">${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : '—'}</div>
+            <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${ranking.length} locations</div>
+        </div>`;
 
-        // Activity by hour chart
-        const hours = Object.keys(data.activityByHour || {});
-        if (hours.length > 0) {
-            html += `<div class="md-h3">Activity Timeline</div>`;
-            html += `<div class="chart-container"><canvas id="${hourlyId}" style="max-height:250px"></canvas></div>`;
+        // Action emails
+        const urgentCount = email.urgent || 0;
+        const actionCount = email.actionRequired || 0;
+        const emailColor  = urgentCount > 0 ? '#ff6b6b' : actionCount > 0 ? '#f0a500' : 'inherit';
+        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+            <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Action Emails</div>
+            <div style="font-size:1.35rem;font-weight:700;color:${emailColor}">${actionCount}</div>
+            <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${urgentCount} urgent</div>
+        </div>`;
+
+        html += `</div>`; // end KPI grid
+
+        // ── Action items (if any) ──
+        if (email.actionItems && email.actionItems.length > 0) {
+            html += `<div class="md-h3">Action Required</div>`;
+            html += `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px">`;
+            for (const item of email.actionItems) {
+                const prioColor = item.priority === 'urgent' ? '#ff6b6b' : item.priority === 'high' ? '#f0a500' : '#4a90d9';
+                html += `<div style="background:rgba(255,255,255,0.04);border-left:3px solid ${prioColor};border-radius:6px;padding:8px 12px;font-size:0.82rem">
+                    <span style="font-weight:600">${item.subject || '(no subject)'}</span>
+                    <span style="opacity:.5;margin-left:8px">${item.category || ''} · ${item.from || ''}</span>
+                </div>`;
+            }
+            html += `</div>`;
         }
 
-        html += `<hr class="md-hr"><p style="opacity:0.5">Ask me to drill into any metric, compare time periods, or generate a custom chart.</p>`;
+        // ── Revenue trend chart ──
+        if (trend.length > 0) {
+            html += `<div class="md-h3">7-Day Revenue Trend</div>`;
+            html += `<div class="chart-container"><canvas id="${trendId}" style="max-height:240px"></canvas></div>`;
+        }
+
+        // ── Location ranking chart ──
+        if (ranking.length > 0) {
+            html += `<div class="md-h3">Location Performance (7-day revenue)</div>`;
+            html += `<div class="chart-container"><canvas id="${rankingId}" style="max-height:320px"></canvas></div>`;
+        }
+
+        // ── Labor % chart ──
+        const laborData = r365.laborByLocation?.filter(l => l.laborPct != null && l.laborPct > 0) || [];
+        if (laborData.length > 0) {
+            html += `<div class="md-h3">Labor % by Location <span style="opacity:.5;font-size:.8rem">Target: &lt;35%</span></div>`;
+            html += `<div class="chart-container"><canvas id="${laborId}" style="max-height:320px"></canvas></div>`;
+        }
+
+        // ── Email priority chart ──
+        const pb = email.priorityBreakdown || {};
+        if ((pb.urgent || 0) + (pb.high || 0) + (pb.normal || 0) + (pb.low || 0) > 0) {
+            html += `<div class="md-h3">Email Priority</div>`;
+            html += `<div class="chart-container"><canvas id="${priorityId}" style="max-height:220px"></canvas></div>`;
+        }
+
+        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.82rem">Analyzing operations — observations loading below...</p>`;
         html += `</div></div>`;
 
-        // Build chart configs before early return so they're available when the tab is clicked
-        const pb = data.priorityBreakdown || {};
-        const cats = data.categoryBreakdown || {};
-        const catLabels = Object.keys(cats).map(c => c.replace(/_/g, ' '));
-        const catValues = Object.values(cats);
-
+        // ── Build chart configs ──
         agentChartData['operations'] = {};
-        agentChartData['operations'][priorityId] = {
-            type: 'doughnut',
-            title: 'Email Priority Distribution',
-            labels: ['Urgent', 'High', 'Normal', 'Low', 'Junk'],
-            datasets: [{
-                data: [pb.urgent || 0, pb.high || 0, pb.normal || 0, pb.low || 0, pb.junk || 0],
-                backgroundColor: ['#ff6b6b', '#f0a500', '#4a90d9', '#00b894', '#8b8b8b'],
-            }],
-        };
-        agentChartData['operations'][categoryId] = {
-            type: 'bar',
-            title: 'Emails by Category',
-            labels: catLabels,
-            datasets: [{
-                label: 'Emails',
-                data: catValues,
-                backgroundColor: '#4f8ff7',
-                borderRadius: 6,
-            }],
-        };
 
-        if (hours.length > 0) {
-            const sortedHours = Array.from({ length: 24 }, (_, i) => i);
-            agentChartData['operations'][hourlyId] = {
+        if (trend.length > 0) {
+            agentChartData['operations'][trendId] = {
                 type: 'line',
-                title: 'Email Activity by Hour',
-                labels: sortedHours.map(h => `${h}:00`),
+                title: '7-Day Revenue Trend',
+                labels: trend.map(t => {
+                    const s = String(t.date);
+                    return `${s.slice(4,6)}/${s.slice(6,8)}`;
+                }),
                 datasets: [{
-                    label: 'Emails',
-                    data: sortedHours.map(h => data.activityByHour[h] || 0),
-                    borderColor: '#4a90d9',
-                    backgroundColor: 'rgba(74,144,217,0.1)',
+                    label: 'Revenue',
+                    data: trend.map(t => t.revenue || 0),
+                    borderColor: '#4f8ff7',
+                    backgroundColor: 'rgba(79,143,247,0.12)',
                     fill: true,
-                    tension: 0.4,
-                    borderWidth: 2,
-                    pointRadius: 3,
-                    pointBackgroundColor: '#4a90d9',
+                    tension: 0.35,
+                    borderWidth: 2.5,
+                    pointRadius: 4,
+                    pointBackgroundColor: trend.map((t, i) => i === trend.length - 1 ? '#f0a500' : '#4f8ff7'),
+                }],
+            };
+        }
+
+        if (ranking.length > 0) {
+            const sortedRanking = [...ranking].sort((a, b) => (b.totalRevenue || 0) - (a.totalRevenue || 0));
+            agentChartData['operations'][rankingId] = {
+                type: 'bar',
+                title: 'Revenue by Location (7 days)',
+                labels: sortedRanking.map(r => r.location),
+                datasets: [{
+                    label: 'Revenue',
+                    data: sortedRanking.map(r => r.totalRevenue || 0),
+                    backgroundColor: sortedRanking.map((_, i) => i === 0 ? '#00b894' : i >= sortedRanking.length - 2 ? '#ff6b6b' : '#4f8ff7'),
+                    borderRadius: 5,
+                }],
+            };
+        }
+
+        if (laborData.length > 0) {
+            agentChartData['operations'][laborId] = {
+                type: 'bar',
+                title: 'Labor % (7-day avg)',
+                labels: laborData.map(l => l.location),
+                datasets: [{
+                    label: 'Labor %',
+                    data: laborData.map(l => l.laborPct),
+                    backgroundColor: laborData.map(l => (l.laborPct || 0) > 35 ? '#ff6b6b' : (l.laborPct || 0) > 28 ? '#f0a500' : '#00b894'),
+                    borderRadius: 5,
+                }],
+                yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
+            };
+        }
+
+        if ((pb.urgent || 0) + (pb.high || 0) + (pb.normal || 0) + (pb.low || 0) > 0) {
+            agentChartData['operations'][priorityId] = {
+                type: 'doughnut',
+                title: 'Email Priority Distribution',
+                labels: ['Urgent', 'High', 'Normal', 'Low'],
+                datasets: [{
+                    data: [pb.urgent || 0, pb.high || 0, pb.normal || 0, pb.low || 0],
+                    backgroundColor: ['#ff6b6b', '#f0a500', '#4a90d9', '#00b894'],
                 }],
             };
         }
@@ -900,9 +999,23 @@ async function renderOpsDashboard() {
         if (!isActive()) return;
         thread.innerHTML = html;
         thread.scrollTop = thread.scrollHeight;
-
-        // Render all charts
         setTimeout(() => reRenderCharts('operations'), 100);
+
+        // ── AI Analysis — observations + recommendations ──
+        const topLoc   = ranking.length > 0 ? ranking[0]?.location : null;
+        const botLoc   = ranking.length > 0 ? ranking[ranking.length - 1]?.location : null;
+        const highLabor = laborData.filter(l => (l.laborPct || 0) > 35).map(l => `${l.location} ${l.laborPct?.toFixed(1)}%`);
+
+        const brief = [
+            `Today: ${new Date().toISOString().slice(0, 10)} (${new Date().toLocaleDateString('en-US', { weekday: 'long' })}).`,
+            `7-day chain revenue: ${fmt(total7d)} across ${ranking.length} locations, ${totalOrders7d.toLocaleString()} orders, avg check ${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : 'unknown'}.`,
+            todayRev != null ? `Today so far: ${fmt(todayRev)}${yestRev != null ? ` (yesterday was ${fmt(yestRev)})` : ''}.` : '',
+            topLoc ? `Top performer: ${topLoc} (${fmt(ranking[0]?.totalRevenue)}). Lowest: ${botLoc} (${fmt(ranking[ranking.length-1]?.totalRevenue)}).` : '',
+            highLabor.length > 0 ? `CRITICAL — labor > 35%: ${highLabor.join(', ')}.` : 'No labor overruns detected.',
+            email.actionRequired > 0 ? `${email.actionRequired} action-required emails, ${email.urgent} urgent.` : 'No urgent emails.',
+        ].filter(Boolean).join(' ');
+
+        requestBriefing('operations', brief);
 
     } catch (err) {
         console.error('[ops dashboard]', err);
