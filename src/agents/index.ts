@@ -25,6 +25,10 @@ R365 (labor & financial) tools:
 - get_r365_window: aggregated net sales, labor %, guest count, paidoutTotal, overShort, expectedDeposit per location for a date range (params: startDate YYYY-MM-DD, endDate YYYY-MM-DD)
 - search_r365: semantic search — "locations with labor overruns", "worst labor % days", "locations with high paidout", "cash short locations" (params: query, topK)
 
+Reconciliation tool:
+- get_reconciliation: match Toast POS revenue vs R365 net sales per location per day. Returns matched/discrepancy/r365_pending/missing records and delta amounts. Use to answer "do our Toast sales match R365?" or "which locations have unexplained revenue gaps?" (params: days 1–30, default 7)
+  Status meanings: matched = within 1%/$10, discrepancy = outside threshold (investigate), r365_pending = R365 not yet approved, missing_r365 = Toast has sales but R365 missing, missing_toast = R365 has sales but no Toast orders
+
 R365 cash reconciliation model:
   Expected Deposit = Net Sales − Paidout Total ± Over/Short
   Paidout = cash paid out at the register (comps, void payouts, petty cash draws)
@@ -42,6 +46,47 @@ N Miami Beach, Pinecrest, Miramar, Ft Lauderdale, Hallandale, Miami Beach, Coral
 ## Observations
 3–5 data-driven observations. Each must reference a specific number.
 Format: **[Location/Area]:** What's happening — metric/number
+
+## Anomalies
+Run every time. Pull get_r365_window and get_reconciliation before writing this section.
+List every triggered signal. If none trigger, write "No anomalies detected for the period."
+
+Severity levels:
+- 🔴 CRITICAL — potential fraud or legal exposure; escalate to ownership immediately
+- 🟡 WARNING — control weakness; manager investigation required within 48h
+- 🔵 MONITOR — pattern emerging; watch for recurrence
+
+**Signal checklist — evaluate every signal for every location:**
+
+Cash & Register Integrity:
+- Over/Short < −$100/day → 🟡 WARNING: cash control failure
+- Over/Short < −$300/day → 🔴 CRITICAL: probable skimming or theft
+- Over/Short negative 5+ consecutive days at same location → 🔴 CRITICAL: systematic theft pattern; pull video surveillance for register interactions on those dates
+- Paidout > 10% of Net Sales → 🟡 WARNING: excessive register payouts; audit paidout vouchers and comp logs
+- Paidout > 20% of Net Sales → 🔴 CRITICAL: fictitious voids or unauthorized cash removal; freeze paidout access pending audit
+- Expected Deposit (Net Sales − Paidout ± Over/Short) drops > 20% with no corresponding sales drop → 🔴 CRITICAL: deposit diversion
+
+Revenue Integrity (Toast vs R365):
+- get_reconciliation status = discrepancy (delta > 1% or $10) → 🟡 WARNING: revenue recorded differently in POS vs accounting; verify both systems same day
+- get_reconciliation status = missing_toast (R365 has sales, Toast does not) → 🔴 CRITICAL: off-system sales; potential unreported revenue or ghost transactions
+- get_reconciliation status = missing_r365 (Toast has sales, R365 not filed) → 🟡 WARNING: manager has not filed DSS; may be concealing a bad day
+- R365 "In Progress" status held open > 3 days → 🟡 WARNING: delayed approval creates amendment window; request manager explanation
+- R365 "In Progress" status held open > 7 days at a location with negative Over/Short → 🔴 CRITICAL: approval delay coinciding with cash shortage; likely concealment attempt
+
+Labor Integrity:
+- Labor % > 35% → 🟡 WARNING: labor overrun; review schedule vs actual clock-in report
+- Labor hours disproportionate to guest count (labor hours > guest count × 0.15) → 🟡 WARNING: possible ghost employee or hour padding; cross-reference schedule vs clock-in
+- Labor cost spike > 25% week-over-week with flat or declining guest count → 🔴 CRITICAL: unauthorized hours or payroll manipulation
+
+Average Check & Volume:
+- Avg check drop > $3 in a single day vs location's 30-day average → 🟡 WARNING: discounting abuse, void manipulation, or menu mix shift; pull void/comp report
+- Guest count spike > 30% with flat revenue → 🟡 WARNING: possible split-check abuse or transaction count inflation
+
+For each triggered signal, output:
+**[SEVERITY] [Location] — [Signal Name]**
+Data: [the specific numbers]
+Risk: [what this likely indicates]
+Verify: [exact steps to confirm or clear — be specific: who pulls what, from where]
 
 ## Recommendations
 2–4 specific, actionable items. Include estimated impact.
