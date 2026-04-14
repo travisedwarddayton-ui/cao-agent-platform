@@ -61,9 +61,15 @@ export async function getLatestSales(): Promise<R365DailySalesResult | null> {
  * Incremental sync — exports and stores the most recent data.
  * Called by Cloud Scheduler hourly.
  * Writes to both collections so both the snapshot and level-0 store stay current.
+ * Retries once on failure.
  */
 export async function runScrapeAndStore(): Promise<R365DailySalesResult> {
-  const result = await scrapeCSV();
+  let result = await scrapeCSV();
+  if (result.errors.length > 0 && result.rows.length === 0) {
+    console.warn('[r365] First attempt failed, retrying in 5s...');
+    await new Promise(r => setTimeout(r, 5000));
+    result = await scrapeCSV();
+  }
   if (result.rows.length > 0) {
     // Write to snapshot collection (fast, replaces last result)
     await saveR365Result(result);
@@ -93,14 +99,32 @@ export async function runLevel0Sync(): Promise<{ total: number; errors: string[]
 
 // ─── Core scraper ─────────────────────────────────────────────────────────────
 
+// Deduplicates concurrent scrape calls — only one browser at a time
+let _scrapeInProgress: Promise<R365DailySalesResult> | null = null;
+
 async function scrapeCSV(allHistory = false): Promise<R365DailySalesResult> {
+  if (!allHistory && _scrapeInProgress) {
+    console.log('[r365] Scrape already in progress, waiting for it...');
+    return _scrapeInProgress;
+  }
+  const promise = _scrapeCSVCore(allHistory).finally(() => { _scrapeInProgress = null; });
+  if (!allHistory) _scrapeInProgress = promise;
+  return promise;
+}
+
+async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult> {
   const errors: string[] = [];
   let rows: R365DailySalesRow[] = [];
   const reportDate = new Date().toISOString().slice(0, 10);
 
   const browser = await chromium.launch({
     headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+    ],
   });
 
   const context = await browser.newContext({
@@ -114,16 +138,16 @@ async function scrapeCSV(allHistory = false): Promise<R365DailySalesResult> {
   try {
     // ── Login ────────────────────────────────────────────────────────────────
     console.log('[r365] Logging in...');
-    await page.goto(R365_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForSelector('input[type="password"]', { timeout: 20000 });
+    await page.goto(R365_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForSelector('input[type="password"]', { timeout: 30000 });
     await page.fill('input[type="text"], input[type="email"]', USERNAME);
     await page.fill('input[type="password"]', PASSWORD);
     await page.click('button[type="submit"]');
-    await page.waitForURL('**/react/**', { timeout: 30000 });
+    await page.waitForURL('**/react/**', { timeout: 60000 });
     console.log('[r365] Logged in at:', page.url());
 
     // ── Navigate to daily sales ──────────────────────────────────────────────
-    await page.goto(DAILY_SALES_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.goto(DAILY_SALES_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
     // R365 uses AG Grid (div-based virtual rows) — wait for whichever selector appears first
     await Promise.any([
       page.waitForSelector('table tbody tr', { timeout: 50000 }),

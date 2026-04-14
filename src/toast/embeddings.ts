@@ -80,6 +80,57 @@ export async function embedOrdersBatch(
 }
 
 /**
+ * Backfill embeddings for all ToastOrder nodes that don't have one yet.
+ * Processes in batches; call until returns 0 to fully catch up.
+ */
+export async function backfillOrderEmbeddings(batchSize = 200): Promise<number> {
+  const unembedded = await query<{
+    guid: string; locationName: string; businessDate: number; openedDate: string;
+    totalAmount: number; tipAmount: number; discountAmount: number; source: string;
+    diningOption: string; topItems: string[]; itemCount: number; guestCount: number;
+    paymentTypes: string[]; serverName: string | null;
+  }>(
+    `MATCH (o:ToastOrder)
+     WHERE o.embedding IS NULL AND NOT o.voided
+     RETURN o.guid AS guid, o.locationName AS locationName, o.businessDate AS businessDate,
+            o.openedDate AS openedDate, o.totalAmount AS totalAmount, o.tipAmount AS tipAmount,
+            o.discountAmount AS discountAmount, o.source AS source, o.diningOption AS diningOption,
+            o.topItems AS topItems, o.itemCount AS itemCount, o.guestCount AS guestCount,
+            o.paymentTypes AS paymentTypes, o.serverName AS serverName
+     LIMIT $batchSize`,
+    { batchSize },
+  );
+
+  if (unembedded.length === 0) {
+    console.log('[toast-embeddings] All orders already have embeddings');
+    return 0;
+  }
+
+  const toEmbed = unembedded.map(o => ({
+    guid: o.guid,
+    embeddingText: buildOrderEmbeddingText(o),
+  }));
+
+  console.log(`[toast-embeddings] Backfilling ${toEmbed.length} orders...`);
+  return embedOrdersBatch(toEmbed);
+}
+
+/**
+ * Backfill ALL unembedded orders in a background loop.
+ */
+export async function backfillAllOrderEmbeddings(): Promise<number> {
+  let total = 0;
+  let batch: number;
+  do {
+    batch = await backfillOrderEmbeddings(200);
+    total += batch;
+    if (batch > 0) console.log(`[toast-embeddings] Backfill progress: ${total} embedded`);
+  } while (batch > 0);
+  console.log(`[toast-embeddings] Backfill complete: ${total} total`);
+  return total;
+}
+
+/**
  * Semantic search across all orders.
  * Examples: "busy Saturday mornings in Islamorada", "large group dine-in orders"
  */
