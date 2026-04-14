@@ -42,12 +42,13 @@ const AGENTS = {
     },
 };
 
-let currentAgent = 'finance';
+let currentAgent = null;
 let conversations = {};
 let emailConversationHistory = [];
 let agentThreads = {};       // preserve chat thread HTML per agent
 let agentBriefed = {};       // track which agents have already been briefed
 let agentChartData = {};     // preserve chart configs per agent for re-rendering
+let agentRendering = {};     // true while a background render is in-flight for that agent
 let _financeRefreshScheduled = false;  // prevent duplicate auto-refresh timers
 let userName = 'User';
 let userPicture = null;
@@ -63,6 +64,21 @@ let userPicture = null;
         const data = await resp.json();
         userName = data.user.name;
         userPicture = data.user.picture || null;
+
+        // Pre-populate static agents immediately — no API call needed
+        for (const [id, agent] of Object.entries(AGENTS)) {
+            if (agent.greeting) {
+                agentThreads[id] = `
+                    <div class="msg msg-agent">
+                        <div class="msg-avatar">${agent.icon}</div>
+                        <div class="msg-body">
+                            <span class="msg-sender">${agent.name} Agent</span>
+                            <p>${agent.greeting}</p>
+                        </div>
+                    </div>`;
+                agentBriefed[id] = true;
+            }
+        }
 
         const topbarUser = document.getElementById('topbar-user');
         if (topbarUser) {
@@ -187,8 +203,17 @@ function switchAgent(btn) {
     const hasSaved = agentThreads[agentId] && agentThreads[agentId].trim();
     if (hasSaved) {
         thread.innerHTML = agentThreads[agentId];
-        // Re-render any charts that were in the saved thread
         reRenderCharts(agentId);
+    } else if (agentRendering[agentId]) {
+        // Render already in-flight from backgroundWarmup — show spinner and let it land
+        thread.innerHTML = `
+            <div class="msg msg-agent">
+                <div class="msg-avatar">${agent.icon}</div>
+                <div class="msg-body">
+                    <span class="msg-sender">${agent.name} Agent</span>
+                    <div class="typing-dots"><span></span><span></span><span></span></div>
+                </div>
+            </div>`;
     } else if (agentId === 'operations' && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -202,23 +227,9 @@ function switchAgent(btn) {
         agentBriefed[agentId] = true;
         renderReportsDashboard();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
-        // First visit + has autoBrief — run it once
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
-        console.log(`[switchAgent] Firing autoBrief for ${agentId}`);
         requestBriefing(agentId, agent.autoBrief);
-    } else if (agent.greeting && !agentBriefed[agentId]) {
-        // First visit + has greeting — show it once
-        thread.innerHTML = `
-            <div class="msg msg-agent">
-                <div class="msg-avatar">${agent.icon}</div>
-                <div class="msg-body">
-                    <span class="msg-sender">${agent.name} Agent</span>
-                    <p>${agent.greeting}</p>
-                </div>
-            </div>
-        `;
-        agentBriefed[agentId] = true;
     } else {
         thread.innerHTML = '';
     }
@@ -683,6 +694,8 @@ async function renderCEOBriefing() {
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
+    if (agentRendering[agentId]) return;  // already in-flight
+    agentRendering[agentId] = true;
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
@@ -752,6 +765,7 @@ async function renderCEOBriefing() {
 
         agentThreads['email'] = html;
         agentBriefed['email'] = true;
+        agentRendering['email'] = false;
 
         if (isActive()) {
             thread.innerHTML = html;
@@ -760,6 +774,7 @@ async function renderCEOBriefing() {
 
     } catch (err) {
         console.error('[CEO briefing]', err);
+        agentRendering['email'] = false;
         if (isActive()) {
             thread.innerHTML = `
                 <div class="msg msg-agent">
@@ -781,6 +796,8 @@ async function renderOpsDashboard() {
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
+    if (agentRendering[agentId]) return;  // already in-flight
+    agentRendering[agentId] = true;
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
@@ -829,19 +846,14 @@ async function renderOpsDashboard() {
         html += `<hr class="md-hr"><p style="opacity:0.5">Ask me to drill into any metric, compare time periods, or generate a custom chart.</p>`;
         html += `</div></div>`;
 
-        agentThreads['operations'] = html;
-        agentChartData['operations'] = {};
-        if (!isActive()) return;
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
-
-        // Build chart configs and save for re-rendering
+        // Build chart configs before early return so they're available when the tab is clicked
         const pb = data.priorityBreakdown || {};
         const cats = data.categoryBreakdown || {};
         const catLabels = Object.keys(cats).map(c => c.replace(/_/g, ' '));
         const catValues = Object.values(cats);
 
-        const priorityConfig = {
+        agentChartData['operations'] = {};
+        agentChartData['operations'][priorityId] = {
             type: 'doughnut',
             title: 'Email Priority Distribution',
             labels: ['Urgent', 'High', 'Normal', 'Low', 'Junk'],
@@ -850,8 +862,7 @@ async function renderOpsDashboard() {
                 backgroundColor: ['#ff6b6b', '#f0a500', '#4a90d9', '#00b894', '#8b8b8b'],
             }],
         };
-
-        const categoryConfig = {
+        agentChartData['operations'][categoryId] = {
             type: 'bar',
             title: 'Emails by Category',
             labels: catLabels,
@@ -863,12 +874,9 @@ async function renderOpsDashboard() {
             }],
         };
 
-        agentChartData['operations'][priorityId] = priorityConfig;
-        agentChartData['operations'][categoryId] = categoryConfig;
-
         if (hours.length > 0) {
             const sortedHours = Array.from({ length: 24 }, (_, i) => i);
-            const hourlyConfig = {
+            agentChartData['operations'][hourlyId] = {
                 type: 'line',
                 title: 'Email Activity by Hour',
                 labels: sortedHours.map(h => `${h}:00`),
@@ -884,14 +892,20 @@ async function renderOpsDashboard() {
                     pointBackgroundColor: '#4a90d9',
                 }],
             };
-            agentChartData['operations'][hourlyId] = hourlyConfig;
         }
+
+        agentThreads['operations'] = html;
+        agentRendering['operations'] = false;
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
 
         // Render all charts
         setTimeout(() => reRenderCharts('operations'), 100);
 
     } catch (err) {
         console.error('[ops dashboard]', err);
+        agentRendering['operations'] = false;
         if (isActive()) thread.innerHTML = `
             <div class="msg msg-agent">
                 <div class="msg-avatar">\uD83C\uDFED</div>
@@ -912,6 +926,8 @@ async function renderReportsDashboard() {
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
+    if (agentRendering[agentId]) return;  // already in-flight
+    agentRendering[agentId] = true;
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
@@ -1059,12 +1075,14 @@ async function renderReportsDashboard() {
 
         agentThreads['reports'] = html;
         agentBriefed['reports'] = true;
+        agentRendering['reports'] = false;
         if (!isActive()) return;
         thread.innerHTML = html;
         thread.scrollTop = thread.scrollHeight;
 
     } catch (err) {
         console.error('[reports dashboard]', err);
+        agentRendering['reports'] = false;
         if (!isActive()) return;
         thread.innerHTML = `
             <div class="msg msg-agent">
@@ -1157,6 +1175,8 @@ async function renderFinanceDashboard() {
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
+    if (agentRendering[agentId]) return;  // already in-flight
+    agentRendering[agentId] = true;
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
@@ -1173,13 +1193,14 @@ async function renderFinanceDashboard() {
             fetch('/api/finance/insights').catch(() => null),
         ]);
         if (!resp.ok) throw new Error('Failed to load finance data');
-        if (!isActive()) return;
         const [data, insights] = await Promise.all([
             resp.json(),
             insightsResp?.ok ? insightsResp.json() : Promise.resolve(null),
         ]);
 
         const s = data.summary || {};
+        const isR365Only = data.dataSource === 'r365';
+        const isLiveToast = data.dataSource === 'live-toast';
         const fmt = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         const fmtN = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
         const fmtPct = (n) => n == null ? '—' : Number(n).toFixed(1) + '%';
@@ -1193,11 +1214,24 @@ async function renderFinanceDashboard() {
         html += `<div class="md-h2">Financial Dashboard — ${today}</div>`;
         html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations · Last 7 days${fetchedLabel ? ' &nbsp;·&nbsp; updated ' + fetchedLabel : ''}</p>`;
 
+        // Banner when showing R365-only data (Toast Neo4j still loading from backfill)
+        if (isR365Only) {
+            html += `<div style="background:rgba(240,165,0,0.1);border:1px solid rgba(240,165,0,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#f0a500">
+                ⏳ <strong>R365 data</strong> — Toast POS syncing in background. Order counts and tips will appear shortly.
+            </div>`;
+        }
+        // Banner when live Toast API data used (both databases were empty on first load)
+        if (isLiveToast) {
+            html += `<div style="background:rgba(74,144,217,0.1);border:1px solid rgba(74,144,217,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#4a90d9">
+                ⚡ <strong>Live data</strong> — Pulled directly from Toast POS. Background sync in progress — labor % and trends will populate shortly.
+            </div>`;
+        }
+
         // ── KPI tiles ─────────────────────────────────────────────────────────
         html += `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;margin:16px 0">`;
 
         const tiles = [
-            { label: 'Total Revenue', value: fmt(s.totalRevenue), color: '#00b894', icon: '💰' },
+            { label: isR365Only ? 'Net Sales (R365)' : isLiveToast ? 'Revenue (Live)' : 'Total Revenue', value: fmt(s.totalRevenue), color: '#00b894', icon: '💰' },
             { label: 'Total Orders',  value: fmtN(s.totalOrders),  color: '#4a90d9', icon: '🧾' },
             { label: 'Avg Check',     value: fmt(s.avgCheck),      color: '#a78bfa', icon: '📊' },
             { label: 'Total Tips',    value: fmt(s.totalTips),     color: '#34d399', icon: '⭐' },
@@ -1346,22 +1380,15 @@ async function renderFinanceDashboard() {
         html += `<hr class="md-hr"><p style="opacity:0.45;font-size:0.8rem">Ask me to compare locations, drill into a specific date range, or analyze labor trends.</p>`;
         html += `</div></div>`;
 
-        agentThreads['finance'] = html;
+        // Build all chart configs before early return so re-render works after tab switch
         agentChartData['finance'] = agentChartData['finance'] || {};
-        if (!isActive()) return;
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
-
-        // Build chart configs
         const revColors = ranking.map((_, i) => `hsl(${(i * 23) % 360}, 65%, 55%)`);
-
         agentChartData['finance'][revChartId] = {
             type: 'bar',
             title: 'Revenue by Location (7-day)',
             labels: ranking.map(r => r.location),
             datasets: [{ label: 'Revenue', data: ranking.map(r => r.totalRevenue || 0), backgroundColor: revColors, borderRadius: 6 }],
         };
-
         if (laborData.length > 0) {
             agentChartData['finance'][laborChartId] = {
                 type: 'bar',
@@ -1375,7 +1402,6 @@ async function renderFinanceDashboard() {
                 }],
             };
         }
-
         if (trend.length > 1) {
             const trendLabels = trend.map(t => {
                 const s = String(t.date);
@@ -1399,28 +1425,41 @@ async function renderFinanceDashboard() {
             };
         }
 
+        agentThreads['finance'] = html;
+        agentRendering['finance'] = false;
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
+
         setTimeout(() => reRenderCharts('finance'), 100);
 
         // Silent background refresh — trigger server-side syncs, then re-render once with fresh data
         if (!_financeRefreshScheduled) {
             _financeRefreshScheduled = true;
-            const hasData = ranking.length > 0;
-            if (hasData) {
-                // Real data present — trigger background syncs to stay fresh
+            if (!isR365Only && !isLiveToast) {
+                // Full Toast data — trigger background syncs for freshness
                 fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
                 fetch('/api/r365/sync',  { method: 'POST' }).catch(() => {});
             }
-            // If no data yet (backfill still running), poll every 15s; otherwise 45s
+            if (isLiveToast) {
+                // Live Toast pulled — kick off background ingest so Neo4j gets populated
+                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
+            }
+            // live-toast: re-render in 15s (cache TTL) — ingest should be populating Neo4j now
+            // R365-only: re-render in 20s — Toast backfill should be done by then
+            // Full Toast data: re-render in 45s
+            const delay = isLiveToast ? 15000 : isR365Only ? 20000 : (ranking.length > 0 ? 45000 : 15000);
             setTimeout(() => {
                 _financeRefreshScheduled = false;
                 agentThreads['finance'] = '';
                 agentBriefed['finance'] = false;
                 if (currentAgent === 'finance') renderFinanceDashboard().catch(() => {});
-            }, hasData ? 45000 : 15000);
+            }, delay);
         }
 
     } catch (err) {
         console.error('[finance dashboard]', err);
+        agentRendering['finance'] = false;
         if (isActive()) thread.innerHTML = `
             <div class="msg msg-agent">
                 <div class="msg-avatar">\uD83D\uDCB0</div>

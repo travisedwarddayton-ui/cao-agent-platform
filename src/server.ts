@@ -896,22 +896,12 @@ app.get('/api/finance/dashboard', async (req, res) => {
       getRecentR365Rows(7).catch(() => []),
     ]);
 
-    // Use whatever Neo4j has — backfill runs on login and populates within ~20s.
-    // The client re-renders after 45s so fresh data appears automatically.
-    const ranking = ranking7, topItems = topItems7, trend = trend7;
-
-    const totalRevenue = ranking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
-    const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
-    const totalTips    = ranking.reduce((s: number, r: any) => s + (r.totalTips || 0), 0);
-
-    // Aggregate R365 rows over the same 7-day window as Toast, keyed by location.
-    // Both sides now use YYYY-MM-DD so string comparison is correct across year boundaries.
+    // Aggregate R365 rows by location (always available from MongoDB)
     const windowStart = toastDateToIso(d7);
     const windowEnd   = toastDateToIso(today);
 
     const r365ByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number; laborHours: number; days: number }> = {};
     for (const row of r365Rows) {
-      // getRecentR365Rows(7) already filters by date; belt-and-suspenders window check
       if (row.date < windowStart || row.date > windowEnd) continue;
       if (!r365ByLocation[row.location]) {
         r365ByLocation[row.location] = { laborCost: 0, netSales: 0, guestCount: 0, laborHours: 0, days: 0 };
@@ -924,46 +914,116 @@ app.get('/api/finance/dashboard', async (req, res) => {
       agg.days       += 1;
     }
 
-    const enrichedRanking = ranking.map((r: any) => {
-      const agg = r365ByLocation[r.location];
-      // Derive labor % from period totals — never average daily %s
-      const laborPct = agg && agg.netSales > 0 ? Math.round((agg.laborCost / agg.netSales) * 10000) / 100 : null;
-      return {
-        ...r,
-        laborPct,
-        laborCost:   agg?.laborCost   ?? null,
-        laborHours:  agg?.laborHours  ?? null,
-        netSales:    agg?.netSales    ?? null,
-        guestCount:  agg?.guestCount  ?? null,
-        r365Days:    agg?.days        ?? 0,
-      };
-    });
+    let dataSource: 'toast' | 'r365' = 'toast';
+    let enrichedRanking: any[];
+    let topItems = topItems7;
+    let trend = trend7;
 
-    // avgLaborPct = chain-wide labor cost / chain-wide net sales (not average of per-location %s)
-    const chainLaborCost = enrichedRanking.reduce((s: number, r: any) => s + (r.laborCost || 0), 0);
-    const chainNetSales  = enrichedRanking.reduce((s: number, r: any) => s + (r.netSales  || 0), 0);
+    if (ranking7.length > 0) {
+      // Toast data in Neo4j — use it as primary, enrich with R365 labor
+      enrichedRanking = ranking7.map((r: any) => {
+        const agg = r365ByLocation[r.location];
+        const laborPct = agg && agg.netSales > 0 ? Math.round((agg.laborCost / agg.netSales) * 10000) / 100 : null;
+        return {
+          ...r,
+          laborPct,
+          laborCost:  agg?.laborCost  ?? null,
+          laborHours: agg?.laborHours ?? null,
+          netSales:   agg?.netSales   ?? null,
+          guestCount: agg?.guestCount ?? null,
+          r365Days:   agg?.days       ?? 0,
+        };
+      });
+    } else if (Object.keys(r365ByLocation).length > 0) {
+      // Toast Neo4j not yet populated (backfill still running) — derive ranking from R365
+      // The CEO sees real net sales and labor % immediately; Toast order detail fills in on re-render
+      dataSource = 'r365';
+      enrichedRanking = Object.entries(r365ByLocation).map(([location, d]) => ({
+        location,
+        totalRevenue: Math.round(d.netSales * 100) / 100,   // net sales as revenue proxy
+        totalOrders:  null,
+        avgCheck:     null,
+        totalTips:    null,
+        laborPct:     d.netSales > 0 ? Math.round((d.laborCost / d.netSales) * 10000) / 100 : null,
+        laborCost:    Math.round(d.laborCost * 100) / 100,
+        laborHours:   Math.round(d.laborHours * 100) / 100,
+        netSales:     Math.round(d.netSales * 100) / 100,
+        guestCount:   d.guestCount,
+        r365Days:     d.days,
+      })).sort((a, b) => b.totalRevenue - a.totalRevenue);
+    } else {
+      // Both Neo4j and R365 empty — fetch today's live data directly from Toast API.
+      // getToken() deduplicates the auth request across all 15 concurrent fetches.
+      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
+      const locationData: any[] = [];
+      await Promise.all(
+        Object.entries(RESTAURANTS).map(async ([name, guid]) => {
+          try {
+            const orders = await fetchOrders(guid, String(today));
+            let rev = 0, tips = 0, count = 0;
+            for (const o of orders) {
+              if (o.voided || o.deleted) continue;
+              count++;
+              for (const c of o.checks) {
+                rev += c.totalAmount || 0;
+                for (const p of c.payments) tips += p.tipAmount || 0;
+              }
+            }
+            if (count > 0) {
+              locationData.push({
+                location:     name,
+                totalRevenue: Math.round(rev * 100) / 100,
+                totalOrders:  count,
+                avgCheck:     Math.round(rev / count * 100) / 100,
+                totalTips:    Math.round(tips * 100) / 100,
+                laborPct:     null,
+                laborCost:    null,
+                laborHours:   null,
+                netSales:     null,
+                guestCount:   null,
+                r365Days:     0,
+              });
+            }
+          } catch { /* skip location on error */ }
+        })
+      );
+      if (locationData.length > 0) {
+        enrichedRanking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
+        dataSource = 'live-toast' as any;
+      } else {
+        enrichedRanking = [];
+      }
+    }
+
+    const totalRevenue = enrichedRanking.reduce((s, r) => s + (r.totalRevenue || 0), 0);
+    const totalOrders  = enrichedRanking.reduce((s, r) => s + (r.totalOrders  || 0), 0);
+    const totalTips    = enrichedRanking.reduce((s, r) => s + (r.totalTips    || 0), 0);
+    const chainLaborCost = enrichedRanking.reduce((s, r) => s + (r.laborCost  || 0), 0);
+    const chainNetSales  = enrichedRanking.reduce((s, r) => s + (r.netSales   || 0), 0);
     const avgLaborPct    = chainNetSales > 0 ? Math.round((chainLaborCost / chainNetSales) * 10000) / 100 : null;
 
     const payload = {
       summary: {
         totalRevenue,
-        totalOrders,
-        avgCheck:    totalOrders > 0 ? Math.round(totalRevenue / totalOrders * 100) / 100 : 0,
-        totalTips,
+        totalOrders:  totalOrders  || null,
+        avgCheck:     totalOrders > 0 ? Math.round(totalRevenue / totalOrders * 100) / 100 : null,
+        totalTips:    totalTips    || null,
         avgLaborPct,
-        locations:   ranking.length,
-        dateRange:   { from: d7, to: today },
+        locations:    enrichedRanking.length,
+        dateRange:    { from: d7, to: today },
       },
       ranking: enrichedRanking,
       trend,
       topItems,
       r365RowCount: r365Rows.length,
+      dataSource,   // 'toast' = full data, 'r365' = partial (Toast still loading)
       fetchedAt: new Date().toISOString(),
     };
-    // Only cache when we have real Toast data — don't lock in an empty response
-    // while the login backfill is still running
-    if (ranking.length > 0) {
-      cacheSet('finance:dashboard', payload, 60_000);
+
+    // Cache durations: Toast Neo4j = 60s, R365-only = 20s (Toast backfill coming soon), live-Toast = 15s (trigger background ingest)
+    if (enrichedRanking.length > 0) {
+      const ttl = dataSource === 'toast' ? 60_000 : dataSource === 'r365' ? 20_000 : 15_000;
+      cacheSet('finance:dashboard', payload, ttl);
     }
     res.json(payload);
   } catch (err: any) {
