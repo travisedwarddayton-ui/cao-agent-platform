@@ -148,19 +148,16 @@ async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult>
 
     // ── Navigate to daily sales ──────────────────────────────────────────────
     await page.goto(DAILY_SALES_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    // R365 uses AG Grid (div-based virtual rows) — wait for whichever selector appears first
-    await Promise.any([
-      page.waitForSelector('table tbody tr', { timeout: 50000 }),
-      page.waitForSelector('.ag-root-wrapper', { timeout: 50000 }),
-      page.waitForSelector('[role="grid"]', { timeout: 50000 }),
-      page.waitForSelector('.ag-center-cols-container', { timeout: 50000 }),
-    ]).catch(async () => {
-      // All selectors failed — log page state to diagnose
-      console.error('[r365] All table selectors timed out. Page URL:', page.url());
-      console.error('[r365] Page title:', await page.title().catch(() => 'unknown'));
-      throw new Error('Daily sales table not found — R365 page structure may have changed');
+    console.log('[r365] Daily sales page loaded:', page.url());
+    // Wait for the Export button to appear — that's all we need for CSV export
+    await page.waitForSelector('button:has-text("Export")', { timeout: 45000 }).catch(async () => {
+      const title = await page.title().catch(() => 'unknown');
+      const html = await page.evaluate(() => document.body?.innerHTML?.slice(0, 2000)).catch(() => '');
+      console.error('[r365] Export button not found. Title:', title);
+      console.error('[r365] Page HTML snippet:', html);
+      throw new Error('R365 Export button not found');
     });
-    await page.waitForTimeout(2000); // let AG Grid finish rendering rows
+    await page.waitForTimeout(2000); // let the page fully settle
 
     // ── Enable all 20 columns ────────────────────────────────────────────────
     console.log('[r365] Enabling all columns...');
