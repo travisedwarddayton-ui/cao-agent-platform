@@ -1059,6 +1059,21 @@ app.get('/api/finance/insights', async (req, res) => {
   }
 });
 
+// ─── Internal admin routes (no session auth, secret header required) ─────────
+
+const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
+
+app.post('/api/admin/reembed', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  res.json({ status: 'reembed started' });
+  backfillAllOrderEmbeddings()
+    .then(total => console.log(`[toast-reembed] Complete: ${total} orders embedded`))
+    .catch(e => console.error('[toast-reembed] error:', e.message));
+});
+
 // ─── Toast POS routes ────────────────────────────────────────────────────────
 
 app.use('/api/toast', requireAuth);

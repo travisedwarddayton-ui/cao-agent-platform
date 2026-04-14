@@ -2,6 +2,7 @@
 // Each order gets a rich text representation → Voyage AI 512-dim vector → Neo4j vector index
 // Enables queries like: "busy weekend mornings", "high-tip dine-in orders", "slow Mondays"
 
+import neo4j from 'neo4j-driver';
 import { generateEmbedding, generateQueryEmbedding } from '../graph/embeddings.js';
 import { write, query } from '../graph/driver.js';
 import { TOAST_QUERIES } from './schema.js';
@@ -98,7 +99,7 @@ export async function backfillOrderEmbeddings(batchSize = 200): Promise<number> 
             o.topItems AS topItems, o.itemCount AS itemCount, o.guestCount AS guestCount,
             o.paymentTypes AS paymentTypes, o.serverName AS serverName
      LIMIT $batchSize`,
-    { batchSize },
+    { batchSize: neo4j.int(batchSize) },
   );
 
   if (unembedded.length === 0) {
@@ -139,5 +140,5 @@ export async function searchOrders(
   topK = 20
 ): Promise<Array<{ guid: string; location: string; date: number; revenue: number; items: string[]; score: number }>> {
   const queryVector = await generateQueryEmbedding(queryText);
-  return query(TOAST_QUERIES.semanticSearchOrders, { topK, queryVector });
+  return query(TOAST_QUERIES.semanticSearchOrders, { topK: neo4j.int(topK), queryVector });
 }
