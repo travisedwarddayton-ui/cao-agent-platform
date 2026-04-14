@@ -28,18 +28,27 @@ async function callVoyageAPI(
   input: string[],
   inputType: 'document' | 'query',
 ): Promise<number[][]> {
-  const resp = await fetch(VOYAGE_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${getApiKey()}`,
-    },
-    body: JSON.stringify({
-      model: EMBEDDING_MODEL,
-      input,
-      input_type: inputType,
-    }),
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 60000); // 60s timeout
+
+  let resp: Response;
+  try {
+    resp = await fetch(VOYAGE_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${getApiKey()}`,
+      },
+      body: JSON.stringify({
+        model: EMBEDDING_MODEL,
+        input,
+        input_type: inputType,
+      }),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!resp.ok) {
     const error = await resp.text();
