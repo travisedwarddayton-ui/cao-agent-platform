@@ -1404,17 +1404,19 @@ async function renderFinanceDashboard() {
         // Silent background refresh — trigger server-side syncs, then re-render once with fresh data
         if (!_financeRefreshScheduled) {
             _financeRefreshScheduled = true;
-            Promise.all([
-                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {}),
-                fetch('/api/r365/sync',  { method: 'POST' }).catch(() => {}),
-            ]);
+            const hasData = ranking.length > 0;
+            if (hasData) {
+                // Real data present — trigger background syncs to stay fresh
+                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
+                fetch('/api/r365/sync',  { method: 'POST' }).catch(() => {});
+            }
+            // If no data yet (backfill still running), poll every 15s; otherwise 45s
             setTimeout(() => {
                 _financeRefreshScheduled = false;
-                // Only re-render if user is still on Finance; otherwise just clear cache so next visit is fresh
                 agentThreads['finance'] = '';
                 agentBriefed['finance'] = false;
                 if (currentAgent === 'finance') renderFinanceDashboard().catch(() => {});
-            }, 45000);
+            }, hasData ? 45000 : 15000);
         }
 
     } catch (err) {

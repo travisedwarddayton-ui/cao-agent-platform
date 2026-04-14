@@ -960,7 +960,11 @@ app.get('/api/finance/dashboard', async (req, res) => {
       r365RowCount: r365Rows.length,
       fetchedAt: new Date().toISOString(),
     };
-    cacheSet('finance:dashboard', payload, 60_000); // 60s — client 45s refresh handles freshness
+    // Only cache when we have real Toast data — don't lock in an empty response
+    // while the login backfill is still running
+    if (ranking.length > 0) {
+      cacheSet('finance:dashboard', payload, 60_000);
+    }
     res.json(payload);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
