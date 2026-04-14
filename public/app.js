@@ -684,8 +684,7 @@ async function renderCEOBriefing() {
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
 
-    // Show loading state (email is active at this point)
-    thread.innerHTML = `
+    if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
             <div class="msg-avatar">\u2709</div>
             <div class="msg-body">
