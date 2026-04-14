@@ -822,10 +822,15 @@ async function renderOpsDashboard() {
         const r365   = data.r365   || {};
         const ranking = toast.ranking || [];
         const trend   = toast.trend   || [];
+        const topItems = toast.topItems || [];
+        const sourceBreakdown  = toast.sourceBreakdown  || [];
+        const diningBreakdown  = toast.diningBreakdown  || [];
 
         const trendId    = `chart-ops-${_chartCounter++}`;
         const rankingId  = `chart-ops-${_chartCounter++}`;
         const laborId    = `chart-ops-${_chartCounter++}`;
+        const sourceId   = `chart-ops-${_chartCounter++}`;
+        const diningId   = `chart-ops-${_chartCounter++}`;
         const priorityId = `chart-ops-${_chartCounter++}`;
 
         const fmt = v => v != null ? '$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
@@ -917,11 +922,58 @@ async function renderOpsDashboard() {
             html += `<div class="chart-container"><canvas id="${laborId}" style="max-height:320px"></canvas></div>`;
         }
 
+        // ── Order channel split (source + dining option) ──
+        const hasSources = sourceBreakdown.length > 0;
+        const hasDining  = diningBreakdown.length > 1;
+        if (hasSources || hasDining) {
+            html += `<div class="md-h3">Order Channels (7-day)</div>`;
+            html += `<div style="display:grid;grid-template-columns:${hasSources && hasDining ? '1fr 1fr' : '1fr'};gap:12px;margin-bottom:14px">`;
+            if (hasSources) html += `<div class="chart-container"><canvas id="${sourceId}" style="max-height:220px"></canvas></div>`;
+            if (hasDining)  html += `<div class="chart-container"><canvas id="${diningId}" style="max-height:220px"></canvas></div>`;
+            html += `</div>`;
+        }
+
+        // ── Top menu items ──
+        if (topItems.length > 0) {
+            html += `<div class="md-h3">Top Items (7-day)</div>`;
+            html += `<div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">`;
+            for (let i = 0; i < Math.min(topItems.length, 6); i++) {
+                const item = topItems[i];
+                const barWidth = Math.round((item.totalQty / topItems[0].totalQty) * 100);
+                html += `<div style="display:flex;align-items:center;gap:10px;font-size:0.82rem">
+                    <span style="width:22px;text-align:right;opacity:.5;flex-shrink:0">${i + 1}</span>
+                    <div style="flex:1;min-width:0">
+                        <div style="display:flex;justify-content:space-between;margin-bottom:3px">
+                            <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${item.item}</span>
+                            <span style="opacity:.6;flex-shrink:0;margin-left:8px">${item.totalQty.toLocaleString()} sold · $${Number(item.totalRevenue).toLocaleString('en-US', {minimumFractionDigits:0,maximumFractionDigits:0})}</span>
+                        </div>
+                        <div style="height:3px;background:rgba(255,255,255,0.08);border-radius:2px">
+                            <div style="width:${barWidth}%;height:100%;background:#4f8ff7;border-radius:2px"></div>
+                        </div>
+                    </div>
+                </div>`;
+            }
+            html += `</div>`;
+        }
+
+        // ── Email intelligence ──
+        const cats = email.categoryBreakdown || {};
+        const catEntries = Object.entries(cats).filter(([, v]) => Number(v) > 0).sort((a, b) => Number(b[1]) - Number(a[1]));
+        if (catEntries.length > 0) {
+            html += `<div class="md-h3">Email by Category</div>`;
+            html += `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px">`;
+            for (const [cat, count] of catEntries.slice(0, 10)) {
+                const label = cat.replace(/_/g, ' ');
+                html += `<span style="background:rgba(79,143,247,0.15);border:1px solid rgba(79,143,247,0.3);border-radius:20px;padding:3px 10px;font-size:0.75rem">${label} <strong>${count}</strong></span>`;
+            }
+            html += `</div>`;
+        }
+
         // ── Email priority chart ──
         const pb = email.priorityBreakdown || {};
         if ((pb.urgent || 0) + (pb.high || 0) + (pb.normal || 0) + (pb.low || 0) > 0) {
             html += `<div class="md-h3">Email Priority</div>`;
-            html += `<div class="chart-container"><canvas id="${priorityId}" style="max-height:220px"></canvas></div>`;
+            html += `<div class="chart-container"><canvas id="${priorityId}" style="max-height:200px"></canvas></div>`;
         }
 
         html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.82rem">Analyzing operations — observations loading below...</p>`;
@@ -982,6 +1034,32 @@ async function renderOpsDashboard() {
             };
         }
 
+        // Order source chart
+        if (sourceBreakdown.length > 0) {
+            agentChartData['operations'][sourceId] = {
+                type: 'doughnut',
+                title: 'Orders by Source',
+                labels: sourceBreakdown.map(s => s.source),
+                datasets: [{
+                    data: sourceBreakdown.map(s => s.orders),
+                    backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'],
+                }],
+            };
+        }
+
+        // Dining option chart
+        if (diningBreakdown.length > 1) {
+            agentChartData['operations'][diningId] = {
+                type: 'doughnut',
+                title: 'Orders by Dining Type',
+                labels: diningBreakdown.map(d => d.diningOption),
+                datasets: [{
+                    data: diningBreakdown.map(d => d.orders),
+                    backgroundColor: ['#4a90d9','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'],
+                }],
+            };
+        }
+
         if ((pb.urgent || 0) + (pb.high || 0) + (pb.normal || 0) + (pb.low || 0) > 0) {
             agentChartData['operations'][priorityId] = {
                 type: 'doughnut',
@@ -1006,12 +1084,21 @@ async function renderOpsDashboard() {
         const botLoc   = ranking.length > 0 ? ranking[ranking.length - 1]?.location : null;
         const highLabor = laborData.filter(l => (l.laborPct || 0) > 35).map(l => `${l.location} ${l.laborPct?.toFixed(1)}%`);
 
+        // Top items summary for brief
+        const topItemsSummary = topItems.slice(0, 3).map(i => `${i.item} (${i.totalQty} sold)`).join(', ');
+        // Channel summary
+        const totalOrders = sourceBreakdown.reduce((s, r) => s + r.orders, 0);
+        const onlineOrders = sourceBreakdown.filter(s => /online|web|app|uber|doordash|delivery/i.test(s.source)).reduce((s, r) => s + r.orders, 0);
+        const onlinePct = totalOrders > 0 ? Math.round(onlineOrders / totalOrders * 100) : null;
+
         const brief = [
             `Today: ${new Date().toISOString().slice(0, 10)} (${new Date().toLocaleDateString('en-US', { weekday: 'long' })}).`,
             `7-day chain revenue: ${fmt(total7d)} across ${ranking.length} locations, ${totalOrders7d.toLocaleString()} orders, avg check ${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : 'unknown'}.`,
             todayRev != null ? `Today so far: ${fmt(todayRev)}${yestRev != null ? ` (yesterday was ${fmt(yestRev)})` : ''}.` : '',
             topLoc ? `Top performer: ${topLoc} (${fmt(ranking[0]?.totalRevenue)}). Lowest: ${botLoc} (${fmt(ranking[ranking.length-1]?.totalRevenue)}).` : '',
             highLabor.length > 0 ? `CRITICAL — labor > 35%: ${highLabor.join(', ')}.` : 'No labor overruns detected.',
+            topItemsSummary ? `Top items: ${topItemsSummary}.` : '',
+            onlinePct != null ? `Online/digital orders: ${onlinePct}% of total.` : '',
             email.actionRequired > 0 ? `${email.actionRequired} action-required emails, ${email.urgent} urgent.` : 'No urgent emails.',
         ].filter(Boolean).join(' ');
 
@@ -1040,130 +1127,60 @@ async function renderReportsDashboard() {
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
-    if (agentRendering[agentId]) return;  // already in-flight
+    if (agentRendering[agentId]) return;
     agentRendering[agentId] = true;
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
-            <div class="msg-avatar">\uD83D\uDCCA</div>
+            <div class="msg-avatar">&#x1F4CA;</div>
             <div class="msg-body">
-                <span class="msg-sender">Reports Agent</span>
+                <span class="msg-sender">Business Intelligence</span>
                 <div class="typing-dots"><span></span><span></span><span></span></div>
             </div>
         </div>`;
 
     try {
-        const resp = await fetch('/api/reports/topics');
-        if (!resp.ok) throw new Error('Failed to load reports');
-        const data = await resp.json();
+        const [insightsResp, topicsResp] = await Promise.all([
+            fetch('/api/reports/insights'),
+            fetch('/api/reports/topics'),
+        ]);
+        const data    = insightsResp.ok ? await insightsResp.json() : null;
+        const topics  = topicsResp.ok  ? await topicsResp.json()   : null;
+
+        agentChartData['reports'] = {};
 
         const roleLabels = { executive: 'Executive View', manager: 'Manager View', individual: 'Personal View' };
         const roleColors = { executive: '#f0a500', manager: '#4a90d9', individual: '#00b894' };
 
-        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCCA</div><div class="msg-body msg-body-md"><span class="msg-sender">Reports Agent</span>`;
+        const fmt = n => n != null ? '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
+        const pct = n => n != null ? (n > 0 ? '+' : '') + n.toFixed(1) + '%' : '—';
 
-        // Role badge + header
-        html += `<div class="md-h2">Intelligence Report — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
-        html += `<p><span style="background:${roleColors[data.userRole] || '#8b8b8b'};color:#000;padding:2px 10px;border-radius:12px;font-size:0.8rem;font-weight:700">${roleLabels[data.userRole] || 'User'}</span> &nbsp; ${data.totalEmails} emails analyzed &nbsp;|&nbsp; ${data.totalUnread} unread &nbsp;|&nbsp; ${(data.inboxes || []).length} inboxes</p>`;
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">&#x1F4CA;</div><div class="msg-body msg-body-md"><span class="msg-sender">Business Intelligence</span>`;
 
-        // Trend alerts
-        if (data.trends && data.trends.length > 0) {
-            html += `<div class="md-h3">Alerts & Trends</div>`;
-            for (const t of data.trends) {
-                const icon = t.type === 'alert' ? '\uD83D\uDED1' : t.type === 'warning' ? '\u26A0\uFE0F' : '\u2139\uFE0F';
-                const color = t.type === 'alert' ? '#ff6b6b' : t.type === 'warning' ? '#f0a500' : '#4a90d9';
-                html += `<div style="background:rgba(255,255,255,0.04);border-left:3px solid ${color};padding:8px 12px;margin:6px 0;border-radius:0 8px 8px 0">${icon} <strong>${t.label}</strong> — ${t.detail}</div>`;
-            }
-        }
+        html += `<div class="md-h2">28-Day Business Intelligence — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
 
-        // ── Per-inbox cards ──
-        const inboxColors = ['#4f8ff7', '#34d399', '#f0a500', '#a78bfa', '#f87171', '#22d3ee'];
-        const inboxes = data.inboxes || [];
-
-        if (inboxes.length > 0) {
-            html += `<div class="md-h3">Inboxes</div>`;
-            html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(300px, 1fr));gap:14px;margin:12px 0">`;
-
-            for (let i = 0; i < inboxes.length; i++) {
-                const inbox = inboxes[i];
-                const color = inboxColors[i % inboxColors.length];
-                const hasUrgent = inbox.urgent > 0;
-                const hasActions = inbox.actionRequired > 0;
-
-                html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-left:4px solid ${color};border-radius:12px;padding:16px 18px;cursor:pointer" onclick="drillIntoInbox('${inbox.id}')">`;
-
-                // Header: label + counts
-                html += `<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">`;
-                html += `<div style="width:36px;height:36px;border-radius:10px;background:${color}22;color:${color};display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex-shrink:0">&#9993;</div>`;
-                html += `<div style="flex:1;min-width:0">`;
-                html += `<div style="font-weight:700;font-size:0.95rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${inbox.label}</div>`;
-                html += `<div style="font-size:0.72rem;opacity:0.4">${inbox.businessLine}</div>`;
-                html += `</div>`;
-                if (hasUrgent) html += `<span style="background:#ff6b6b;color:#000;padding:2px 8px;border-radius:10px;font-size:0.65rem;font-weight:700">${inbox.urgent} URGENT</span>`;
-                html += `</div>`;
-
-                // Stats row
-                html += `<div style="display:flex;gap:12px;font-size:0.78rem;margin-bottom:10px">`;
-                html += `<span style="opacity:0.6">${inbox.count} emails</span>`;
-                html += `<span style="opacity:0.6">${inbox.unread} unread</span>`;
-                if (inbox.high > 0) html += `<span style="color:#f0a500">${inbox.high} high</span>`;
-                if (hasActions) html += `<span style="color:#ff6b6b">${inbox.actionRequired} actions</span>`;
-                html += `</div>`;
-
-                // Category mini-breakdown
-                const cats = inbox.categories || {};
-                const catEntries = Object.entries(cats).sort((a, b) => b[1] - a[1]).slice(0, 4);
-                if (catEntries.length > 0) {
-                    html += `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">`;
-                    for (const [cat, count] of catEntries) {
-                        const catName = cat.replace(/_/g, ' ');
-                        html += `<span style="background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:8px;font-size:0.68rem;opacity:0.5">${catName}: ${count}</span>`;
-                    }
-                    html += `</div>`;
-                }
-
-                // Top senders
-                if (inbox.topSenders && inbox.topSenders.length > 0) {
-                    html += `<div style="font-size:0.72rem;opacity:0.35">Top: ${inbox.topSenders.map(s => s.name).join(', ')}</div>`;
-                }
-
-                // Latest email
-                if (inbox.latestSubject) {
-                    html += `<div style="font-size:0.75rem;opacity:0.4;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Latest: ${inbox.latestSubject}</div>`;
-                }
-
-                html += `</div>`;
-            }
+        // ── Trajectory banner ──
+        if (data) {
+            const tjColor  = data.trajectory === 'growing' ? '#00b894' : data.trajectory === 'declining' ? '#ff6b6b' : '#f0a500';
+            const tjArrow  = data.trajectory === 'growing' ? '↑' : data.trajectory === 'declining' ? '↓' : '→';
+            const tjLabel  = data.trajectory === 'growing' ? 'Growing' : data.trajectory === 'declining' ? 'Declining' : 'Stable';
+            html += `<div style="background:${tjColor}18;border:1px solid ${tjColor}44;border-radius:14px;padding:16px 20px;margin:12px 0;display:flex;align-items:center;gap:20px;flex-wrap:wrap">`;
+            html += `<div style="font-size:2.5rem;color:${tjColor};line-height:1">${tjArrow}</div>`;
+            html += `<div style="flex:1;min-width:160px">`;
+            html += `<div style="font-size:1.1rem;font-weight:800;color:${tjColor}">${tjLabel}</div>`;
+            html += `<div style="font-size:0.85rem;opacity:0.7">Week-over-week: <strong>${pct(data.wowDelta)}</strong> vs prior week</div>`;
             html += `</div>`;
-        }
-
-        // ── Key Topics (below inboxes) ──
-        if (data.topics && data.topics.length > 0) {
-            html += `<div class="md-h3">Key Topics (across all inboxes)</div>`;
-            html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(260px, 1fr));gap:12px;margin:12px 0">`;
-
-            for (const topic of data.topics) {
-                const urgencyColors = { urgent: '#ff6b6b', high: '#f0a500', normal: '#4a90d9', low: '#00b894' };
-                const borderColor = urgencyColors[topic.urgency] || '#8b8b8b';
-                const urgencyBadge = topic.urgency === 'urgent' || topic.urgency === 'high'
-                    ? `<span style="background:${borderColor};color:#000;padding:1px 8px;border-radius:10px;font-size:0.7rem;font-weight:700;margin-left:6px">${topic.urgency.toUpperCase()}</span>`
-                    : '';
-
-                html += `<div class="report-card" style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${borderColor};border-radius:12px;padding:14px 16px;cursor:pointer" onclick="drillIntoTopic('${topic.id}', '${topic.name}')">`;
-                html += `<div style="font-weight:700;font-size:0.95rem;margin-bottom:6px">${topic.name}${urgencyBadge}</div>`;
-                html += `<div style="display:flex;gap:16px;font-size:0.8rem;opacity:0.6;margin-bottom:8px">`;
-                html += `<span>${topic.count} emails</span>`;
-                if (topic.unread > 0) html += `<span>${topic.unread} unread</span>`;
-                if (topic.actionRequired > 0) html += `<span style="color:#ff6b6b">${topic.actionRequired} action</span>`;
-                html += `</div>`;
-                if (topic.latestSubject) {
-                    html += `<div style="font-size:0.8rem;opacity:0.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px">${topic.latestSubject}</div>`;
-                }
-                if (topic.tags && topic.tags.length > 0) {
-                    html += `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">`;
-                    for (const tag of topic.tags.slice(0, 4)) {
-                        html += `<span style="background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:8px;font-size:0.7rem;opacity:0.5">${tag}</span>`;
-                    }
+            // 4-week mini sparkline as bars
+            if (data.weeklyRevenue) {
+                const maxW = Math.max(...data.weeklyRevenue.map(w => w.revenue || 0), 1);
+                html += `<div style="display:flex;align-items:flex-end;gap:6px;height:44px">`;
+                for (let i = 0; i < 4; i++) {
+                    const w = data.weeklyRevenue[i];
+                    const h = Math.round((w.revenue / maxW) * 40);
+                    const bc = i === 3 ? tjColor : 'rgba(255,255,255,0.3)';
+                    html += `<div style="display:flex;flex-direction:column;align-items:center;gap:2px">`;
+                    html += `<div style="width:24px;height:${h}px;background:${bc};border-radius:4px 4px 0 0;min-height:4px"></div>`;
+                    html += `<div style="font-size:0.55rem;opacity:0.5;white-space:nowrap">W${i+1}</div>`;
                     html += `</div>`;
                 }
                 html += `</div>`;
@@ -1171,28 +1188,230 @@ async function renderReportsDashboard() {
             html += `</div>`;
         }
 
-        // Top senders
-        if (data.topSenders && data.topSenders.length > 0) {
-            html += `<div class="md-h3">Top Senders</div>`;
-            html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(200px, 1fr));gap:8px;margin:8px 0">`;
-            for (const s of data.topSenders) {
-                html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">`;
-                html += `<div style="font-weight:600;font-size:0.85rem">${s.name}</div>`;
-                html += `<div style="font-size:0.8rem;opacity:0.5">${s.count} emails${s.urgent > 0 ? ` · <span style="color:#ff6b6b">${s.urgent} urgent</span>` : ''}</div>`;
-                html += `</div>`;
-            }
+        // ── KPI row: Monthly pace + email intel ──
+        html += `<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:14px 0">`;
+
+        // Monthly pace card
+        if (data?.monthlyPace) {
+            const mp = data.monthlyPace;
+            const pctFill = Math.min(mp.pctComplete, 100);
+            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px">`;
+            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:6px">Monthly Pace</div>`;
+            html += `<div style="font-size:1.35rem;font-weight:800;margin-bottom:2px">${fmt(mp.projected)}</div>`;
+            html += `<div style="font-size:0.75rem;opacity:0.6;margin-bottom:10px">proj. / ${fmt(mp.current)} earned (day ${mp.daysElapsed}/${mp.daysInMonth})</div>`;
+            html += `<div style="height:5px;background:rgba(255,255,255,0.1);border-radius:3px"><div style="height:100%;width:${pctFill}%;background:#4a90d9;border-radius:3px"></div></div>`;
             html += `</div>`;
+        } else {
+            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px"><div style="opacity:0.4;font-size:0.8rem">Monthly pace loading…</div></div>`;
         }
 
-        html += `<hr class="md-hr"><p style="opacity:0.5">Click any inbox or topic card to drill in. Ask me to compare periods, generate a PDF, or analyze a specific sender.</p>`;
+        // Email urgent card
+        const emailStats = data?.email || topics;
+        if (emailStats) {
+            const urgCount  = emailStats.urgent || 0;
+            const actCount  = emailStats.actionRequired || 0;
+            const totalMail = emailStats.total || emailStats.totalEmails || 0;
+            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid ${urgCount > 0 ? '#ff6b6b44' : 'rgba(255,255,255,0.08)'};border-radius:12px;padding:14px 16px">`;
+            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:6px">Email Intel</div>`;
+            html += `<div style="font-size:1.35rem;font-weight:800;color:${urgCount > 0 ? '#ff6b6b' : 'inherit'};margin-bottom:2px">${urgCount} urgent</div>`;
+            html += `<div style="font-size:0.75rem;opacity:0.6">${actCount} action required · ${totalMail} total</div>`;
+            html += `</div>`;
+        } else {
+            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px"><div style="opacity:0.4;font-size:0.8rem">Email loading…</div></div>`;
+        }
+
+        // Top item card
+        if (data?.topItems?.length) {
+            const top = data.topItems[0];
+            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px">`;
+            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:6px">28-Day Top Item</div>`;
+            html += `<div style="font-size:1.05rem;font-weight:800;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${top.item}</div>`;
+            html += `<div style="font-size:0.75rem;opacity:0.6">${Number(top.totalQty).toLocaleString()} sold · ${fmt(top.totalRevenue)}</div>`;
+            html += `</div>`;
+        } else {
+            html += `<div></div>`;
+        }
+
+        html += `</div>`;
+
+        // ── Quick Report buttons ──
+        html += `<div class="md-h3">Generate Report</div>`;
+        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0 18px">`;
+        const reportTypes = [
+            { icon: '📋', label: 'Weekly Review', prompt: 'Generate a complete weekly business review for CAO Bakery. Use get_revenue_trend for last 7 days, get_r365_window for labor, search_emails for operational issues. Format: trend summary → key findings → what it means → recommendations → charts.' },
+            { icon: '📈', label: '30-Day Trend', prompt: 'Run a 30-day trend analysis. Call get_revenue_trend for the last 28 days, get_location_ranking to compare 4-week vs 2-week performance, and get_r365_window to show labor trend. Show week-over-week deltas, identify improving vs declining locations, flag any labor creep.' },
+            { icon: '🔍', label: 'Location Spotlight', prompt: 'Which location needs the most attention right now? Pull location rankings for last 28 days, labor data for all locations, and search for any related emails. Identify the 1-2 locations trending down most and explain why.' },
+            { icon: '🎯', label: 'Goal Check', prompt: 'Check business health across all dimensions: revenue pace to end-of-month using get_revenue_trend, labor efficiency using get_r365_window for last 28 days, and any operational risks from search_emails. Are we on track? What needs to change?' },
+        ];
+        for (const rt of reportTypes) {
+            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:12px;cursor:pointer;text-align:center;transition:background 0.15s" onmouseenter="this.style.background='rgba(255,255,255,0.08)'" onmouseleave="this.style.background='rgba(255,255,255,0.04)'" onclick="runReportType(${JSON.stringify(rt.prompt).replace(/"/g, '&quot;')})">`;
+            html += `<div style="font-size:1.3rem;margin-bottom:4px">${rt.icon}</div>`;
+            html += `<div style="font-size:0.78rem;font-weight:600">${rt.label}</div>`;
+            html += `</div>`;
+        }
+        html += `</div>`;
+
+        // ── 30-day revenue trend chart ──
+        if (data?.trend30?.length > 0) {
+            const canvasId = 'chart-reports-trend30-' + Date.now();
+            html += `<div class="md-h3">30-Day Revenue Trend</div>`;
+            html += `<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:16px;margin:10px 0">`;
+            html += `<canvas id="${canvasId}" height="80"></canvas>`;
+            html += `</div>`;
+
+            // Register chart to render
+            agentChartData['reports'][canvasId] = {
+                type: 'line',
+                title: '30-Day Chain Revenue',
+                labels: data.trend30.map(t => {
+                    const s = String(t.date);
+                    return `${s.slice(4,6)}/${s.slice(6,8)}`;
+                }),
+                datasets: [{
+                    label: 'Revenue',
+                    data: data.trend30.map(t => t.revenue),
+                    backgroundColor: 'rgba(74,144,217,0.15)',
+                    borderColor: '#4a90d9',
+                    fill: true,
+                    tension: 0.3,
+                    pointRadius: 2,
+                    borderWidth: 2,
+                }],
+            };
+        }
+
+        // ── 4-week comparison table ──
+        if (data?.weeklyRevenue?.length > 0) {
+            html += `<div class="md-h3">4-Week Revenue Comparison</div>`;
+            html += `<table style="width:100%;border-collapse:collapse;font-size:0.83rem;margin:10px 0">`;
+            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">`;
+            html += `<th style="text-align:left;padding:8px 0;opacity:0.5;font-weight:600">Period</th>`;
+            html += `<th style="text-align:right;padding:8px 0;opacity:0.5;font-weight:600">Revenue</th>`;
+            html += `<th style="text-align:right;padding:8px 0;opacity:0.5;font-weight:600">Orders</th>`;
+            html += `<th style="text-align:right;padding:8px 0;opacity:0.5;font-weight:600">vs Prior</th>`;
+            html += `</tr></thead><tbody>`;
+            for (let i = 0; i < data.weeklyRevenue.length; i++) {
+                const w = data.weeklyRevenue[i];
+                const prev = i > 0 ? data.weeklyRevenue[i-1] : null;
+                const delta = prev && prev.revenue > 0 ? ((w.revenue - prev.revenue) / prev.revenue) * 100 : null;
+                const dc = delta == null ? '#8b8b8b' : delta > 0 ? '#00b894' : '#ff6b6b';
+                const isCurrent = i === 3;
+                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.05)${isCurrent ? ';background:rgba(255,255,255,0.03)' : ''}">`;
+                html += `<td style="padding:8px 0;font-weight:${isCurrent ? 700 : 400}">${w.label}</td>`;
+                html += `<td style="text-align:right;padding:8px 0;font-weight:${isCurrent ? 700 : 400}">${fmt(w.revenue)}</td>`;
+                html += `<td style="text-align:right;padding:8px 0;opacity:0.6">${Number(w.orders).toLocaleString()}</td>`;
+                html += `<td style="text-align:right;padding:8px 0;color:${dc}">${delta != null ? (delta > 0 ? '+' : '') + delta.toFixed(1) + '%' : '—'}</td>`;
+                html += `</tr>`;
+            }
+            html += `</tbody></table>`;
+        }
+
+        // ── Location trajectory table ──
+        if (data?.locationTrajectory?.length > 0) {
+            html += `<div class="md-h3">Location Trajectory (4 weeks)</div>`;
+            html += `<table style="width:100%;border-collapse:collapse;font-size:0.82rem;margin:10px 0">`;
+            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">`;
+            html += `<th style="text-align:left;padding:6px 0;opacity:0.5;font-weight:600">Location</th>`;
+            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W1</th>`;
+            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W2</th>`;
+            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W3</th>`;
+            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W4 (curr)</th>`;
+            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">Trend</th>`;
+            html += `</tr></thead><tbody>`;
+            for (const loc of data.locationTrajectory.slice(0, 15)) {
+                const tc = loc.trend === 'up' ? '#00b894' : loc.trend === 'down' ? '#ff6b6b' : '#f0a500';
+                const ta = loc.trend === 'up' ? '↑' : loc.trend === 'down' ? '↓' : '→';
+                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.04)">`;
+                html += `<td style="padding:6px 0;font-weight:500">${loc.location}</td>`;
+                for (let i = 0; i < 4; i++) {
+                    const isLast = i === 3;
+                    html += `<td style="text-align:right;padding:6px 0;${isLast ? 'font-weight:700' : 'opacity:0.55'}">${fmt(loc.weeks[i])}</td>`;
+                }
+                html += `<td style="text-align:right;padding:6px 0;color:${tc};font-weight:700">${ta} ${Math.abs(loc.delta).toFixed(1)}%</td>`;
+                html += `</tr>`;
+            }
+            html += `</tbody></table>`;
+        }
+
+        // ── Labor by week chart ──
+        if (data?.laborByWeek?.some(w => w.laborPct != null)) {
+            const canvasId = 'chart-reports-labor-' + Date.now();
+            html += `<div class="md-h3">Labor % by Week</div>`;
+            html += `<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:16px;margin:10px 0">`;
+            html += `<canvas id="${canvasId}" height="70"></canvas>`;
+            html += `</div>`;
+            agentChartData['reports'][canvasId] = {
+                type: 'bar',
+                title: 'Chain Labor % by Week',
+                labels: data.laborByWeek.map(w => w.label),
+                datasets: [{
+                    label: 'Labor %',
+                    data: data.laborByWeek.map(w => w.laborPct),
+                    backgroundColor: data.laborByWeek.map(w =>
+                        w.laborPct == null ? '#8b8b8b' :
+                        w.laborPct > 35 ? '#ff6b6b' :
+                        w.laborPct > 28 ? '#f0a500' : '#00b894'),
+                    borderRadius: 5,
+                }],
+                yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
+            };
+        }
+
+        // ── Email intelligence (from topics endpoint) ──
+        if (topics) {
+            if (topics.trends && topics.trends.length > 0) {
+                html += `<div class="md-h3">Email Alerts</div>`;
+                for (const t of topics.trends) {
+                    const icon = t.type === 'alert' ? '🚨' : t.type === 'warning' ? '⚠️' : 'ℹ️';
+                    const color = t.type === 'alert' ? '#ff6b6b' : t.type === 'warning' ? '#f0a500' : '#4a90d9';
+                    html += `<div style="background:rgba(255,255,255,0.04);border-left:3px solid ${color};padding:8px 12px;margin:5px 0;border-radius:0 8px 8px 0">${icon} <strong>${t.label}</strong> — ${t.detail}</div>`;
+                }
+            }
+
+            const topicsData = topics.topics || [];
+            if (topicsData.length > 0) {
+                html += `<div class="md-h3">Email Topic Clusters</div>`;
+                html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(240px, 1fr));gap:10px;margin:10px 0">`;
+                for (const topic of topicsData.slice(0, 8)) {
+                    const uc = { urgent: '#ff6b6b', high: '#f0a500', normal: '#4a90d9', low: '#00b894' };
+                    const bc = uc[topic.urgency] || '#8b8b8b';
+                    html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);border-top:3px solid ${bc};border-radius:12px;padding:12px 14px;cursor:pointer" onclick="drillIntoTopic('${topic.id}', '${topic.name}')">`;
+                    html += `<div style="font-weight:700;font-size:0.9rem;margin-bottom:4px">${topic.name}</div>`;
+                    html += `<div style="font-size:0.75rem;opacity:0.55">${topic.count} emails`;
+                    if (topic.actionRequired > 0) html += ` · <span style="color:#ff6b6b">${topic.actionRequired} action</span>`;
+                    html += `</div>`;
+                    html += `</div>`;
+                }
+                html += `</div>`;
+            }
+        }
+
+        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.8rem">Click a report type above for AI analysis. Click any email topic to drill in.</p>`;
         html += `</div></div>`;
+
+        // Build briefing prompt from data
+        const brief = data
+            ? `Business intelligence snapshot: trajectory=${data.trajectory} (WoW ${pct(data.wowDelta)}). ` +
+              `4-week revenue: ${data.weeklyRevenue?.map(w => `${w.label}=${fmt(w.revenue)}`).join(', ')}. ` +
+              `Monthly pace: ${fmt(data.monthlyPace?.current)} earned, ${fmt(data.monthlyPace?.projected)} projected. ` +
+              (data.locationTrajectory?.filter(l => l.trend === 'down').length > 0
+                ? `Declining locations: ${data.locationTrajectory.filter(l => l.trend === 'down').map(l => l.location + ' (' + pct(l.delta) + ')').join(', ')}. `
+                : 'All locations stable or growing. ') +
+              (data.email ? `Email: ${data.email.urgent} urgent, ${data.email.actionRequired} action required. ` : '') +
+              `Provide a 3-sentence executive summary of what the trend data reveals about business health and what leadership should focus on.`
+            : null;
 
         agentThreads['reports'] = html;
         agentBriefed['reports'] = true;
         agentRendering['reports'] = false;
         if (!isActive()) return;
         thread.innerHTML = html;
+        setTimeout(() => reRenderCharts('reports'), 50);
         thread.scrollTop = thread.scrollHeight;
+
+        if (brief) {
+            setTimeout(() => requestBriefing('reports', brief), 200);
+        }
 
     } catch (err) {
         console.error('[reports dashboard]', err);
@@ -1200,10 +1419,10 @@ async function renderReportsDashboard() {
         if (!isActive()) return;
         thread.innerHTML = `
             <div class="msg msg-agent">
-                <div class="msg-avatar">\uD83D\uDCCA</div>
+                <div class="msg-avatar">&#x1F4CA;</div>
                 <div class="msg-body">
-                    <span class="msg-sender">Reports Agent</span>
-                    <p>Could not load reports. Try sending a message.</p>
+                    <span class="msg-sender">Business Intelligence</span>
+                    <p>Could not load insights. Try sending a message.</p>
                 </div>
             </div>`;
     }
@@ -1212,6 +1431,37 @@ async function renderReportsDashboard() {
 /**
  * Drill into a topic card — sends a chat message to the Reports agent.
  */
+/**
+ * Fire a pre-composed report request to the Reports agent.
+ */
+function runReportType(prompt) {
+    if (currentAgent !== 'reports') return;
+    appendMessage('user', prompt);
+    appendTyping();
+
+    fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            message: prompt,
+            agent: 'reports',
+            conversation_id: conversations['reports'] || null,
+            user: userName,
+        }),
+    })
+    .then(r => r.json())
+    .then(data => {
+        removeTyping();
+        if (data.conversation_id) conversations['reports'] = data.conversation_id;
+        appendMessage('agent', data.response || data.detail || 'No response.');
+        setTimeout(() => reRenderCharts('reports'), 80);
+    })
+    .catch(() => {
+        removeTyping();
+        appendMessage('agent', 'Could not generate report.');
+    });
+}
+
 function drillIntoTopic(topicId, topicName) {
     if (currentAgent !== 'reports') return;
     const input = document.getElementById('chat-input');
@@ -1556,9 +1806,9 @@ async function renderFinanceDashboard() {
         if (!_financeRefreshScheduled) {
             _financeRefreshScheduled = true;
             if (!isR365Only && !isLiveToast) {
-                // Full Toast data — trigger background syncs for freshness
+                // Full Toast data — trigger Toast background ingest for freshness
+                // R365 sync is scheduler-only (hourly cron) — don't trigger from UI
                 fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
-                fetch('/api/r365/sync',  { method: 'POST' }).catch(() => {});
             }
             if (isLiveToast) {
                 // Live Toast pulled — kick off background ingest so Neo4j gets populated

@@ -3,6 +3,7 @@
 
 import express from 'express';
 import session from 'express-session';
+import MongoStore from 'connect-mongo';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import dotenv from 'dotenv';
@@ -24,7 +25,7 @@ import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { getLoginUrl, handleLoginCallback } from './auth.js';
 import type { UserSession } from './auth.js';
 import { ingestAllLocations, backfillHistory, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
-import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } from './toast/schema.js';
+import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend, getOrderSourceBreakdown, getDiningOptionBreakdown } from './toast/schema.js';
 import { searchOrders, backfillAllOrderEmbeddings } from './toast/embeddings.js';
 import { searchR365 } from './r365/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
@@ -46,12 +47,21 @@ const PORT = parseInt(process.env.PORT || '3100', 10);
 
 // Middleware
 app.use(express.json());
+const MONGO_URI = process.env.MONGO_URI || 'mongodb://cao:cao_platform_2026@localhost:27018/cao_platform?authSource=admin';
+
 app.use(session({
   secret: process.env.SESSION_SECRET || 'cao-platform-secret-change-me',
   resave: false,
   saveUninitialized: false,
+  store: MongoStore.create({
+    mongoUrl: MONGO_URI,
+    dbName: 'cao_platform',
+    collectionName: 'sessions',
+    ttl: 7 * 24 * 60 * 60, // 7 days in seconds
+    autoRemove: 'native',
+  }),
   cookie: {
-    secure: false, // set to true behind HTTPS
+    secure: false,
     httpOnly: true,
     maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
   },
@@ -203,7 +213,8 @@ app.post('/api/chat', async (req, res) => {
 
       // Inject a brief orientation context so the LLM knows today's date & data availability
       const today = todayBusinessDate();
-      const d7    = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+      const d7    = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
+      const d28   = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
       const orientCtx = agent === 'finance'
         ? `Today: ${today} (YYYYMMDD). Last 7 days: ${d7}–${today}. ` +
           `You have tools for Toast POS (revenue, rankings, items, trend, semantic order search) ` +
@@ -211,12 +222,15 @@ app.post('/api/chat', async (req, res) => {
           `Use tools to fetch precise data rather than guessing. Generate charts where helpful.`
         : agent === 'operations'
         ? `Today: ${today} (YYYYMMDD). Last 7 days: ${d7}–${today}. ` +
-          `You have Toast POS tools (revenue, rankings, trend) and email search. ` +
-          `Start by calling toast_location_ranking and toast_trend to get current performance data, ` +
+          `You have Toast POS tools (get_location_ranking, get_revenue_trend, get_top_items, search_toast_orders), ` +
+          `R365 labor tools (get_r365_window, search_r365), and email search (search_emails). ` +
+          `Start by calling get_location_ranking and get_r365_window to get revenue + labor data together, ` +
           `then generate your Observations → Recommendations → Charts response.`
         : agent === 'reports'
-        ? `Today: ${new Date().toISOString().slice(0, 10)}. ` +
-          `You have semantic email search available. Use search_emails to find relevant emails before answering.`
+        ? `Today: ${today} (YYYYMMDD). Analysis window: last 28 days (${d28}–${today}). ` +
+          `You have Toast POS tools (get_location_ranking, get_revenue_trend, get_top_items, search_toast_orders), ` +
+          `R365 labor tools (get_r365_window, search_r365), and email intelligence (search_emails). ` +
+          `Default to 28-day analysis windows. Show week-over-week deltas. Connect patterns across sources.`
         : `Today: ${new Date().toISOString().slice(0, 10)}.`;
 
       const enriched = `${orientCtx}\n\nUser: ${message}`;
@@ -338,11 +352,14 @@ app.get('/api/ops/dashboard', async (req, res) => {
     const yesterday = dateToBusinessDate(new Date(Date.now() - 1 * 24 * 60 * 60 * 1000));
     const d7 = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
 
-    const [inbox, ranking7, trend7, r365Rows] = await Promise.all([
+    const [inbox, ranking7, trend7, r365Rows, topItems7, sourceSplit, diningOpt] = await Promise.all([
       getInbox(user.userId, user.name).catch(() => null),
       getLocationRanking(d7, today).catch(() => []),
       getRevenueTrend(d7, today).catch(() => []),
       getRecentR365Rows(7).catch(() => []),
+      getTopItems(d7, today, 8).catch(() => []),
+      getOrderSourceBreakdown(d7, today).catch(() => []),
+      getDiningOptionBreakdown(d7, today).catch(() => []),
     ]);
 
     // Email stats
@@ -401,6 +418,25 @@ app.get('/api/ops/dashboard', async (req, res) => {
       guestCount: d.guestCount,
     })).sort((a, b) => (b.laborPct ?? 0) - (a.laborPct ?? 0));
 
+    // Order source + dining option (convert BigInt counts)
+    const toN = (v: any) => v != null ? Number(v) : 0;
+    const sourceBreakdown = (sourceSplit as any[]).map(r => ({
+      source:  r.source  || 'Unknown',
+      orders:  toN(r.orders),
+      revenue: toN(r.revenue),
+    }));
+    const diningBreakdown = (diningOpt as any[]).map(r => ({
+      diningOption: r.diningOption || 'Unknown',
+      orders:  toN(r.orders),
+      revenue: toN(r.revenue),
+    }));
+    const topItemsList = (topItems7 as any[]).map(r => ({
+      item:     r.item,
+      category: r.category || '',
+      totalQty: toN(r.totalQty),
+      totalRevenue: toN(r.totalRevenue),
+    }));
+
     const result = {
       email: emailStats,
       toast: {
@@ -409,6 +445,9 @@ app.get('/api/ops/dashboard', async (req, res) => {
         todayRevenue,
         yesterdayRevenue,
         totalRevenue7d: enrichedRanking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0),
+        sourceBreakdown,
+        diningBreakdown,
+        topItems: topItemsList,
       },
       r365: {
         available: laborByLocation.length > 0,
@@ -642,6 +681,176 @@ app.get('/api/reports/topics', async (req, res) => {
     });
   } catch (err: any) {
     console.error('[/api/reports/topics] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Reports: 4-week business intelligence endpoint ──────────────────────────
+
+app.get('/api/reports/insights', async (req, res) => {
+  const cached = cacheGet('reports:insights');
+  if (cached) { res.json(cached); return; }
+
+  try {
+    const user = req.session.user!;
+    const now  = new Date();
+    const today = todayBusinessDate();
+
+    // Week boundaries: w4 = most recent 7 days, w1 = oldest (21-28 days ago)
+    const day = (offset: number) => dateToBusinessDate(new Date(now.getTime() - offset * 86400000));
+    const w1s = day(27), w1e = day(21);
+    const w2s = day(20), w2e = day(14);
+    const w3s = day(13), w3e = day(7);
+    const w4s = day(6),  w4e = day(0);
+    const d28 = day(27);
+
+    // Current month for pace calculation
+    const monthStart = dateToBusinessDate(new Date(now.getFullYear(), now.getMonth(), 1));
+
+    const [trend30, dailyByLoc, r365Rows, topItems30, inbox] = await Promise.all([
+      getRevenueTrend(d28, today).catch(() => []),
+      getDailyRevenue(d28, today).catch(() => []),
+      getRecentR365Rows(30).catch(() => []),
+      getTopItems(d28, today, 10).catch(() => []),
+      getInbox(user.userId, user.name).catch(() => null),
+    ]);
+
+    const toN = (v: any) => v != null ? Number(v) : 0;
+
+    // Chain-level daily trend
+    const trendPoints = (trend30 as any[]).map(t => ({
+      date: toN(t.date), revenue: toN(t.revenue), orders: toN(t.orders),
+    }));
+
+    const sumRev = (s: number, e: number) =>
+      trendPoints.filter(t => t.date >= s && t.date <= e).reduce((acc, t) => acc + t.revenue, 0);
+    const sumOrd = (s: number, e: number) =>
+      trendPoints.filter(t => t.date >= s && t.date <= e).reduce((acc, t) => acc + t.orders, 0);
+
+    const w1rev = sumRev(w1s, w1e), w2rev = sumRev(w2s, w2e);
+    const w3rev = sumRev(w3s, w3e), w4rev = sumRev(w4s, w4e);
+
+    const wowDelta = w3rev > 0 ? Math.round(((w4rev - w3rev) / w3rev) * 1000) / 10 : 0;
+    const trajectory = wowDelta > 5 ? 'growing' : wowDelta < -5 ? 'declining' : 'stable';
+
+    // Monthly pace
+    const monthRevenue = trendPoints
+      .filter(t => t.date >= monthStart && t.date <= today)
+      .reduce((s, t) => s + t.revenue, 0);
+    const daysElapsed  = now.getDate();
+    const daysInMonth  = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    const projectedRev = daysElapsed > 0 ? (monthRevenue / daysElapsed) * daysInMonth : 0;
+
+    // Per-location weekly revenue from daily data
+    const locDailyMap: Record<string, Record<number, number>> = {};
+    for (const row of dailyByLoc as any[]) {
+      const loc  = row.location as string;
+      const date = toN(row.date);
+      if (!locDailyMap[loc]) locDailyMap[loc] = {};
+      locDailyMap[loc][date] = (locDailyMap[loc][date] || 0) + toN(row.revenue);
+    }
+
+    const locWeekRev = (loc: string, s: number, e: number) =>
+      Object.entries(locDailyMap[loc] || {})
+        .filter(([d]) => Number(d) >= s && Number(d) <= e)
+        .reduce((acc, [, r]) => acc + r, 0);
+
+    const locationTrajectory = Object.keys(locDailyMap).map(location => {
+      const w = [w1s,w1e,w2s,w2e,w3s,w3e,w4s,w4e];
+      const weeks = [
+        Math.round(locWeekRev(location, w[0], w[1]) * 100) / 100,
+        Math.round(locWeekRev(location, w[2], w[3]) * 100) / 100,
+        Math.round(locWeekRev(location, w[4], w[5]) * 100) / 100,
+        Math.round(locWeekRev(location, w[6], w[7]) * 100) / 100,
+      ];
+      const [, , prev, curr] = weeks;
+      const delta = prev > 0 ? Math.round(((curr - prev) / prev) * 1000) / 10 : 0;
+      return {
+        location,
+        weeks,
+        current: weeks[3],
+        trend: delta > 5 ? 'up' : delta < -5 ? 'down' : 'flat',
+        delta,
+      };
+    }).sort((a, b) => b.current - a.current);
+
+    // R365 labor by week
+    const bdToIso = (bd: number) => {
+      const s = String(bd);
+      return `${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}`;
+    };
+    const [w1si, w1ei, w2si, w2ei, w3si, w3ei, w4si, w4ei] =
+      [w1s,w1e,w2s,w2e,w3s,w3e,w4s,w4e].map(bdToIso);
+    const laborWeeks = [
+      { label: '3 weeks ago', lc: 0, ns: 0 }, { label: '2 weeks ago', lc: 0, ns: 0 },
+      { label: 'Last week',   lc: 0, ns: 0 }, { label: 'This week',   lc: 0, ns: 0 },
+    ];
+    const wRanges = [[w1si,w1ei],[w2si,w2ei],[w3si,w3ei],[w4si,w4ei]];
+    for (const row of r365Rows as any[]) {
+      for (let i = 0; i < 4; i++) {
+        if (row.date >= wRanges[i][0] && row.date <= wRanges[i][1]) {
+          laborWeeks[i].lc += row.laborCost || 0;
+          laborWeeks[i].ns += row.netSales  || 0;
+        }
+      }
+    }
+    const laborByWeek = laborWeeks.map(w => ({
+      label:    w.label,
+      laborPct: w.ns > 0 ? Math.round((w.lc / w.ns) * 10000) / 100 : null,
+    }));
+
+    // Email intelligence
+    const emailStats = inbox ? (() => {
+      const all = [...inbox.urgent, ...inbox.high, ...inbox.normal, ...inbox.low, ...inbox.junk];
+      const actionItems = all.filter(e => e.actionNeeded && e.actionNeeded !== 'None');
+      const catBreak = all.reduce((m: Record<string, number>, e: any) => {
+        m[e.category] = (m[e.category] || 0) + 1; return m;
+      }, {});
+      return {
+        total: all.length,
+        urgent: inbox.urgent.length,
+        actionRequired: actionItems.length,
+        topCategories: Object.entries(catBreak)
+          .sort((a, b) => (b[1] as number) - (a[1] as number))
+          .slice(0, 5)
+          .map(([cat, count]) => ({ cat: cat.replace(/_/g, ' '), count })),
+        urgentItems: inbox.urgent.slice(0, 3).map((e: any) => ({
+          subject: e.subject || '',
+          from:    e.fromName || e.from || '',
+        })),
+      };
+    })() : null;
+
+    const result = {
+      trajectory,
+      wowDelta,
+      weeklyRevenue: [
+        { label: '3 weeks ago', revenue: Math.round(w1rev*100)/100, orders: sumOrd(w1s,w1e) },
+        { label: '2 weeks ago', revenue: Math.round(w2rev*100)/100, orders: sumOrd(w2s,w2e) },
+        { label: 'Last week',   revenue: Math.round(w3rev*100)/100, orders: sumOrd(w3s,w3e) },
+        { label: 'This week',   revenue: Math.round(w4rev*100)/100, orders: sumOrd(w4s,w4e) },
+      ],
+      trend30: trendPoints,
+      monthlyPace: {
+        current:    Math.round(monthRevenue * 100) / 100,
+        projected:  Math.round(projectedRev  * 100) / 100,
+        daysElapsed,
+        daysInMonth,
+        pctComplete: Math.round((daysElapsed / daysInMonth) * 100),
+      },
+      locationTrajectory,
+      laborByWeek,
+      topItems: (topItems30 as any[]).map(r => ({
+        item: r.item, totalQty: toN(r.totalQty), totalRevenue: toN(r.totalRevenue),
+      })),
+      email: emailStats,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    cacheSet('reports:insights', result, 10 * 60 * 1000); // 10-min cache
+    res.json(result);
+  } catch (err: any) {
+    console.error('[/api/reports/insights] Error:', err.message);
     res.status(500).json({ detail: err.message });
   }
 });
@@ -1178,6 +1387,23 @@ app.post('/api/admin/reembed', async (req, res) => {
     .catch(e => console.error('[toast-reembed] error:', e.message));
 });
 
+app.post('/api/admin/backfill', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const days = Number(req.body?.days) || 30;
+  res.json({ status: 'backfill started', days });
+  backfillHistory(days)
+    .then(() => {
+      _cache.delete('finance:dashboard');
+      _cache.delete('ops:dashboard');
+      _cache.delete('reports:insights');
+      console.log(`[admin-backfill] Complete (${days} days), caches cleared`);
+    })
+    .catch(e => console.error('[admin-backfill] error:', e.message));
+});
+
 // ─── Toast POS routes ────────────────────────────────────────────────────────
 
 app.use('/api/toast', requireAuth);
@@ -1250,6 +1476,12 @@ app.get('/api/toast/search', async (req, res) => {
 
 // ─── R365 routes ─────────────────────────────────────────────────────────────
 
+// Incremental sync — called by Cloud Scheduler hourly (no auth — scheduler has no session)
+app.post('/api/r365/sync', async (req, res) => {
+  res.json({ status: 'sync started' });
+  runScrapeAndStore().catch(e => console.error('[r365] sync error:', e.message));
+});
+
 app.use('/api/r365', requireAuth);
 
 // Read latest R365 data from MongoDB
@@ -1261,12 +1493,6 @@ app.get('/api/r365/data', async (req, res) => {
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
-});
-
-// Incremental sync — called by Cloud Scheduler hourly
-app.post('/api/r365/sync', async (req, res) => {
-  res.json({ status: 'sync started' });
-  runScrapeAndStore().catch(e => console.error('[r365] sync error:', e.message));
 });
 
 // Level-0 sync — scrape ALL 26k+ historical rows into MongoDB once

@@ -3,6 +3,7 @@
 //                                          └→ Payment
 //                                          └→ Employee (server)
 
+import neo4j from 'neo4j-driver';
 import { write, query } from '../graph/driver.js';
 
 export async function initToastSchema(): Promise<void> {
@@ -130,6 +131,26 @@ export const TOAST_QUERIES = {
            round(sum(o.tipAmount) * 100) / 100 AS totalTips
     ORDER BY totalRevenue DESC`,
 
+  // Order source breakdown (in-restaurant vs online vs delivery)
+  orderSourceBreakdown: `
+    MATCH (o:ToastOrder)
+    WHERE o.businessDate >= $startDate AND o.businessDate <= $endDate
+      AND NOT o.voided
+    RETURN o.source AS source,
+           count(o) AS orders,
+           round(sum(o.totalAmount) * 100) / 100 AS revenue
+    ORDER BY orders DESC`,
+
+  // Dining option breakdown (dine-in, take-out, delivery, etc.)
+  diningOptionBreakdown: `
+    MATCH (o:ToastOrder)
+    WHERE o.businessDate >= $startDate AND o.businessDate <= $endDate
+      AND NOT o.voided
+    RETURN o.diningOption AS diningOption,
+           count(o) AS orders,
+           round(sum(o.totalAmount) * 100) / 100 AS revenue
+    ORDER BY orders DESC`,
+
   // Revenue trend (day by day)
   revenueTrend: `
     MATCH (l:ToastLocation)-[:HAS_ORDER]->(o:ToastOrder)
@@ -141,12 +162,20 @@ export const TOAST_QUERIES = {
     ORDER BY date ASC`,
 };
 
+export async function getOrderSourceBreakdown(startDate: number, endDate: number) {
+  return query(TOAST_QUERIES.orderSourceBreakdown, { startDate, endDate });
+}
+
+export async function getDiningOptionBreakdown(startDate: number, endDate: number) {
+  return query(TOAST_QUERIES.diningOptionBreakdown, { startDate, endDate });
+}
+
 export async function getLocationRanking(startDate: number, endDate: number) {
   return query(TOAST_QUERIES.locationRanking, { startDate, endDate });
 }
 
 export async function getTopItems(startDate: number, endDate: number, limit = 20) {
-  return query(TOAST_QUERIES.topItemsInRange, { startDate, endDate, limit });
+  return query(TOAST_QUERIES.topItemsInRange, { startDate, endDate, limit: neo4j.int(limit) });
 }
 
 export async function getDailyRevenue(startDate: number, endDate: number) {

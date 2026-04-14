@@ -110,8 +110,8 @@ export const EMAIL_TOOLS: Tool[] = [
 // Per-agent tool sets
 export const AGENT_TOOLS: Record<string, Tool[]> = {
   finance:    [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
-  operations: [...TOAST_TOOLS, ...EMAIL_TOOLS],
-  reports:    [...EMAIL_TOOLS, ...R365_TOOLS],
+  operations: [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
+  reports:    [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
   email:      [...EMAIL_TOOLS],
   assistant:  [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
   sportsbook: [],
@@ -246,7 +246,7 @@ export async function executeTool(
 
     case 'search_emails': {
       if (!userId) return { error: 'userId required for email search' };
-      const results = await searchSimilarEmails(input.query, input.topK || 10);
+      const results = await searchSimilarEmails(input.query, input.topK || 10, undefined, userId);
       return { results, count: results.length };
     }
 
