@@ -79,7 +79,7 @@ export const R365_TOOLS: Tool[] = [
   },
   {
     name: 'get_r365_window',
-    description: 'Get R365 aggregated totals (net sales, labor cost, labor %, guest count) per location for a specific date window. More precise than the injected context for custom date ranges.',
+    description: 'Get R365 aggregated totals (net sales, labor cost, labor %, guest count, paidout, over/short) per location for a specific date window. Paidout reduces expected deposit — use for cash reconciliation.',
     input_schema: {
       type: 'object' as const,
       properties: {
@@ -223,23 +223,28 @@ export async function executeTool(
       const { startDate, endDate } = input;
       const filtered = rows.filter(r => r.date >= startDate && r.date <= endDate);
       // Aggregate per location
-      const byLoc: Record<string, { netSales: number; laborCost: number; laborHours: number; guestCount: number; days: number }> = {};
+      const byLoc: Record<string, { netSales: number; laborCost: number; laborHours: number; guestCount: number; paidoutTotal: number; overShort: number; days: number }> = {};
       for (const r of filtered) {
-        if (!byLoc[r.location]) byLoc[r.location] = { netSales: 0, laborCost: 0, laborHours: 0, guestCount: 0, days: 0 };
-        byLoc[r.location].netSales   += r.netSales;
-        byLoc[r.location].laborCost  += r.laborCost;
-        byLoc[r.location].laborHours += r.laborHours;
-        byLoc[r.location].guestCount += r.guestCount;
-        byLoc[r.location].days       += 1;
+        if (!byLoc[r.location]) byLoc[r.location] = { netSales: 0, laborCost: 0, laborHours: 0, guestCount: 0, paidoutTotal: 0, overShort: 0, days: 0 };
+        byLoc[r.location].netSales     += r.netSales;
+        byLoc[r.location].laborCost    += r.laborCost;
+        byLoc[r.location].laborHours   += r.laborHours;
+        byLoc[r.location].guestCount   += r.guestCount;
+        byLoc[r.location].paidoutTotal += (r as any).paidoutTotal ?? 0;
+        byLoc[r.location].overShort    += r.overShort ?? 0;
+        byLoc[r.location].days         += 1;
       }
       const summary = Object.entries(byLoc).map(([location, d]) => ({
         location,
-        netSales:   d.netSales,
-        laborCost:  d.laborCost,
-        laborHours: d.laborHours,
-        laborPct:   d.netSales > 0 ? Math.round((d.laborCost / d.netSales) * 10000) / 100 : null,
-        guestCount: d.guestCount,
-        days:       d.days,
+        netSales:            d.netSales,
+        laborCost:           d.laborCost,
+        laborHours:          d.laborHours,
+        laborPct:            d.netSales > 0 ? Math.round((d.laborCost / d.netSales) * 10000) / 100 : null,
+        guestCount:          d.guestCount,
+        paidoutTotal:        d.paidoutTotal,
+        overShort:           d.overShort,
+        expectedDeposit:     Math.round((d.netSales - d.paidoutTotal) * 100) / 100,
+        days:                d.days,
       })).sort((a, b) => b.netSales - a.netSales);
       return { summary, dateRange: { from: startDate, to: endDate } };
     }

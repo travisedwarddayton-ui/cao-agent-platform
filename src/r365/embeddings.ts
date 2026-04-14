@@ -38,16 +38,24 @@ export function buildR365EmbeddingText(row: R365DailySalesRow): string {
     ? `$${(row.netSales / row.guestCount).toFixed(2)}`
     : null;
 
+  const paidout = row.paidoutTotal ?? 0;
+  const cashReconciliation = paidout > 0
+    ? `Expected Deposit: $${(row.netSales - paidout).toFixed(2)}`
+    : null;
+
   const parts: (string | null)[] = [
     '[R365 Daily Summary]',
     `Location: ${row.location}`,
     `Date: ${row.date}${dayOfWeek ? ' ' + dayOfWeek : ''}`,
     `Net Sales: $${row.netSales.toFixed(2)}`,
     `Guest Count: ${row.guestCount}`,
-    row.laborCost  > 0 ? `Labor Cost: $${row.laborCost.toFixed(2)}`    : null,
-    row.laborPct   > 0 ? `Labor %: ${row.laborPct.toFixed(1)}%`         : null,
-    row.laborHours > 0 ? `Labor Hours: ${row.laborHours.toFixed(1)}`    : null,
-    avgCheck        ? `Avg Check: ${avgCheck}`                           : null,
+    row.laborCost  > 0   ? `Labor Cost: $${row.laborCost.toFixed(2)}`    : null,
+    row.laborPct   > 0   ? `Labor %: ${row.laborPct.toFixed(1)}%`         : null,
+    row.laborHours > 0   ? `Labor Hours: ${row.laborHours.toFixed(1)}`    : null,
+    avgCheck              ? `Avg Check: ${avgCheck}`                       : null,
+    paidout        > 0   ? `Paidout: $${paidout.toFixed(2)}`              : null,
+    cashReconciliation,
+    row.overShort !== 0  ? `Over/Short: $${row.overShort.toFixed(2)}`     : null,
     `Status: ${row.status}`,
   ];
 
@@ -75,24 +83,30 @@ export async function embedR365Rows(rows: R365DailySalesRow[]): Promise<number> 
       const row = slice[j];
       await write(`
         MERGE (n:R365DaySummary {location: $location, date: $date})
-        SET n.netSales    = $netSales,
-            n.laborCost   = $laborCost,
-            n.laborHours  = $laborHours,
-            n.laborPct    = $laborPct,
-            n.guestCount  = $guestCount,
-            n.status      = $status,
-            n.embedding   = $embedding,
-            n.updatedAt   = datetime()
+        SET n.netSales       = $netSales,
+            n.laborCost      = $laborCost,
+            n.laborHours     = $laborHours,
+            n.laborPct       = $laborPct,
+            n.guestCount     = $guestCount,
+            n.paidoutTotal   = $paidoutTotal,
+            n.overShort      = $overShort,
+            n.locationNumber = $locationNumber,
+            n.status         = $status,
+            n.embedding      = $embedding,
+            n.updatedAt      = datetime()
       `, {
-        location:   row.location,
-        date:       row.date,
-        netSales:   row.netSales,
-        laborCost:  row.laborCost,
-        laborHours: row.laborHours,
-        laborPct:   row.laborPct,
-        guestCount: row.guestCount,
-        status:     row.status,
-        embedding:  vectors[j],
+        location:       row.location,
+        date:           row.date,
+        netSales:       row.netSales,
+        laborCost:      row.laborCost,
+        laborHours:     row.laborHours,
+        laborPct:       row.laborPct,
+        guestCount:     row.guestCount,
+        paidoutTotal:   row.paidoutTotal   ?? 0,
+        overShort:      row.overShort      ?? 0,
+        locationNumber: row.locationNumber ?? '',
+        status:         row.status,
+        embedding:      vectors[j],
       });
       stored++;
     }
@@ -105,13 +119,16 @@ export async function embedR365Rows(rows: R365DailySalesRow[]): Promise<number> 
 // ─── Semantic search ──────────────────────────────────────────────────────────
 
 export interface R365SearchResult {
-  location:   string;
-  date:       string;
-  netSales:   number;
-  laborCost:  number;
-  laborPct:   number;
-  guestCount: number;
-  score:      number;
+  location:       string;
+  date:           string;
+  netSales:       number;
+  laborCost:      number;
+  laborPct:       number;
+  guestCount:     number;
+  paidoutTotal:   number;
+  overShort:      number;
+  locationNumber: string;
+  score:          number;
 }
 
 /**
@@ -127,12 +144,15 @@ export async function searchR365(
   return query<R365SearchResult>(`
     CALL db.index.vector.queryNodes('r365_embedding', $topK, $queryVector)
     YIELD node AS n, score
-    RETURN n.location   AS location,
-           n.date       AS date,
-           n.netSales   AS netSales,
-           n.laborCost  AS laborCost,
-           n.laborPct   AS laborPct,
-           n.guestCount AS guestCount,
+    RETURN n.location       AS location,
+           n.date           AS date,
+           n.netSales       AS netSales,
+           n.laborCost      AS laborCost,
+           n.laborPct       AS laborPct,
+           n.guestCount     AS guestCount,
+           n.paidoutTotal   AS paidoutTotal,
+           n.overShort      AS overShort,
+           n.locationNumber AS locationNumber,
            score
     ORDER BY score DESC
   `, { topK, queryVector });

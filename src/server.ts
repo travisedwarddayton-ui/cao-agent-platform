@@ -1404,6 +1404,26 @@ app.post('/api/admin/backfill', async (req, res) => {
     .catch(e => console.error('[admin-backfill] error:', e.message));
 });
 
+// Import R365 rows from external CSV merge — accepts batches of pre-merged rows
+app.post('/api/admin/import-r365', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const rows = req.body?.rows;
+  if (!Array.isArray(rows) || rows.length === 0) {
+    res.status(400).json({ error: 'rows array required' });
+    return;
+  }
+  const { appendR365Rows } = await import('./r365/store.js');
+  try {
+    await appendR365Rows(rows);
+    res.json({ status: 'ok', imported: rows.length });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ─── Toast POS routes ────────────────────────────────────────────────────────
 
 app.use('/api/toast', requireAuth);
@@ -1426,13 +1446,6 @@ app.post('/api/toast/sync', async (req, res) => {
   const date = businessDate || todayBusinessDate();
   res.json({ status: 'sync started', date });
   ingestAllLocations(date, true)
-    .then(results => {
-      const total = Object.values(results).reduce((s: any, r: any) => ({
-        orders: s.orders + (r.orders || 0),
-        embedded: s.embedded + (r.embedded || 0),
-      }), { orders: 0, embedded: 0 });
-      console.log(`[toast-sync] Complete: ${total.orders} orders, ${total.embedded} embedded`);
-    })
     .catch(e => console.error('[toast-sync] error:', e.message));
 });
 
