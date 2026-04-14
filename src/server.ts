@@ -896,38 +896,9 @@ app.get('/api/finance/dashboard', async (req, res) => {
       getRecentR365Rows(7).catch(() => []),
     ]);
 
-    // If Neo4j empty, fall back to live Toast API
-    let ranking = ranking7, topItems = topItems7, trend = trend7;
-    if (ranking.length === 0) {
-      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
-      const locationData: any[] = [];
-      const allItems: Record<string, number> = {};
-      await Promise.all(
-        Object.entries(RESTAURANTS).map(async ([name, guid]) => {
-          try {
-            const orders = await fetchOrders(guid, String(today));
-            let rev = 0, tips = 0, count = 0;
-            for (const o of orders) {
-              if (o.voided || o.deleted) continue;
-              count++;
-              for (const c of o.checks) {
-                rev += c.totalAmount || 0;
-                for (const p of c.payments) tips += p.tipAmount || 0;
-                for (const s of c.selections) {
-                  if (!s.voided) allItems[s.displayName] = (allItems[s.displayName] || 0) + (s.quantity || 1);
-                }
-              }
-            }
-            locationData.push({ location: name, totalOrders: count, totalRevenue: Math.round(rev * 100) / 100, totalTips: Math.round(tips * 100) / 100, avgCheck: count > 0 ? Math.round(rev / count * 100) / 100 : 0 });
-          } catch { /* skip */ }
-        })
-      );
-      ranking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
-      topItems = Object.entries(allItems).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([item, totalQty]) => ({ item, totalQty }));
-      trend = [{ date: today, orders: ranking.reduce((s: number, r: any) => s + r.totalOrders, 0), revenue: ranking.reduce((s: number, r: any) => s + r.totalRevenue, 0) }];
-      // Kick off background ingest
-      ingestAllLocations(today, true).catch(() => {});
-    }
+    // Use whatever Neo4j has — backfill runs on login and populates within ~20s.
+    // The client re-renders after 45s so fresh data appears automatically.
+    const ranking = ranking7, topItems = topItems7, trend = trend7;
 
     const totalRevenue = ranking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0);
     const totalOrders  = ranking.reduce((s: number, r: any) => s + (r.totalOrders || 0), 0);
