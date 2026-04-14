@@ -146,9 +146,13 @@ export async function ingestLocation(
       embedded = await embedOrdersBatch(toEmbed);
     } catch (e: any) {
       errors.push(`embeddings: ${e.message}`);
+      console.error(`[toast-ingest] ${locationName} ${businessDateStr}: embedding error: ${e.message}`);
     }
   }
 
+  if (errors.length > 0) {
+    console.warn(`[toast-ingest] ${locationName} ${businessDateStr}: errors: ${errors.join('; ')}`);
+  }
   console.log(`[toast-ingest] ${locationName} ${businessDateStr}: ${orders.length} orders, ${embedded} embedded`);
   return { orders: orders.length, embedded, errors };
 }
