@@ -50,6 +50,7 @@ let agentBriefed = {};       // track which agents have already been briefed
 let agentChartData = {};     // preserve chart configs per agent for re-rendering
 let agentRendering = {};     // true while a background render is in-flight for that agent
 let _financeRefreshScheduled = false;  // prevent duplicate auto-refresh timers
+let agentUserEngaged = {};             // true once user sends a message to that agent
 let userName = 'User';
 let userPicture = null;
 
@@ -183,6 +184,8 @@ function switchAgent(btn) {
     if (currentAgent && thread.innerHTML.trim()) {
         agentThreads[currentAgent] = thread.innerHTML;
     }
+    // Reset engaged flag when leaving an agent so the next visit can auto-refresh on load
+    if (currentAgent) agentUserEngaged[currentAgent] = false;
 
     document.querySelectorAll('.agent-item').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
@@ -599,6 +602,7 @@ async function sendMessage(e) {
     if (!msg) return;
 
     input.value = '';
+    agentUserEngaged[currentAgent] = true;
     appendMessage('user', msg);
     appendTyping();
 
@@ -976,6 +980,9 @@ async function renderOpsDashboard() {
             html += `<div class="chart-container"><canvas id="${priorityId}" style="max-height:200px"></canvas></div>`;
         }
 
+        // ── Reconciliation panel placeholder (filled async below) ──
+        html += `<div id="ops-recon-panel"><div style="opacity:0.35;font-size:0.82rem;padding:8px 0">Loading reconciliation data...</div></div>`;
+
         html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.82rem">Analyzing operations — observations loading below...</p>`;
         html += `</div></div>`;
 
@@ -1104,6 +1111,27 @@ async function renderOpsDashboard() {
 
         requestBriefing('operations', brief);
 
+        // ── Reconciliation panel — async fill ──────────────────────────────────
+        fetch('/api/ops/reconciliation?days=7')
+            .then(r => r.ok ? r.json() : null)
+            .then(recon => {
+                if (!recon) return;
+                const panel = document.getElementById('ops-recon-panel');
+                if (!panel) return;
+                panel.innerHTML = buildReconPanelHtml(recon, brief);
+                // Attach to agentThreads so it's preserved on tab switch
+                if (agentThreads['operations']) {
+                    agentThreads['operations'] = agentThreads['operations'].replace(
+                        '<div id="ops-recon-panel"><div style="opacity:0.35;font-size:0.82rem;padding:8px 0">Loading reconciliation data...</div></div>',
+                        `<div id="ops-recon-panel">${panel.innerHTML}</div>`,
+                    );
+                }
+            })
+            .catch(() => {
+                const panel = document.getElementById('ops-recon-panel');
+                if (panel) panel.innerHTML = '';
+            });
+
     } catch (err) {
         console.error('[ops dashboard]', err);
         agentRendering['operations'] = false;
@@ -1116,6 +1144,98 @@ async function renderOpsDashboard() {
                 </div>
             </div>`;
     }
+}
+
+/**
+ * Build the HTML for the reconciliation panel.
+ * Called once recon data is available.
+ */
+function buildReconPanelHtml(recon, _brief) {
+    const stats = recon.byStatus || {};
+    const total = Object.values(stats).reduce((s, v) => s + Number(v), 0);
+    const matchRate = total > 0 ? Math.round((stats.matched || 0) / total * 100) : 0;
+    const hasDiscrepancies = (stats.discrepancy || 0) > 0;
+    const hasPending       = (stats.r365_pending || 0) > 0;
+
+    const statusColor = hasDiscrepancies ? '#ff6b6b' : hasPending ? '#f0a500' : '#00b894';
+    const statusLabel = hasDiscrepancies ? 'Discrepancies Found' : hasPending ? 'Pending Approvals' : 'All Matched';
+    const statusIcon  = hasDiscrepancies ? '⚠' : hasPending ? '⏳' : '✓';
+
+    let html = `<div class="md-h3">Toast ↔ R365 Reconciliation <span style="font-size:0.75rem;opacity:.5;font-weight:400">${recon.dateRange?.from} – ${recon.dateRange?.to}</span></div>`;
+
+    // Summary stat strip
+    html += `<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:12px">`;
+    const statCells = [
+        { label: 'Matched',       value: stats.matched       || 0, color: '#00b894' },
+        { label: 'Discrepancy',   value: stats.discrepancy   || 0, color: '#ff6b6b' },
+        { label: 'R365 Pending',  value: stats.r365_pending  || 0, color: '#f0a500' },
+        { label: 'Missing R365',  value: stats.missing_r365  || 0, color: '#8b8b8b' },
+        { label: 'Missing Toast', value: stats.missing_toast || 0, color: '#8b8b8b' },
+    ];
+    for (const cell of statCells) {
+        html += `<div style="background:rgba(255,255,255,0.05);border-radius:8px;padding:10px 12px;text-align:center">
+            <div style="font-size:1.3rem;font-weight:700;color:${cell.color}">${cell.value}</div>
+            <div style="font-size:0.65rem;opacity:.5;text-transform:uppercase;letter-spacing:.04em;margin-top:2px">${cell.label}</div>
+        </div>`;
+    }
+    html += `</div>`;
+
+    // Location match rate table
+    const byLoc = (recon.byLocation || []).slice(0, 15);
+    if (byLoc.length > 0) {
+        html += `<div style="overflow-x:auto;margin-bottom:14px">`;
+        html += `<table style="width:100%;border-collapse:collapse;font-size:0.8rem">`;
+        html += `<thead><tr style="opacity:.45;text-transform:uppercase;font-size:0.65rem;letter-spacing:.06em">
+            <th style="text-align:left;padding:4px 8px">Location</th>
+            <th style="text-align:right;padding:4px 8px">Match Rate</th>
+            <th style="text-align:right;padding:4px 8px">Net Delta (7d)</th>
+            <th style="text-align:right;padding:4px 8px">Worst Day</th>
+            <th style="text-align:right;padding:4px 8px">Worst Delta</th>
+        </tr></thead><tbody>`;
+
+        for (const loc of byLoc) {
+            const mr = loc.matchRate || 0;
+            const mrColor = mr >= 90 ? '#00b894' : mr >= 70 ? '#f0a500' : '#ff6b6b';
+            const deltaColor = loc.totalDelta == null ? 'inherit'
+                : Math.abs(loc.totalDelta) < 50 ? 'inherit'
+                : loc.totalDelta > 0 ? '#f0a500' : '#ff6b6b';
+            const wdColor = loc.worstDelta == null ? 'inherit'
+                : Math.abs(loc.worstDelta) < 20 ? 'inherit'
+                : loc.worstDelta > 0 ? '#f0a500' : '#ff6b6b';
+
+            const fmtDelta = v => v == null ? '—' : (v > 0 ? '+' : '') + '$' + Math.abs(v).toFixed(0);
+
+            html += `<tr style="border-top:1px solid rgba(255,255,255,0.06)">
+                <td style="padding:5px 8px;font-weight:600">${loc.location}</td>
+                <td style="padding:5px 8px;text-align:right;color:${mrColor}">${mr.toFixed(0)}%</td>
+                <td style="padding:5px 8px;text-align:right;color:${deltaColor}">${fmtDelta(loc.totalDelta)}</td>
+                <td style="padding:5px 8px;text-align:right;opacity:.6">${loc.worstDate || '—'}</td>
+                <td style="padding:5px 8px;text-align:right;color:${wdColor}">${fmtDelta(loc.worstDelta)}</td>
+            </tr>`;
+        }
+        html += `</tbody></table></div>`;
+    }
+
+    // Discrepancy list (top 5)
+    const discrepancies = recon.discrepancies || [];
+    if (discrepancies.length > 0) {
+        html += `<div class="md-h3" style="color:#ff6b6b">Discrepancies — Toast vs R365</div>`;
+        html += `<div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">`;
+        for (const d of discrepancies.slice(0, 5)) {
+            const sign = d.delta > 0 ? '+' : '';
+            const dColor = Math.abs(d.delta) > 100 ? '#ff6b6b' : '#f0a500';
+            html += `<div style="background:rgba(255,107,107,0.08);border-left:3px solid #ff6b6b;border-radius:6px;padding:7px 12px;font-size:0.8rem;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                <span><strong>${d.location}</strong> <span style="opacity:.5">${d.date}</span></span>
+                <span>Toast: <strong>$${Number(d.toast || 0).toFixed(0)}</strong> · R365: <strong>$${Number(d.r365 || 0).toFixed(0)}</strong> · <span style="color:${dColor}">${sign}$${Math.abs(d.delta || 0).toFixed(0)} (${d.deltaPct != null ? d.deltaPct.toFixed(1) + '%' : 'N/A'})</span></span>
+            </div>`;
+        }
+        if (discrepancies.length > 5) {
+            html += `<div style="opacity:.4;font-size:0.75rem;padding:4px 8px">+${discrepancies.length - 5} more discrepancies — ask the Operations Agent for details</div>`;
+        }
+        html += `</div>`;
+    }
+
+    return html;
 }
 
 /**
@@ -1820,6 +1940,8 @@ async function renderFinanceDashboard() {
             const delay = isLiveToast ? 15000 : isR365Only ? 20000 : (ranking.length > 0 ? 45000 : 15000);
             setTimeout(() => {
                 _financeRefreshScheduled = false;
+                // Skip re-render if the user has started a conversation — don't wipe their thread
+                if (agentUserEngaged['finance']) return;
                 agentThreads['finance'] = '';
                 agentBriefed['finance'] = false;
                 if (currentAgent === 'finance') renderFinanceDashboard().catch(() => {});
