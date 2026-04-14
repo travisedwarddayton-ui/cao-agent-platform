@@ -697,8 +697,6 @@ async function renderCEOBriefing() {
         const resp = await fetch('/api/email/inbox?refresh=true');
         if (!resp.ok) throw new Error('Failed to load inbox');
         const data = await resp.json();
-        // User may have switched away while fetch was in flight — bail out
-        if (!isActive()) { agentThreads[agentId] = ''; return; }
 
         const high = data.urgent || [];
         const medium = data.high || [];
