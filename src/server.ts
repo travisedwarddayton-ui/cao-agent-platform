@@ -32,6 +32,7 @@ import { canRunCommunityDetection, detectCommunities, getCachedCommunities } fro
 import type { CommunityTopic } from './graph/communities.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString, toastDateToIso } from './r365/scraper.js';
 import { getRecentR365Rows } from './r365/store.js';
+import { runReconciliation } from './reconciliation/engine.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -464,6 +465,23 @@ app.get('/api/ops/dashboard', async (req, res) => {
   }
 });
 
+
+// Toast ↔ R365 reconciliation — matches daily revenue per location per day
+app.get('/api/ops/reconciliation', async (req, res) => {
+  const days = Math.min(Number(req.query.days) || 7, 30);
+  const cacheKey = `ops:recon:${days}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) { res.json(cached); return; }
+
+  try {
+    const result = await runReconciliation(days);
+    cacheSet(cacheKey, result, 2 * 60 * 1000); // 2-min cache
+    res.json(result);
+  } catch (err: any) {
+    console.error('[/api/ops/reconciliation] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
 
 // ─── Reports / Topics endpoint ───────────────────────────────────────────────
 
@@ -1419,6 +1437,37 @@ app.post('/api/admin/import-r365', async (req, res) => {
   try {
     await appendR365Rows(rows);
     res.json({ status: 'ok', imported: rows.length });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Diagnostic: count records in MongoDB vs Neo4j for each data source
+app.get('/api/admin/db-counts', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' }); return;
+  }
+  try {
+    const { getDb }   = await import('./db/mongo.js');
+    const { query: neo4jQuery } = await import('./graph/driver.js');
+    const db = await getDb();
+    const [r365Mongo, r365Neo4j, r365Embedded, toastNeo4j, toastEmbedded, toastVoided, toastUnembeddedNonVoided] = await Promise.all([
+      db.collection('r365_rows').countDocuments(),
+      neo4jQuery<{ c: number }>('MATCH (n:R365DaySummary) RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      neo4jQuery<{ c: number }>('MATCH (n:R365DaySummary) WHERE n.embedding IS NOT NULL RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      neo4jQuery<{ c: number }>('MATCH (n:ToastOrder) RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      neo4jQuery<{ c: number }>('MATCH (n:ToastOrder) WHERE n.embedding IS NOT NULL RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      neo4jQuery<{ c: number }>('MATCH (n:ToastOrder) WHERE n.voided = true RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      neo4jQuery<{ c: number }>('MATCH (n:ToastOrder) WHERE n.embedding IS NULL AND NOT n.voided RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+    ]);
+    res.json({
+      r365: { mongo: r365Mongo, neo4jNodes: r365Neo4j, neo4jEmbedded: r365Embedded, gap: r365Mongo - r365Embedded },
+      toast: {
+        neo4jOrders: toastNeo4j, neo4jEmbedded: toastEmbedded,
+        voided: toastVoided, unembeddedNonVoided: toastUnembeddedNonVoided,
+        gap: toastNeo4j - toastEmbedded,
+      },
+    });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
