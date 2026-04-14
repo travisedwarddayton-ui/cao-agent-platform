@@ -1288,7 +1288,8 @@ async function renderReportsDashboard() {
             html += `<div style="font-size:2.5rem;color:${tjColor};line-height:1">${tjArrow}</div>`;
             html += `<div style="flex:1;min-width:160px">`;
             html += `<div style="font-size:1.1rem;font-weight:800;color:${tjColor}">${tjLabel}</div>`;
-            html += `<div style="font-size:0.85rem;opacity:0.7">Week-over-week: <strong>${pct(data.wowDelta)}</strong> vs prior week</div>`;
+            const wowSrc = data.wowSource === 'r365' ? ' <span style="font-size:0.7rem;opacity:0.45">(R365)</span>' : '';
+            html += `<div style="font-size:0.85rem;opacity:0.7">Week-over-week: <strong>${pct(data.wowDelta)}</strong> vs prior week${wowSrc}</div>`;
             html += `</div>`;
             // 4-week mini sparkline as bars
             if (data.weeklyRevenue) {
@@ -1356,12 +1357,14 @@ async function renderReportsDashboard() {
 
         // ── Quick Report buttons ──
         html += `<div class="md-h3">Generate Report</div>`;
-        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0 18px">`;
+        html += `<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:10px 0 18px">`;
+        const today8 = new Date(); const yr = today8.getFullYear(); const lastYr = yr - 1;
         const reportTypes = [
             { icon: '📋', label: 'Weekly Review', prompt: 'Generate a complete weekly business review for CAO Bakery. Use get_revenue_trend for last 7 days, get_r365_window for labor, search_emails for operational issues. Format: trend summary → key findings → what it means → recommendations → charts.' },
             { icon: '📈', label: '30-Day Trend', prompt: 'Run a 30-day trend analysis. Call get_revenue_trend for the last 28 days, get_location_ranking to compare 4-week vs 2-week performance, and get_r365_window to show labor trend. Show week-over-week deltas, identify improving vs declining locations, flag any labor creep.' },
             { icon: '🔍', label: 'Location Spotlight', prompt: 'Which location needs the most attention right now? Pull location rankings for last 28 days, labor data for all locations, and search for any related emails. Identify the 1-2 locations trending down most and explain why.' },
             { icon: '🎯', label: 'Goal Check', prompt: 'Check business health across all dimensions: revenue pace to end-of-month using get_revenue_trend, labor efficiency using get_r365_window for last 28 days, and any operational risks from search_emails. Are we on track? What needs to change?' },
+            { icon: '📅', label: 'Year-over-Year', prompt: `Compare this year vs last year. Use get_r365_window with startDate="${yr}-01-01" endDate="${yr}-04-14" for ${yr} net sales and labor by location, then get_r365_window with startDate="${lastYr}-01-01" endDate="${lastYr}-04-14" for the same period last year. Show revenue growth or decline per location, labor % trend year-over-year, and which locations improved most vs least. Use get_revenue_trend for recent Toast data to supplement.` },
         ];
         for (const rt of reportTypes) {
             html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:12px;cursor:pointer;text-align:center;transition:background 0.15s" onmouseenter="this.style.background='rgba(255,255,255,0.08)'" onmouseleave="this.style.background='rgba(255,255,255,0.04)'" onclick="runReportType(${JSON.stringify(rt.prompt).replace(/"/g, '&quot;')})">`;
@@ -1511,8 +1514,8 @@ async function renderReportsDashboard() {
 
         // Build briefing prompt from data
         const brief = data
-            ? `Business intelligence snapshot: trajectory=${data.trajectory} (WoW ${pct(data.wowDelta)}). ` +
-              `4-week revenue: ${data.weeklyRevenue?.map(w => `${w.label}=${fmt(w.revenue)}`).join(', ')}. ` +
+            ? `Business intelligence snapshot: trajectory=${data.trajectory} (WoW ${pct(data.wowDelta)}${data.wowSource === 'r365' ? ' from R365 net sales — Toast history incomplete for older weeks' : ''}). ` +
+              `4-week ${data.wowSource === 'r365' ? 'R365 net sales' : 'Toast revenue'}: ${data.weeklyRevenue?.map(w => `${w.label}=${fmt(w.revenue)}`).join(', ')}. ` +
               `Monthly pace: ${fmt(data.monthlyPace?.current)} earned, ${fmt(data.monthlyPace?.projected)} projected. ` +
               (data.locationTrajectory?.filter(l => l.trend === 'down').length > 0
                 ? `Declining locations: ${data.locationTrajectory.filter(l => l.trend === 'down').map(l => l.location + ' (' + pct(l.delta) + ')').join(', ')}. `
