@@ -157,34 +157,48 @@ export async function ingestLocation(
   return { orders: orders.length, embedded, errors };
 }
 
+// Deduplicates concurrent ingestAllLocations calls for the same date
+const _ingestInProgress = new Map<number, Promise<Record<string, any>>>();
+
 /**
  * Ingest all 15 locations for a given date. Runs up to 5 locations concurrently.
+ * Concurrent calls for the same date share a single in-progress promise.
  */
 export async function ingestAllLocations(
   businessDate = todayBusinessDate(),
   embeddings = true,
 ): Promise<Record<string, { orders: number; embedded: number; errors: string[] }>> {
-  await ensureSchema();
-  const results: Record<string, any> = {};
-  const entries = Object.entries(RESTAURANTS);
-  const CONCURRENCY = 5;
-
-  for (let i = 0; i < entries.length; i += CONCURRENCY) {
-    const batch = entries.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      batch.map(async ([name, guid]) => {
-        results[name] = await ingestLocation(name, guid, businessDate, embeddings);
-      })
-    );
+  if (_ingestInProgress.has(businessDate)) {
+    console.log(`[toast-ingest] ${businessDate} already in progress, waiting...`);
+    return _ingestInProgress.get(businessDate)!;
   }
+  const promise = (async () => {
+    await ensureSchema();
+    const results: Record<string, any> = {};
+    const entries = Object.entries(RESTAURANTS);
+    const CONCURRENCY = 5;
 
-  const total = Object.values(results).reduce((s: any, r: any) => ({
-    orders: s.orders + (r.orders || 0),
-    embedded: s.embedded + (r.embedded || 0),
-  }), { orders: 0, embedded: 0 });
+    for (let i = 0; i < entries.length; i += CONCURRENCY) {
+      const batch = entries.slice(i, i + CONCURRENCY);
+      await Promise.all(
+        batch.map(async ([name, guid]) => {
+          results[name] = await ingestLocation(name, guid, businessDate, embeddings);
+        })
+      );
+    }
 
-  console.log(`[toast-ingest] Complete: ${total.orders} orders across ${entries.length} locations, ${total.embedded} embedded`);
-  return results;
+    const total = Object.values(results).reduce((s: any, r: any) => ({
+      orders: s.orders + (r.orders || 0),
+      embedded: s.embedded + (r.embedded || 0),
+    }), { orders: 0, embedded: 0 });
+
+    console.log(`[toast-ingest] Complete: ${total.orders} orders across ${entries.length} locations, ${total.embedded} embedded`);
+    return results;
+  })();
+
+  _ingestInProgress.set(businessDate, promise);
+  promise.finally(() => _ingestInProgress.delete(businessDate));
+  return promise;
 }
 
 /**

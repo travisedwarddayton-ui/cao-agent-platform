@@ -510,9 +510,10 @@ function renderChartFromConfig(canvas, config) {
                     grid: { color: 'rgba(255,255,255,0.06)' },
                 },
                 y: {
-                    ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } },
+                    ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' }, ...(config.yOptions?.ticks || {}) },
                     grid: { color: 'rgba(255,255,255,0.06)' },
                     beginAtZero: true,
+                    ...(config.yOptions ? { suggestedMin: config.yOptions.suggestedMin, suggestedMax: config.yOptions.suggestedMax } : {}),
                 },
             },
         },
@@ -1256,11 +1257,15 @@ async function renderFinanceDashboard() {
         html += `<div class="chart-container"><canvas id="${revChartId}" style="max-height:300px"></canvas></div>`;
 
         // ── Labor % by location ───────────────────────────────────────────────
-        const laborData = ranking.filter(r => r.laborPct !== null);
+        // Only render when at least one location has real (> 0) labor data from R365
+        const laborData = ranking.filter(r => r.laborPct !== null && r.laborPct > 0);
         const laborChartId = 'fin-labor-' + Date.now();
         if (laborData.length > 0) {
             html += `<div class="md-h3">Labor % by Location <span style="font-size:0.75rem;opacity:0.5;font-weight:400">(target &lt; 35%)</span></div>`;
             html += `<div class="chart-container"><canvas id="${laborChartId}" style="max-height:260px"></canvas></div>`;
+        } else {
+            html += `<div class="md-h3">Labor % by Location <span style="font-size:0.75rem;opacity:0.5;font-weight:400">(target &lt; 35%)</span></div>`;
+            html += `<p style="opacity:0.4;font-size:0.85rem;margin:4px 0 16px">R365 labor data not yet available — syncing...</p>`;
         }
 
         // ── Revenue trend ─────────────────────────────────────────────────────
@@ -1400,6 +1405,7 @@ async function renderFinanceDashboard() {
                     backgroundColor: laborData.map(r => laborColor(r.laborPct)),
                     borderRadius: 6,
                 }],
+                yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
             };
         }
         if (trend.length > 1) {
