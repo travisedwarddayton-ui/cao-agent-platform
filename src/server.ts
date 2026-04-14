@@ -23,7 +23,7 @@ import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { getLoginUrl, handleLoginCallback } from './auth.js';
 import type { UserSession } from './auth.js';
-import { ingestAllLocations, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
+import { ingestAllLocations, backfillHistory, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
 import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } from './toast/schema.js';
 import { searchOrders } from './toast/embeddings.js';
 import { searchR365 } from './r365/embeddings.js';
@@ -70,6 +70,17 @@ Promise.all([
   }),
 ]);
 
+// ─── Simple in-process TTL cache ─────────────────────────────────────────────
+// Used to avoid recomputing expensive finance endpoints on every hit.
+const _cache = new Map<string, { data: any; expires: number }>();
+function cacheGet(key: string): any | null {
+  const e = _cache.get(key);
+  return e && Date.now() < e.expires ? e.data : null;
+}
+function cacheSet(key: string, data: any, ttlMs: number): void {
+  _cache.set(key, { data, expires: Date.now() + ttlMs });
+}
+
 // Health check (public)
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -107,19 +118,18 @@ app.get('/auth/login/callback', async (req, res) => {
     req.session.user = user;
     res.redirect('/dashboard.html');
 
-    // Background warmup — kick off all data ingestion immediately on login
-    // Check r365_rows (level-0 store) to detect first login; getLatestSales reads the snapshot
-    // which is empty if only level-0 ran, so we can't use it as a first-login sentinel.
-    getRecentR365Rows(1)
-      .then(rows => {
-        const r365Sync = rows.length > 0 ? runScrapeAndStore() : runLevel0Sync().then(() => {});
-        return Promise.all([
-          ingestAllLocations(todayBusinessDate(), true).catch(e => console.warn('[warmup] Toast ingest:', e.message)),
-          r365Sync.catch(e => console.warn('[warmup] R365 sync:', e.message)),
-        ]);
-      })
-      .then(() => console.log('[warmup] Login background sync complete'))
-      .catch(() => {});
+    // Background warmup — fire and forget all data ingestion on login
+    Promise.all([
+      // R365: level-0 backfill on first login, incremental otherwise
+      getRecentR365Rows(1)
+        .then(rows => { return rows.length > 0 ? runScrapeAndStore().then(() => {}) : runLevel0Sync().then(() => {}); })
+        .catch(e => console.warn('[warmup] R365:', e.message)),
+
+      // Toast: backfill last 7 days if Neo4j is empty, otherwise just ingest today
+      getLocationRanking(todayBusinessDate(), todayBusinessDate())
+        .then(rows => { return rows.length > 0 ? ingestAllLocations(todayBusinessDate(), true).then(() => {}) : backfillHistory(7); })
+        .catch(e => console.warn('[warmup] Toast:', e.message)),
+    ]).then(() => console.log('[warmup] Login background sync complete')).catch(() => {});
   } catch (err: any) {
     res.status(500).send(`
       <body style="font-family:Nunito,sans-serif;background:#1e1e2e;color:white;display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:1rem">
@@ -872,17 +882,18 @@ app.post('/api/team', async (req, res) => {
 app.use('/api/finance', requireAuth);
 
 app.get('/api/finance/dashboard', async (req, res) => {
+  const cached = cacheGet('finance:dashboard');
+  if (cached) { res.json(cached); return; }
+
   try {
     const today = todayBusinessDate();
-    const d7  = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
-    const d30 = dateToBusinessDate(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
+    const d7  = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
 
-    const [ranking7, topItems7, trend7, ranking30, r365Rows] = await Promise.all([
+    const [ranking7, topItems7, trend7, r365Rows] = await Promise.all([
       getLocationRanking(d7, today).catch(() => []),
       getTopItems(d7, today, 10).catch(() => []),
       getRevenueTrend(d7, today).catch(() => []),
-      getLocationRanking(d30, today).catch(() => []),
-      getRecentR365Rows(7).catch(() => []),  // level-0 store; populated by both level-0 and incremental syncs
+      getRecentR365Rows(7).catch(() => []),
     ]);
 
     // If Neo4j empty, fall back to live Toast API
@@ -962,7 +973,7 @@ app.get('/api/finance/dashboard', async (req, res) => {
     const chainNetSales  = enrichedRanking.reduce((s: number, r: any) => s + (r.netSales  || 0), 0);
     const avgLaborPct    = chainNetSales > 0 ? Math.round((chainLaborCost / chainNetSales) * 10000) / 100 : null;
 
-    res.json({
+    const payload = {
       summary: {
         totalRevenue,
         totalOrders,
@@ -977,7 +988,9 @@ app.get('/api/finance/dashboard', async (req, res) => {
       topItems,
       r365RowCount: r365Rows.length,
       fetchedAt: new Date().toISOString(),
-    });
+    };
+    cacheSet('finance:dashboard', payload, 60_000); // 60s — client 45s refresh handles freshness
+    res.json(payload);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -985,6 +998,9 @@ app.get('/api/finance/dashboard', async (req, res) => {
 
 // AI semantic insights — pre-canned VoyageAI vector queries for the finance dashboard
 app.get('/api/finance/insights', async (req, res) => {
+  const cached = cacheGet('finance:insights');
+  if (cached) { res.json(cached); return; }
+
   try {
     const [laborAlerts, bestDays, revenuePatterns, topOrderPatterns] = await Promise.all([
       searchR365('high labor cost over 35 percent inefficient day', 5).catch(() => []),
@@ -992,7 +1008,9 @@ app.get('/api/finance/insights', async (req, res) => {
       searchOrders('high revenue large order busy weekend morning', 5).catch(() => []),
       searchOrders('high tip dine-in large group premium order', 5).catch(() => []),
     ]);
-    res.json({ laborAlerts, bestDays, revenuePatterns, topOrderPatterns });
+    const payload = { laborAlerts, bestDays, revenuePatterns, topOrderPatterns };
+    cacheSet('finance:insights', payload, 300_000); // 5min — only changes when new embeddings written
+    res.json(payload);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1001,6 +1019,18 @@ app.get('/api/finance/insights', async (req, res) => {
 // ─── Toast POS routes ────────────────────────────────────────────────────────
 
 app.use('/api/toast', requireAuth);
+
+// Backfill last N days across all locations — runs in background, clears dashboard cache when done
+app.post('/api/toast/backfill', async (req, res) => {
+  const days = Number(req.body?.days) || 7;
+  res.json({ status: 'backfill started', days });
+  backfillHistory(days)
+    .then(() => {
+      _cache.delete('finance:dashboard'); // bust cache so next load gets fresh data
+      console.log(`[toast-backfill] Complete (${days} days), dashboard cache cleared`);
+    })
+    .catch(e => console.error('[toast-backfill] error:', e.message));
+});
 
 // Sync today (or specific date) across all locations — responds immediately, runs in background
 app.post('/api/toast/sync', async (req, res) => {
