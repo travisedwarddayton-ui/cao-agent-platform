@@ -70,10 +70,16 @@ export async function embedOrdersBatch(
     const slice = orders.slice(i, i + BATCH);
     const texts = slice.map(o => o.embeddingText);
     const vectors = await generateEmbeddingsBatch(texts);
-    for (let j = 0; j < slice.length; j++) {
-      await write(TOAST_QUERIES.setOrderEmbedding, { guid: slice[j].guid, embedding: vectors[j] });
-      stored++;
-    }
+
+    // Single UNWIND write — one Neo4j round-trip for the whole sub-batch
+    const rows = slice.map((o, j) => ({ guid: o.guid, embedding: vectors[j] }));
+    await write(
+      `UNWIND $rows AS r
+       MATCH (o:ToastOrder {guid: r.guid})
+       SET o.embedding = r.embedding`,
+      { rows },
+    );
+    stored += slice.length;
   }
 
   console.log(`[toast-embeddings] Stored ${stored} order embeddings`);

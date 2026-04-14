@@ -79,37 +79,37 @@ export async function embedR365Rows(rows: R365DailySalesRow[]): Promise<number> 
     const texts = slice.map(buildR365EmbeddingText);
     const vectors = await generateEmbeddingsBatch(texts);
 
-    for (let j = 0; j < slice.length; j++) {
-      const row = slice[j];
-      await write(`
-        MERGE (n:R365DaySummary {location: $location, date: $date})
-        SET n.netSales       = $netSales,
-            n.laborCost      = $laborCost,
-            n.laborHours     = $laborHours,
-            n.laborPct       = $laborPct,
-            n.guestCount     = $guestCount,
-            n.paidoutTotal   = $paidoutTotal,
-            n.overShort      = $overShort,
-            n.locationNumber = $locationNumber,
-            n.status         = $status,
-            n.embedding      = $embedding,
-            n.updatedAt      = datetime()
-      `, {
-        location:       row.location,
-        date:           row.date,
-        netSales:       row.netSales,
-        laborCost:      row.laborCost,
-        laborHours:     row.laborHours,
-        laborPct:       row.laborPct,
-        guestCount:     row.guestCount,
-        paidoutTotal:   row.paidoutTotal   ?? 0,
-        overShort:      row.overShort      ?? 0,
-        locationNumber: row.locationNumber ?? '',
-        status:         row.status,
-        embedding:      vectors[j],
-      });
-      stored++;
-    }
+    // Single UNWIND write — one Neo4j round-trip for the whole sub-batch
+    const batch = slice.map((row, j) => ({
+      location:       row.location,
+      date:           row.date,
+      netSales:       row.netSales,
+      laborCost:      row.laborCost,
+      laborHours:     row.laborHours,
+      laborPct:       row.laborPct,
+      guestCount:     row.guestCount,
+      paidoutTotal:   row.paidoutTotal   ?? 0,
+      overShort:      row.overShort      ?? 0,
+      locationNumber: row.locationNumber ?? '',
+      status:         row.status,
+      embedding:      vectors[j],
+    }));
+    await write(`
+      UNWIND $batch AS r
+      MERGE (n:R365DaySummary {location: r.location, date: r.date})
+      SET n.netSales       = r.netSales,
+          n.laborCost      = r.laborCost,
+          n.laborHours     = r.laborHours,
+          n.laborPct       = r.laborPct,
+          n.guestCount     = r.guestCount,
+          n.paidoutTotal   = r.paidoutTotal,
+          n.overShort      = r.overShort,
+          n.locationNumber = r.locationNumber,
+          n.status         = r.status,
+          n.embedding      = r.embedding,
+          n.updatedAt      = datetime()
+    `, { batch });
+    stored += slice.length;
   }
 
   console.log(`[r365-embeddings] Stored ${stored} R365DaySummary embeddings`);
