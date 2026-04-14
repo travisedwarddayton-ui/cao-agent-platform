@@ -924,8 +924,14 @@ app.get('/api/finance/dashboard', async (req, res) => {
       enrichedRanking = ranking7.map((r: any) => {
         const agg = r365ByLocation[r.location];
         const laborPct = agg && agg.netSales > 0 ? Math.round((agg.laborCost / agg.netSales) * 10000) / 100 : null;
+        // Neo4j count() returns BigInt — convert all numeric fields to Number
         return {
-          ...r,
+          location:     r.location,
+          city:         r.city,
+          totalOrders:  r.totalOrders  != null ? Number(r.totalOrders)  : null,
+          totalRevenue: r.totalRevenue != null ? Number(r.totalRevenue) : null,
+          avgCheck:     r.avgCheck     != null ? Number(r.avgCheck)     : null,
+          totalTips:    r.totalTips    != null ? Number(r.totalTips)    : null,
           laborPct,
           laborCost:  agg?.laborCost  ?? null,
           laborHours: agg?.laborHours ?? null,
@@ -995,11 +1001,12 @@ app.get('/api/finance/dashboard', async (req, res) => {
       }
     }
 
-    const totalRevenue = enrichedRanking.reduce((s, r) => s + (r.totalRevenue || 0), 0);
-    const totalOrders  = enrichedRanking.reduce((s, r) => s + (r.totalOrders  || 0), 0);
-    const totalTips    = enrichedRanking.reduce((s, r) => s + (r.totalTips    || 0), 0);
-    const chainLaborCost = enrichedRanking.reduce((s, r) => s + (r.laborCost  || 0), 0);
-    const chainNetSales  = enrichedRanking.reduce((s, r) => s + (r.netSales   || 0), 0);
+    // Neo4j count() returns BigInt — convert all numeric fields to Number before arithmetic
+    const totalRevenue = enrichedRanking.reduce((s, r) => s + Number(r.totalRevenue || 0), 0);
+    const totalOrders  = enrichedRanking.reduce((s, r) => s + Number(r.totalOrders  || 0), 0);
+    const totalTips    = enrichedRanking.reduce((s, r) => s + Number(r.totalTips    || 0), 0);
+    const chainLaborCost = enrichedRanking.reduce((s, r) => s + Number(r.laborCost  || 0), 0);
+    const chainNetSales  = enrichedRanking.reduce((s, r) => s + Number(r.netSales   || 0), 0);
     const avgLaborPct    = chainNetSales > 0 ? Math.round((chainLaborCost / chainNetSales) * 10000) / 100 : null;
 
     const payload = {
@@ -1027,6 +1034,7 @@ app.get('/api/finance/dashboard', async (req, res) => {
     }
     res.json(payload);
   } catch (err: any) {
+    console.error('[/api/finance/dashboard] Error:', err.message, err.stack?.split('\n')[1]);
     res.status(500).json({ error: err.message });
   }
 });
