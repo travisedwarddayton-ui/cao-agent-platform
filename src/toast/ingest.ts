@@ -185,15 +185,17 @@ export async function ingestAllLocations(
 
 /**
  * Backfill historical data. Ingests the last N days across all locations.
+ * All days run in parallel — ingestAllLocations already throttles per-location to 5 concurrent.
  */
-export async function backfillHistory(days = 30): Promise<void> {
+export async function backfillHistory(days = 7): Promise<void> {
   const today = new Date();
+  const dates: number[] = [];
   for (let i = 1; i <= days; i++) {
     const d = new Date(today);
     d.setDate(d.getDate() - i);
-    const businessDate = dateToBusinessDate(d);
-    console.log(`[toast-ingest] Backfilling ${businessDate}...`);
-    await ingestAllLocations(businessDate, true);
+    dates.push(dateToBusinessDate(d));
   }
+  console.log(`[toast-ingest] Backfilling ${days} days in parallel: ${dates.join(', ')}`);
+  await Promise.all(dates.map(businessDate => ingestAllLocations(businessDate, true)));
   console.log(`[toast-ingest] Backfill complete (${days} days)`);
 }
