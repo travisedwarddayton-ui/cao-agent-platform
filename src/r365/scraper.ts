@@ -124,8 +124,19 @@ async function scrapeCSV(allHistory = false): Promise<R365DailySalesResult> {
 
     // ── Navigate to daily sales ──────────────────────────────────────────────
     await page.goto(DAILY_SALES_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForSelector('table tbody tr', { timeout: 45000 });
-    await page.waitForTimeout(1500);
+    // R365 uses AG Grid (div-based virtual rows) — wait for whichever selector appears first
+    await Promise.any([
+      page.waitForSelector('table tbody tr', { timeout: 50000 }),
+      page.waitForSelector('.ag-root-wrapper', { timeout: 50000 }),
+      page.waitForSelector('[role="grid"]', { timeout: 50000 }),
+      page.waitForSelector('.ag-center-cols-container', { timeout: 50000 }),
+    ]).catch(async () => {
+      // All selectors failed — log page state to diagnose
+      console.error('[r365] All table selectors timed out. Page URL:', page.url());
+      console.error('[r365] Page title:', await page.title().catch(() => 'unknown'));
+      throw new Error('Daily sales table not found — R365 page structure may have changed');
+    });
+    await page.waitForTimeout(2000); // let AG Grid finish rendering rows
 
     // ── Enable all 20 columns ────────────────────────────────────────────────
     console.log('[r365] Enabling all columns...');

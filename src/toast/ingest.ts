@@ -74,7 +74,7 @@ function transformOrder(order: ToastOrder, locationName: string, locationGuid: s
     topItems:      [...new Set(itemNames)].slice(0, 10),
     locationName,
     locationGuid,
-    serverName:    server || undefined,
+    serverName:    server || null,
     voided:        order.voided || false,
   };
 }
