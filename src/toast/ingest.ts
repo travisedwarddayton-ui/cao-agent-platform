@@ -189,7 +189,8 @@ export async function ingestAllLocations(
 
 /**
  * Backfill historical data. Ingests the last N days across all locations.
- * All days run in parallel — ingestAllLocations already throttles per-location to 5 concurrent.
+ * Days run sequentially to avoid saturating the Neo4j connection pool (max 20).
+ * ingestAllLocations already throttles per-location to 5 concurrent connections.
  */
 export async function backfillHistory(days = 7): Promise<void> {
   const today = new Date();
@@ -199,7 +200,9 @@ export async function backfillHistory(days = 7): Promise<void> {
     d.setDate(d.getDate() - i);
     dates.push(dateToBusinessDate(d));
   }
-  console.log(`[toast-ingest] Backfilling ${days} days in parallel: ${dates.join(', ')}`);
-  await Promise.all(dates.map(businessDate => ingestAllLocations(businessDate, true)));
+  console.log(`[toast-ingest] Backfilling ${days} days sequentially: ${dates.join(', ')}`);
+  for (const businessDate of dates) {
+    await ingestAllLocations(businessDate, true);
+  }
   console.log(`[toast-ingest] Backfill complete (${days} days)`);
 }
