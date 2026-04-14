@@ -3,6 +3,7 @@
 // Anthropic's recommended embedding partner — no OpenAI dependency
 // Embeddings are stored directly on Email nodes in Neo4j
 
+import neo4j from 'neo4j-driver';
 import { write, query } from './driver.js';
 import { EMAIL_QUERIES } from './schemas/email.js';
 
@@ -27,6 +28,7 @@ interface VoyageResponse {
 async function callVoyageAPI(
   input: string[],
   inputType: 'document' | 'query',
+  attempt = 0,
 ): Promise<number[][]> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60000); // 60s timeout
@@ -46,8 +48,26 @@ async function callVoyageAPI(
       }),
       signal: controller.signal,
     });
-  } finally {
+  } catch (err: any) {
     clearTimeout(timeout);
+    // Network-level failure (fetch failed, timeout, etc.) — retry up to 3 times
+    if (attempt < 3) {
+      const delay = (attempt + 1) * 3000; // 3s, 6s, 9s
+      console.warn(`[embeddings] Voyage fetch error (attempt ${attempt + 1}), retrying in ${delay}ms: ${err.message}`);
+      await new Promise(r => setTimeout(r, delay));
+      return callVoyageAPI(input, inputType, attempt + 1);
+    }
+    throw err;
+  }
+  clearTimeout(timeout);
+
+  if (resp.status === 429 || resp.status >= 500) {
+    if (attempt < 3) {
+      const delay = (attempt + 1) * 5000; // 5s, 10s, 15s
+      console.warn(`[embeddings] Voyage HTTP ${resp.status} (attempt ${attempt + 1}), retrying in ${delay}ms`);
+      await new Promise(r => setTimeout(r, delay));
+      return callVoyageAPI(input, inputType, attempt + 1);
+    }
   }
 
   if (!resp.ok) {
@@ -122,6 +142,9 @@ export async function generateEmbeddingsBatch(texts: string[]): Promise<number[]
     const batch = texts.slice(i, i + BATCH_SIZE);
     const results = await callVoyageAPI(batch, 'document');
     allEmbeddings.push(...results);
+    if (i + BATCH_SIZE < texts.length) {
+      await new Promise(r => setTimeout(r, 300)); // pace between batches
+    }
   }
 
   return allEmbeddings;
@@ -191,6 +214,7 @@ export async function searchSimilarEmails(
   queryText: string,
   topK = 10,
   lobName?: string,
+  userId?: string,
 ): Promise<Array<{ account: string; email: Record<string, any>; score: number }>> {
   const queryVector = await generateQueryEmbedding(queryText);
 
@@ -198,7 +222,7 @@ export async function searchSimilarEmails(
     ? EMAIL_QUERIES.semanticSearchByLOB
     : EMAIL_QUERIES.semanticSearch;
 
-  const params: Record<string, any> = { topK, queryVector };
+  const params: Record<string, any> = { topK: neo4j.int(topK), queryVector, userId: userId || '' };
   if (lobName) params.lobName = lobName;
 
   return query(cypher, params);

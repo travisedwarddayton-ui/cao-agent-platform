@@ -64,6 +64,15 @@ export async function getLatestSales(): Promise<R365DailySalesResult | null> {
  * Retries once on failure.
  */
 export async function runScrapeAndStore(): Promise<R365DailySalesResult> {
+  if (_syncInProgress) {
+    console.log('[r365] Sync already in progress, waiting for it...');
+    return _syncInProgress;
+  }
+  _syncInProgress = _runScrapeAndStoreCore().finally(() => { _syncInProgress = null; });
+  return _syncInProgress;
+}
+
+async function _runScrapeAndStoreCore(): Promise<R365DailySalesResult> {
   let result = await scrapeCSV();
   if (result.errors.length > 0 && result.rows.length === 0) {
     console.warn('[r365] First attempt failed, retrying in 5s...');
@@ -71,10 +80,7 @@ export async function runScrapeAndStore(): Promise<R365DailySalesResult> {
     result = await scrapeCSV();
   }
   if (result.rows.length > 0) {
-    // Write to snapshot collection (fast, replaces last result)
     await saveR365Result(result);
-    // Also upsert into the level-0 rows collection (keyed by location+date) so
-    // getRecentR365Rows() always has fresh data regardless of which sync ran first.
     await appendR365Rows(result.rows);
     console.log(`[r365] Stored ${result.rows.length} rows (${result.reportDate})`);
   } else {
@@ -99,6 +105,8 @@ export async function runLevel0Sync(): Promise<{ total: number; errors: string[]
 
 // ─── Core scraper ─────────────────────────────────────────────────────────────
 
+// Deduplicates concurrent scrape+store calls — only one full sync at a time
+let _syncInProgress: Promise<R365DailySalesResult> | null = null;
 // Deduplicates concurrent scrape calls — only one browser at a time
 let _scrapeInProgress: Promise<R365DailySalesResult> | null = null;
 
@@ -204,7 +212,7 @@ async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult>
 
     console.log(`[r365] CSV rows: ${records.length}`);
 
-    const cutoff = allHistory ? null : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const cutoff = allHistory ? null : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
     for (const r of records) {
       const rawDate = r['Date'] || '';
@@ -237,7 +245,7 @@ async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult>
       });
     }
 
-    console.log(`[r365] Parsed ${rows.length} rows${allHistory ? '' : ' (last 7 days)'}`);
+    console.log(`[r365] Parsed ${rows.length} rows${allHistory ? '' : ' (last 30 days)'}`);
 
   } catch (err: any) {
     errors.push(err.message);

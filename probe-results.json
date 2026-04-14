@@ -1,0 +1,140 @@
+{
+  "probeDate": "04/07/2026",
+  "runAt": "2026-04-14T18:42:25.342Z",
+  "count": 10,
+  "ok": 0,
+  "empty": 10,
+  "errors": 0,
+  "results": [
+    {
+      "location": "Bird Road",
+      "locationGuid": "55a2ddcb-9127-4d82-93b1-dd340bcf6eca",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=55a2ddcb-9127-4d82-93b1-dd340bcf6eca&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Hollywood",
+      "locationGuid": "94227e3c-09fa-4a95-bcf3-f4b0cbc31a4d",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=94227e3c-09fa-4a95-bcf3-f4b0cbc31a4d&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Sunset",
+      "locationGuid": "9e14e1cf-d405-419e-8b3f-7ca81502f184",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=9e14e1cf-d405-419e-8b3f-7ca81502f184&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Hallandale",
+      "locationGuid": "40c31427-dc65-4873-98e2-a01101ef946f",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=40c31427-dc65-4873-98e2-a01101ef946f&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Galloway",
+      "locationGuid": "598aedce-32fa-4270-becf-568b80b9ad47",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=598aedce-32fa-4270-becf-568b80b9ad47&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Town and Country Tampa",
+      "locationGuid": "8249775f-0f80-4569-b396-46715d8ebfe7",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=8249775f-0f80-4569-b396-46715d8ebfe7&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Miramar",
+      "locationGuid": "5d1e5ab3-d66c-41e4-9c18-1fe55d6d50bf",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=5d1e5ab3-d66c-41e4-9c18-1fe55d6d50bf&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Flatwoods tampa",
+      "locationGuid": "9bb954ab-da50-43bd-a133-3432687abdb0",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=9bb954ab-da50-43bd-a133-3432687abdb0&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Kendall",
+      "locationGuid": "5f5bb131-0c52-4959-97bf-cef565447141",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=5f5bb131-0c52-4959-97bf-cef565447141&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    },
+    {
+      "location": "Quail Roost",
+      "locationGuid": "0fb36c13-3ace-4832-a251-269f7709cfb8",
+      "date": "04/07/2026",
+      "url": "https://na01reports.restaurant365.com/ReportServer/Pages/ReportViewer.aspx?/NA01/DSS+Validation&rs:Command=Render&rs:Format=CSV&FilterBy=Location&Database=caobakerycafe&User=b0c1b456-c561-4869-b044-ee493814437a&Filter=0fb36c13-3ace-4832-a251-269f7709cfb8&Start=04/07/2026&End=04/07/2026&rs:ParameterLanguage=en-US",
+      "status": "empty",
+      "payments": [],
+      "salesCategories": [],
+      "totals": {
+        "paymentsTotal": 0,
+        "categoriesTotal": 0
+      }
+    }
+  ]
+}
