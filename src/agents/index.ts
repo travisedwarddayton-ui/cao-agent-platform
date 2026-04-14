@@ -178,6 +178,9 @@ Your responsibilities:
 - Cash flow and average check analysis
 - Flag underperforming locations, labor overruns, or unusual drops
 
+Reconciliation tool:
+- get_reconciliation: match Toast POS revenue vs R365 net sales per location per day (params: days 1–365, default 7). Use to verify books match POS or surface unexplained revenue gaps. Toast history may not extend as far back as R365 — missing_toast on historical dates is expected.
+
 When both Toast and R365 data are present, cross-reference them for a complete picture.
 R365 labor % is a critical KPI — flag any location over 35%.
 Cash reconciliation: Expected Deposit = Net Sales − Paidout Total ± Over/Short.

@@ -7,8 +7,9 @@ import { searchOrders } from '../toast/embeddings.js';
 import { searchR365 } from '../r365/embeddings.js';
 import { searchSimilarEmails } from '../graph/embeddings.js';
 import { getLatestSales, buildR365ContextString, toastDateToIso } from '../r365/scraper.js';
-import { getRecentR365Rows } from '../r365/store.js';
+import { getRecentR365Rows, getR365RowsInRange } from '../r365/store.js';
 import { ingestAllLocations, todayBusinessDate } from '../toast/ingest.js';
+import { runReconciliation } from '../reconciliation/engine.js';
 
 // ─── Tool schemas ─────────────────────────────────────────────────────────────
 
@@ -91,6 +92,20 @@ export const R365_TOOLS: Tool[] = [
   },
 ];
 
+export const RECON_TOOLS: Tool[] = [
+  {
+    name: 'get_reconciliation',
+    description: 'Match Toast POS revenue against R365 net sales per location per day. Returns matched, discrepancy, r365_pending, missing_r365, and missing_toast records with per-location match rates and largest deltas. Use to find revenue gaps, detect cash discrepancies, or verify that R365 books match Toast POS. Toast history may not extend as far back as R365 — missing_toast records are expected for pre-Toast dates.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        days: { type: 'number', description: 'Number of days to look back (default 7, max 365)' },
+      },
+      required: [],
+    },
+  },
+];
+
 export const EMAIL_TOOLS: Tool[] = [
   {
     name: 'search_emails',
@@ -109,8 +124,8 @@ export const EMAIL_TOOLS: Tool[] = [
 
 // Per-agent tool sets
 export const AGENT_TOOLS: Record<string, Tool[]> = {
-  finance:    [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
-  operations: [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
+  finance:    [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS],
+  operations: [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS],
   reports:    [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
   email:      [...EMAIL_TOOLS],
   assistant:  [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
@@ -219,9 +234,8 @@ export async function executeTool(
     }
 
     case 'get_r365_window': {
-      const rows = await getRecentR365Rows(30); // fetch enough history, then filter
       const { startDate, endDate } = input;
-      const filtered = rows.filter(r => r.date >= startDate && r.date <= endDate);
+      const filtered = await getR365RowsInRange(startDate, endDate);
       // Aggregate per location
       const byLoc: Record<string, { netSales: number; laborCost: number; laborHours: number; guestCount: number; paidoutTotal: number; overShort: number; days: number }> = {};
       for (const r of filtered) {
@@ -253,6 +267,28 @@ export async function executeTool(
       if (!userId) return { error: 'userId required for email search' };
       const results = await searchSimilarEmails(input.query, input.topK || 10, undefined, userId);
       return { results, count: results.length };
+    }
+
+    case 'get_reconciliation': {
+      const days = Math.min(Number(input.days) || 7, 365);
+      const summary = await runReconciliation(days);
+      // Return a compact view so the LLM doesn't get overwhelmed by 100+ raw records
+      const discrepancies = summary.records.filter(r => r.status === 'discrepancy');
+      const pending       = summary.records.filter(r => r.status === 'r365_pending');
+      const missing       = summary.records.filter(r => r.status === 'missing_r365' || r.status === 'missing_toast');
+      return {
+        stats:           summary.byStatus,
+        dateRange:       summary.dateRange,
+        byLocation:      summary.byLocation,
+        discrepancies:   discrepancies.slice(0, 20).map(r => ({
+          location: r.location, date: r.date,
+          toast: r.toastRevenue, r365: r.r365NetSales,
+          delta: r.delta, deltaPct: r.deltaPct,
+        })),
+        pending:         pending.slice(0, 10).map(r => ({ location: r.location, date: r.date, r365NetSales: r.r365NetSales })),
+        missing:         missing.slice(0, 10).map(r => ({ location: r.location, date: r.date, status: r.status })),
+        fetchedAt:       summary.fetchedAt,
+      };
     }
 
     default:
