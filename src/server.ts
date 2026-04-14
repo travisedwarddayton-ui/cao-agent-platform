@@ -25,7 +25,7 @@ import { getLoginUrl, handleLoginCallback } from './auth.js';
 import type { UserSession } from './auth.js';
 import { ingestAllLocations, backfillHistory, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
 import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend } from './toast/schema.js';
-import { searchOrders } from './toast/embeddings.js';
+import { searchOrders, backfillAllOrderEmbeddings } from './toast/embeddings.js';
 import { searchR365 } from './r365/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
@@ -1089,6 +1089,14 @@ app.post('/api/toast/sync', async (req, res) => {
       console.log(`[toast-sync] Complete: ${total.orders} orders, ${total.embedded} embedded`);
     })
     .catch(e => console.error('[toast-sync] error:', e.message));
+});
+
+// Backfill embeddings for all ToastOrder nodes that are missing them — runs in background
+app.post('/api/toast/reembed', async (req, res) => {
+  res.json({ status: 'reembed started' });
+  backfillAllOrderEmbeddings()
+    .then(total => console.log(`[toast-reembed] Complete: ${total} orders embedded`))
+    .catch(e => console.error('[toast-reembed] error:', e.message));
 });
 
 // Revenue summary
