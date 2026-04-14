@@ -25,23 +25,28 @@ export const RESTAURANTS: Record<string, string> = {
 
 let _token: string | null = null;
 let _tokenExpiry = 0;
+let _tokenPromise: Promise<string> | null = null; // deduplicates concurrent callers
 
 export async function getToken(): Promise<string> {
   if (_token && Date.now() < _tokenExpiry) return _token;
-
-  const resp = await fetch(`${BASE}/authentication/v1/authentication/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      clientId: CLIENT_ID,
-      clientSecret: CLIENT_SECRET,
-      userAccessType: 'TOAST_MACHINE_CLIENT',
-    }),
-  });
-  const data = await resp.json() as any;
-  _token = data.token.accessToken;
-  _tokenExpiry = Date.now() + (data.token.expiresIn - 300) * 1000; // 5 min buffer
-  return _token!;
+  if (!_tokenPromise) {
+    _tokenPromise = (async () => {
+      const resp = await fetch(`${BASE}/authentication/v1/authentication/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: CLIENT_ID,
+          clientSecret: CLIENT_SECRET,
+          userAccessType: 'TOAST_MACHINE_CLIENT',
+        }),
+      });
+      const data = await resp.json() as any;
+      _token = data.token.accessToken;
+      _tokenExpiry = Date.now() + (data.token.expiresIn - 300) * 1000;
+      return _token!;
+    })().finally(() => { _tokenPromise = null; });
+  }
+  return _tokenPromise;
 }
 
 async function toastFetch(path: string, restaurantGuid: string): Promise<any> {

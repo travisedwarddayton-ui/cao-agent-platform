@@ -796,7 +796,6 @@ async function renderOpsDashboard() {
     try {
         const resp = await fetch('/api/ops/stats');
         if (!resp.ok) throw new Error('Failed to load ops stats');
-        if (!isActive()) return;
         const data = await resp.json();
 
         const priorityId = `chart-ops-${_chartCounter++}`;
@@ -928,7 +927,6 @@ async function renderReportsDashboard() {
     try {
         const resp = await fetch('/api/reports/topics');
         if (!resp.ok) throw new Error('Failed to load reports');
-        if (!isActive()) return;
         const data = await resp.json();
 
         const roleLabels = { executive: 'Executive View', manager: 'Manager View', individual: 'Personal View' };
