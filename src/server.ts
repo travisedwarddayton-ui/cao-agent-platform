@@ -755,8 +755,10 @@ app.get('/api/reports/insights', async (req, res) => {
     const w1rev = sumRev(w1s, w1e), w2rev = sumRev(w2s, w2e);
     const w3rev = sumRev(w3s, w3e), w4rev = sumRev(w4s, w4e);
 
-    const wowDelta = w3rev > 0 ? Math.round(((w4rev - w3rev) / w3rev) * 1000) / 10 : 0;
-    const trajectory = wowDelta > 5 ? 'growing' : wowDelta < -5 ? 'declining' : 'stable';
+    // Toast WoW is reliable only when the prior week has ≥20% of current week revenue.
+    // If Toast history is sparse (e.g. Neo4j backfill is recent), fall back to R365 net sales.
+    // R365 WoW is computed after laborWeeks is built below — placeholder here, filled after.
+    const toastWowReliable = w3rev > 0 && w3rev >= w4rev * 0.2;
 
     // Monthly pace
     const monthRevenue = trendPoints
@@ -819,6 +821,22 @@ app.get('/api/reports/insights', async (req, res) => {
         }
       }
     }
+    // R365 weekly net sales (full history — always reliable)
+    const r365w3 = laborWeeks[2].ns, r365w4 = laborWeeks[3].ns;
+    const r365WowDelta = r365w3 > 0 ? Math.round(((r365w4 - r365w3) / r365w3) * 1000) / 10 : null;
+
+    const wowDelta    = toastWowReliable ? (w3rev > 0 ? Math.round(((w4rev - w3rev) / w3rev) * 1000) / 10 : 0) : (r365WowDelta ?? 0);
+    const wowSource   = toastWowReliable ? 'toast' : 'r365';
+    const trajectory  = wowDelta > 5 ? 'growing' : wowDelta < -5 ? 'declining' : 'stable';
+
+    // When Toast history is sparse, substitute R365 net sales as the weekly revenue bars
+    const weeklyRevenueSource = toastWowReliable ? [
+      { label: '3 weeks ago', revenue: Math.round(w1rev*100)/100 },
+      { label: '2 weeks ago', revenue: Math.round(w2rev*100)/100 },
+      { label: 'Last week',   revenue: Math.round(w3rev*100)/100 },
+      { label: 'This week',   revenue: Math.round(w4rev*100)/100 },
+    ] : laborWeeks.map(w => ({ label: w.label, revenue: Math.round(w.ns*100)/100 }));
+
     const laborByWeek = laborWeeks.map(w => ({
       label:    w.label,
       laborPct: w.ns > 0 ? Math.round((w.lc / w.ns) * 10000) / 100 : null,
@@ -849,12 +867,8 @@ app.get('/api/reports/insights', async (req, res) => {
     const result = {
       trajectory,
       wowDelta,
-      weeklyRevenue: [
-        { label: '3 weeks ago', revenue: Math.round(w1rev*100)/100, orders: sumOrd(w1s,w1e) },
-        { label: '2 weeks ago', revenue: Math.round(w2rev*100)/100, orders: sumOrd(w2s,w2e) },
-        { label: 'Last week',   revenue: Math.round(w3rev*100)/100, orders: sumOrd(w3s,w3e) },
-        { label: 'This week',   revenue: Math.round(w4rev*100)/100, orders: sumOrd(w4s,w4e) },
-      ],
+      wowSource,
+      weeklyRevenue: weeklyRevenueSource,
       trend30: trendPoints,
       monthlyPace: {
         current:    Math.round(monthRevenue * 100) / 100,
