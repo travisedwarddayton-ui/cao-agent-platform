@@ -147,10 +147,12 @@ async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult>
     console.log('[r365] Logged in at:', page.url());
 
     // ── Navigate to daily sales ──────────────────────────────────────────────
-    await page.goto(DAILY_SALES_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    // Use 'commit' so we don't wait for full DOM load — R365 SPA can be slow to
+    // fire DOMContentLoaded from Cloud Run. We wait for the Export button instead.
+    await page.goto(DAILY_SALES_URL, { waitUntil: 'commit', timeout: 90000 });
     console.log('[r365] Daily sales page loaded:', page.url());
     // Wait for the Export button to appear — that's all we need for CSV export
-    await page.waitForSelector('button:has-text("Export")', { timeout: 45000 }).catch(async () => {
+    await page.waitForSelector('button:has-text("Export")', { timeout: 90000 }).catch(async () => {
       const title = await page.title().catch(() => 'unknown');
       const html = await page.evaluate(() => document.body?.innerHTML?.slice(0, 2000)).catch(() => '');
       console.error('[r365] Export button not found. Title:', title);
