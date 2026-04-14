@@ -161,18 +161,21 @@ async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult>
     });
     await page.waitForTimeout(2000); // let the page fully settle
 
-    // ── Enable all 20 columns ────────────────────────────────────────────────
-    console.log('[r365] Enabling all columns...');
-    await page.click('button:has-text("Columns")');
-    await page.waitForTimeout(800);
-
-    const showAll = page.getByRole('button', { name: 'Show all' });
-    if (await showAll.isVisible()) {
-      await showAll.click();
+    // ── Enable all 20 columns (best-effort — skip if UI isn't ready) ─────────
+    try {
+      console.log('[r365] Enabling all columns...');
+      await page.click('button:has-text("Columns")', { timeout: 10000 });
+      await page.waitForTimeout(800);
+      const showAll = page.getByRole('button', { name: 'Show all' });
+      if (await showAll.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await showAll.click();
+        await page.waitForTimeout(500);
+      }
+      await page.keyboard.press('Escape');
       await page.waitForTimeout(500);
+    } catch (colErr: any) {
+      console.warn('[r365] Could not enable all columns (non-fatal):', colErr.message.split('\n')[0]);
     }
-    await page.keyboard.press('Escape');
-    await page.waitForTimeout(500);
 
     // ── Export CSV ───────────────────────────────────────────────────────────
     console.log('[r365] Exporting CSV...');
