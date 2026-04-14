@@ -31,7 +31,7 @@ import { searchR365 } from './r365/embeddings.js';
 import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
 import type { CommunityTopic } from './graph/communities.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString, toastDateToIso } from './r365/scraper.js';
-import { getRecentR365Rows } from './r365/store.js';
+import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
 
 // Extend express-session with our user data
@@ -216,23 +216,25 @@ app.post('/api/chat', async (req, res) => {
       const today = todayBusinessDate();
       const d7    = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
       const d28   = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
+      const dataAvailability =
+        `R365 data spans May 2020 to today (26,000+ daily records across all 15 locations — labor, net sales, paidout, over/short). ` +
+        `Toast POS data in Neo4j covers recent months. ` +
+        `get_r365_window and get_reconciliation accept any YYYY-MM-DD date range with no cap. ` +
+        `get_location_ranking, get_revenue_trend, and get_top_items accept any YYYYMMDD range within Toast history. ` +
+        `Always use explicit date ranges in tool calls — never assume a short window is the limit.`;
       const orientCtx = agent === 'finance'
-        ? `Today: ${today} (YYYYMMDD). Last 7 days: ${d7}–${today}. ` +
-          `You have tools for Toast POS (revenue, rankings, items, trend, semantic order search) ` +
-          `and R365 (labor, net sales, guest counts, semantic day-summary search). ` +
+        ? `Today: ${today} (YYYYMMDD). Last 7 days for reference: ${d7}–${today}. ${dataAvailability} ` +
           `Use tools to fetch precise data rather than guessing. Generate charts where helpful.`
         : agent === 'operations'
-        ? `Today: ${today} (YYYYMMDD). Last 7 days: ${d7}–${today}. ` +
-          `You have Toast POS tools (get_location_ranking, get_revenue_trend, get_top_items, search_toast_orders), ` +
-          `R365 labor tools (get_r365_window, search_r365), and email search (search_emails). ` +
+        ? `Today: ${today} (YYYYMMDD). Last 7 days for reference: ${d7}–${today}. ${dataAvailability} ` +
           `Start by calling get_location_ranking and get_r365_window to get revenue + labor data together, ` +
-          `then generate your Observations → Recommendations → Charts response.`
+          `then generate your Observations → Anomalies → Recommendations → Charts response.`
         : agent === 'reports'
-        ? `Today: ${today} (YYYYMMDD). Analysis window: last 28 days (${d28}–${today}). ` +
-          `You have Toast POS tools (get_location_ranking, get_revenue_trend, get_top_items, search_toast_orders), ` +
-          `R365 labor tools (get_r365_window, search_r365), and email intelligence (search_emails). ` +
-          `Default to 28-day analysis windows. Show week-over-week deltas. Connect patterns across sources.`
-        : `Today: ${new Date().toISOString().slice(0, 10)}.`;
+        ? `Today: ${today} (YYYYMMDD). Last 28 days for reference: ${d28}–${today}. ${dataAvailability} ` +
+          `Default to 28-day windows for recent operational views, but use longer ranges — quarterly, ` +
+          `year-over-year, or full history — when the user asks about trends, seasonality, or historical patterns. ` +
+          `Show week-over-week deltas. Connect patterns across sources.`
+        : `Today: ${new Date().toISOString().slice(0, 10)}. ${dataAvailability}`;
 
       const enriched = `${orientCtx}\n\nUser: ${message}`;
 
@@ -353,11 +355,13 @@ app.get('/api/ops/dashboard', async (req, res) => {
     const yesterday = dateToBusinessDate(new Date(Date.now() - 1 * 24 * 60 * 60 * 1000));
     const d7 = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
 
+    const d7Iso = toastDateToIso(d7);
+    const todayIso = toastDateToIso(today);
     const [inbox, ranking7, trend7, r365Rows, topItems7, sourceSplit, diningOpt] = await Promise.all([
       getInbox(user.userId, user.name).catch(() => null),
       getLocationRanking(d7, today).catch(() => []),
       getRevenueTrend(d7, today).catch(() => []),
-      getRecentR365Rows(7).catch(() => []),
+      getR365RowsInRange(d7Iso, todayIso).catch(() => []),
       getTopItems(d7, today, 8).catch(() => []),
       getOrderSourceBreakdown(d7, today).catch(() => []),
       getDiningOptionBreakdown(d7, today).catch(() => []),
@@ -725,10 +729,13 @@ app.get('/api/reports/insights', async (req, res) => {
     // Current month for pace calculation
     const monthStart = dateToBusinessDate(new Date(now.getFullYear(), now.getMonth(), 1));
 
+    const isoFromBd = (bd: number) => { const s = String(bd); return `${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}`; };
+    const d28Iso   = isoFromBd(d28);
+    const todayIso = isoFromBd(today);
     const [trend30, dailyByLoc, r365Rows, topItems30, inbox] = await Promise.all([
       getRevenueTrend(d28, today).catch(() => []),
       getDailyRevenue(d28, today).catch(() => []),
-      getRecentR365Rows(30).catch(() => []),
+      getR365RowsInRange(d28Iso, todayIso).catch(() => []),
       getTopItems(d28, today, 10).catch(() => []),
       getInbox(user.userId, user.name).catch(() => null),
     ]);
@@ -1220,11 +1227,13 @@ app.get('/api/finance/dashboard', async (req, res) => {
     const today = todayBusinessDate();
     const d7  = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
 
+    const d7Iso    = toastDateToIso(d7);
+    const todayIso = toastDateToIso(today);
     const [ranking7, topItems7, trend7, r365Rows] = await Promise.all([
       getLocationRanking(d7, today).catch(() => []),
       getTopItems(d7, today, 10).catch(() => []),
       getRevenueTrend(d7, today).catch(() => []),
-      getRecentR365Rows(7).catch(() => []),
+      getR365RowsInRange(d7Iso, todayIso).catch(() => []),
     ]);
 
     // Aggregate R365 rows by location (always available from MongoDB)
