@@ -60,3 +60,15 @@ export async function getRecentR365Rows(days = 7): Promise<R365DailySalesResult[
     .sort({ date: -1 })
     .toArray() as any;
 }
+
+/** Get R365 rows for an explicit date range (YYYY-MM-DD). No day cap. */
+export async function getR365RowsInRange(
+  startDate: string,
+  endDate: string,
+): Promise<R365DailySalesResult['rows']> {
+  const db = await getDb();
+  return db.collection('r365_rows')
+    .find({ date: { $gte: startDate, $lte: endDate } })
+    .sort({ date: -1 })
+    .toArray() as any;
+}
