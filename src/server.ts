@@ -1474,7 +1474,11 @@ app.get('/api/admin/db-counts', async (req, res) => {
     const { getDb }   = await import('./db/mongo.js');
     const { query: neo4jQuery } = await import('./graph/driver.js');
     const db = await getDb();
-    const [r365Mongo, r365Neo4j, r365Embedded, toastNeo4j, toastEmbedded, toastVoided, toastUnembeddedNonVoided] = await Promise.all([
+    const [
+      r365Mongo, r365Neo4j, r365Embedded,
+      toastNeo4j, toastEmbedded, toastVoided, toastUnembeddedNonVoided,
+      r365DateRange, toastDateRange, toastLocationCounts,
+    ] = await Promise.all([
       db.collection('r365_rows').countDocuments(),
       neo4jQuery<{ c: number }>('MATCH (n:R365DaySummary) RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
       neo4jQuery<{ c: number }>('MATCH (n:R365DaySummary) WHERE n.embedding IS NOT NULL RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
@@ -1482,13 +1486,38 @@ app.get('/api/admin/db-counts', async (req, res) => {
       neo4jQuery<{ c: number }>('MATCH (n:ToastOrder) WHERE n.embedding IS NOT NULL RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
       neo4jQuery<{ c: number }>('MATCH (n:ToastOrder) WHERE n.voided = true RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
       neo4jQuery<{ c: number }>('MATCH (n:ToastOrder) WHERE n.embedding IS NULL AND NOT n.voided RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      // R365 date coverage from MongoDB
+      db.collection('r365_rows').aggregate([
+        { $group: { _id: null, minDate: { $min: '$date' }, maxDate: { $max: '$date' }, locations: { $addToSet: '$location' } } },
+      ]).toArray().then(r => r[0] ? { min: r[0].minDate, max: r[0].maxDate, locations: r[0].locations.length } : null),
+      // Toast date coverage from Neo4j
+      neo4jQuery<{ minDate: number; maxDate: number; locations: number }>(
+        `MATCH (o:ToastOrder) WHERE NOT o.voided
+         RETURN min(o.businessDate) AS minDate, max(o.businessDate) AS maxDate,
+                count(DISTINCT o.locationName) AS locations`,
+        {},
+      ).then(r => r[0] ? { min: r[0].minDate, max: r[0].maxDate, locations: Number(r[0].locations) } : null),
+      // Toast orders per location
+      neo4jQuery<{ location: string; orders: number; minDate: number; maxDate: number }>(
+        `MATCH (o:ToastOrder) WHERE NOT o.voided
+         RETURN o.locationName AS location, count(o) AS orders,
+                min(o.businessDate) AS minDate, max(o.businessDate) AS maxDate
+         ORDER BY orders DESC`,
+        {},
+      ).then(r => r.map(row => ({ location: row.location, orders: Number(row.orders), from: row.minDate, to: row.maxDate }))),
     ]);
     res.json({
-      r365: { mongo: r365Mongo, neo4jNodes: r365Neo4j, neo4jEmbedded: r365Embedded, gap: r365Mongo - r365Embedded },
+      r365: {
+        mongo: r365Mongo, neo4jNodes: r365Neo4j, neo4jEmbedded: r365Embedded,
+        gap: r365Mongo - r365Embedded,
+        coverage: r365DateRange,
+      },
       toast: {
         neo4jOrders: toastNeo4j, neo4jEmbedded: toastEmbedded,
         voided: toastVoided, unembeddedNonVoided: toastUnembeddedNonVoided,
         gap: toastNeo4j - toastEmbedded,
+        coverage: toastDateRange,
+        byLocation: toastLocationCounts,
       },
     });
   } catch (e: any) {
