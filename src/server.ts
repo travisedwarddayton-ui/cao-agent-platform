@@ -1497,14 +1497,22 @@ app.get('/api/admin/db-counts', async (req, res) => {
                 count(DISTINCT o.locationName) AS locations`,
         {},
       ).then(r => r[0] ? { min: r[0].minDate, max: r[0].maxDate, locations: Number(r[0].locations) } : null),
-      // Toast orders per location
-      neo4jQuery<{ location: string; orders: number; minDate: number; maxDate: number }>(
+      // Toast orders per location + firstBusinessDate from location node
+      neo4jQuery<{ location: string; orders: number; minDate: number; maxDate: number; firstBusinessDate: number | null }>(
         `MATCH (o:ToastOrder) WHERE NOT o.voided
+         OPTIONAL MATCH (l:ToastLocation {guid: o.locationGuid})
          RETURN o.locationName AS location, count(o) AS orders,
-                min(o.businessDate) AS minDate, max(o.businessDate) AS maxDate
+                min(o.businessDate) AS minDate, max(o.businessDate) AS maxDate,
+                l.firstBusinessDate AS firstBusinessDate
          ORDER BY orders DESC`,
         {},
-      ).then(r => r.map(row => ({ location: row.location, orders: Number(row.orders), from: row.minDate, to: row.maxDate }))),
+      ).then(r => r.map(row => ({
+        location: row.location,
+        orders: Number(row.orders),
+        from: row.minDate,
+        to: row.maxDate,
+        firstBusinessDate: row.firstBusinessDate ?? null,
+      }))),
     ]);
     res.json({
       r365: {
