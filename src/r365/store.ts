@@ -33,9 +33,23 @@ export async function getLatestR365Result(): Promise<R365DailySalesResult | null
  */
 export async function appendR365Rows(rows: R365DailySalesResult['rows']): Promise<void> {
   if (rows.length === 0) return;
+
+  // Deduplicate: when multiple R365 rows normalize to the same (location, date)
+  // (e.g. "Bird Road" and its alias "Galloway"), keep the row with the highest
+  // netSales — that's the comprehensive DSS entry, matching what Toast reports.
+  const best = new Map<string, typeof rows[0]>();
+  for (const r of rows) {
+    const key = `${r.location}__${r.date}`;
+    const prev = best.get(key);
+    if (!prev || r.netSales > prev.netSales) best.set(key, r);
+  }
+  const deduped = [...best.values()];
+  if (deduped.length < rows.length)
+    console.log(`[r365-store] Deduplicated ${rows.length - deduped.length} duplicate location rows (kept highest netSales)`);
+
   const db = await getDb();
   const col = db.collection('r365_rows');
-  const ops = rows.map(r => ({
+  const ops = deduped.map(r => ({
     updateOne: {
       filter: { location: r.location, date: r.date },
       update: { $set: { ...r, updatedAt: new Date() } },
