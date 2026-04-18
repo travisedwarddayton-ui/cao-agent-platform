@@ -43,7 +43,7 @@ const LOCATION_MAP: Record<string, string> = {
   'islamorada':             'Islamorada',
   'flagler':                'Flagler',
   'sunset':                 'Sunset',
-  'galloway':               'Bird Road', // alt name seen in UI
+  'galloway':               'Galloway',
 };
 
 function normalizeLocation(raw: string): string {
@@ -145,13 +145,15 @@ async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult>
 
   try {
     // ── Login ────────────────────────────────────────────────────────────────
+    // Use 'commit' (response headers arrived) instead of 'domcontentloaded' so
+    // we don't wait for R365's heavy SPA bundle before the login form appears.
     console.log('[r365] Logging in...');
-    await page.goto(R365_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForSelector('input[type="password"]', { timeout: 30000 });
+    await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
+    await page.waitForSelector('input[type="password"]', { timeout: 120000 });
     await page.fill('input[type="text"], input[type="email"]', USERNAME);
     await page.fill('input[type="password"]', PASSWORD);
     await page.click('button[type="submit"]');
-    await page.waitForURL('**/react/**', { timeout: 60000 });
+    await page.waitForURL('**/react/**', { timeout: 90000 });
     console.log('[r365] Logged in at:', page.url());
 
     // ── Navigate to daily sales ──────────────────────────────────────────────
