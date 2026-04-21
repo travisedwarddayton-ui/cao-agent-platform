@@ -122,18 +122,99 @@ export async function backfillOrderEmbeddings(batchSize = 200): Promise<number> 
   return embedOrdersBatch(toEmbed);
 }
 
+// ── MenuItem embeddings ──────────────────────────────────────────────────────
+
+/**
+ * Build embedding text for a menu item.
+ * Simple but effective: category + item name captures semantic similarity well.
+ */
+export function buildMenuItemEmbeddingText(item: {
+  name: string;
+  category?: string;
+  menuName?: string;
+}): string {
+  const parts: string[] = [];
+  if (item.menuName) parts.push(`[${item.menuName}]`);
+  if (item.category) parts.push(`[${item.category}]`);
+  parts.push(`Item: ${item.name}`);
+  return parts.join(' | ');
+}
+
+/**
+ * Embed a batch of MenuItem nodes and write vectors to Neo4j.
+ * Called after upsertMenuItemBatch so the nodes already exist.
+ */
+export async function embedMenuItemsBatch(items: Array<{
+  name: string;
+  category?: string;
+  menuName?: string;
+}>): Promise<number> {
+  if (items.length === 0) return 0;
+
+  const { generateEmbeddingsBatch } = await import('../graph/embeddings.js');
+  const BATCH = 128;
+  let stored = 0;
+
+  for (let i = 0; i < items.length; i += BATCH) {
+    const slice = items.slice(i, i + BATCH);
+    const texts = slice.map(item => buildMenuItemEmbeddingText(item));
+    const vectors = await generateEmbeddingsBatch(texts);
+
+    const rows = slice.map((item, j) => ({ name: item.name, embedding: vectors[j] }));
+    await write(
+      `UNWIND $rows AS r
+       MATCH (m:MenuItem {name: r.name})
+       SET m.embedding = r.embedding`,
+      { rows },
+    );
+    stored += slice.length;
+  }
+
+  console.log(`[toast-embeddings] Stored ${stored} MenuItem embeddings`);
+  return stored;
+}
+
+/**
+ * Backfill embeddings for all MenuItem nodes that don't have one yet.
+ */
+export async function backfillMenuItemEmbeddings(batchSize = 200): Promise<number> {
+  const unembedded = await query<{ name: string; category: string; menuName: string }>(
+    `MATCH (m:MenuItem)
+     WHERE m.embedding IS NULL
+     RETURN m.name AS name, m.category AS category, m.menuName AS menuName
+     LIMIT $batchSize`,
+    { batchSize: neo4j.int(batchSize) },
+  );
+
+  if (unembedded.length === 0) {
+    console.log('[toast-embeddings] All MenuItem nodes already have embeddings');
+    return 0;
+  }
+
+  console.log(`[toast-embeddings] Backfilling ${unembedded.length} MenuItem embeddings...`);
+  return embedMenuItemsBatch(unembedded);
+}
+
 /**
  * Backfill ALL unembedded orders in a background loop.
  */
-export async function backfillAllOrderEmbeddings(): Promise<number> {
+export async function backfillAllOrderEmbeddings(
+  onProgress?: (msg: string) => void,
+): Promise<number> {
   let total = 0;
   let batch: number;
   do {
     batch = await backfillOrderEmbeddings(200);
     total += batch;
-    if (batch > 0) console.log(`[toast-embeddings] Backfill progress: ${total} embedded`);
+    if (batch > 0) {
+      const msg = `Embeddings: ${total} embedded so far...`;
+      console.log(`[toast-embeddings] Backfill progress: ${total} embedded`);
+      onProgress?.(msg);
+    }
   } while (batch > 0);
+  const done = `Embeddings complete: ${total} orders embedded`;
   console.log(`[toast-embeddings] Backfill complete: ${total} total`);
+  onProgress?.(done);
   return total;
 }
 

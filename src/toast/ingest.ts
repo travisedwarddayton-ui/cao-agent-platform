@@ -2,11 +2,38 @@
 // Fetches orders for all 15 locations, transforms, stores in Neo4j + embeddings
 // Pattern mirrors src/email/inbox.ts
 
-import { fetchOrders, fetchRestaurantInfo, RESTAURANTS } from './client.js';
-import { write } from '../graph/driver.js';
+import { fetchOrders, fetchRestaurantInfo, fetchMenu, RESTAURANTS } from './client.js';
+import { write, query } from '../graph/driver.js';
 import { TOAST_QUERIES, initToastSchema } from './schema.js';
-import { buildOrderEmbeddingText, embedOrdersBatch } from './embeddings.js';
-import type { ToastOrder } from './client.js';
+import { buildOrderEmbeddingText, embedOrdersBatch, embedMenuItemsBatch } from './embeddings.js';
+import type { ToastOrder, ToastMenu } from './client.js';
+
+// Menu category cache — fetched once per restaurant per process lifetime
+const _menuCache = new Map<string, Map<string, { category: string; menuName: string }>>();
+
+async function getMenuCategoryMap(
+  restaurantGuid: string,
+): Promise<Map<string, { category: string; menuName: string }>> {
+  if (_menuCache.has(restaurantGuid)) return _menuCache.get(restaurantGuid)!;
+
+  const map = new Map<string, { category: string; menuName: string }>();
+  try {
+    const menu: ToastMenu = await fetchMenu(restaurantGuid);
+    for (const m of menu.menus || []) {
+      for (const group of m.groups || []) {
+        for (const item of group.items || []) {
+          map.set(item.name, { category: group.name, menuName: m.name });
+        }
+      }
+    }
+    console.log(`[toast-ingest] Menu loaded for ${restaurantGuid}: ${map.size} items`);
+  } catch (e: any) {
+    console.warn(`[toast-ingest] Menu fetch failed for ${restaurantGuid}: ${e.message}`);
+  }
+
+  _menuCache.set(restaurantGuid, map);
+  return map;
+}
 
 let schemaReady = false;
 
@@ -27,12 +54,41 @@ export function dateToBusinessDate(date: Date): number {
   return date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
 }
 
+interface TransformedOrder {
+  guid: string;
+  businessDate: number;
+  openedDate: string;
+  closedDate: string | null;
+  source: string;
+  diningOption: string;
+  totalAmount: number;
+  taxAmount: number;
+  tipAmount: number;
+  discountAmount: number;
+  netRevenue: number;
+  itemCount: number;
+  guestCount: number;
+  paymentTypes: string[];
+  topItems: string[];
+  locationName: string;
+  locationGuid: string;
+  serverName: string | null;
+  voided: boolean;
+  selections: Array<{ name: string; category: string; menuName: string; quantity: number; totalPrice: number }>;
+}
+
 /** Transform a raw Toast order into the shape we store in Neo4j */
-function transformOrder(order: ToastOrder, locationName: string, locationGuid: string) {
+function transformOrder(
+  order: ToastOrder,
+  locationName: string,
+  locationGuid: string,
+  categoryMap: Map<string, { category: string; menuName: string }>,
+): TransformedOrder {
   let totalAmount = 0, taxAmount = 0, tipAmount = 0, discountAmount = 0;
   const paymentTypes = new Set<string>();
   const itemNames: string[] = [];
   let itemCount = 0;
+  const selections: TransformedOrder['selections'] = [];
 
   for (const check of order.checks) {
     totalAmount  += check.totalAmount || 0;
@@ -47,7 +103,16 @@ function transformOrder(order: ToastOrder, locationName: string, locationGuid: s
     for (const sel of check.selections) {
       if (!sel.voided) {
         itemNames.push(sel.displayName);
-        itemCount += sel.quantity || 1;
+        const qty = sel.quantity || 1;
+        itemCount += qty;
+        const meta = categoryMap.get(sel.displayName);
+        selections.push({
+          name:       sel.displayName,
+          category:   meta?.category || 'Other',
+          menuName:   meta?.menuName || 'Menu',
+          quantity:   qty,
+          totalPrice: Math.round((sel.price || 0) * qty * 100) / 100,
+        });
       }
     }
   }
@@ -67,7 +132,7 @@ function transformOrder(order: ToastOrder, locationName: string, locationGuid: s
     taxAmount:     Math.round(taxAmount * 100) / 100,
     tipAmount:     Math.round(tipAmount * 100) / 100,
     discountAmount: Math.round(discountAmount * 100) / 100,
-    netRevenue:    Math.round((totalAmount - taxAmount) * 100) / 100,
+    netRevenue:    Math.round((totalAmount - taxAmount - tipAmount) * 100) / 100,
     itemCount:     Math.round(itemCount),
     guestCount:    order.numberOfGuests || 1,
     paymentTypes:  [...paymentTypes],
@@ -76,7 +141,74 @@ function transformOrder(order: ToastOrder, locationName: string, locationGuid: s
     locationGuid,
     serverName:    server || null,
     voided:        order.voided || false,
+    selections,
   };
+}
+
+/**
+ * Upsert MenuItem nodes + INCLUDES edges from a batch of transformed orders.
+ * De-duplicates items by name before writing — one node per unique item name.
+ */
+async function persistMenuItems(
+  locationName: string,
+  businessDateStr: string,
+  orders: TransformedOrder[],
+  doEmbeddings: boolean,
+  errors: string[],
+): Promise<void> {
+  // Collect all non-voided selections across orders
+  const itemMap = new Map<string, { name: string; category: string; menuName: string }>();
+  const linkRows: Array<{ orderGuid: string; itemName: string; quantity: number; totalPrice: number }> = [];
+
+  for (const order of orders) {
+    if (order.voided) continue;
+    for (const sel of order.selections) {
+      if (!itemMap.has(sel.name)) {
+        itemMap.set(sel.name, { name: sel.name, category: sel.category, menuName: sel.menuName });
+      }
+      linkRows.push({
+        orderGuid:  order.guid,
+        itemName:   sel.name,
+        quantity:   sel.quantity,
+        totalPrice: sel.totalPrice,
+      });
+    }
+  }
+
+  if (itemMap.size === 0) return;
+
+  const uniqueItems = [...itemMap.values()];
+
+  // Upsert MenuItem nodes
+  try {
+    await write(TOAST_QUERIES.upsertMenuItemBatch, { items: uniqueItems });
+    console.log(`[toast-ingest] ${locationName} ${businessDateStr}: upserted ${uniqueItems.length} MenuItem nodes`);
+  } catch (e: any) {
+    errors.push(`menuitem upsert: ${e.message}`);
+    console.error(`[toast-ingest] ${locationName} ${businessDateStr}: MenuItem upsert error: ${e.message}`);
+    return; // Can't link without nodes
+  }
+
+  // Create INCLUDES edges
+  if (linkRows.length > 0) {
+    try {
+      await write(TOAST_QUERIES.linkOrderItemsBatch, { rows: linkRows });
+    } catch (e: any) {
+      errors.push(`menuitem links: ${e.message}`);
+      console.error(`[toast-ingest] ${locationName} ${businessDateStr}: INCLUDES link error: ${e.message}`);
+    }
+  }
+
+  // Embed the MenuItem nodes (skips nothing — vectors overwrite, which is idempotent
+  // since name/category don't change; cost is negligible vs. total Voyage usage)
+  if (doEmbeddings) {
+    try {
+      await embedMenuItemsBatch(uniqueItems);
+    } catch (e: any) {
+      errors.push(`menuitem embeddings: ${e.message}`);
+      console.error(`[toast-ingest] ${locationName} ${businessDateStr}: MenuItem embedding error: ${e.message}`);
+    }
+  }
 }
 
 /**
@@ -92,20 +224,26 @@ export async function ingestLocation(
   await ensureSchema();
   const errors: string[] = [];
 
-  // Ensure location node exists
-  try {
-    const info = await fetchRestaurantInfo(locationGuid);
-    await write(TOAST_QUERIES.upsertLocation, {
-      guid:              locationGuid,
-      name:              info.general.name,
-      city:              info.location.city,
-      state:             info.location.stateCode,
-      address:           info.location.address1,
-      timezone:          info.general.timeZone,
-      firstBusinessDate: info.general.firstBusinessDate,
-    });
-  } catch (e: any) {
-    errors.push(`location upsert: ${e.message}`);
+  // Ensure location node exists (skip re-fetch if node already in Neo4j)
+  const locExists = await query<{ exists: boolean }>(
+    'RETURN exists((n:ToastLocation {guid: $guid})) AS exists', { guid: locationGuid }
+  ).then(r => r[0]?.exists ?? false).catch(() => false);
+
+  if (!locExists) {
+    try {
+      const info = await fetchRestaurantInfo(locationGuid);
+      await write(TOAST_QUERIES.upsertLocation, {
+        guid:              locationGuid,
+        name:              info.general.name,
+        city:              info.location.city,
+        state:             info.location.stateCode,
+        address:           info.location.address1,
+        timezone:          info.general.timeZone,
+        firstBusinessDate: info.general.firstBusinessDate,
+      });
+    } catch (e: any) {
+      errors.push(`location upsert: ${e.message}`);
+    }
   }
 
   // Fetch orders
@@ -118,26 +256,35 @@ export async function ingestLocation(
     return { orders: 0, embedded: 0, errors };
   }
 
+  // Load menu category map for this location (cached per process)
+  const categoryMap = await getMenuCategoryMap(locationGuid);
+
   const toEmbed: Array<{ guid: string; embeddingText: string }> = [];
+  const toWrite: TransformedOrder[] = [];
 
   for (const order of orders) {
     if (order.deleted) continue;
-
-    const transformed = transformOrder(order, locationName, locationGuid);
-
-    try {
-      await write(TOAST_QUERIES.upsertOrder, transformed);
-    } catch (e: any) {
-      errors.push(`order ${order.guid.slice(0, 8)}: ${e.message}`);
-      continue;
-    }
-
+    const transformed = transformOrder(order, locationName, locationGuid, categoryMap);
+    toWrite.push(transformed);
     if (embeddings && !order.voided) {
       toEmbed.push({
         guid: order.guid,
         embeddingText: buildOrderEmbeddingText(transformed),
       });
     }
+  }
+
+  // Batch write all orders in one query — eliminates 100 sequential session round trips
+  if (toWrite.length > 0) {
+    try {
+      await write(TOAST_QUERIES.upsertOrderBatch, { orders: toWrite });
+    } catch (e: any) {
+      errors.push(`batch write: ${e.message}`);
+      console.error(`[toast-ingest] ${locationName} ${businessDateStr}: batch write error: ${e.message}`);
+    }
+
+    // Write MenuItem nodes + INCLUDES edges from selections
+    await persistMenuItems(locationName, businessDateStr, toWrite, embeddings, errors);
   }
 
   let embedded = 0;
@@ -206,17 +353,30 @@ export async function ingestAllLocations(
  * Days run sequentially to avoid saturating the Neo4j connection pool (max 20).
  * ingestAllLocations already throttles per-location to 5 concurrent connections.
  */
-export async function backfillHistory(days = 7): Promise<void> {
+export async function backfillHistory(
+  days = 7,
+  onProgress?: (msg: string) => void,
+  skipDays = 0,
+): Promise<void> {
   const today = new Date();
   const dates: number[] = [];
-  for (let i = 1; i <= days; i++) {
+  for (let i = skipDays + 1; i <= skipDays + days; i++) {
     const d = new Date(today);
     d.setDate(d.getDate() - i);
     dates.push(dateToBusinessDate(d));
   }
-  console.log(`[toast-ingest] Backfilling ${days} days sequentially: ${dates.join(', ')}`);
-  for (const businessDate of dates) {
-    await ingestAllLocations(businessDate, true);
+  console.log(`[toast-ingest] Backfilling ${days} days sequentially`);
+  let totalOrders = 0;
+  for (let idx = 0; idx < dates.length; idx++) {
+    const businessDate = dates[idx];
+    const result = await ingestAllLocations(businessDate, true);
+    const dayOrders = Object.values(result).reduce((s: any, r: any) => s + (r.orders || 0), 0);
+    totalOrders += dayOrders;
+    const msg = `[${idx + 1}/${dates.length}] ${businessDate}: ${dayOrders} orders (total so far: ${totalOrders})`;
+    console.log(`[toast-ingest] ${msg}`);
+    onProgress?.(msg);
   }
-  console.log(`[toast-ingest] Backfill complete (${days} days)`);
+  const done = `Backfill complete: ${days} days, ${totalOrders} total orders`;
+  console.log(`[toast-ingest] ${done}`);
+  onProgress?.(done);
 }

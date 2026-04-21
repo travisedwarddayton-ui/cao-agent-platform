@@ -22,12 +22,12 @@ import { getAuthUrl, handleCallback, hasToken } from './email/oauth.js';
 import { getMicrosoftAuthUrl, handleOutlookCallback, hasOutlookToken } from './email/outlook-oauth.js';
 import { fetchFullMessage, sendReply } from './email/send.js';
 import { initAllSchemas, AGENT_LOB_MAP } from './graph/index.js';
-import { write } from './graph/driver.js';
+import { write, query } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { getLoginUrl, handleLoginCallback, getMicrosoftLoginUrl, handleMicrosoftLoginCallback } from './auth.js';
 import type { UserSession } from './auth.js';
 import { ingestAllLocations, backfillHistory, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
-import { getLocationRanking, getTopItems, getRevenueTrend, getOrderSourceBreakdown, getDiningOptionBreakdown } from './toast/schema.js';
+import { getLocationRanking, getTopItems, getRevenueTrend, getOrderSourceBreakdown, getDiningOptionBreakdown, getCategoryBreakdown, getItemTrend, getItemByLocation } from './toast/schema.js';
 import { searchOrders, backfillAllOrderEmbeddings } from './toast/embeddings.js';
 import { searchR365 } from './r365/embeddings.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, toastDateToIso } from './r365/scraper.js';
@@ -150,9 +150,19 @@ app.get('/auth/login/callback', async (req, res) => {
         .then(rows => { return rows.length > 0 ? runScrapeAndStore().then(() => {}) : runLevel0Sync().then(() => {}); })
         .catch(e => console.warn('[warmup] R365:', e.message)),
 
-      // Toast: backfill last 7 days if Neo4j is empty, otherwise just ingest today
+      // Toast: backfill last 7 days if Neo4j is empty OR if MenuItem nodes are missing
+      // (MenuItem pipeline added post-initial-deploy — re-ingest is idempotent for orders)
       getLocationRanking(todayBusinessDate(), todayBusinessDate())
-        .then(rows => { return rows.length > 0 ? ingestAllLocations(todayBusinessDate(), true).then(() => {}) : backfillHistory(7); })
+        .then(async rows => {
+          if (rows.length === 0) return backfillHistory(7);
+          const miCheck = await query<{ n: number }>('MATCH (m:MenuItem) RETURN count(m) AS n LIMIT 1', {}).catch(() => [{ n: 0 }]);
+          const menuItemCount = Number(miCheck[0]?.n ?? 0);
+          if (menuItemCount === 0) {
+            console.log('[warmup] No MenuItem nodes — triggering 7-day backfill to populate menu data');
+            return backfillHistory(7);
+          }
+          return ingestAllLocations(todayBusinessDate(), true).then(() => {});
+        })
         .catch(e => console.warn('[warmup] Toast:', e.message)),
     ]).then(() => console.log('[warmup] Login background sync complete')).catch(() => {});
   } catch (err: any) {
@@ -213,7 +223,16 @@ app.get('/auth/microsoft/callback', async (req, res) => {
         .then(rows => { return rows.length > 0 ? runScrapeAndStore().then(() => {}) : runLevel0Sync().then(() => {}); })
         .catch(e => console.warn('[warmup] R365:', e.message)),
       getLocationRanking(todayBusinessDate(), todayBusinessDate())
-        .then(rows => { return rows.length > 0 ? ingestAllLocations(todayBusinessDate(), true).then(() => {}) : backfillHistory(7); })
+        .then(async rows => {
+          if (rows.length === 0) return backfillHistory(7);
+          const miCheck = await query<{ n: number }>('MATCH (m:MenuItem) RETURN count(m) AS n LIMIT 1', {}).catch(() => [{ n: 0 }]);
+          const menuItemCount = Number(miCheck[0]?.n ?? 0);
+          if (menuItemCount === 0) {
+            console.log('[warmup] No MenuItem nodes — triggering 7-day backfill to populate menu data');
+            return backfillHistory(7);
+          }
+          return ingestAllLocations(todayBusinessDate(), true).then(() => {});
+        })
         .catch(e => console.warn('[warmup] Toast:', e.message)),
       // Pre-fetch Outlook inbox so it's ready when they land on dashboard
       getInbox(user.userId, user.name, { force: true })
