@@ -20,6 +20,7 @@ import { getInbox, getUserAccounts, searchInbox, invalidateCache } from './email
 import { emailToAccountId } from './email/accounts.js';
 import { getAuthUrl, handleCallback, hasToken } from './email/oauth.js';
 import { getMicrosoftAuthUrl, handleOutlookCallback, hasOutlookToken } from './email/outlook-oauth.js';
+import { fetchFullMessage, sendReply } from './email/send.js';
 import { initAllSchemas, AGENT_LOB_MAP } from './graph/index.js';
 import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
@@ -1113,6 +1114,7 @@ app.get('/api/email/inbox', async (req, res) => {
       normalCount: inbox.normal.length,
       urgent: inbox.urgent.map(toSummaryItem),
       high: inbox.high.slice(0, 10).map(toSummaryItem),
+      reauthRequired: inbox.reauthRequired || [],
     });
   } catch (err: any) {
     console.error('[/api/email/inbox] Error:', err.message);
@@ -1192,6 +1194,97 @@ app.patch('/api/email/accounts/:accountId', async (req, res) => {
 
     res.json({ ok: true, updated: updates });
   } catch (err: any) {
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Email open / draft / send ───────────────────────────────────────────────
+
+// Fetch full message body (re-fetches from provider — body not stored in MongoDB)
+app.get('/api/email/message/:accountId/:uid', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const { accountId, uid } = req.params;
+    const accounts = await getUserAccounts(user.userId);
+    const account = accounts.find(a => a.id === accountId);
+    if (!account) { res.status(404).json({ detail: 'Account not found' }); return; }
+    const msg = await fetchFullMessage(user.userId, accountId, uid, account.provider || 'gmail');
+    res.json(msg);
+  } catch (err: any) {
+    console.error('[/api/email/message] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// AI-draft a reply for a given email
+app.post('/api/email/draft-reply', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const { subject, from, fromName, body, summary, actionNeeded } = req.body as {
+      subject: string; from: string; fromName: string;
+      body: string; summary?: string; actionNeeded?: string;
+    };
+
+    const Anthropic = (await import('@anthropic-ai/sdk')).default;
+    const ai = new Anthropic();
+
+    const prompt = [
+      `You are drafting a professional email reply on behalf of ${user.name}.`,
+      ``,
+      `Original email:`,
+      `From: ${fromName || from} <${from}>`,
+      `Subject: ${subject}`,
+      `---`,
+      body.slice(0, 2000),
+      `---`,
+      summary ? `AI summary: ${summary}` : '',
+      actionNeeded && actionNeeded !== 'None' ? `Action needed: ${actionNeeded}` : '',
+      ``,
+      `Write a concise, professional reply. Be direct and warm. Do not include a subject line or salutation header — just the body text starting with the greeting. Sign off as ${user.name}.`,
+    ].filter(Boolean).join('\n');
+
+    const response = await ai.messages.create({
+      model: 'claude-haiku-4-5-20251001',
+      max_tokens: 512,
+      messages: [{ role: 'user', content: prompt }],
+    });
+
+    const draft = response.content[0].type === 'text' ? response.content[0].text : '';
+    res.json({ draft });
+  } catch (err: any) {
+    console.error('[/api/email/draft-reply] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// Send a reply
+app.post('/api/email/send-reply', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const { accountId, uid, to, subject, threadId, messageId, replyBody, provider } = req.body as {
+      accountId: string; uid: string; to: string; subject: string;
+      threadId: string; messageId?: string; replyBody: string; provider: string;
+    };
+
+    if (!replyBody?.trim()) { res.status(400).json({ detail: 'replyBody is required' }); return; }
+
+    const accounts = await getUserAccounts(user.userId);
+    const account = accounts.find(a => a.id === accountId);
+    if (!account) { res.status(404).json({ detail: 'Account not found' }); return; }
+
+    await sendReply(user.userId, accountId, uid, provider || account.provider || 'gmail', {
+      to,
+      subject,
+      threadId,
+      messageId,
+      replyBody,
+      fromEmail: account.email,
+    });
+
+    console.log(`[email] Reply sent via ${provider} for ${user.email} → ${to}`);
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('[/api/email/send-reply] Error:', err.message);
     res.status(500).json({ detail: err.message });
   }
 });

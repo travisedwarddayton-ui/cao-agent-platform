@@ -50,4 +50,5 @@ export interface InboxSummary {
   normal: TriagedEmail[];
   low: TriagedEmail[];
   junk: TriagedEmail[];
+  reauthRequired: Array<{ accountId: string; label: string; provider: string }>;
 }

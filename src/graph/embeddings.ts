@@ -8,7 +8,9 @@ import { write, query } from './driver.js';
 import { EMAIL_QUERIES } from './schemas/email.js';
 
 const VOYAGE_API_URL = 'https://api.voyageai.com/v1/embeddings';
+const VOYAGE_RERANK_URL = 'https://api.voyageai.com/v1/rerank';
 const EMBEDDING_MODEL = 'voyage-3-lite';
+const RERANK_MODEL = 'rerank-2-lite';
 const EMBEDDING_DIMENSIONS = 512;
 
 function getApiKey(): string {
@@ -207,8 +209,8 @@ export async function embedEmailsBatch(emails: Array<{
 
 /**
  * Semantic search: find emails similar to a natural-language query.
+ * Flow: embed query → ANN top-20 from Neo4j → Voyage rerank → top-K.
  * Uses input_type 'query' for the search text (asymmetric retrieval).
- * Returns the top-K most similar emails.
  */
 export async function searchSimilarEmails(
   queryText: string,
@@ -218,14 +220,61 @@ export async function searchSimilarEmails(
 ): Promise<Array<{ account: string; email: Record<string, any>; score: number }>> {
   const queryVector = await generateQueryEmbedding(queryText);
 
+  // Fetch more candidates than needed — reranker will trim to topK
+  const candidateK = Math.max(topK * 3, 20);
   const cypher = lobName
     ? EMAIL_QUERIES.semanticSearchByLOB
     : EMAIL_QUERIES.semanticSearch;
 
-  const params: Record<string, any> = { topK: neo4j.int(topK), queryVector, userId: userId || '' };
+  const params: Record<string, any> = { topK: neo4j.int(candidateK), queryVector, userId: userId || '' };
   if (lobName) params.lobName = lobName;
 
-  return query(cypher, params);
+  const candidates = await query<{ account: string; email: Record<string, any>; score: number }>(cypher, params);
+  if (candidates.length === 0) return [];
+
+  // Rerank with Voyage AI — builds document string from each email's metadata
+  const documents = candidates.map(c =>
+    buildEmbeddingText({
+      subject: c.email.subject || '',
+      fromName: c.email.fromName,
+      from: c.email.from,
+      summary: c.email.summary,
+      category: c.email.category,
+      businessLine: c.email.businessLine,
+      actionRequired: c.email.actionNeeded,
+      tags: c.email.tags,
+    }),
+  );
+
+  try {
+    const resp = await fetch(VOYAGE_RERANK_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${getApiKey()}`,
+      },
+      body: JSON.stringify({
+        query: queryText,
+        documents,
+        model: RERANK_MODEL,
+        top_k: topK,
+      }),
+    });
+
+    if (!resp.ok) {
+      console.warn(`[embeddings] Rerank failed (${resp.status}), returning ANN results`);
+      return candidates.slice(0, topK);
+    }
+
+    const data = await resp.json() as { data: Array<{ index: number; relevance_score: number }> };
+    return data.data.map(r => ({
+      ...candidates[r.index],
+      score: r.relevance_score,
+    }));
+  } catch (err: any) {
+    console.warn('[embeddings] Rerank error, falling back to ANN:', err.message);
+    return candidates.slice(0, topK);
+  }
 }
 
 /**

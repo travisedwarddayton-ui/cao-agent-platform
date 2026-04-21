@@ -43,6 +43,32 @@
     <!-- Mobile drawer overlay -->
     <div class="drawer-overlay" id="drawer-overlay" onclick="closeDrawer()"></div>
 
+    <!-- Email view / reply modal -->
+    <div class="email-modal-overlay" id="email-modal-overlay" onclick="closeEmailModal()">
+        <div class="email-modal" onclick="event.stopPropagation()">
+            <div class="email-modal-header">
+                <div class="email-modal-meta">
+                    <div class="email-modal-subject" id="modal-subject"></div>
+                    <div class="email-modal-from" id="modal-from"></div>
+                    <div class="email-modal-date" id="modal-date"></div>
+                </div>
+                <button class="email-modal-close" onclick="closeEmailModal()">&#10005;</button>
+            </div>
+            <div class="email-modal-body" id="modal-body">Loading...</div>
+            <div class="email-modal-reply">
+                <div class="email-reply-toolbar">
+                    <span class="email-reply-label">Reply</span>
+                    <button class="email-draft-btn" id="draft-btn" onclick="draftReply()">&#10024; Draft with AI</button>
+                </div>
+                <textarea class="email-reply-textarea" id="reply-textarea" placeholder="Write your reply..."></textarea>
+                <div class="email-reply-actions">
+                    <button class="email-send-btn" id="send-btn" onclick="sendReply()">Send</button>
+                    <span class="email-send-status" id="send-status"></span>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <main class="teams-main">
         <div class="teams-layout">
             <!-- Agent sidebar -->

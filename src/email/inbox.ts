@@ -84,11 +84,15 @@ export async function getInbox(
   }
 
   // Filter to accounts that have OAuth tokens (Gmail or Outlook)
+  // Accounts with no token are added to reauthRequired immediately
+  const reauthRequired: InboxSummary['reauthRequired'] = [];
+
   const authorizedAccounts = accounts.filter(a => {
     const isOutlook = a.provider === 'outlook';
     const authorized = isOutlook ? hasOutlookToken(userId, a.id) : hasToken(userId, a.id);
     if (!authorized) {
       console.log(`[inbox] Skipping ${a.label} — no OAuth token`);
+      reauthRequired.push({ accountId: a.id, label: a.label, provider: a.provider || 'gmail' });
       return false;
     }
     return true;
@@ -113,17 +117,22 @@ export async function getInbox(
           ? fetchOutlookMessages(userId, account, perAccountLimit, opts.onlyUnread || false)
           : fetchGmailMessages(userId, account, perAccountLimit, opts.onlyUnread || false);
         return fetcher
-          .then(msgs => ({ account, msgs }))
+          .then(msgs => ({ account, msgs, authError: false }))
           .catch(err => {
-            console.error(`[inbox] Failed to fetch ${account.id}:`, err.message);
-            return { account, msgs: [] as GmailMessage[] };
+            const authError = /invalid_grant|invalid_credentials|401|unauthorized|token.*expired|refresh.*failed/i.test(err.message);
+            console.error(`[inbox] Failed to fetch ${account.id} (authError=${authError}):`, err.message);
+            return { account, msgs: [] as GmailMessage[], authError };
           });
       }),
     );
 
     for (const result of results) {
       if (result.status === 'fulfilled') {
-        const { account, msgs } = result.value;
+        const { account, msgs, authError } = result.value;
+
+        if (authError) {
+          reauthRequired.push({ accountId: account.id, label: account.label, provider: account.provider || 'gmail' });
+        }
 
         byAccount[account.id] = {
           label: account.label,
@@ -159,6 +168,7 @@ export async function getInbox(
     normal: allEmails.filter(e => e.priority === 'normal'),
     low: allEmails.filter(e => e.priority === 'low'),
     junk: allEmails.filter(e => e.priority === 'junk'),
+    reauthRequired,
   };
 
   cacheMap.set(userId, { summary, fetchedAt: now });

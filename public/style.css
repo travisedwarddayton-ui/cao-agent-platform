@@ -1231,3 +1231,206 @@ body {
     .drill-summary-grid { grid-template-columns: repeat(2, 1fr); }
     .bpc-value { font-size: 0.95rem; }
 }
+
+/* ─── Email modal ──────────────────────────────────────────────────────────── */
+.email-modal-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.6);
+    z-index: 1000;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+}
+.email-modal-overlay.open {
+    display: flex;
+}
+.email-modal {
+    background: #1e1e2e;
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 14px;
+    width: 100%;
+    max-width: 680px;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.6);
+    overflow: hidden;
+}
+.email-modal-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 1rem;
+    padding: 1.25rem 1.5rem;
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+    flex-shrink: 0;
+}
+.email-modal-meta { flex: 1; min-width: 0; }
+.email-modal-subject {
+    font-size: 1rem;
+    font-weight: 700;
+    color: white;
+    margin-bottom: 0.3rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.email-modal-from {
+    font-size: 0.82rem;
+    color: rgba(255,255,255,0.55);
+}
+.email-modal-date {
+    font-size: 0.78rem;
+    color: rgba(255,255,255,0.35);
+    margin-top: 0.15rem;
+}
+.email-modal-close {
+    background: none;
+    border: none;
+    color: rgba(255,255,255,0.4);
+    font-size: 1rem;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 6px;
+    flex-shrink: 0;
+    transition: color 0.15s, background 0.15s;
+}
+.email-modal-close:hover { color: white; background: rgba(255,255,255,0.08); }
+.email-modal-body {
+    padding: 1.25rem 1.5rem;
+    font-size: 0.875rem;
+    line-height: 1.65;
+    color: rgba(255,255,255,0.8);
+    overflow-y: auto;
+    flex: 1;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.email-modal-reply {
+    border-top: 1px solid rgba(255,255,255,0.07);
+    padding: 1rem 1.5rem;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+.email-reply-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+.email-reply-label {
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: rgba(255,255,255,0.3);
+}
+.email-draft-btn {
+    background: rgba(79,143,247,0.12);
+    border: 1px solid rgba(79,143,247,0.3);
+    color: #7ab3ff;
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.15s;
+}
+.email-draft-btn:hover { background: rgba(79,143,247,0.22); }
+.email-draft-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.email-reply-textarea {
+    width: 100%;
+    min-height: 100px;
+    max-height: 200px;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 8px;
+    color: white;
+    font-family: inherit;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    padding: 0.75rem;
+    resize: vertical;
+    outline: none;
+    transition: border-color 0.15s;
+}
+.email-reply-textarea:focus { border-color: rgba(79,143,247,0.5); }
+.email-reply-actions {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+}
+.email-send-btn {
+    background: var(--accent, #dd3333);
+    color: white;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 22px;
+    font-size: 0.875rem;
+    font-weight: 700;
+    font-family: inherit;
+    cursor: pointer;
+    transition: opacity 0.15s;
+}
+.email-send-btn:hover { opacity: 0.85; }
+.email-send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.email-send-status {
+    font-size: 0.8rem;
+    color: rgba(255,255,255,0.5);
+}
+.email-send-status.success { color: #00b894; }
+.email-send-status.error { color: #ff6b6b; }
+
+/* Clickable email rows in briefing */
+.email-row-clickable {
+    cursor: pointer;
+    padding: 6px 8px;
+    margin: 2px -8px;
+    border-radius: 8px;
+    transition: background 0.15s;
+}
+.email-row-clickable:hover { background: rgba(255,255,255,0.06); }
+
+/* ─── Re-auth banner ──────────────────────────────────────────────────────── */
+.reauth-banner {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    background: rgba(240, 165, 0, 0.1);
+    border: 1px solid rgba(240, 165, 0, 0.3);
+    border-radius: 10px;
+    padding: 0.75rem 1rem;
+    margin: 0.5rem 0 1rem;
+    font-size: 0.83rem;
+    flex-wrap: wrap;
+}
+.reauth-icon { font-size: 1.1rem; flex-shrink: 0; }
+.reauth-text { flex: 1; color: rgba(255,255,255,0.85); min-width: 200px; }
+.reauth-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.reauth-link {
+    background: rgba(240,165,0,0.15);
+    border: 1px solid rgba(240,165,0,0.4);
+    color: #f0a500;
+    padding: 4px 12px;
+    border-radius: 6px;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 0.78rem;
+    white-space: nowrap;
+    transition: background 0.15s;
+}
+.reauth-link:hover { background: rgba(240,165,0,0.28); }
+.reauth-dismiss {
+    background: none;
+    border: none;
+    color: rgba(255,255,255,0.3);
+    cursor: pointer;
+    font-size: 0.9rem;
+    padding: 2px 6px;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+.reauth-dismiss:hover { color: white; background: rgba(255,255,255,0.08); }
