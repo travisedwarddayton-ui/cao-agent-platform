@@ -1,11 +1,13 @@
-// Unified inbox — orchestrates Gmail API fetch + AI triage across a user's accounts
+// Unified inbox — orchestrates Gmail + Outlook fetch + AI triage across a user's accounts
 // Emails are stored in MongoDB (document store). Lightweight reference nodes
 // with embeddings are written to Neo4j for GDS community detection + vector search.
 
 import type { EmailAccount } from './accounts.js';
 import { fetchGmailMessages } from './gmail.js';
 import type { GmailMessage } from './gmail.js';
+import { fetchOutlookMessages } from './outlook.js';
 import { hasToken } from './oauth.js';
+import { hasOutlookToken } from './outlook-oauth.js';
 import { triageEmails } from './triage.js';
 import type { TriagedEmail, InboxSummary } from './types.js';
 import { write, query } from '../graph/driver.js';
@@ -15,7 +17,7 @@ import { getUserAccountsMongo, upsertEmails } from '../db/mongo.js';
 import type { EmailDoc } from '../db/mongo.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const MAX_EMAILS_PER_ACCOUNT = 10; // rate limit for cost control
+const DEFAULT_EMAILS_PER_ACCOUNT = 50; // default fetch per account — no hard cap
 
 interface CacheEntry {
   summary: InboxSummary;
@@ -36,6 +38,7 @@ export async function getUserAccounts(userId: string): Promise<EmailAccount[]> {
     label: d.label,
     businessLine: d.businessLine || 'General',
     active: true,
+    provider: d.provider,
   }));
 }
 
@@ -80,9 +83,11 @@ export async function getInbox(
     console.warn(`[inbox] No accounts registered for user ${userId}`);
   }
 
-  // Filter to accounts that have OAuth tokens
+  // Filter to accounts that have OAuth tokens (Gmail or Outlook)
   const authorizedAccounts = accounts.filter(a => {
-    if (!hasToken(userId, a.id)) {
+    const isOutlook = a.provider === 'outlook';
+    const authorized = isOutlook ? hasOutlookToken(userId, a.id) : hasToken(userId, a.id);
+    if (!authorized) {
       console.log(`[inbox] Skipping ${a.label} — no OAuth token`);
       return false;
     }
@@ -97,20 +102,23 @@ export async function getInbox(
 
   // Fetch from authorized accounts — 3 at a time to avoid rate limits
   const CONCURRENCY = 3;
-  const perAccountLimit = Math.min(opts.limit || MAX_EMAILS_PER_ACCOUNT, MAX_EMAILS_PER_ACCOUNT);
+  const perAccountLimit = opts.limit || DEFAULT_EMAILS_PER_ACCOUNT;
 
   for (let i = 0; i < authorizedAccounts.length; i += CONCURRENCY) {
     const chunk = authorizedAccounts.slice(i, i + CONCURRENCY);
 
     const results = await Promise.allSettled(
-      chunk.map(account =>
-        fetchGmailMessages(userId, account, perAccountLimit, opts.onlyUnread || false)
+      chunk.map(account => {
+        const fetcher = account.provider === 'outlook'
+          ? fetchOutlookMessages(userId, account, perAccountLimit, opts.onlyUnread || false)
+          : fetchGmailMessages(userId, account, perAccountLimit, opts.onlyUnread || false);
+        return fetcher
           .then(msgs => ({ account, msgs }))
           .catch(err => {
             console.error(`[inbox] Failed to fetch ${account.id}:`, err.message);
             return { account, msgs: [] as GmailMessage[] };
-          }),
-      ),
+          });
+      }),
     );
 
     for (const result of results) {
@@ -175,7 +183,7 @@ export async function getAccountEmails(
     accounts.map(a => [a.id, a]),
   );
 
-  const msgs = await fetchGmailMessages(userId, account, MAX_EMAILS_PER_ACCOUNT, false);
+  const msgs = await fetchGmailMessages(userId, account, DEFAULT_EMAILS_PER_ACCOUNT, false);
   if (msgs.length === 0) return [];
 
   return triageEmails(msgs.map(toRawEmail), accountMap, userName);

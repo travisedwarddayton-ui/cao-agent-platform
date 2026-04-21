@@ -7,6 +7,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>Agent Platform — Command Center</title>
+    <link rel="manifest" href="/manifest.json">
+    <link rel="apple-touch-icon" href="/icon-192.png">
     <link rel="stylesheet" href="/style.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,6 +18,9 @@
 <body class="teams-body">
     <!-- Top bar -->
     <div class="teams-topbar">
+        <button class="hamburger" id="hamburger-btn" onclick="openDrawer()" aria-label="Open navigation">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
         <span class="teams-logo">CAO</span>
         <div class="topbar-account" id="topbar-account" onclick="toggleAccountMenu()">
             <span class="teams-user" id="topbar-user"></span>
@@ -25,12 +30,18 @@
                 <div id="account-list">
                     <div class="account-menu-empty">Loading...</div>
                 </div>
-                <a href="#" class="account-menu-add" id="add-account-btn" onclick="event.stopPropagation()">+ Add Gmail Account</a>
+                <div class="account-menu-add-group">
+                    <a href="#" class="account-menu-add" id="add-account-btn" onclick="event.stopPropagation()">+ Add Gmail Account</a>
+                    <a href="#" class="account-menu-add account-menu-add-outlook" id="add-outlook-btn" onclick="event.stopPropagation()">+ Add Outlook Account</a>
+                </div>
                 <div class="account-menu-divider"></div>
                 <a href="/auth/logout" class="account-menu-signout" onclick="event.stopPropagation()">Sign out</a>
             </div>
         </div>
     </div>
+
+    <!-- Mobile drawer overlay -->
+    <div class="drawer-overlay" id="drawer-overlay" onclick="closeDrawer()"></div>
 
     <main class="teams-main">
         <div class="teams-layout">
@@ -38,49 +49,172 @@
             <aside class="teams-sidebar">
                 <div class="sidebar-header">Agents</div>
                 <div class="agent-list">
-                    <button class="agent-item" data-agent="finance" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#128176;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Finance</span>
-                            <span class="agent-desc">Revenue, expenses &amp; labor — all 15 locations</span>
-                        </div>
-                    </button>
-                    <button class="agent-item" data-agent="operations" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#127981;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Operations</span>
-                            <span class="agent-desc">Store ops, inventory &amp; scheduling</span>
-                        </div>
-                    </button>
-                    <button class="agent-item" data-agent="reports" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#128202;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Reports</span>
-                            <span class="agent-desc">Dashboards &amp; business analytics</span>
-                        </div>
-                    </button>
-                    <button class="agent-item" data-agent="sportsbook" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#127942;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Sportsbook</span>
-                            <span class="agent-desc">Winning analytics &amp; betting ops</span>
-                        </div>
-                    </button>
-                    <button class="agent-item" data-agent="email" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#9993;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Email</span>
-                            <span class="agent-desc">Unified inbox &middot; your accounts</span>
-                        </div>
-                        <span class="agent-badge" id="email-badge" style="display:none"></span>
-                    </button>
-                    <button class="agent-item" data-agent="assistant" onclick="switchAgent(this)">
-                        <span class="agent-icon">&#9889;</span>
-                        <div class="agent-info">
-                            <span class="agent-name">Assistant</span>
-                            <span class="agent-desc">General assistant</span>
-                        </div>
-                    </button>
+
+                    <!-- ── Bakery & Cafe LOB ─────────────────────────────── -->
+                    <div class="lob-section">
+                        <div class="lob-label">Bakery &amp; Cafe</div>
+                        <button class="agent-item lob-master" data-agent="bakery" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#129360;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Bakery</span>
+                                <span class="agent-desc">LOB overview &middot; all departments</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="bakery-sales" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128200;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Sales</span>
+                                <span class="agent-desc">Revenue, location ranking &amp; dayparts</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="bakery-menu" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#127859;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Menu</span>
+                                <span class="agent-desc">Item performance &amp; category mix</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="bakery-labor" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128101;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Labor</span>
+                                <span class="agent-desc">Hours, cost % &amp; scheduling</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="bakery-finance" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128176;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Finance</span>
+                                <span class="agent-desc">P&amp;L, food cost &amp; cash</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="email" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#9993;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Email</span>
+                                <span class="agent-desc">Unified inbox &middot; your accounts</span>
+                            </div>
+                            <span class="agent-badge" id="email-badge" style="display:none"></span>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="bakery-reconciliation" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#9989;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Reconciliation</span>
+                                <span class="agent-desc">DSS daily close &middot; Toast vs R365</span>
+                            </div>
+                        </button>
+                    </div>
+
+                    <!-- ── Sportsbook LOB ─────────────────────────────────── -->
+                    <div class="lob-section">
+                        <div class="lob-label">Sportsbook</div>
+                        <button class="agent-item lob-master" data-agent="sportsbook" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#127942;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Sportsbook</span>
+                                <span class="agent-desc">LOB overview &middot; PRGC</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="sportsbook-finance" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128176;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Finance</span>
+                                <span class="agent-desc">Handle volume &amp; P&amp;L</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="sportsbook-compliance" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#9878;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Compliance</span>
+                                <span class="agent-desc">PRGC filings &amp; deadlines</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="sportsbook-marketing" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128200;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Marketing</span>
+                                <span class="agent-desc">Player acquisition &amp; campaigns</span>
+                            </div>
+                        </button>
+                    </div>
+
+                    <!-- ── Executive Operations ───────────────────────────── -->
+                    <div class="lob-section">
+                        <div class="lob-label">Executive Ops</div>
+                        <button class="agent-item lob-master" data-agent="executive" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#9889;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Executive</span>
+                                <span class="agent-desc">Cross-LOB strategy &amp; reporting</span>
+                            </div>
+                        </button>
+                    </div>
+
+                    <!-- ── Phase 2 LOBs ───────────────────────────────────── -->
+                    <div class="lob-section lob-phase2">
+                        <div class="lob-label">Property Mgmt <span class="lob-phase-tag">Phase 2</span></div>
+                        <button class="agent-item lob-master" data-agent="property" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#127968;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Property</span>
+                                <span class="agent-desc">LOB overview &middot; RPM</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="property-finance" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128176;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Finance</span>
+                                <span class="agent-desc">Rent roll &amp; NOI</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="property-ops" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#127981;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Operations</span>
+                                <span class="agent-desc">Maintenance &amp; vendors</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="property-leasing" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128196;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Leasing</span>
+                                <span class="agent-desc">Lease expirations &amp; renewals</span>
+                            </div>
+                        </button>
+                    </div>
+
+                    <div class="lob-section lob-phase2">
+                        <div class="lob-label">Fitness &amp; Wellness <span class="lob-phase-tag">Phase 2</span></div>
+                        <button class="agent-item lob-master" data-agent="fitness" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#127947;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Fitness</span>
+                                <span class="agent-desc">LOB overview &middot; Dual</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="fitness-finance" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128176;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Finance</span>
+                                <span class="agent-desc">Membership revenue &amp; mix</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="fitness-ops" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#127981;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Operations</span>
+                                <span class="agent-desc">Classes &amp; equipment</span>
+                            </div>
+                        </button>
+                        <button class="agent-item sub-agent" data-agent="fitness-marketing" onclick="switchAgent(this)">
+                            <span class="agent-icon">&#128200;</span>
+                            <div class="agent-info">
+                                <span class="agent-name">Marketing</span>
+                                <span class="agent-desc">Member acquisition &amp; churn</span>
+                            </div>
+                        </button>
+                    </div>
+
                 </div>
                 <div class="sidebar-footer">
                     <a href="/auth/setup" class="btn-setup" title="Connect email accounts" target="_blank">&#9881; Connect accounts</a>
@@ -95,6 +229,10 @@
                         <span class="chat-agent-name" id="chat-agent-name">Operations</span>
                         <span class="chat-agent-hint" id="chat-agent-hint">Store operations, inventory, scheduling across all locations</span>
                     </div>
+                    <!-- Mobile: tap to open drawer -->
+                    <button class="mobile-agent-switcher" onclick="openDrawer()" aria-label="Switch agent">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
                 </div>
 
                 <div class="chat-thread" id="chat-thread">
