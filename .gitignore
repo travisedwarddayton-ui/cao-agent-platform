@@ -5,3 +5,5 @@ service-account.json
 tokens/
 *.token.json
 ._*
+scripts/azure-credentials.txt
+scripts/azure-sa-credentials.txt

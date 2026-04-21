@@ -1,39 +1,140 @@
 // Agent Platform — Command Center Chat Logic
 
 const AGENTS = {
+    // ── Bakery & Cafe LOB ──────────────────────────────────────────────────────
+    bakery: {
+        name: 'Bakery',
+        icon: '\uD83E\uDD50',
+        hint: 'Bakery & Cafe — LOB overview',
+        greeting: null,
+        autoBrief: null, // renderBakeryDashboard handles briefing
+    },
+    'bakery-sales': {
+        name: 'Sales',
+        icon: '\uD83D\uDCC8',
+        hint: 'Bakery · Revenue, location ranking & dayparts — 15 locations',
+        greeting: null,
+        autoBrief: null, // renderOpsDashboard handles briefing
+    },
+    'bakery-menu': {
+        name: 'Menu',
+        icon: '\uD83C\uDF73',
+        hint: 'Bakery · Item performance, category mix & top sellers',
+        greeting: null,
+        autoBrief: null, // renderReportsDashboard handles briefing
+    },
+    'bakery-labor': {
+        name: 'Labor',
+        icon: '\uD83D\uDC65',
+        hint: 'Bakery · Labor %, hours, cost & scheduling — 15 locations',
+        greeting: null,
+        autoBrief: 'Pull get_r365_window for the last 7 days (startDate/endDate as YYYY-MM-DD). Show: 1) Labor % ranked by location — highlight any > 35% as WARNING, > 40% as CRITICAL. 2) Total labor cost and hours chain-wide. 3) Labor cost per guest by location. 4) Any week-over-week spikes. Include a bar chart of labor % by location with a reference line at 35%. Be direct — lead with the locations that need attention.',
+    },
+    'bakery-finance': {
+        name: 'Finance',
+        icon: '\uD83D\uDCB0',
+        hint: 'Bakery · P&L, food cost, cash & reconciliation',
+        greeting: null,
+        autoBrief: null, // renderFinanceDashboard handles briefing
+    },
     email: {
         name: 'Email',
         icon: '\u2709',
-        hint: 'Unified inbox — triaged, prioritized, searchable',
+        hint: 'Bakery · Unified inbox — triaged, prioritized, searchable',
         greeting: null,
         autoBrief: "Proactively brief me. Show: 1) Total unread count and urgent count. 2) My top 5 highest priority emails with sender, subject, and what action I need to take — ranked by urgency. 3) Any emails requiring a response today. 4) Key stats: emails by category, attachment count. Be direct — lead with what matters most, not a greeting.",
         useEmailApi: true,
     },
-    operations: {
-        name: 'Operations',
-        icon: '\uD83C\uDFED',
-        hint: 'Observations, recommendations & impact — all 15 locations',
+    'bakery-reconciliation': {
+        name: 'Reconciliation',
+        icon: '\u2705',
+        hint: 'Bakery · DSS daily close — Toast vs R365 reconciliation',
         greeting: null,
-        autoBrief: null, // renderOpsDashboard handles briefing
+        autoBrief: null, // renderReconciliationDashboard handles this
     },
+    // ── Sportsbook LOB ─────────────────────────────────────────────────────────
     sportsbook: {
         name: 'Sportsbook',
         icon: '\uD83C\uDFC6',
-        hint: 'Betting analytics, performance, compliance',
-        greeting: "I'm the Sportsbook Agent. I track betting performance, odds analysis, player activity, and regulatory compliance. What do you need?",
+        hint: 'Sportsbook — LOB overview · PRGC',
+        greeting: "I'm the Sportsbook Agent. I provide an overview of the sportsbook LOB across finance, compliance, and marketing. What do you need?",
     },
-    finance: {
+    'sportsbook-finance': {
         name: 'Finance',
         icon: '\uD83D\uDCB0',
-        hint: 'Revenue, expenses & labor — all 15 locations',
-        greeting: null,
+        hint: 'Sportsbook · Handle volume, revenue & P&L',
+        greeting: "I'm the Sportsbook Finance Agent. Data integrations are in development (Phase 1). I'll track handle volume, revenue, and P&L when connected. What do you need?",
     },
-    reports: {
-        name: 'Reports',
-        icon: '\uD83D\uDCCA',
-        hint: 'Topic insights, sender intelligence, trend analysis',
-        greeting: null,
+    'sportsbook-compliance': {
+        name: 'Compliance',
+        icon: '\u2696',
+        hint: 'Sportsbook · PRGC filings & regulatory deadlines',
+        greeting: "I'm the Sportsbook Compliance Agent. I'll track PRGC regulatory filings, report deadlines, and flag late or missing submissions. Data integrations coming in Phase 1. What do you need?",
     },
+    'sportsbook-marketing': {
+        name: 'Marketing',
+        icon: '\uD83D\uDCC8',
+        hint: 'Sportsbook · Player acquisition & campaigns',
+        greeting: "I'm the Sportsbook Marketing Agent. I'll track player acquisition, Google Ads performance, and Extreme Push campaigns for the Puerto Rico market. Data integrations coming in Phase 1. What do you need?",
+    },
+    // ── Executive Ops ──────────────────────────────────────────────────────────
+    executive: {
+        name: 'Executive',
+        icon: '\u26A1',
+        hint: 'Cross-LOB strategy & consolidated reporting',
+        greeting: "I'm the Executive Operations Agent. I provide cross-LOB strategic analysis — Bakery, Sportsbook, and emerging lines. What do you need?",
+    },
+    // ── Property LOB (Phase 2) ─────────────────────────────────────────────────
+    property: {
+        name: 'Property',
+        icon: '\uD83C\uDFF0',
+        hint: 'Property — LOB overview · RPM — Phase 2',
+        greeting: "I'm the Property Management Agent (RPM). Data integrations are in development (Phase 2). I'll manage your full portfolio across finance, operations, and leasing. What are you planning?",
+    },
+    'property-finance': {
+        name: 'Finance',
+        icon: '\uD83D\uDCB0',
+        hint: 'Property · Rent roll, NOI & cash flow — Phase 2',
+        greeting: "I'm the Property Finance Agent. Phase 2 — I'll track rent roll, NOI, and cash flow when data is connected.",
+    },
+    'property-ops': {
+        name: 'Operations',
+        icon: '\uD83C\uDFED',
+        hint: 'Property · Maintenance & vendor management — Phase 2',
+        greeting: "I'm the Property Operations Agent. Phase 2 — I'll handle maintenance requests and vendor management when connected.",
+    },
+    'property-leasing': {
+        name: 'Leasing',
+        icon: '\uD83D\uDCC4',
+        hint: 'Property · Lease expirations & renewals — Phase 2',
+        greeting: "I'm the Property Leasing Agent. Phase 2 — I'll track lease expirations, renewal windows, and tenant communications when connected.",
+    },
+    // ── Fitness LOB (Phase 2) ──────────────────────────────────────────────────
+    fitness: {
+        name: 'Fitness',
+        icon: '\uD83E\uDD3B',
+        hint: 'Fitness & Wellness — LOB overview · Dual — Phase 2',
+        greeting: "I'm the Fitness & Wellness Agent (Dual). Data integrations are in development (Phase 2). What are you planning to track?",
+    },
+    'fitness-finance': {
+        name: 'Finance',
+        icon: '\uD83D\uDCB0',
+        hint: 'Fitness · Membership revenue & package mix — Phase 2',
+        greeting: "I'm the Fitness Finance Agent. Phase 2 — I'll track membership revenue and package mix when data is connected.",
+    },
+    'fitness-ops': {
+        name: 'Operations',
+        icon: '\uD83C\uDFED',
+        hint: 'Fitness · Class attendance & equipment — Phase 2',
+        greeting: "I'm the Fitness Operations Agent. Phase 2 — I'll track class attendance and equipment maintenance when connected.",
+    },
+    'fitness-marketing': {
+        name: 'Marketing',
+        icon: '\uD83D\uDCC8',
+        hint: 'Fitness · Member acquisition & churn — Phase 2',
+        greeting: "I'm the Fitness Marketing Agent. Phase 2 — I'll track member acquisition and churn analysis when data is connected.",
+    },
+    // ── Legacy ─────────────────────────────────────────────────────────────────
     assistant: {
         name: 'Assistant',
         icon: '\u26A1',
@@ -41,6 +142,11 @@ const AGENTS = {
         greeting: "I'm your general assistant. I can coordinate across all agents or help with anything else. What's on your mind?",
     },
 };
+
+// Register service worker for PWA standalone mode (full-screen on mobile)
+if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
 
 let currentAgent = null;
 let conversations = {};
@@ -50,6 +156,7 @@ let agentBriefed = {};       // track which agents have already been briefed
 let agentChartData = {};     // preserve chart configs per agent for re-rendering
 let agentRendering = {};     // true while a background render is in-flight for that agent
 let _financeRefreshScheduled = false;  // prevent duplicate auto-refresh timers
+let _salesRefreshScheduled   = false;
 let agentUserEngaged = {};             // true once user sends a message to that agent
 let userName = 'User';
 let userPicture = null;
@@ -90,9 +197,9 @@ let userPicture = null;
             }
         }
 
-        // Session loaded — Finance is the default view; everything else pre-loads in background
+        // Session loaded — Bakery master is the default view; everything else pre-loads in background
         loadAccountMenu();
-        const defaultAgent = document.querySelector('[data-agent="finance"]');
+        const defaultAgent = document.querySelector('[data-agent="bakery"]');
         if (defaultAgent) switchAgent(defaultAgent);
         pollEmailBadge();
 
@@ -167,25 +274,47 @@ async function loadAccountMenu() {
             }).join('');
         }
 
-        // Set the add account URL
+        // Set the add account URLs
         const addBtn = document.getElementById('add-account-btn');
         if (addBtn && data.addAccountUrl) {
             addBtn.href = data.addAccountUrl;
+        }
+        const addOutlookBtn = document.getElementById('add-outlook-btn');
+        if (addOutlookBtn && data.addOutlookUrl) {
+            addOutlookBtn.href = data.addOutlookUrl;
         }
     } catch (err) {
         console.error('[accounts] Failed to load:', err);
     }
 }
 
+// ── Mobile drawer ─────────────────────────────────────────────────────────────
+function openDrawer() {
+    document.querySelector('.teams-sidebar').classList.add('drawer-open');
+    document.querySelector('.drawer-overlay').classList.add('visible');
+}
+
+function closeDrawer() {
+    document.querySelector('.teams-sidebar').classList.remove('drawer-open');
+    document.querySelector('.drawer-overlay').classList.remove('visible');
+}
+
 function switchAgent(btn) {
+    // Close drawer on mobile when an agent is selected
+    if (window.innerWidth <= 640) closeDrawer();
     const thread = document.getElementById('chat-thread');
 
     // Save current agent's thread before switching (only if it has content)
     if (currentAgent && thread.innerHTML.trim()) {
         agentThreads[currentAgent] = thread.innerHTML;
     }
-    // Reset engaged flag when leaving an agent so the next visit can auto-refresh on load
-    if (currentAgent) agentUserEngaged[currentAgent] = false;
+    // Reset engaged + refresh-scheduled flags when leaving an agent so the next
+    // visit schedules a fresh auto-refresh timer rather than skipping it.
+    if (currentAgent) {
+        agentUserEngaged[currentAgent] = false;
+        if (currentAgent === 'bakery-finance') _financeRefreshScheduled = false;
+        if (currentAgent === 'bakery-sales')   _salesRefreshScheduled   = false;
+    }
 
     document.querySelectorAll('.agent-item').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
@@ -217,18 +346,26 @@ function switchAgent(btn) {
                     <div class="typing-dots"><span></span><span></span><span></span></div>
                 </div>
             </div>`;
-    } else if (agentId === 'operations' && !agentBriefed[agentId]) {
+    } else if (agentId === 'bakery' && !agentBriefed[agentId]) {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderBakeryDashboard();
+    } else if (agentId === 'bakery-sales' && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderOpsDashboard();
-    } else if (agentId === 'finance' && !agentBriefed[agentId]) {
-        thread.innerHTML = '';
-        agentBriefed[agentId] = true;
-        renderFinanceDashboard();
-    } else if (agentId === 'reports' && !agentBriefed[agentId]) {
+    } else if (agentId === 'bakery-menu' && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderReportsDashboard();
+    } else if (agentId === 'bakery-finance' && !agentBriefed[agentId]) {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderFinanceDashboard();
+    } else if (agentId === 'bakery-reconciliation' && !agentBriefed[agentId]) {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderReconciliationDashboard();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -800,7 +937,7 @@ async function renderCEOBriefing() {
  * Operations Dashboard — KPI cards, revenue trend, location ranking, email intel, then AI analysis.
  */
 async function renderOpsDashboard() {
-    const agentId = 'operations';
+    const agentId = 'bakery-sales';
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
@@ -809,36 +946,30 @@ async function renderOpsDashboard() {
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
-            <div class="msg-avatar">\uD83C\uDFED</div>
+            <div class="msg-avatar">\uD83D\uDCC8</div>
             <div class="msg-body">
-                <span class="msg-sender">Operations Agent</span>
+                <span class="msg-sender">Sales Agent</span>
                 <div class="typing-dots"><span></span><span></span><span></span></div>
             </div>
         </div>`;
 
     try {
         const resp = await fetch('/api/ops/dashboard');
-        if (!resp.ok) throw new Error('Failed to load ops dashboard');
+        if (!resp.ok) throw new Error('Failed to load sales dashboard');
         const data = await resp.json();
 
-        const toast  = data.toast  || {};
-        const email  = data.email  || {};
-        const r365   = data.r365   || {};
+        const toast = data.toast || {};
         const ranking = toast.ranking || [];
         const trend   = toast.trend   || [];
-        const topItems = toast.topItems || [];
-        const sourceBreakdown  = toast.sourceBreakdown  || [];
-        const diningBreakdown  = toast.diningBreakdown  || [];
+        const sourceBreakdown = toast.sourceBreakdown || [];
+        const diningBreakdown = toast.diningBreakdown || [];
 
-        const trendId    = `chart-ops-${_chartCounter++}`;
-        const rankingId  = `chart-ops-${_chartCounter++}`;
-        const laborId    = `chart-ops-${_chartCounter++}`;
-        const sourceId   = `chart-ops-${_chartCounter++}`;
-        const diningId   = `chart-ops-${_chartCounter++}`;
-        const priorityId = `chart-ops-${_chartCounter++}`;
+        const trendId   = `chart-sales-${_chartCounter++}`;
+        const rankingId = `chart-sales-${_chartCounter++}`;
+        const sourceId  = `chart-sales-${_chartCounter++}`;
+        const diningId  = `chart-sales-${_chartCounter++}`;
 
         const fmt = v => v != null ? '$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
-        const pct = v => v != null ? v.toFixed(1) + '%' : '—';
         const delta = (now, prev) => {
             if (now == null || prev == null || prev === 0) return '';
             const d = ((now - prev) / prev) * 100;
@@ -847,86 +978,53 @@ async function renderOpsDashboard() {
             return ` <span style="color:${color};font-size:0.78rem">${sign}${Math.abs(d).toFixed(1)}%</span>`;
         };
 
-        // Total 7d revenue across all locations
         const total7d = toast.totalRevenue7d || ranking.reduce((s, r) => s + (r.totalRevenue || 0), 0);
         const totalOrders7d = ranking.reduce((s, r) => s + (r.totalOrders || 0), 0);
         const avgCheck7d = totalOrders7d > 0 ? total7d / totalOrders7d : null;
         const todayRev = toast.todayRevenue;
         const yestRev  = toast.yesterdayRevenue;
 
-        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83C\uDFED</div><div class="msg-body msg-body-md"><span class="msg-sender">Operations Agent</span>`;
-        html += `<div class="md-h2">Operations — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCC8</div><div class="msg-body msg-body-md"><span class="msg-sender">Sales Agent</span>`;
+        html += `<div class="md-h2">Sales — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
 
-        // ── KPI metric cards ──
-        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0">`;
-
-        // Today's revenue
-        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
-            <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Today Revenue</div>
+        // ── KPI cards (3-col: revenue only domain) ──
+        const _opsTodayPanelId = `today-drill-ops-${_chartCounter++}`;
+        const _opsTodayChevId  = `today-chev-ops-${_chartCounter++}`;
+        html += `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0">`;
+        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px;cursor:pointer" onclick="toggleTodayDrill('${_opsTodayPanelId}','${_opsTodayChevId}')">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+                <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5">Today Revenue</div>
+                <svg id="${_opsTodayChevId}" width="18" height="18" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
             <div style="font-size:1.35rem;font-weight:700">${fmt(todayRev)}${delta(todayRev, yestRev)}</div>
-            <div style="font-size:0.72rem;opacity:.45;margin-top:3px">vs. yesterday</div>
+            <div style="font-size:0.72rem;opacity:.45;margin-top:3px">vs. yesterday · tap to expand</div>
         </div>`;
-
-        // 7-day total
         html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
             <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">7-Day Revenue</div>
             <div style="font-size:1.35rem;font-weight:700">${fmt(total7d)}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${totalOrders7d.toLocaleString()} orders</div>
         </div>`;
-
-        // Avg check
         html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
             <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Avg Check (7d)</div>
             <div style="font-size:1.35rem;font-weight:700">${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : '—'}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${ranking.length} locations</div>
         </div>`;
+        html += `</div>`;
+        html += `<div id="${_opsTodayPanelId}" data-open="0" style="max-height:0;opacity:0;overflow:hidden;transition:max-height .3s ease,opacity .3s ease,margin .3s ease"></div>`;
 
-        // Action emails
-        const urgentCount = email.urgent || 0;
-        const actionCount = email.actionRequired || 0;
-        const emailColor  = urgentCount > 0 ? '#ff6b6b' : actionCount > 0 ? '#f0a500' : 'inherit';
-        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
-            <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Action Emails</div>
-            <div style="font-size:1.35rem;font-weight:700;color:${emailColor}">${actionCount}</div>
-            <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${urgentCount} urgent</div>
-        </div>`;
-
-        html += `</div>`; // end KPI grid
-
-        // ── Action items (if any) ──
-        if (email.actionItems && email.actionItems.length > 0) {
-            html += `<div class="md-h3">Action Required</div>`;
-            html += `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px">`;
-            for (const item of email.actionItems) {
-                const prioColor = item.priority === 'urgent' ? '#ff6b6b' : item.priority === 'high' ? '#f0a500' : '#4a90d9';
-                html += `<div style="background:rgba(255,255,255,0.04);border-left:3px solid ${prioColor};border-radius:6px;padding:8px 12px;font-size:0.82rem">
-                    <span style="font-weight:600">${item.subject || '(no subject)'}</span>
-                    <span style="opacity:.5;margin-left:8px">${item.category || ''} · ${item.from || ''}</span>
-                </div>`;
-            }
-            html += `</div>`;
-        }
-
-        // ── Revenue trend chart ──
+        // ── Revenue trend ──
         if (trend.length > 0) {
             html += `<div class="md-h3">7-Day Revenue Trend</div>`;
             html += `<div class="chart-container"><canvas id="${trendId}" style="max-height:240px"></canvas></div>`;
         }
 
-        // ── Location ranking chart ──
+        // ── Location ranking ──
         if (ranking.length > 0) {
             html += `<div class="md-h3">Location Performance (7-day revenue)</div>`;
             html += `<div class="chart-container"><canvas id="${rankingId}" style="max-height:320px"></canvas></div>`;
         }
 
-        // ── Labor % chart ──
-        const laborData = r365.laborByLocation?.filter(l => l.laborPct != null && l.laborPct > 0) || [];
-        if (laborData.length > 0) {
-            html += `<div class="md-h3">Labor % by Location <span style="opacity:.5;font-size:.8rem">Target: &lt;35%</span></div>`;
-            html += `<div class="chart-container"><canvas id="${laborId}" style="max-height:320px"></canvas></div>`;
-        }
-
-        // ── Order channel split (source + dining option) ──
+        // ── Order channel split ──
         const hasSources = sourceBreakdown.length > 0;
         const hasDining  = diningBreakdown.length > 1;
         if (hasSources || hasDining) {
@@ -937,163 +1035,83 @@ async function renderOpsDashboard() {
             html += `</div>`;
         }
 
-        // ── Top menu items ──
-        if (topItems.length > 0) {
-            html += `<div class="md-h3">Top Items (7-day)</div>`;
-            html += `<div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">`;
-            for (let i = 0; i < Math.min(topItems.length, 6); i++) {
-                const item = topItems[i];
-                const barWidth = Math.round((item.totalQty / topItems[0].totalQty) * 100);
-                html += `<div style="display:flex;align-items:center;gap:10px;font-size:0.82rem">
-                    <span style="width:22px;text-align:right;opacity:.5;flex-shrink:0">${i + 1}</span>
-                    <div style="flex:1;min-width:0">
-                        <div style="display:flex;justify-content:space-between;margin-bottom:3px">
-                            <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${item.item}</span>
-                            <span style="opacity:.6;flex-shrink:0;margin-left:8px">${item.totalQty.toLocaleString()} sold · $${Number(item.totalRevenue).toLocaleString('en-US', {minimumFractionDigits:0,maximumFractionDigits:0})}</span>
-                        </div>
-                        <div style="height:3px;background:rgba(255,255,255,0.08);border-radius:2px">
-                            <div style="width:${barWidth}%;height:100%;background:#4f8ff7;border-radius:2px"></div>
-                        </div>
-                    </div>
-                </div>`;
-            }
-            html += `</div>`;
-        }
-
-        // ── Email intelligence ──
-        const cats = email.categoryBreakdown || {};
-        const catEntries = Object.entries(cats).filter(([, v]) => Number(v) > 0).sort((a, b) => Number(b[1]) - Number(a[1]));
-        if (catEntries.length > 0) {
-            html += `<div class="md-h3">Email by Category</div>`;
-            html += `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px">`;
-            for (const [cat, count] of catEntries.slice(0, 10)) {
-                const label = cat.replace(/_/g, ' ');
-                html += `<span style="background:rgba(79,143,247,0.15);border:1px solid rgba(79,143,247,0.3);border-radius:20px;padding:3px 10px;font-size:0.75rem">${label} <strong>${count}</strong></span>`;
-            }
-            html += `</div>`;
-        }
-
-        // ── Email priority chart ──
-        const pb = email.priorityBreakdown || {};
-        if ((pb.urgent || 0) + (pb.high || 0) + (pb.normal || 0) + (pb.low || 0) > 0) {
-            html += `<div class="md-h3">Email Priority</div>`;
-            html += `<div class="chart-container"><canvas id="${priorityId}" style="max-height:200px"></canvas></div>`;
-        }
-
-        // ── Reconciliation panel placeholder (filled async below) ──
-        html += `<div id="ops-recon-panel"><div style="opacity:0.35;font-size:0.82rem;padding:8px 0">Loading reconciliation data...</div></div>`;
-
-        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.82rem">Analyzing operations — observations loading below...</p>`;
+        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.82rem">Analyzing sales — observations loading below...</p>`;
         html += `</div></div>`;
 
-        // ── Build chart configs ──
-        agentChartData['operations'] = {};
+        // ── Chart configs ──
+        agentChartData['bakery-sales'] = {};
 
         if (trend.length > 0) {
-            agentChartData['operations'][trendId] = {
+            agentChartData['bakery-sales'][trendId] = {
                 type: 'line',
                 title: '7-Day Revenue Trend',
-                labels: trend.map(t => {
-                    const s = String(t.date);
-                    return `${s.slice(4,6)}/${s.slice(6,8)}`;
-                }),
+                labels: trend.map(t => { const s = String(t.date); return `${s.slice(4,6)}/${s.slice(6,8)}`; }),
                 datasets: [{
                     label: 'Revenue',
                     data: trend.map(t => t.revenue || 0),
                     borderColor: '#4f8ff7',
                     backgroundColor: 'rgba(79,143,247,0.12)',
-                    fill: true,
-                    tension: 0.35,
-                    borderWidth: 2.5,
-                    pointRadius: 4,
+                    fill: true, tension: 0.35, borderWidth: 2.5, pointRadius: 4,
                     pointBackgroundColor: trend.map((t, i) => i === trend.length - 1 ? '#f0a500' : '#4f8ff7'),
                 }],
             };
         }
 
         if (ranking.length > 0) {
-            const sortedRanking = [...ranking].sort((a, b) => (b.totalRevenue || 0) - (a.totalRevenue || 0));
-            agentChartData['operations'][rankingId] = {
+            const sorted = [...ranking].sort((a, b) => (b.totalRevenue || 0) - (a.totalRevenue || 0));
+            agentChartData['bakery-sales'][rankingId] = {
                 type: 'bar',
                 title: 'Revenue by Location (7 days)',
-                labels: sortedRanking.map(r => r.location),
+                labels: sorted.map(r => r.location),
                 datasets: [{
                     label: 'Revenue',
-                    data: sortedRanking.map(r => r.totalRevenue || 0),
-                    backgroundColor: sortedRanking.map((_, i) => i === 0 ? '#00b894' : i >= sortedRanking.length - 2 ? '#ff6b6b' : '#4f8ff7'),
+                    data: sorted.map(r => r.totalRevenue || 0),
+                    backgroundColor: sorted.map((_, i) => i === 0 ? '#00b894' : i >= sorted.length - 2 ? '#ff6b6b' : '#4f8ff7'),
                     borderRadius: 5,
                 }],
             };
         }
 
-        if (laborData.length > 0) {
-            agentChartData['operations'][laborId] = {
-                type: 'bar',
-                title: 'Labor % (7-day avg)',
-                labels: laborData.map(l => l.location),
-                datasets: [{
-                    label: 'Labor %',
-                    data: laborData.map(l => l.laborPct),
-                    backgroundColor: laborData.map(l => (l.laborPct || 0) > 35 ? '#ff6b6b' : (l.laborPct || 0) > 28 ? '#f0a500' : '#00b894'),
-                    borderRadius: 5,
-                }],
-                yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
-            };
-        }
-
-        // Order source chart
         if (sourceBreakdown.length > 0) {
-            agentChartData['operations'][sourceId] = {
+            agentChartData['bakery-sales'][sourceId] = {
                 type: 'doughnut',
                 title: 'Orders by Source',
                 labels: sourceBreakdown.map(s => s.source),
-                datasets: [{
-                    data: sourceBreakdown.map(s => s.orders),
-                    backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'],
-                }],
+                datasets: [{ data: sourceBreakdown.map(s => s.orders), backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'] }],
             };
         }
 
-        // Dining option chart
         if (diningBreakdown.length > 1) {
-            agentChartData['operations'][diningId] = {
+            agentChartData['bakery-sales'][diningId] = {
                 type: 'doughnut',
                 title: 'Orders by Dining Type',
                 labels: diningBreakdown.map(d => d.diningOption),
-                datasets: [{
-                    data: diningBreakdown.map(d => d.orders),
-                    backgroundColor: ['#4a90d9','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'],
-                }],
+                datasets: [{ data: diningBreakdown.map(d => d.orders), backgroundColor: ['#4a90d9','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'] }],
             };
         }
 
-        if ((pb.urgent || 0) + (pb.high || 0) + (pb.normal || 0) + (pb.low || 0) > 0) {
-            agentChartData['operations'][priorityId] = {
-                type: 'doughnut',
-                title: 'Email Priority Distribution',
-                labels: ['Urgent', 'High', 'Normal', 'Low'],
-                datasets: [{
-                    data: [pb.urgent || 0, pb.high || 0, pb.normal || 0, pb.low || 0],
-                    backgroundColor: ['#ff6b6b', '#f0a500', '#4a90d9', '#00b894'],
-                }],
-            };
+        agentThreads['bakery-sales'] = html;
+        agentRendering['bakery-sales'] = false;
+
+        // Schedule auto-refresh before isActive guard (same fix as Finance).
+        if (!_salesRefreshScheduled) {
+            _salesRefreshScheduled = true;
+            const salesTodayIsLive = !!toast.todayIsLive;
+            if (salesTodayIsLive) fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
+            const delay = salesTodayIsLive ? 15000 : 3 * 60 * 1000;
+            setTimeout(() => {
+                _salesRefreshScheduled = false;
+                if (agentUserEngaged['bakery-sales']) return;
+                agentThreads['bakery-sales'] = '';
+                agentBriefed['bakery-sales']   = false;
+                if (currentAgent === 'bakery-sales') renderOpsDashboard().catch(() => {});
+            }, delay);
         }
 
-        agentThreads['operations'] = html;
-        agentRendering['operations'] = false;
-        if (!isActive()) return;
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
-        setTimeout(() => reRenderCharts('operations'), 100);
-
-        // ── AI Analysis — observations + recommendations ──
-        const topLoc   = ranking.length > 0 ? ranking[0]?.location : null;
-        const botLoc   = ranking.length > 0 ? ranking[ranking.length - 1]?.location : null;
-        const highLabor = laborData.filter(l => (l.laborPct || 0) > 35).map(l => `${l.location} ${l.laborPct?.toFixed(1)}%`);
-
-        // Top items summary for brief
-        const topItemsSummary = topItems.slice(0, 3).map(i => `${i.item} (${i.totalQty} sold)`).join(', ');
-        // Channel summary
+        // Build and fire AI brief before isActive guard — requestBriefing handles
+        // the not-active case by silently appending to agentThreads.
+        const topLoc = ranking.length > 0 ? ranking[0]?.location : null;
+        const botLoc = ranking.length > 0 ? ranking[ranking.length - 1]?.location : null;
         const totalOrders = sourceBreakdown.reduce((s, r) => s + r.orders, 0);
         const onlineOrders = sourceBreakdown.filter(s => /online|web|app|uber|doordash|delivery/i.test(s.source)).reduce((s, r) => s + r.orders, 0);
         const onlinePct = totalOrders > 0 ? Math.round(onlineOrders / totalOrders * 100) : null;
@@ -1103,44 +1121,25 @@ async function renderOpsDashboard() {
             `7-day chain revenue: ${fmt(total7d)} across ${ranking.length} locations, ${totalOrders7d.toLocaleString()} orders, avg check ${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : 'unknown'}.`,
             todayRev != null ? `Today so far: ${fmt(todayRev)}${yestRev != null ? ` (yesterday was ${fmt(yestRev)})` : ''}.` : '',
             topLoc ? `Top performer: ${topLoc} (${fmt(ranking[0]?.totalRevenue)}). Lowest: ${botLoc} (${fmt(ranking[ranking.length-1]?.totalRevenue)}).` : '',
-            highLabor.length > 0 ? `CRITICAL — labor > 35%: ${highLabor.join(', ')}.` : 'No labor overruns detected.',
-            topItemsSummary ? `Top items: ${topItemsSummary}.` : '',
             onlinePct != null ? `Online/digital orders: ${onlinePct}% of total.` : '',
-            email.actionRequired > 0 ? `${email.actionRequired} action-required emails, ${email.urgent} urgent.` : 'No urgent emails.',
         ].filter(Boolean).join(' ');
 
-        requestBriefing('operations', brief);
+        requestBriefing('bakery-sales', brief);
 
-        // ── Reconciliation panel — async fill ──────────────────────────────────
-        fetch('/api/ops/reconciliation?days=7')
-            .then(r => r.ok ? r.json() : null)
-            .then(recon => {
-                if (!recon) return;
-                const panel = document.getElementById('ops-recon-panel');
-                if (!panel) return;
-                panel.innerHTML = buildReconPanelHtml(recon, brief);
-                // Attach to agentThreads so it's preserved on tab switch
-                if (agentThreads['operations']) {
-                    agentThreads['operations'] = agentThreads['operations'].replace(
-                        '<div id="ops-recon-panel"><div style="opacity:0.35;font-size:0.82rem;padding:8px 0">Loading reconciliation data...</div></div>',
-                        `<div id="ops-recon-panel">${panel.innerHTML}</div>`,
-                    );
-                }
-            })
-            .catch(() => {
-                const panel = document.getElementById('ops-recon-panel');
-                if (panel) panel.innerHTML = '';
-            });
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
+        setTimeout(() => reRenderCharts('bakery-sales'), 100);
 
     } catch (err) {
-        console.error('[ops dashboard]', err);
-        agentRendering['operations'] = false;
+        console.error('[sales dashboard]', err);
+        agentRendering['bakery-sales'] = false;
         if (isActive()) thread.innerHTML = `
             <div class="msg msg-agent">
-                <div class="msg-avatar">\uD83C\uDFED</div>
+                <div class="msg-avatar">\uD83D\uDCC8</div>
                 <div class="msg-body">
-                    <span class="msg-sender">Operations Agent</span>
-                    <p>Could not load operations data. Try sending a message.</p>
+                    <span class="msg-sender">Sales Agent</span>
+                    <p>Could not load sales data. Try sending a message.</p>
                 </div>
             </div>`;
     }
@@ -1243,7 +1242,7 @@ function buildReconPanelHtml(recon, _brief) {
  * Adapts based on detected user role (executive vs individual).
  */
 async function renderReportsDashboard() {
-    const agentId = 'reports';
+    const agentId = 'bakery-menu';
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
@@ -1252,413 +1251,546 @@ async function renderReportsDashboard() {
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
-            <div class="msg-avatar">&#x1F4CA;</div>
+            <div class="msg-avatar">\uD83C\uDF73</div>
             <div class="msg-body">
-                <span class="msg-sender">Business Intelligence</span>
+                <span class="msg-sender">Menu Agent</span>
                 <div class="typing-dots"><span></span><span></span><span></span></div>
             </div>
         </div>`;
 
     try {
-        const [insightsResp, topicsResp] = await Promise.all([
-            fetch('/api/reports/insights'),
-            fetch('/api/reports/topics'),
-        ]);
-        const data    = insightsResp.ok ? await insightsResp.json() : null;
-        const topics  = topicsResp.ok  ? await topicsResp.json()   : null;
+        const resp = await fetch('/api/menu/items');
+        const data = resp.ok ? await resp.json() : null;
 
-        agentChartData['reports'] = {};
+        agentChartData['bakery-menu'] = {};
 
-        const roleLabels = { executive: 'Executive View', manager: 'Manager View', individual: 'Personal View' };
-        const roleColors = { executive: '#f0a500', manager: '#4a90d9', individual: '#00b894' };
+        const fmt  = n => n != null ? '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
+        const fmtD = n => n != null ? '$' + Number(n).toFixed(2) : '—';
 
-        const fmt = n => n != null ? '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
-        const pct = n => n != null ? (n > 0 ? '+' : '') + n.toFixed(1) + '%' : '—';
+        const topItems = data?.topItems || [];
+        const barId    = `chart-menu-${_chartCounter++}`;
+        const catId    = `chart-menu-${_chartCounter++}`;
 
-        let html = `<div class="msg msg-agent"><div class="msg-avatar">&#x1F4CA;</div><div class="msg-body msg-body-md"><span class="msg-sender">Business Intelligence</span>`;
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83C\uDF73</div><div class="msg-body msg-body-md"><span class="msg-sender">Menu Agent</span>`;
 
-        html += `<div class="md-h2">28-Day Business Intelligence — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
+        html += `<div class="md-h2">Menu \u2014 ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
+        html += `<div style="opacity:0.5;font-size:0.8rem;margin-bottom:12px">28-day window</div>`;
 
-        // ── Trajectory banner ──
-        if (data) {
-            const tjColor  = data.trajectory === 'growing' ? '#00b894' : data.trajectory === 'declining' ? '#ff6b6b' : '#f0a500';
-            const tjArrow  = data.trajectory === 'growing' ? '↑' : data.trajectory === 'declining' ? '↓' : '→';
-            const tjLabel  = data.trajectory === 'growing' ? 'Growing' : data.trajectory === 'declining' ? 'Declining' : 'Stable';
-            html += `<div style="background:${tjColor}18;border:1px solid ${tjColor}44;border-radius:14px;padding:16px 20px;margin:12px 0;display:flex;align-items:center;gap:20px;flex-wrap:wrap">`;
-            html += `<div style="font-size:2.5rem;color:${tjColor};line-height:1">${tjArrow}</div>`;
-            html += `<div style="flex:1;min-width:160px">`;
-            html += `<div style="font-size:1.1rem;font-weight:800;color:${tjColor}">${tjLabel}</div>`;
-            const wowSrc = data.wowSource === 'r365' ? ' <span style="font-size:0.7rem;opacity:0.45">(R365)</span>' : '';
-            html += `<div style="font-size:0.85rem;opacity:0.7">Week-over-week: <strong>${pct(data.wowDelta)}</strong> vs prior week${wowSrc}</div>`;
-            html += `</div>`;
-            // 4-week mini sparkline as bars
-            if (data.weeklyRevenue) {
-                const maxW = Math.max(...data.weeklyRevenue.map(w => w.revenue || 0), 1);
-                html += `<div style="display:flex;align-items:flex-end;gap:6px;height:44px">`;
-                for (let i = 0; i < 4; i++) {
-                    const w = data.weeklyRevenue[i];
-                    const h = Math.round((w.revenue / maxW) * 40);
-                    const bc = i === 3 ? tjColor : 'rgba(255,255,255,0.3)';
-                    html += `<div style="display:flex;flex-direction:column;align-items:center;gap:2px">`;
-                    html += `<div style="width:24px;height:${h}px;background:${bc};border-radius:4px 4px 0 0;min-height:4px"></div>`;
-                    html += `<div style="font-size:0.55rem;opacity:0.5;white-space:nowrap">W${i+1}</div>`;
-                    html += `</div>`;
-                }
-                html += `</div>`;
-            }
-            html += `</div>`;
-        }
-
-        // ── KPI row: Monthly pace + email intel ──
-        html += `<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:14px 0">`;
-
-        // Monthly pace card
-        if (data?.monthlyPace) {
-            const mp = data.monthlyPace;
-            const pctFill = Math.min(mp.pctComplete, 100);
-            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px">`;
-            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:6px">Monthly Pace</div>`;
-            html += `<div style="font-size:1.35rem;font-weight:800;margin-bottom:2px">${fmt(mp.projected)}</div>`;
-            html += `<div style="font-size:0.75rem;opacity:0.6;margin-bottom:10px">proj. / ${fmt(mp.current)} earned (day ${mp.daysElapsed}/${mp.daysInMonth})</div>`;
-            html += `<div style="height:5px;background:rgba(255,255,255,0.1);border-radius:3px"><div style="height:100%;width:${pctFill}%;background:#4a90d9;border-radius:3px"></div></div>`;
-            html += `</div>`;
-        } else {
-            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px"><div style="opacity:0.4;font-size:0.8rem">Monthly pace loading…</div></div>`;
-        }
-
-        // Email urgent card
-        const emailStats = data?.email || topics;
-        if (emailStats) {
-            const urgCount  = emailStats.urgent || 0;
-            const actCount  = emailStats.actionRequired || 0;
-            const totalMail = emailStats.total || emailStats.totalEmails || 0;
-            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid ${urgCount > 0 ? '#ff6b6b44' : 'rgba(255,255,255,0.08)'};border-radius:12px;padding:14px 16px">`;
-            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:6px">Email Intel</div>`;
-            html += `<div style="font-size:1.35rem;font-weight:800;color:${urgCount > 0 ? '#ff6b6b' : 'inherit'};margin-bottom:2px">${urgCount} urgent</div>`;
-            html += `<div style="font-size:0.75rem;opacity:0.6">${actCount} action required · ${totalMail} total</div>`;
-            html += `</div>`;
-        } else {
-            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px"><div style="opacity:0.4;font-size:0.8rem">Email loading…</div></div>`;
-        }
-
-        // Top item card
-        if (data?.topItems?.length) {
-            const top = data.topItems[0];
-            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px 16px">`;
-            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:6px">28-Day Top Item</div>`;
-            html += `<div style="font-size:1.05rem;font-weight:800;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${top.item}</div>`;
-            html += `<div style="font-size:0.75rem;opacity:0.6">${Number(top.totalQty).toLocaleString()} sold · ${fmt(top.totalRevenue)}</div>`;
-            html += `</div>`;
-        } else {
-            html += `<div></div>`;
-        }
-
-        html += `</div>`;
-
-        // ── Quick Report buttons ──
-        html += `<div class="md-h3">Generate Report</div>`;
-        html += `<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:10px 0 18px">`;
-        const today8 = new Date(); const yr = today8.getFullYear(); const lastYr = yr - 1;
-        const reportTypes = [
-            { icon: '📋', label: 'Weekly Review', prompt: 'Generate a complete weekly business review for CAO Bakery. Use get_revenue_trend for last 7 days, get_r365_window for labor, search_emails for operational issues. Format: trend summary → key findings → what it means → recommendations → charts.' },
-            { icon: '📈', label: '30-Day Trend', prompt: 'Run a 30-day trend analysis. Call get_revenue_trend for the last 28 days, get_location_ranking to compare 4-week vs 2-week performance, and get_r365_window to show labor trend. Show week-over-week deltas, identify improving vs declining locations, flag any labor creep.' },
-            { icon: '🔍', label: 'Location Spotlight', prompt: 'Which location needs the most attention right now? Pull location rankings for last 28 days, labor data for all locations, and search for any related emails. Identify the 1-2 locations trending down most and explain why.' },
-            { icon: '🎯', label: 'Goal Check', prompt: 'Check business health across all dimensions: revenue pace to end-of-month using get_revenue_trend, labor efficiency using get_r365_window for last 28 days, and any operational risks from search_emails. Are we on track? What needs to change?' },
-            { icon: '📅', label: 'Year-over-Year', prompt: `Compare this year vs last year. Use get_r365_window with startDate="${yr}-01-01" endDate="${yr}-04-14" for ${yr} net sales and labor by location, then get_r365_window with startDate="${lastYr}-01-01" endDate="${lastYr}-04-14" for the same period last year. Show revenue growth or decline per location, labor % trend year-over-year, and which locations improved most vs least. Use get_revenue_trend for recent Toast data to supplement.` },
-        ];
-        for (const rt of reportTypes) {
-            html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:10px;padding:12px;cursor:pointer;text-align:center;transition:background 0.15s" onmouseenter="this.style.background='rgba(255,255,255,0.08)'" onmouseleave="this.style.background='rgba(255,255,255,0.04)'" onclick="runReportType(${JSON.stringify(rt.prompt).replace(/"/g, '&quot;')})">`;
-            html += `<div style="font-size:1.3rem;margin-bottom:4px">${rt.icon}</div>`;
-            html += `<div style="font-size:0.78rem;font-weight:600">${rt.label}</div>`;
-            html += `</div>`;
-        }
-        html += `</div>`;
-
-        // ── 30-day revenue trend chart ──
-        if (data?.trend30?.length > 0) {
-            const canvasId = 'chart-reports-trend30-' + Date.now();
-            html += `<div class="md-h3">30-Day Revenue Trend</div>`;
-            html += `<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:16px;margin:10px 0">`;
-            html += `<canvas id="${canvasId}" height="80"></canvas>`;
+        // ── Menu content ──
+        if (topItems.length > 0) {
+            const totalQty = topItems.reduce((s, i) => s + (i.totalQty || 0), 0);
+            const totalRev = topItems.reduce((s, i) => s + (i.totalRevenue || 0), 0);
+            const topItem  = topItems[0];
+            // KPI strip
+            html += `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0">`;
+            html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+                <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">#1 Item</div>
+                <div style="font-size:1.05rem;font-weight:700;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${topItem.item}</div>
+                <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${(topItem.totalQty || 0).toLocaleString()} sold · 28d</div>
+            </div>`;
+            html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+                <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Units Sold</div>
+                <div style="font-size:1.35rem;font-weight:700">${totalQty.toLocaleString()}</div>
+                <div style="font-size:0.72rem;opacity:.45;margin-top:3px">top ${topItems.length} items · 28d</div>
+            </div>`;
+            html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+                <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Item Revenue</div>
+                <div style="font-size:1.35rem;font-weight:700">${fmt(totalRev)}</div>
+                <div style="font-size:0.72rem;opacity:.45;margin-top:3px">tracked items only</div>
+            </div>`;
             html += `</div>`;
 
-            // Register chart to render
-            agentChartData['reports'][canvasId] = {
-                type: 'line',
-                title: '30-Day Chain Revenue',
-                labels: data.trend30.map(t => {
-                    const s = String(t.date);
-                    return `${s.slice(4,6)}/${s.slice(6,8)}`;
-                }),
-                datasets: [{
-                    label: 'Revenue',
-                    data: data.trend30.map(t => t.revenue),
-                    backgroundColor: 'rgba(74,144,217,0.15)',
-                    borderColor: '#4a90d9',
-                    fill: true,
-                    tension: 0.3,
-                    pointRadius: 2,
-                    borderWidth: 2,
-                }],
-            };
-        }
+            // Bar chart: top items by qty
+            html += `<div class="md-h3">Top Items by Units Sold (28d)</div>`;
+            html += `<div class="chart-container"><canvas id="${barId}" style="max-height:280px"></canvas></div>`;
 
-        // ── 4-week comparison table ──
-        if (data?.weeklyRevenue?.length > 0) {
-            html += `<div class="md-h3">4-Week Revenue Comparison</div>`;
-            html += `<table style="width:100%;border-collapse:collapse;font-size:0.83rem;margin:10px 0">`;
-            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">`;
-            html += `<th style="text-align:left;padding:8px 0;opacity:0.5;font-weight:600">Period</th>`;
-            html += `<th style="text-align:right;padding:8px 0;opacity:0.5;font-weight:600">Revenue</th>`;
-            html += `<th style="text-align:right;padding:8px 0;opacity:0.5;font-weight:600">Orders</th>`;
-            html += `<th style="text-align:right;padding:8px 0;opacity:0.5;font-weight:600">vs Prior</th>`;
-            html += `</tr></thead><tbody>`;
-            for (let i = 0; i < data.weeklyRevenue.length; i++) {
-                const w = data.weeklyRevenue[i];
-                const prev = i > 0 ? data.weeklyRevenue[i-1] : null;
-                const delta = prev && prev.revenue > 0 ? ((w.revenue - prev.revenue) / prev.revenue) * 100 : null;
-                const dc = delta == null ? '#8b8b8b' : delta > 0 ? '#00b894' : '#ff6b6b';
-                const isCurrent = i === 3;
-                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.05)${isCurrent ? ';background:rgba(255,255,255,0.03)' : ''}">`;
-                html += `<td style="padding:8px 0;font-weight:${isCurrent ? 700 : 400}">${w.label}</td>`;
-                html += `<td style="text-align:right;padding:8px 0;font-weight:${isCurrent ? 700 : 400}">${fmt(w.revenue)}</td>`;
-                html += `<td style="text-align:right;padding:8px 0;opacity:0.6">${Number(w.orders).toLocaleString()}</td>`;
-                html += `<td style="text-align:right;padding:8px 0;color:${dc}">${delta != null ? (delta > 0 ? '+' : '') + delta.toFixed(1) + '%' : '—'}</td>`;
-                html += `</tr>`;
+            // Items table
+            html += `<div class="md-h3">Item Detail</div>`;
+            html += `<table style="width:100%;border-collapse:collapse;font-size:0.82rem">`;
+            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                <th style="text-align:left;padding:6px 8px;opacity:0.5;font-weight:600">#</th>
+                <th style="text-align:left;padding:6px 8px;opacity:0.5;font-weight:600">Item</th>
+                <th style="text-align:right;padding:6px 8px;opacity:0.5;font-weight:600">Qty</th>
+                <th style="text-align:right;padding:6px 8px;opacity:0.5;font-weight:600">Revenue</th>
+                <th style="text-align:right;padding:6px 8px;opacity:0.5;font-weight:600">Avg</th>
+            </tr></thead><tbody>`;
+            for (let i = 0; i < Math.min(topItems.length, 15); i++) {
+                const it = topItems[i];
+                const avg = it.totalQty > 0 ? it.totalRevenue / it.totalQty : null;
+                const pct = totalRev > 0 ? Math.round((it.totalRevenue / totalRev) * 100) : 0;
+                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.05)">
+                    <td style="padding:5px 8px;opacity:0.4">${i + 1}</td>
+                    <td style="padding:5px 8px">${it.item}</td>
+                    <td style="padding:5px 8px;text-align:right">${(it.totalQty || 0).toLocaleString()}</td>
+                    <td style="padding:5px 8px;text-align:right">${fmt(it.totalRevenue)} <span style="opacity:0.35;font-size:0.75rem">${pct}%</span></td>
+                    <td style="padding:5px 8px;text-align:right;opacity:0.7">${fmtD(avg)}</td>
+                </tr>`;
             }
             html += `</tbody></table>`;
-        }
 
-        // ── Location trajectory table ──
-        if (data?.locationTrajectory?.length > 0) {
-            html += `<div class="md-h3">Location Trajectory (4 weeks)</div>`;
-            html += `<table style="width:100%;border-collapse:collapse;font-size:0.82rem;margin:10px 0">`;
-            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">`;
-            html += `<th style="text-align:left;padding:6px 0;opacity:0.5;font-weight:600">Location</th>`;
-            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W1</th>`;
-            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W2</th>`;
-            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W3</th>`;
-            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">W4 (curr)</th>`;
-            html += `<th style="text-align:right;padding:6px 0;opacity:0.5;font-weight:600">Trend</th>`;
-            html += `</tr></thead><tbody>`;
-            for (const loc of data.locationTrajectory.slice(0, 15)) {
-                const tc = loc.trend === 'up' ? '#00b894' : loc.trend === 'down' ? '#ff6b6b' : '#f0a500';
-                const ta = loc.trend === 'up' ? '↑' : loc.trend === 'down' ? '↓' : '→';
-                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.04)">`;
-                html += `<td style="padding:6px 0;font-weight:500">${loc.location}</td>`;
-                for (let i = 0; i < 4; i++) {
-                    const isLast = i === 3;
-                    html += `<td style="text-align:right;padding:6px 0;${isLast ? 'font-weight:700' : 'opacity:0.55'}">${fmt(loc.weeks[i])}</td>`;
-                }
-                html += `<td style="text-align:right;padding:6px 0;color:${tc};font-weight:700">${ta} ${Math.abs(loc.delta).toFixed(1)}%</td>`;
-                html += `</tr>`;
+            // Category mix doughnut if categories available
+            const byCat = {};
+            for (const it of topItems) {
+                if (it.category) byCat[it.category] = (byCat[it.category] || 0) + (it.totalRevenue || 0);
             }
-            html += `</tbody></table>`;
-        }
+            const catEntries = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+            if (catEntries.length > 1) {
+                html += `<div class="md-h3">Category Mix (revenue)</div>`;
+                html += `<div class="chart-container"><canvas id="${catId}" style="max-height:220px"></canvas></div>`;
+                agentChartData['bakery-menu'][catId] = {
+                    type: 'doughnut',
+                    title: 'Category Revenue Mix',
+                    labels: catEntries.map(([cat]) => cat),
+                    datasets: [{ data: catEntries.map(([, rev]) => Math.round(rev)), backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7','#e17055','#74b9ff'] }],
+                };
+            }
 
-        // ── Labor by week chart ──
-        if (data?.laborByWeek?.some(w => w.laborPct != null)) {
-            const canvasId = 'chart-reports-labor-' + Date.now();
-            html += `<div class="md-h3">Labor % by Week</div>`;
-            html += `<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:12px;padding:16px;margin:10px 0">`;
-            html += `<canvas id="${canvasId}" height="70"></canvas>`;
-            html += `</div>`;
-            agentChartData['reports'][canvasId] = {
+            agentChartData['bakery-menu'][barId] = {
                 type: 'bar',
-                title: 'Chain Labor % by Week',
-                labels: data.laborByWeek.map(w => w.label),
-                datasets: [{
-                    label: 'Labor %',
-                    data: data.laborByWeek.map(w => w.laborPct),
-                    backgroundColor: data.laborByWeek.map(w =>
-                        w.laborPct == null ? '#8b8b8b' :
-                        w.laborPct > 35 ? '#ff6b6b' :
-                        w.laborPct > 28 ? '#f0a500' : '#00b894'),
-                    borderRadius: 5,
-                }],
-                yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
+                title: 'Top Items by Units Sold (28d)',
+                labels: topItems.slice(0, 12).map(i => i.item.length > 18 ? i.item.slice(0, 16) + '\u2026' : i.item),
+                datasets: [{ label: 'Units Sold', data: topItems.slice(0, 12).map(i => i.totalQty || 0), backgroundColor: '#4f8ff7' }],
             };
+        } else {
+            html += `<p style="opacity:0.5;padding:12px 0">No menu data for the last 28 days. Try asking directly.</p>`;
         }
 
-        // ── Email intelligence (from topics endpoint) ──
-        if (topics) {
-            if (topics.trends && topics.trends.length > 0) {
-                html += `<div class="md-h3">Email Alerts</div>`;
-                for (const t of topics.trends) {
-                    const icon = t.type === 'alert' ? '🚨' : t.type === 'warning' ? '⚠️' : 'ℹ️';
-                    const color = t.type === 'alert' ? '#ff6b6b' : t.type === 'warning' ? '#f0a500' : '#4a90d9';
-                    html += `<div style="background:rgba(255,255,255,0.04);border-left:3px solid ${color};padding:8px 12px;margin:5px 0;border-radius:0 8px 8px 0">${icon} <strong>${t.label}</strong> — ${t.detail}</div>`;
-                }
-            }
-
-            const topicsData = topics.topics || [];
-            if (topicsData.length > 0) {
-                html += `<div class="md-h3">Email Topic Clusters</div>`;
-                html += `<div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(240px, 1fr));gap:10px;margin:10px 0">`;
-                for (const topic of topicsData.slice(0, 8)) {
-                    const uc = { urgent: '#ff6b6b', high: '#f0a500', normal: '#4a90d9', low: '#00b894' };
-                    const bc = uc[topic.urgency] || '#8b8b8b';
-                    html += `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);border-top:3px solid ${bc};border-radius:12px;padding:12px 14px;cursor:pointer" onclick="drillIntoTopic('${topic.id}', '${topic.name}')">`;
-                    html += `<div style="font-weight:700;font-size:0.9rem;margin-bottom:4px">${topic.name}</div>`;
-                    html += `<div style="font-size:0.75rem;opacity:0.55">${topic.count} emails`;
-                    if (topic.actionRequired > 0) html += ` · <span style="color:#ff6b6b">${topic.actionRequired} action</span>`;
-                    html += `</div>`;
-                    html += `</div>`;
-                }
-                html += `</div>`;
-            }
-        }
-
-        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.8rem">Click a report type above for AI analysis. Click any email topic to drill in.</p>`;
+        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.8rem">Ask about item trends, slow movers, pricing, or category mix.</p>`;
         html += `</div></div>`;
 
-        // Build briefing prompt from data
-        const brief = data
-            ? `Business intelligence snapshot: trajectory=${data.trajectory} (WoW ${pct(data.wowDelta)}${data.wowSource === 'r365' ? ' from R365 net sales — Toast history incomplete for older weeks' : ''}). ` +
-              `4-week ${data.wowSource === 'r365' ? 'R365 net sales' : 'Toast revenue'}: ${data.weeklyRevenue?.map(w => `${w.label}=${fmt(w.revenue)}`).join(', ')}. ` +
-              `Monthly pace: ${fmt(data.monthlyPace?.current)} earned, ${fmt(data.monthlyPace?.projected)} projected. ` +
-              (data.locationTrajectory?.filter(l => l.trend === 'down').length > 0
-                ? `Declining locations: ${data.locationTrajectory.filter(l => l.trend === 'down').map(l => l.location + ' (' + pct(l.delta) + ')').join(', ')}. `
-                : 'All locations stable or growing. ') +
-              (data.email ? `Email: ${data.email.urgent} urgent, ${data.email.actionRequired} action required. ` : '') +
-              `Provide a 3-sentence executive summary of what the trend data reveals about business health and what leadership should focus on.`
-            : null;
+        // Build menu-focused briefing prompt
+        const brief = topItems.length > 0 ? (() => {
+            const totalQty2 = topItems.reduce((s, i) => s + (i.totalQty || 0), 0);
+            const totalRev2 = topItems.reduce((s, i) => s + (i.totalRevenue || 0), 0);
+            const top3RevPct = totalRev2 > 0 ? Math.round((topItems.slice(0, 3).reduce((s, i) => s + i.totalRevenue, 0) / totalRev2) * 100) : null;
+            const top5 = topItems.slice(0, 5).map(i => `${i.item} (${i.totalQty} sold, ${fmt(i.totalRevenue)})`).join('; ');
+            return `28-day menu data: ${topItems.length} items tracked. Top 5: ${top5}. Total units sold: ${totalQty2.toLocaleString()}. ` +
+                `Top 3 items = ${top3RevPct ?? '?'}% of tracked revenue. ` +
+                `Analyze: concentration risk (if top 3 > 50%), slow movers worth promoting, avg price vs mix opportunities. 3 actionable insights max.`;
+        })() : null;
 
-        agentThreads['reports'] = html;
-        agentBriefed['reports'] = true;
-        agentRendering['reports'] = false;
-        if (!isActive()) return;
-        thread.innerHTML = html;
-        setTimeout(() => reRenderCharts('reports'), 50);
-        thread.scrollTop = thread.scrollHeight;
+        agentThreads['bakery-menu'] = html;
+        agentBriefed['bakery-menu'] = true;
+        agentRendering['bakery-menu'] = false;
 
+        // Fire briefing before the isActive guard so backgroundWarmup pre-renders
+        // still get the AI analysis. requestBriefing handles the not-active case by
+        // silently appending to agentThreads so it's ready on first tab visit.
         if (brief) {
-            setTimeout(() => requestBriefing('reports', brief), 200);
+            setTimeout(() => requestBriefing('bakery-menu', brief), 200);
         }
 
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        setTimeout(() => reRenderCharts('bakery-menu'), 50);
+        thread.scrollTop = thread.scrollHeight;
+
     } catch (err) {
-        console.error('[reports dashboard]', err);
-        agentRendering['reports'] = false;
+        console.error('[menu dashboard]', err);
+        agentRendering['bakery-menu'] = false;
         if (!isActive()) return;
         thread.innerHTML = `
             <div class="msg msg-agent">
-                <div class="msg-avatar">&#x1F4CA;</div>
+                <div class="msg-avatar">\uD83C\uDF73</div>
                 <div class="msg-body">
-                    <span class="msg-sender">Business Intelligence</span>
-                    <p>Could not load insights. Try sending a message.</p>
+                    <span class="msg-sender">Menu Agent</span>
+                    <p>Could not load menu data. Try sending a message.</p>
                 </div>
             </div>`;
     }
 }
 
-/**
- * Drill into a topic card — sends a chat message to the Reports agent.
- */
-/**
- * Fire a pre-composed report request to the Reports agent.
- */
-function runReportType(prompt) {
-    if (currentAgent !== 'reports') return;
-    appendMessage('user', prompt);
-    appendTyping();
-
-    fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            message: prompt,
-            agent: 'reports',
-            conversation_id: conversations['reports'] || null,
-            user: userName,
-        }),
-    })
-    .then(r => r.json())
-    .then(data => {
-        removeTyping();
-        if (data.conversation_id) conversations['reports'] = data.conversation_id;
-        appendMessage('agent', data.response || data.detail || 'No response.');
-        setTimeout(() => reRenderCharts('reports'), 80);
-    })
-    .catch(() => {
-        removeTyping();
-        appendMessage('agent', 'Could not generate report.');
-    });
-}
-
-function drillIntoTopic(topicId, topicName) {
-    if (currentAgent !== 'reports') return;
-    const input = document.getElementById('chat-input');
-    const msg = `Deep dive into "${topicName}" — show me all emails in this topic, key senders, urgency breakdown, and any patterns. Include a chart.`;
-    input.value = '';
-    appendMessage('user', msg);
-    appendTyping();
-
-    fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            message: msg,
-            agent: 'reports',
-            conversation_id: conversations['reports'] || null,
-            user: userName,
-        }),
-    })
-    .then(r => r.json())
-    .then(data => {
-        removeTyping();
-        if (data.conversation_id) conversations['reports'] = data.conversation_id;
-        appendMessage('agent', data.response || data.detail || 'No response.');
-    })
-    .catch(() => {
-        removeTyping();
-        appendMessage('agent', 'Could not load topic details.');
-    });
-}
-
-function drillIntoInbox(inboxId) {
-    if (currentAgent !== 'reports') return;
-    const input = document.getElementById('chat-input');
-    const msg = `Deep dive into the "${inboxId}" inbox — show me a full breakdown: priority distribution, top categories, key senders, action items, and any patterns. Include charts.`;
-    input.value = '';
-    appendMessage('user', msg);
-    appendTyping();
-
-    fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            message: msg,
-            agent: 'reports',
-            conversation_id: conversations['reports'] || null,
-            user: userName,
-        }),
-    })
-    .then(r => r.json())
-    .then(data => {
-        removeTyping();
-        if (data.conversation_id) conversations['reports'] = data.conversation_id;
-        appendMessage('agent', data.response || data.detail || 'No response.');
-    })
-    .catch(() => {
-        removeTyping();
-        appendMessage('agent', 'Could not load inbox details.');
-    });
-}
-
 // ─── Background warmup — fires on login, no user interaction needed ──────────
 
 async function backgroundWarmup() {
-    // Finance is already rendering as the active default agent.
+    // Bakery master is already rendering as the active default agent.
     // Pre-render everything else into agentThreads so tab switches are instant.
     renderCEOBriefing().catch(() => {});
+    renderFinanceDashboard().catch(() => {});
     renderOpsDashboard().catch(() => {});
     renderReportsDashboard().catch(() => {});
+}
+
+// ── Agent ID aliases — map new IDs to legacy render functions ────────────────
+// renderOpsDashboard, renderFinanceDashboard, renderReportsDashboard use these IDs internally
+
+// ─── Bakery Master Dashboard ──────────────────────────────────────────────────
+// Three period cards (Today / This Week / This Month) — click to drill down.
+
+async function renderBakeryDashboard() {
+    const agentId = 'bakery';
+    const isActive = () => currentAgent === agentId;
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+    if (agentRendering[agentId]) return;
+    agentRendering[agentId] = true;
+
+    if (isActive()) thread.innerHTML = `
+        <div class="msg msg-agent">
+            <div class="msg-avatar">\uD83E\uDD50</div>
+            <div class="msg-body">
+                <span class="msg-sender">Bakery Agent</span>
+                <div class="typing-dots"><span></span><span></span><span></span></div>
+            </div>
+        </div>`;
+
+    try {
+        const resp = await fetch('/api/finance/dashboard');
+        if (!resp.ok) throw new Error('Failed to load data');
+        const data = await resp.json();
+        const w = data.windows || {};
+
+        const fmt  = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const fmtN = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
+        const fmtP = (n) => n == null ? '—' : Number(n).toFixed(1) + '%';
+        const laborColor = (p) => p == null ? 'rgba(255,255,255,0.3)' : p > 35 ? '#ff6b6b' : p > 30 ? '#f0a500' : '#00b894';
+
+        const todayStr = new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+        const fmtBD = (num) => {
+            if (!num) return '';
+            const s = String(num);
+            return new Date(+s.slice(0,4), +s.slice(4,6)-1, +s.slice(6,8))
+                .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        };
+        const weekLabel  = w.week?.weekStart  ? `${fmtBD(w.week.weekStart)} – today`  : 'Mon – today';
+        const monthLabel = new Date().toLocaleDateString('en-US', { month: 'long' });
+
+        const periodCard = (period, title, dateLabel, d, accentColor) => {
+            const lc = laborColor(d.laborPct);
+            return `
+            <button class="bakery-period-card" onclick="drillIntoPeriod('${period}')" style="border-top-color:${accentColor}">
+                <div class="bpc-header">
+                    <span class="bpc-title">${title}</span>
+                    <span class="bpc-date">${dateLabel}</span>
+                    <span class="bpc-arrow">→</span>
+                </div>
+                <div class="bpc-metrics">
+                    <div class="bpc-metric">
+                        <span class="bpc-value" style="color:${accentColor}">${fmt(d.totalRevenue)}</span>
+                        <span class="bpc-label">Revenue</span>
+                    </div>
+                    <div class="bpc-metric">
+                        <span class="bpc-value">${fmtN(d.totalOrders)}</span>
+                        <span class="bpc-label">Orders</span>
+                    </div>
+                    <div class="bpc-metric">
+                        <span class="bpc-value">${fmt(d.avgCheck)}</span>
+                        <span class="bpc-label">Avg Check</span>
+                    </div>
+                    ${d.laborPct != null ? `
+                    <div class="bpc-metric">
+                        <span class="bpc-value" style="color:${lc}">${fmtP(d.laborPct)}</span>
+                        <span class="bpc-label">Labor</span>
+                    </div>` : ''}
+                </div>
+            </button>`;
+        };
+
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83E\uDD50</div><div class="msg-body msg-body-md"><span class="msg-sender">Bakery &amp; Cafe</span>`;
+        html += `<p style="opacity:0.4;font-size:0.78rem;margin:2px 0 12px">15 locations · tap a period to drill down</p>`;
+        html += `<div class="bakery-period-cards">`;
+        html += periodCard('today', 'Today',      todayStr,  w.today || {}, '#00b894');
+        html += periodCard('week',  'This Week',  weekLabel, w.week  || {}, '#4a90d9');
+        html += periodCard('month', 'This Month', monthLabel, w.month || {}, '#a78bfa');
+        html += `</div>`;
+        html += `<p style="opacity:0.3;font-size:0.75rem;margin-top:12px">Ask a question or tap a card to see items, locations &amp; trends.</p>`;
+        html += `</div></div>`;
+
+        agentThreads[agentId] = html;
+        agentBriefed[agentId] = true;
+        agentRendering[agentId] = false;
+
+        if (isActive()) {
+            thread.innerHTML = html;
+            thread.scrollTop = 0;
+        }
+
+        // Auto-refresh when today's data came from the live API — same pattern as finance
+        if (data.todayIsLive && !agentUserEngaged[agentId]) {
+            fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
+            setTimeout(() => {
+                if (agentUserEngaged[agentId]) return;
+                agentThreads[agentId] = '';
+                agentBriefed[agentId] = false;
+                agentRendering[agentId] = false;
+                if (currentAgent === agentId) renderBakeryDashboard().catch(() => {});
+            }, 30000);
+        }
+    } catch (err) {
+        console.error('[bakery dashboard]', err);
+        agentRendering[agentId] = false;
+        if (isActive()) {
+            thread.innerHTML = `
+                <div class="msg msg-agent">
+                    <div class="msg-avatar">\uD83E\uDD50</div>
+                    <div class="msg-body">
+                        <span class="msg-sender">Bakery Agent</span>
+                        <p>Could not load dashboard. Try sending a message.</p>
+                    </div>
+                </div>`;
+        }
+    }
+}
+
+// ─── Today Revenue — inline explodable breakdown ──────────────────────────────
+// Shared by Finance and Sales agents. Fetches /api/bakery/drill?period=today
+// and renders location + item tables inline below the KPI cards.
+
+async function toggleTodayDrill(panelId, chevId) {
+    const panel  = document.getElementById(panelId);
+    const chev   = document.getElementById(chevId);
+    if (!panel) return;
+
+    const isOpen = panel.dataset.open === '1';
+    if (isOpen) {
+        panel.style.maxHeight = '0';
+        panel.style.opacity   = '0';
+        panel.style.marginTop = '0';
+        panel.dataset.open    = '0';
+        if (chev) chev.style.transform = 'rotate(0deg)';
+        return;
+    }
+
+    panel.dataset.open    = '1';
+    panel.style.maxHeight = '2000px';
+    panel.style.opacity   = '1';
+    panel.style.marginTop = '10px';
+    if (chev) chev.style.transform = 'rotate(90deg)';
+
+    // Use cached data already embedded in the panel, otherwise fetch
+    if (!panel.dataset.loaded) {
+        panel.innerHTML = `<div style="padding:14px 0;opacity:0.45;font-size:0.8rem;text-align:center">Loading breakdown…</div>`;
+        try {
+            const resp = await fetch('/api/bakery/drill?period=today');
+            if (!resp.ok) throw new Error('Failed');
+            const d = await resp.json();
+            panel.innerHTML    = _buildTodayDrillHtml(d);
+            panel.dataset.loaded = '1';
+        } catch {
+            panel.innerHTML = `<div style="padding:8px 0;color:#ff6b6b;font-size:0.8rem">Could not load breakdown.</div>`;
+        }
+    }
+}
+
+function _buildTodayDrillHtml(d) {
+    const fmt  = n => n != null ? '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—';
+    const fmtN = n => n != null ? Number(n).toLocaleString('en-US') : '—';
+
+    const ranking = (d.ranking || []).sort((a, b) => (b.totalRevenue || 0) - (a.totalRevenue || 0));
+    const items   = (d.topItems || []).slice(0, 25);
+    const totalRevItems = items.reduce((s, i) => s + (i.totalRevenue || 0), 0);
+
+    const tblStyle  = 'width:100%;border-collapse:collapse;font-size:0.78rem';
+    const hdrStyle  = 'font-size:0.61rem;font-weight:800;text-transform:uppercase;letter-spacing:.07em;opacity:.35;margin:14px 0 5px';
+    const thStyle   = 'padding:3px 8px;opacity:.4;font-weight:600;white-space:nowrap';
+    const tdL       = 'padding:5px 8px;border-top:1px solid rgba(255,255,255,0.05)';
+    const tdR       = tdL + ';text-align:right';
+
+    let html = `<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:10px;padding:10px 14px 14px">`;
+
+    // ── By Location ────────────────────────────────────────────────────
+    if (ranking.length > 0) {
+        html += `<div style="${hdrStyle}">By Location</div>`;
+        html += `<table style="${tblStyle}"><thead><tr>`;
+        html += `<th style="text-align:left;${thStyle}">Location</th>`;
+        html += `<th style="text-align:right;${thStyle}">Revenue</th>`;
+        html += `<th style="text-align:right;${thStyle}">Orders</th>`;
+        html += `<th style="text-align:right;${thStyle}">Avg Check</th>`;
+        html += `</tr></thead><tbody>`;
+        const chainRev = ranking.reduce((s, r) => s + (r.totalRevenue || 0), 0);
+        for (const r of ranking) {
+            const bar = chainRev > 0 ? Math.round((r.totalRevenue / chainRev) * 100) : 0;
+            html += `<tr>
+                <td style="${tdL}">
+                    <div style="font-weight:600;margin-bottom:2px">${r.location}</div>
+                    <div style="height:3px;border-radius:2px;background:rgba(0,184,148,${(bar/100).toFixed(2)});width:${bar}%;min-width:4px"></div>
+                </td>
+                <td style="${tdR};color:#00b894;font-weight:700">${fmt(r.totalRevenue)}</td>
+                <td style="${tdR};opacity:.6">${fmtN(r.totalOrders)}</td>
+                <td style="${tdR};opacity:.5">${fmt(r.avgCheck)}</td>
+            </tr>`;
+        }
+        html += `</tbody></table>`;
+    }
+
+    // ── By Item ────────────────────────────────────────────────────────
+    if (items.length > 0) {
+        html += `<div style="${hdrStyle};margin-top:18px">By Item</div>`;
+        html += `<table style="${tblStyle}"><thead><tr>`;
+        html += `<th style="text-align:left;${thStyle}">Item</th>`;
+        html += `<th style="text-align:right;${thStyle}">Qty</th>`;
+        html += `<th style="text-align:right;${thStyle}">Revenue</th>`;
+        html += `<th style="text-align:right;${thStyle}">Price</th>`;
+        html += `<th style="text-align:right;${thStyle}">Mix</th>`;
+        html += `</tr></thead><tbody>`;
+        for (const it of items) {
+            const mix      = totalRevItems > 0 ? ((it.totalRevenue / totalRevItems) * 100).toFixed(1) + '%' : '—';
+            const unitPrice = it.totalQty > 0  ? fmt(it.totalRevenue / it.totalQty) : '—';
+            const stripe = 'border-top:1px solid rgba(255,255,255,0.05)';
+            html += `<tr style="${stripe}">
+                <td style="${tdL}">${it.item}</td>
+                <td style="${tdR};opacity:.6">${fmtN(it.totalQty)}</td>
+                <td style="${tdR};color:#4a90d9">${fmt(it.totalRevenue)}</td>
+                <td style="${tdR};opacity:.45">${unitPrice}</td>
+                <td style="${tdR};opacity:.4">${mix}</td>
+            </tr>`;
+        }
+        html += `</tbody></table>`;
+    }
+
+    html += `</div>`;
+    return html;
+}
+
+// ─── Bakery period drill-down ─────────────────────────────────────────────────
+
+let _drillInFlight = false;
+
+async function drillIntoPeriod(period) {
+    if (_drillInFlight) return;
+    _drillInFlight = true;
+
+    const thread = document.getElementById('chat-thread');
+    if (!thread) { _drillInFlight = false; return; }
+
+    // Disable all period cards while loading
+    thread.querySelectorAll('.bakery-period-card').forEach(b => b.disabled = true);
+
+    const labels = { today: 'Today', week: 'This Week', month: 'This Month' };
+    const colors = { today: '#00b894', week: '#4a90d9', month: '#a78bfa' };
+    const accent = colors[period] || '#4a90d9';
+
+    // Append loading indicator
+    const loadId = `drill-load-${Date.now()}`;
+    thread.insertAdjacentHTML('beforeend', `
+        <div id="${loadId}" class="msg msg-agent">
+            <div class="msg-avatar">\uD83E\uDD50</div>
+            <div class="msg-body">
+                <span class="msg-sender">${labels[period]} — Loading</span>
+                <div class="typing-dots"><span></span><span></span><span></span></div>
+            </div>
+        </div>`);
+    thread.scrollTop = thread.scrollHeight;
+
+    try {
+        const resp = await fetch(`/api/bakery/drill?period=${period}`);
+        const data = await resp.json();
+
+        document.getElementById(loadId)?.remove();
+        thread.querySelectorAll('.bakery-period-card').forEach(b => b.disabled = false);
+
+        const s   = data.summary || {};
+        const fmt  = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const fmtN = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
+        const fmtP = (n) => n == null ? '—' : Number(n).toFixed(1) + '%';
+        const lc   = (p) => p == null ? '#8b8b8b' : p > 35 ? '#ff6b6b' : p > 30 ? '#f0a500' : '#00b894';
+        const dr   = data.dateRange || {};
+        const fmtBD = (num) => { if (!num) return ''; const s2 = String(num); return new Date(+s2.slice(0,4),+s2.slice(4,6)-1,+s2.slice(6,8)).toLocaleDateString('en-US',{month:'short',day:'numeric'}); };
+        const dateStr = dr.from === dr.to ? fmtBD(dr.to) : `${fmtBD(dr.from)} – ${fmtBD(dr.to)}`;
+
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83E\uDD50</div><div class="msg-body msg-body-md">`;
+        html += `<span class="msg-sender">${labels[period]} · ${dateStr}</span>`;
+
+        // Summary row
+        html += `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin:10px 0">`;
+        const mkCard = (label, val, color) => `
+            <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);border-top:2px solid ${color};border-radius:10px;padding:10px 12px">
+                <div style="font-size:1.15rem;font-weight:800;color:${color}">${val}</div>
+                <div style="font-size:0.68rem;opacity:0.4;margin-top:2px">${label}</div>
+            </div>`;
+        html += mkCard('Revenue',   fmt(s.totalRevenue), accent);
+        html += mkCard('Orders',    fmtN(s.totalOrders), '#e2e8f0');
+        html += mkCard('Avg Check', fmt(s.avgCheck),     '#a78bfa');
+        if (s.laborPct != null) html += mkCard('Labor %', fmtP(s.laborPct), lc(s.laborPct));
+        html += `</div>`;
+
+        // Top items table
+        const items = data.topItems || [];
+        if (items.length > 0) {
+            const totalRev = items.reduce((s, i) => s + (i.totalRevenue || 0), 0);
+            html += `<div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;margin:14px 0 6px">Top Items</div>`;
+            html += `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.8rem">`;
+            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.08)">
+                <th style="text-align:left;padding:5px 8px;opacity:0.4;font-weight:600">Item</th>
+                <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Qty</th>
+                <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Revenue</th>
+                <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Mix</th>
+            </tr></thead><tbody>`;
+            for (let i = 0; i < Math.min(items.length, 20); i++) {
+                const it = items[i];
+                const mix = totalRev > 0 ? ((it.totalRevenue / totalRev) * 100).toFixed(1) + '%' : '—';
+                const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.015)' : 'transparent';
+                html += `<tr style="background:${stripe}">
+                    <td style="padding:5px 8px;font-weight:600">${it.item}</td>
+                    <td style="padding:5px 8px;text-align:right;opacity:0.7">${fmtN(it.totalQty)}</td>
+                    <td style="padding:5px 8px;text-align:right;color:${accent}">${fmt(it.totalRevenue)}</td>
+                    <td style="padding:5px 8px;text-align:right;opacity:0.45">${mix}</td>
+                </tr>`;
+            }
+            html += `</tbody></table></div>`;
+        }
+
+        // Location table
+        const ranking = data.ranking || [];
+        if (ranking.length > 0) {
+            html += `<div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;margin:14px 0 6px">By Location</div>`;
+            html += `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.8rem">`;
+            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.08)">
+                <th style="text-align:left;padding:5px 8px;opacity:0.4;font-weight:600">Location</th>
+                <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Revenue</th>
+                <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Orders</th>
+                <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Avg</th>
+                <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Labor</th>
+            </tr></thead><tbody>`;
+            ranking.forEach((r, i) => {
+                const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.015)' : 'transparent';
+                html += `<tr style="background:${stripe}">
+                    <td style="padding:5px 8px;font-weight:600">${r.location}</td>
+                    <td style="padding:5px 8px;text-align:right;color:${accent}">${fmt(r.totalRevenue)}</td>
+                    <td style="padding:5px 8px;text-align:right;opacity:0.7">${fmtN(r.totalOrders)}</td>
+                    <td style="padding:5px 8px;text-align:right;opacity:0.7">${fmt(r.avgCheck)}</td>
+                    <td style="padding:5px 8px;text-align:right;color:${lc(r.laborPct)};font-weight:600">${fmtP(r.laborPct)}</td>
+                </tr>`;
+            });
+            html += `</tbody></table></div>`;
+        }
+
+        // Trend chart (week/month only)
+        const trend = data.trend || [];
+        if (trend.length > 1) {
+            const chartId = `bk-drill-${Date.now()}`;
+            html += `<div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;margin:14px 0 6px">Revenue Trend</div>`;
+            html += `<div class="chart-container"><canvas id="${chartId}" style="max-height:200px"></canvas></div>`;
+            if (!agentChartData['bakery']) agentChartData['bakery'] = {};
+            agentChartData['bakery'][chartId] = {
+                type: 'line',
+                title: 'Revenue',
+                labels: trend.map(t => { const s2 = String(t.date); return `${s2.slice(4,6)}/${s2.slice(6,8)}`; }),
+                datasets: [{ label: 'Revenue', data: trend.map(t => Number(t.revenue)), borderColor: accent, backgroundColor: accent + '22', fill: true, tension: 0.4, borderWidth: 2, pointRadius: 3, pointBackgroundColor: accent }],
+            };
+            setTimeout(() => reRenderCharts('bakery'), 80);
+        }
+
+        html += `</div></div>`;
+
+        thread.insertAdjacentHTML('beforeend', html);
+        agentThreads['bakery'] = (agentThreads['bakery'] || '') + html;
+        thread.scrollTop = thread.scrollHeight;
+        setTimeout(() => reRenderCharts('bakery'), 80);
+
+    } catch (err) {
+        console.error('[drillIntoPeriod]', err);
+        document.getElementById(loadId)?.remove();
+        thread.querySelectorAll('.bakery-period-card').forEach(b => b.disabled = false);
+    }
+
+    _drillInFlight = false;
 }
 
 // ─── Finance Dashboard ────────────────────────────────────────────────────────
 
 async function renderFinanceDashboard() {
-    const agentId = 'finance';
+    const agentId = 'bakery-finance';
     const isActive = () => currentAgent === agentId;
     const thread = document.getElementById('chat-thread');
     if (!thread) return;
@@ -1686,102 +1818,127 @@ async function renderFinanceDashboard() {
         ]);
 
         const s = data.summary || {};
-        const isR365Only = data.dataSource === 'r365';
-        const isLiveToast = data.dataSource === 'live-toast';
-        const fmt = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        const fmtN = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
+        const w = data.windows || {};
+        const isR365Only   = data.dataSource === 'r365';
+        const isLiveToast  = data.dataSource === 'live-toast';
+        const isTodayLive  = !!data.todayIsLive; // today's window came from live API, month from Neo4j
+
+        const fmt    = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const fmtN   = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
         const fmtPct = (n) => n == null ? '—' : Number(n).toFixed(1) + '%';
         const laborColor = (pct) => pct == null ? '#8b8b8b' : pct > 35 ? '#ff6b6b' : pct > 30 ? '#f0a500' : '#00b894';
 
-        const today = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+        // Format a YYYYMMDD integer to "Apr 16" style
+        const fmtBD = (num) => {
+            if (!num) return '';
+            const s = String(num);
+            return new Date(+s.slice(0,4), +s.slice(4,6)-1, +s.slice(6,8))
+                .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        };
 
+        const todayStr    = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+        const monthName   = new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+        const weekLabel   = w.week?.weekStart ? `${fmtBD(w.week.weekStart)} – today` : 'This Week';
         const fetchedLabel = data.fetchedAt ? new Date(data.fetchedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : '';
 
         let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCB0</div><div class="msg-body msg-body-md"><span class="msg-sender">Finance Agent</span>`;
-        html += `<div class="md-h2">Financial Dashboard — ${today}</div>`;
-        html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations · Last 7 days${fetchedLabel ? ' &nbsp;·&nbsp; updated ' + fetchedLabel : ''}</p>`;
+        html += `<div class="md-h2">Financial Dashboard</div>`;
+        html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations${fetchedLabel ? ' &nbsp;·&nbsp; updated ' + fetchedLabel : ''}</p>`;
 
-        // Banner when showing R365-only data (Toast Neo4j still loading from backfill)
         if (isR365Only) {
             html += `<div style="background:rgba(240,165,0,0.1);border:1px solid rgba(240,165,0,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#f0a500">
                 ⏳ <strong>R365 data</strong> — Toast POS syncing in background. Order counts and tips will appear shortly.
             </div>`;
         }
-        // Banner when live Toast API data used (both databases were empty on first load)
         if (isLiveToast) {
             html += `<div style="background:rgba(74,144,217,0.1);border:1px solid rgba(74,144,217,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#4a90d9">
                 ⚡ <strong>Live data</strong> — Pulled directly from Toast POS. Background sync in progress — labor % and trends will populate shortly.
             </div>`;
         }
 
-        // ── KPI tiles ─────────────────────────────────────────────────────────
-        html += `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;margin:16px 0">`;
-
-        const tiles = [
-            { label: isR365Only ? 'Net Sales (R365)' : isLiveToast ? 'Revenue (Live)' : 'Total Revenue', value: fmt(s.totalRevenue), color: '#00b894', icon: '💰' },
-            { label: 'Total Orders',  value: fmtN(s.totalOrders),  color: '#4a90d9', icon: '🧾' },
-            { label: 'Avg Check',     value: fmt(s.avgCheck),      color: '#a78bfa', icon: '📊' },
-            { label: 'Total Tips',    value: fmt(s.totalTips),     color: '#34d399', icon: '⭐' },
-            { label: 'Avg Labor %',   value: fmtPct(s.avgLaborPct), color: laborColor(s.avgLaborPct), icon: '👥' },
-            { label: 'Locations',     value: s.locations || 15,    color: '#f0a500', icon: '📍' },
-        ];
-
-        for (const t of tiles) {
-            html += `
-            <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${t.color};border-radius:12px;padding:14px 16px">
-                <div style="font-size:1.2rem;margin-bottom:6px">${t.icon}</div>
-                <div style="font-size:1.4rem;font-weight:800;color:${t.color};letter-spacing:-0.5px">${t.value}</div>
-                <div style="font-size:0.72rem;opacity:0.45;margin-top:4px">${t.label}</div>
+        // ── Helper: render a row of KPI cards ────────────────────────────────
+        const kpiCard = (label, value, color, sublabel) => `
+            <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${color};border-radius:12px;padding:12px 14px;min-width:0">
+                <div style="font-size:1.3rem;font-weight:800;color:${color};letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${value}</div>
+                <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
+                ${sublabel ? `<div style="font-size:0.68rem;opacity:0.3;margin-top:1px">${sublabel}</div>` : ''}
             </div>`;
-        }
+
+        const sectionHeader = (title, subtitle) => `
+            <div style="display:flex;align-items:baseline;gap:10px;margin:20px 0 10px">
+                <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;white-space:nowrap">${title}</div>
+                <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
+                <div style="font-size:0.7rem;opacity:0.35;white-space:nowrap">${subtitle}</div>
+            </div>`;
+
+        // ── TODAY ─────────────────────────────────────────────────────────────
+        const td = w.today || {};
+        const _finTodayPanelId = `today-drill-fin-${_chartCounter++}`;
+        const _finTodayChevId  = `today-chev-fin-${_chartCounter++}`;
+        html += `<div style="display:flex;align-items:center;gap:10px;margin:20px 0 10px;cursor:pointer;user-select:none" onclick="toggleTodayDrill('${_finTodayPanelId}','${_finTodayChevId}')">
+            <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;white-space:nowrap">Today</div>
+            <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
+            <div style="display:flex;align-items:center;gap:6px;background:rgba(0,184,148,0.1);border:1px solid rgba(0,184,148,0.2);border-radius:20px;padding:3px 10px 3px 10px">
+                <div style="font-size:0.68rem;color:rgba(255,255,255,0.6);white-space:nowrap">${todayStr}</div>
+                <svg id="${_finTodayChevId}" width="16" height="16" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+        </div>`;
+        html += `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">`;
+        html += kpiCard('Revenue', fmt(td.totalRevenue), '#00b894');
+        html += kpiCard('Orders',  fmtN(td.totalOrders),  '#4a90d9');
+        html += kpiCard('Avg Check', fmt(td.avgCheck),    '#a78bfa');
+        html += `</div>`;
+        html += `<div id="${_finTodayPanelId}" data-open="0" style="max-height:0;opacity:0;overflow:hidden;transition:max-height .3s ease,opacity .3s ease,margin .3s ease"></div>`;
+
+        // ── THIS WEEK ─────────────────────────────────────────────────────────
+        const wk = w.week || {};
+        const weekLaborColor = laborColor(wk.laborPct);
+        html += sectionHeader('This Week', weekLabel);
+        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px">`;
+        html += kpiCard('Revenue',   fmt(wk.totalRevenue), '#00b894');
+        html += kpiCard('Orders',    fmtN(wk.totalOrders),  '#4a90d9');
+        html += kpiCard('Avg Check', fmt(wk.avgCheck),      '#a78bfa');
+        html += kpiCard('Labor %',   fmtPct(wk.laborPct),   weekLaborColor, wk.laborPct == null ? 'R365 syncing' : null);
         html += `</div>`;
 
-        // ── Revenue by location chart ─────────────────────────────────────────
-        const ranking = (data.ranking || []).slice(0, 15);
-        const revChartId = 'fin-rev-' + Date.now();
-        html += `<div class="md-h3">Revenue by Location (7-day)</div>`;
-        html += `<div class="chart-container"><canvas id="${revChartId}" style="max-height:300px"></canvas></div>`;
+        // ── THIS MONTH ────────────────────────────────────────────────────────
+        const mo = w.month || {};
+        const monthLaborColor = laborColor(mo.laborPct);
+        html += sectionHeader('This Month', monthName);
+        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px">`;
+        html += kpiCard('Revenue',   fmt(mo.totalRevenue), '#00b894');
+        html += kpiCard('Orders',    fmtN(mo.totalOrders),  '#4a90d9');
+        html += kpiCard('Avg Check', fmt(mo.avgCheck),      '#a78bfa');
+        html += kpiCard('Labor %',   fmtPct(mo.laborPct),   monthLaborColor, mo.laborPct == null ? 'R365 syncing' : null);
+        html += `</div>`;
 
-        // ── Labor % by location ───────────────────────────────────────────────
-        // Only render when at least one location has real (> 0) labor data from R365
-        const laborData = ranking.filter(r => r.laborPct !== null && r.laborPct > 0);
-        const laborChartId = 'fin-labor-' + Date.now();
-        if (laborData.length > 0) {
-            html += `<div class="md-h3">Labor % by Location <span style="font-size:0.75rem;opacity:0.5;font-weight:400">(target &lt; 35%)</span></div>`;
-            html += `<div class="chart-container"><canvas id="${laborChartId}" style="max-height:260px"></canvas></div>`;
-        } else {
-            html += `<div class="md-h3">Labor % by Location <span style="font-size:0.75rem;opacity:0.5;font-weight:400">(target &lt; 35%)</span></div>`;
-            html += `<p style="opacity:0.4;font-size:0.85rem;margin:4px 0 16px">R365 labor data not yet available — syncing...</p>`;
-        }
-
-        // ── Revenue trend ─────────────────────────────────────────────────────
+        // ── Revenue trend (this week) ─────────────────────────────────────────
         const trend = data.trend || [];
         const trendChartId = 'fin-trend-' + Date.now();
         if (trend.length > 1) {
-            html += `<div class="md-h3">Daily Revenue Trend</div>`;
-            html += `<div class="chart-container"><canvas id="${trendChartId}" style="max-height:240px"></canvas></div>`;
+            html += sectionHeader('Revenue Trend', 'This week · daily');
+            html += `<div class="chart-container"><canvas id="${trendChartId}" style="max-height:220px"></canvas></div>`;
         }
 
-        // ── Top items ─────────────────────────────────────────────────────────
-        const topItems = data.topItems || [];
-        if (topItems.length > 0) {
-            const itemChartId = 'fin-items-' + Date.now();
-            html += `<div class="md-h3">Top Selling Items</div>`;
-            html += `<div class="chart-container"><canvas id="${itemChartId}" style="max-height:260px"></canvas></div>`;
+        // ── Revenue by location chart (month) ─────────────────────────────────
+        const ranking = (data.ranking || []).slice(0, 15);
+        const revChartId = 'fin-rev-' + Date.now();
+        html += sectionHeader('By Location', 'Month-to-date revenue');
+        html += `<div class="chart-container"><canvas id="${revChartId}" style="max-height:280px"></canvas></div>`;
 
-            agentChartData['finance'] = agentChartData['finance'] || {};
-            agentChartData['finance'][itemChartId] = {
-                type: 'bar',
-                title: 'Top Items',
-                labels: topItems.map(i => i.item),
-                datasets: [{ label: 'Units Sold', data: topItems.map(i => i.totalQty), backgroundColor: '#a78bfa', borderRadius: 6 }],
-                options: { indexAxis: 'y' },
-            };
+        // ── Labor % by location ───────────────────────────────────────────────
+        const laborData = ranking.filter(r => r.laborPct !== null && r.laborPct > 0);
+        const laborChartId = 'fin-labor-' + Date.now();
+        if (laborData.length > 0) {
+            html += sectionHeader('Labor %', 'By location · month-to-date · target < 35%');
+            html += `<div class="chart-container"><canvas id="${laborChartId}" style="max-height:240px"></canvas></div>`;
         }
+
+        // Top Items intentionally omitted — see Menu agent
 
         // ── Location performance table ────────────────────────────────────────
-        html += `<div class="md-h3">Location Performance</div>`;
-        html += `<div style="overflow-x:auto;margin:8px 0"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">`;
+        html += sectionHeader('Location Performance', 'Month-to-date');
+        html += `<div style="overflow-x:auto;margin:4px 0 8px"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">`;
         html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
             <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Location</th>
             <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue</th>
@@ -1806,82 +1963,62 @@ async function renderFinanceDashboard() {
 
         // ── AI Semantic Insights ──────────────────────────────────────────────
         if (insights) {
-            html += `<div class="md-h3">🧠 AI Semantic Insights</div>`;
-            html += `<p style="opacity:0.4;font-size:0.78rem;margin-top:-8px">VoyageAI vector search across R365 daily summaries and Toast orders</p>`;
-            html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0">`;
+            html += sectionHeader('AI Insights', 'VoyageAI vector search across R365 + Toast');
+            html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:4px 0 12px">`;
 
-            // Labor concern card
             if (insights.laborAlerts && insights.laborAlerts.length > 0) {
                 html += `<div style="background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.2);border-top:3px solid #ff6b6b;border-radius:12px;padding:14px 16px">`;
-                html += `<div style="font-weight:700;font-size:0.85rem;color:#ff6b6b;margin-bottom:8px">⚠️ Labor Concerns (R365)</div>`;
+                html += `<div style="font-weight:700;font-size:0.85rem;color:#ff6b6b;margin-bottom:8px">⚠️ Labor Concerns</div>`;
                 for (const r of insights.laborAlerts.slice(0, 3)) {
                     const lp = r.laborPct ? r.laborPct.toFixed(1) + '%' : '—';
-                    const score = r.score ? Math.round(r.score * 100) + '%' : '';
-                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
-                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>`;
-                    html += `<span style="float:right;color:#ff6b6b">${lp} labor</span>`;
-                    html += `</div>`;
+                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
+                        <span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>
+                        <span style="float:right;color:#ff6b6b">${lp} labor</span></div>`;
                 }
                 html += `</div>`;
             }
 
-            // Revenue patterns card
             if (insights.revenuePatterns && insights.revenuePatterns.length > 0) {
                 html += `<div style="background:rgba(0,184,148,0.08);border:1px solid rgba(0,184,148,0.2);border-top:3px solid #00b894;border-radius:12px;padding:14px 16px">`;
-                html += `<div style="font-weight:700;font-size:0.85rem;color:#00b894;margin-bottom:8px">📈 Strong Order Patterns (Toast)</div>`;
+                html += `<div style="font-weight:700;font-size:0.85rem;color:#00b894;margin-bottom:8px">📈 Strong Order Patterns</div>`;
                 for (const r of insights.revenuePatterns.slice(0, 3)) {
-                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
-                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>`;
-                    html += `<span style="float:right;color:#00b894">$${Number(r.revenue).toFixed(0)}</span>`;
-                    html += `</div>`;
+                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
+                        <span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>
+                        <span style="float:right;color:#00b894">$${Number(r.revenue).toFixed(0)}</span></div>`;
                 }
                 html += `</div>`;
             }
 
-            // R365 best performers card
             if (insights.bestDays && insights.bestDays.length > 0) {
                 html += `<div style="background:rgba(74,144,217,0.08);border:1px solid rgba(74,144,217,0.2);border-top:3px solid #4a90d9;border-radius:12px;padding:14px 16px">`;
-                html += `<div style="font-weight:700;font-size:0.85rem;color:#4a90d9;margin-bottom:8px">🏆 High Guest-Count Days (R365)</div>`;
+                html += `<div style="font-weight:700;font-size:0.85rem;color:#4a90d9;margin-bottom:8px">🏆 High Guest-Count Days</div>`;
                 for (const r of insights.bestDays.slice(0, 3)) {
-                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
-                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>`;
-                    html += `<span style="float:right;color:#4a90d9">${r.guestCount} guests</span>`;
-                    html += `</div>`;
+                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
+                        <span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>
+                        <span style="float:right;color:#4a90d9">${r.guestCount} guests</span></div>`;
                 }
                 html += `</div>`;
             }
 
-            // High-tip orders card
-            if (insights.topOrderPatterns && insights.topOrderPatterns.length > 0) {
-                html += `<div style="background:rgba(167,139,250,0.08);border:1px solid rgba(167,139,250,0.2);border-top:3px solid #a78bfa;border-radius:12px;padding:14px 16px">`;
-                html += `<div style="font-weight:700;font-size:0.85rem;color:#a78bfa;margin-bottom:8px">💡 High-Value Orders (Toast)</div>`;
-                for (const r of insights.topOrderPatterns.slice(0, 3)) {
-                    const items = (r.items || []).slice(0, 2).join(', ');
-                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">`;
-                    html += `<span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${items}</span>`;
-                    html += `<span style="float:right;color:#a78bfa">$${Number(r.revenue).toFixed(0)}</span>`;
-                    html += `</div>`;
-                }
-                html += `</div>`;
-            }
+            // High-Value Orders panel intentionally omitted — see Menu agent
 
             html += `</div>`;
         }
 
-        html += `<hr class="md-hr"><p style="opacity:0.45;font-size:0.8rem">Ask me to compare locations, drill into a specific date range, or analyze labor trends.</p>`;
+        html += `<hr class="md-hr"><p style="opacity:0.45;font-size:0.8rem">Ask me about cash reconciliation, deposit discrepancies, paidout anomalies, or P&amp;L for any period.</p>`;
         html += `</div></div>`;
 
-        // Build all chart configs before early return so re-render works after tab switch
-        agentChartData['finance'] = agentChartData['finance'] || {};
+        // ── Chart configs ─────────────────────────────────────────────────────
+        agentChartData['bakery-finance'] = agentChartData['bakery-finance'] || {};
         const revColors = ranking.map((_, i) => `hsl(${(i * 23) % 360}, 65%, 55%)`);
-        agentChartData['finance'][revChartId] = {
+        agentChartData['bakery-finance'][revChartId] = {
             type: 'bar',
-            title: 'Revenue by Location (7-day)',
+            title: 'Revenue by Location (MTD)',
             labels: ranking.map(r => r.location),
             datasets: [{ label: 'Revenue', data: ranking.map(r => r.totalRevenue || 0), backgroundColor: revColors, borderRadius: 6 }],
         };
         if (laborData.length > 0) {
-            agentChartData['finance'][laborChartId] = {
+            agentChartData['bakery-finance'][laborChartId] = {
                 type: 'bar',
                 title: 'Labor % by Location',
                 labels: laborData.map(r => r.location),
@@ -1899,7 +2036,7 @@ async function renderFinanceDashboard() {
                 const s = String(t.date);
                 return `${s.slice(4,6)}/${s.slice(6,8)}`;
             });
-            agentChartData['finance'][trendChartId] = {
+            agentChartData['bakery-finance'][trendChartId] = {
                 type: 'line',
                 title: 'Daily Revenue',
                 labels: trendLabels,
@@ -1917,43 +2054,37 @@ async function renderFinanceDashboard() {
             };
         }
 
-        agentThreads['finance'] = html;
-        agentRendering['finance'] = false;
-        if (!isActive()) return;
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
+        agentThreads['bakery-finance'] = html;
+        agentRendering['bakery-finance'] = false;
 
-        setTimeout(() => reRenderCharts('finance'), 100);
-
-        // Silent background refresh — trigger server-side syncs, then re-render once with fresh data
+        // Schedule auto-refresh BEFORE the isActive guard so it fires even when
+        // this render ran in the background (backgroundWarmup). The timer callback
+        // already checks currentAgent before re-rendering.
         if (!_financeRefreshScheduled) {
             _financeRefreshScheduled = true;
-            if (!isR365Only && !isLiveToast) {
-                // Full Toast data — trigger Toast background ingest for freshness
-                // R365 sync is scheduler-only (hourly cron) — don't trigger from UI
+            if (isLiveToast || isTodayLive) {
+                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
+            } else if (!isR365Only) {
                 fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
             }
-            if (isLiveToast) {
-                // Live Toast pulled — kick off background ingest so Neo4j gets populated
-                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
-            }
-            // live-toast: re-render in 15s (cache TTL) — ingest should be populating Neo4j now
-            // R365-only: re-render in 20s — Toast backfill should be done by then
-            // Full Toast data: re-render in 45s
-            const delay = isLiveToast ? 15000 : isR365Only ? 20000 : (ranking.length > 0 ? 45000 : 15000);
+            const delay = isLiveToast ? 15000 : isTodayLive ? 30000 : isR365Only ? 20000 : (ranking.length > 0 ? 65000 : 15000);
             setTimeout(() => {
                 _financeRefreshScheduled = false;
-                // Skip re-render if the user has started a conversation — don't wipe their thread
-                if (agentUserEngaged['finance']) return;
-                agentThreads['finance'] = '';
-                agentBriefed['finance'] = false;
-                if (currentAgent === 'finance') renderFinanceDashboard().catch(() => {});
+                if (agentUserEngaged['bakery-finance']) return;
+                agentThreads['bakery-finance'] = '';
+                agentBriefed['bakery-finance'] = false;
+                if (currentAgent === 'bakery-finance') renderFinanceDashboard().catch(() => {});
             }, delay);
         }
 
+        if (!isActive()) return;
+        thread.innerHTML = html;
+        thread.scrollTop = thread.scrollHeight;
+        setTimeout(() => reRenderCharts('bakery-finance'), 100);
+
     } catch (err) {
         console.error('[finance dashboard]', err);
-        agentRendering['finance'] = false;
+        agentRendering['bakery-finance'] = false;
         if (isActive()) thread.innerHTML = `
             <div class="msg msg-agent">
                 <div class="msg-avatar">\uD83D\uDCB0</div>
@@ -1965,6 +2096,410 @@ async function renderFinanceDashboard() {
     }
 }
 
+
+// ─── Reconciliation Dashboard ─────────────────────────────────────────────────
+// Manual workflow — user clicks "Run Reconciliation", results stream in via SSE.
+
+let _reconEventSource = null;  // active SSE connection
+let _reconDate        = null;  // date of the last/active run
+let _reconEntries     = [];    // entries from the last completed run
+
+function renderReconciliationDashboard() {
+    const agentId = 'bakery-reconciliation';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const yesterday = (() => {
+        const d = new Date(Date.now() - 86400000);
+        return d.toISOString().slice(0, 10);
+    })();
+
+    const html = `
+        <div class="msg msg-agent" id="recon-dashboard">
+            <div class="msg-avatar">\u2705</div>
+            <div class="msg-body">
+                <span class="msg-sender">Reconciliation Agent</span>
+                <div style="margin-top:12px">
+                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Daily DSS Close</div>
+                    <p style="font-size:0.9rem;opacity:0.7;margin-bottom:16px">
+                        Compares R365 In Progress entries against Toast POS for the target date.
+                        Checks Net Sales match, cash accountability, and Journal Entry balance.
+                        Clean entries can be approved &amp; saved directly from this dashboard.
+                    </p>
+                    <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">
+                        <label style="font-size:0.82rem;opacity:0.6">Date:</label>
+                        <input type="date" id="recon-date-input" value="${yesterday}"
+                            style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:white;padding:6px 10px;font-size:0.82rem;font-family:inherit">
+                        <button onclick="startReconciliation()"
+                            style="background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:8px 18px;font-size:0.82rem;font-weight:800;cursor:pointer;letter-spacing:0.04em">
+                            Run Reconciliation
+                        </button>
+                    </div>
+                    <div id="recon-progress" style="display:none;margin-bottom:16px">
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                            <div style="font-size:0.78rem;opacity:0.5" id="recon-progress-msg">Starting...</div>
+                        </div>
+                        <div style="height:3px;background:rgba(255,255,255,0.08);border-radius:2px;overflow:hidden">
+                            <div id="recon-progress-bar" style="height:100%;background:#00b894;width:0%;transition:width 0.4s"></div>
+                        </div>
+                    </div>
+                    <!-- Live comparison feed -->
+                    <div id="recon-feed" style="display:none;margin-bottom:20px;background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:14px 16px;font-family:'SF Mono','Fira Code','Consolas',monospace;font-size:0.78rem;max-height:420px;overflow-y:auto;scroll-behavior:smooth"></div>
+                    <div id="recon-results" style="display:none"></div>
+                </div>
+            </div>
+        </div>`;
+
+    thread.innerHTML = html;
+    agentThreads[agentId] = html;
+    agentRendering[agentId] = false;
+}
+
+function startReconciliation() {
+    const dateInput = document.getElementById('recon-date-input');
+    const date = dateInput ? dateInput.value : '';
+
+    // Close any existing SSE connection
+    if (_reconEventSource) {
+        _reconEventSource.close();
+        _reconEventSource = null;
+    }
+
+    _reconDate    = date;
+    _reconEntries = [];
+
+    const progress    = document.getElementById('recon-progress');
+    const progressMsg = document.getElementById('recon-progress-msg');
+    const progressBar = document.getElementById('recon-progress-bar');
+    const results     = document.getElementById('recon-results');
+
+    const feed = document.getElementById('recon-feed');
+    if (progress) { progress.style.display = 'block'; }
+    if (progressBar) { progressBar.style.width = '5%'; }
+    if (progressMsg) { progressMsg.textContent = 'Connecting...'; }
+    if (results) { results.style.display = 'none'; results.innerHTML = ''; }
+    if (feed) { feed.style.display = 'none'; feed.innerHTML = ''; }
+
+    const url = `/api/reconciliation/workflow/stream${date ? `?date=${encodeURIComponent(date)}` : ''}`;
+    const evtSource = new EventSource(url);
+    _reconEventSource = evtSource;
+
+    const stepProgress = { 1: 25, 2: 50, 3: 75, 4: 95 };
+
+    evtSource.onmessage = (e) => {
+        try {
+            const event = JSON.parse(e.data);
+            handleReconEvent(event, progressMsg, progressBar, results);
+        } catch { /* ignore parse errors */ }
+    };
+
+    evtSource.onerror = () => {
+        evtSource.close();
+        _reconEventSource = null;
+        if (progressMsg) progressMsg.textContent = 'Connection error — check server logs.';
+        if (progressBar) progressBar.style.background = '#ff6b6b';
+    };
+
+    function handleReconEvent(event, progressMsg, progressBar, results) {
+        const feed = document.getElementById('recon-feed');
+
+        switch (event.type) {
+            case 'start':
+                if (progressMsg) progressMsg.textContent = event.message || 'Starting...';
+                if (progressBar) progressBar.style.width = '10%';
+                break;
+
+            case 'progress': {
+                const pct = event.step && event.total
+                    ? Math.round((event.step / event.total) * 90) + '%'
+                    : progressBar?.style.width || '20%';
+                if (progressMsg) progressMsg.textContent = event.message || '';
+                if (progressBar) progressBar.style.width = pct;
+                break;
+            }
+
+            case 'check_line': {
+                if (!feed) break;
+                feed.style.display = 'block';
+                const { location, label, value, flag } = event;
+                const color = flag === 'ok' ? '#00b894' : flag === 'warn' ? '#ff6b6b' : 'rgba(255,255,255,0.5)';
+
+                if (label === 'start') {
+                    // Location header — add spacer between locations
+                    if (feed.innerHTML !== '') {
+                        feed.insertAdjacentHTML('beforeend', '<div style="height:10px"></div>');
+                    }
+                    feed.insertAdjacentHTML('beforeend',
+                        `<div style="color:rgba(255,255,255,0.9);font-weight:700;font-size:0.82rem;margin-bottom:4px;letter-spacing:0.02em">${value}</div>`
+                    );
+                } else if (label === 'status') {
+                    const statusLabels = {
+                        clean: 'CLEAN',
+                        net_sales_mismatch: 'NET SALES MISMATCH',
+                        journal_unbalanced: 'JOURNAL UNBALANCED',
+                        cash_shortage: 'CASH SHORTAGE',
+                        needs_review: 'NEEDS REVIEW',
+                    };
+                    const icon = flag === 'ok' ? '✓' : '⚠';
+                    const label2 = statusLabels[value] || value.toUpperCase();
+                    feed.insertAdjacentHTML('beforeend',
+                        `<div style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.07);color:${color};font-weight:700;font-size:0.76rem;letter-spacing:0.06em">${icon} ${label2}</div>`
+                    );
+                } else {
+                    // Comparison row
+                    const deltaNote = (() => {
+                        if (label === 'Delta' && flag === 'ok') return ' <span style="color:#00b894;font-size:0.7rem">✓ match</span>';
+                        if (label === 'Delta' && flag === 'warn') return ' <span style="color:#ff6b6b;font-size:0.7rem">⚠ mismatch</span>';
+                        if (label === 'Over / Short' && flag === 'warn') return ' <span style="color:#ff6b6b;font-size:0.7rem">⚠ cash short</span>';
+                        if (label === 'Over / Short' && flag === 'info' && value.startsWith('−')) return ' <span style="color:#f0a500;font-size:0.7rem">minor short</span>';
+                        if (label === 'Journal Entry' && flag === 'ok') return ' <span style="color:#00b894;font-size:0.7rem">✓</span>';
+                        if (label === 'Journal Entry' && flag === 'warn') return ' <span style="color:#ff6b6b;font-size:0.7rem">⚠</span>';
+                        return '';
+                    })();
+                    feed.insertAdjacentHTML('beforeend',
+                        `<div style="display:flex;gap:8px;padding:1px 0 1px 12px;line-height:1.6">
+                            <span style="color:rgba(255,255,255,0.35);min-width:110px;flex-shrink:0">${label}</span>
+                            <span style="color:${color}">${value}${deltaNote}</span>
+                        </div>`
+                    );
+                }
+                // Auto-scroll feed
+                feed.scrollTop = feed.scrollHeight;
+                break;
+            }
+
+            case 'entry':
+                if (event.entry) _reconEntries.push(event.entry);
+                if (progressMsg) progressMsg.textContent = `Checked ${_reconEntries.length} location(s)...`;
+                break;
+
+            case 'complete':
+                evtSource.close();
+                _reconEventSource = null;
+                if (progressBar) progressBar.style.width = '100%';
+                if (progressMsg) progressMsg.textContent = 'Complete';
+                if (results) {
+                    results.style.display = 'block';
+                    results.innerHTML = buildReconResultsHtml(event.summary);
+                }
+                // Update the saved thread
+                agentThreads['bakery-reconciliation'] = document.getElementById('recon-dashboard')?.outerHTML || '';
+                break;
+
+            case 'error':
+                evtSource.close();
+                _reconEventSource = null;
+                if (progressMsg) progressMsg.textContent = `Error: ${event.message}`;
+                if (progressBar) {
+                    progressBar.style.width = '100%';
+                    progressBar.style.background = '#ff6b6b';
+                }
+                break;
+        }
+    }
+}
+
+function buildReconResultsHtml(summary) {
+    if (!summary) return '';
+    const { date, entries, clean, needsReview, aiSummary } = summary;
+
+    // Status color helpers
+    const statusColor = (s) => ({
+        clean:              '#00b894',
+        net_sales_mismatch: '#f0a500',
+        journal_unbalanced: '#ff6b6b',
+        cash_shortage:      '#ff6b6b',
+        needs_review:       '#f0a500',
+    }[s] || '#aaa');
+
+    const statusLabel = (s) => ({
+        clean:              'Clean',
+        net_sales_mismatch: 'Net Sales Mismatch',
+        journal_unbalanced: 'Journal Unbalanced',
+        cash_shortage:      'Cash Shortage',
+        needs_review:       'Needs Review',
+    }[s] || s);
+
+    const fmtCur = (n) => n == null ? '—' : `$${Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const fmtDelta = (n) => {
+        if (n == null) return '—';
+        const abs = Math.abs(n);
+        const sign = n >= 0 ? '+' : '−';
+        return `${sign}$${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    };
+
+    // Summary header
+    let html = `
+        <div style="margin-bottom:14px">
+            <div style="display:flex;gap:12px;margin-bottom:10px">
+                <div style="background:rgba(0,184,148,0.1);border:1px solid rgba(0,184,148,0.25);border-radius:10px;padding:8px 14px;text-align:center">
+                    <div style="font-size:1.4rem;font-weight:900;color:#00b894">${clean}</div>
+                    <div style="font-size:0.68rem;opacity:0.5;text-transform:uppercase;letter-spacing:.06em">Clean</div>
+                </div>
+                <div style="background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.2);border-radius:10px;padding:8px 14px;text-align:center">
+                    <div style="font-size:1.4rem;font-weight:900;color:#ff6b6b">${needsReview}</div>
+                    <div style="font-size:0.68rem;opacity:0.5;text-transform:uppercase;letter-spacing:.06em">Needs Review</div>
+                </div>
+                <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:8px 14px;text-align:center">
+                    <div style="font-size:1.4rem;font-weight:900;opacity:0.8">${entries.length}</div>
+                    <div style="font-size:0.68rem;opacity:0.5;text-transform:uppercase;letter-spacing:.06em">Total</div>
+                </div>
+            </div>`;
+
+    if (aiSummary) {
+        html += `<p style="font-size:0.85rem;opacity:0.7;margin:0 0 14px;line-height:1.5">${aiSummary}</p>`;
+    }
+
+    if (entries.length === 0) {
+        html += `<p style="opacity:0.5;font-size:0.85rem">No In Progress entries found for ${date}.</p></div>`;
+        return html;
+    }
+
+    // Per-location review table — each row has its own Approve button
+    html += `
+        <div style="overflow-x:auto;margin-bottom:16px">
+            <table style="width:100%;border-collapse:collapse;font-size:0.82rem">
+                <thead>
+                    <tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                        <th style="text-align:left;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Location</th>
+                        <th style="text-align:right;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">R365 Net</th>
+                        <th style="text-align:right;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Toast Net</th>
+                        <th style="text-align:center;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Match</th>
+                        <th style="text-align:right;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Deposit</th>
+                        <th style="text-align:center;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Journal</th>
+                        <th style="padding:6px 8px"></th>
+                    </tr>
+                </thead>
+                <tbody>`;
+
+    for (const e of entries) {
+        const matchIcon = e.netSalesMatch === true
+            ? `<span style="color:#00b894;font-weight:700">✓</span>`
+            : e.netSalesMatch === false
+            ? `<span style="color:#ff6b6b;font-weight:700">✗</span>`
+            : `<span style="opacity:0.3">—</span>`;
+
+        const journalCell = e.journalBalanced === true && e.debitTotal != null
+            ? `<span style="color:#00b894;font-weight:700;font-size:0.8rem">✓</span> <span style="font-size:0.78rem;opacity:0.7">D: ${fmtCur(e.debitTotal)} = C: ${fmtCur(e.creditTotal)}</span>`
+            : e.journalBalanced === false && e.debitTotal != null
+            ? `<span style="color:#ff6b6b;font-weight:700;font-size:0.8rem">✗</span> <span style="font-size:0.78rem;color:#ff6b6b">D: ${fmtCur(e.debitTotal)} ≠ C: ${fmtCur(e.creditTotal)}</span>`
+            : `<span style="opacity:0.3">—</span>`;
+
+        // Coherence indicator: journal balanced AND net ≈ deposit + non-cash
+        const showCoherence = e.journalBalanced === true && e.toastNonCash != null;
+        const coherenceCell = showCoherence
+            ? (e.coherenceOk
+                ? `<span style="color:#00b894;font-size:0.72rem" title="Net ≈ Deposit + Non-cash ✓">✓ coh</span>`
+                : `<span style="color:#f0a500;font-size:0.72rem" title="Net ≠ Deposit + Non-cash — journal may be wrong">⚠ coh</span>`)
+            : '';
+
+        const depositAmt = e.depositEntered != null ? e.depositEntered : 0;
+        const locSafe    = e.location.replace(/'/g, "\\'");
+
+        html += `
+                    <tr style="border-bottom:1px solid rgba(255,255,255,0.05)" id="recon-row-${e.location.replace(/\s+/g,'-')}">
+                        <td style="padding:8px;font-weight:700">${e.location}</td>
+                        <td style="padding:8px;text-align:right">${fmtCur(e.r365NetSales)}</td>
+                        <td style="padding:8px;text-align:right">${fmtCur(e.toastNetSales)}</td>
+                        <td style="padding:8px;text-align:center">${matchIcon}</td>
+                        <td style="padding:8px;text-align:right">${fmtCur(e.depositEntered)}</td>
+                        <td style="padding:8px;text-align:left;white-space:nowrap">${journalCell} ${coherenceCell}</td>
+                        <td style="padding:8px;text-align:right">
+                            <button onclick="approveLocation('${locSafe}', '${date}', ${depositAmt}, this)"
+                                style="background:#00b894;color:#0c0f14;border:none;border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:pointer;white-space:nowrap">
+                                Approve
+                            </button>
+                        </td>
+                    </tr>`;
+
+        if (e.flags && e.flags.length > 0) {
+            html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.05)">
+                <td colspan="7" style="padding:2px 8px 8px 16px">`;
+            for (const flag of e.flags) {
+                html += `<div style="font-size:0.74rem;color:#f0a500;opacity:0.85">&#9888; ${flag}</div>`;
+            }
+            html += `</td></tr>`;
+        }
+    }
+
+    html += `</tbody></table></div></div>`;
+    return html;
+}
+
+async function approveLocation(location, date, depositAmount, btn) {
+    if (btn) { btn.disabled = true; btn.textContent = 'Approving...'; btn.style.opacity = '0.6'; }
+    try {
+        const resp = await fetch('/api/reconciliation/workflow/approve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ date, locations: [location], depositAmounts: { [location]: depositAmount } }),
+        });
+        const data = await resp.json();
+        if (resp.ok && data.saved && data.saved.includes(location)) {
+            if (btn) {
+                btn.textContent = '✓ Approved';
+                btn.style.background = 'rgba(0,184,148,0.15)';
+                btn.style.color = '#00b894';
+                btn.style.border = '1px solid rgba(0,184,148,0.3)';
+                btn.style.opacity = '1';
+            }
+        } else {
+            if (btn) {
+                btn.textContent = 'Failed';
+                btn.style.background = 'rgba(255,107,107,0.15)';
+                btn.style.color = '#ff6b6b';
+                btn.disabled = false;
+                btn.style.opacity = '1';
+            }
+        }
+    } catch (err) {
+        console.error('[approveLocation]', err);
+        if (btn) { btn.textContent = 'Error'; btn.disabled = false; btn.style.opacity = '1'; }
+    }
+}
+
+async function approveAndSave() {
+    const btn = document.getElementById('recon-approve-btn');
+    if (btn) {
+        btn.textContent = 'Saving...';
+        btn.disabled = true;
+    }
+
+    const cleanLocations = _reconEntries.filter(e => e.status === 'clean').map(e => e.location);
+    if (cleanLocations.length === 0) return;
+
+    try {
+        const resp = await fetch('/api/reconciliation/workflow/approve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ date: _reconDate, locations: cleanLocations }),
+        });
+        const data = await resp.json();
+
+        if (resp.ok) {
+            const saved  = data.saved?.length  || 0;
+            const failed = data.failed?.length || 0;
+            if (btn) {
+                btn.textContent = `${saved} saved${failed > 0 ? `, ${failed} failed` : ''}`;
+                btn.style.background = failed > 0 ? '#f0a500' : '#00b894';
+                btn.disabled = false;
+            }
+        } else {
+            if (btn) {
+                btn.textContent = 'Error — check logs';
+                btn.style.background = '#ff6b6b';
+                btn.disabled = false;
+            }
+        }
+    } catch (err) {
+        console.error('[recon approve]', err);
+        if (btn) {
+            btn.textContent = 'Network error';
+            btn.style.background = '#ff6b6b';
+            btn.disabled = false;
+        }
+    }
+}
 
 // Default agent + badge poll are triggered inside loadSession() after auth is confirmed
 document.getElementById('chat-input')?.focus();

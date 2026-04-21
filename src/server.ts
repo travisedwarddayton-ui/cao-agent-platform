@@ -19,20 +19,20 @@ import { handleEmailQuery } from './email/agent.js';
 import { getInbox, getUserAccounts, searchInbox, invalidateCache } from './email/inbox.js';
 import { emailToAccountId } from './email/accounts.js';
 import { getAuthUrl, handleCallback, hasToken } from './email/oauth.js';
+import { getMicrosoftAuthUrl, handleOutlookCallback, hasOutlookToken } from './email/outlook-oauth.js';
 import { initAllSchemas, AGENT_LOB_MAP } from './graph/index.js';
 import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
-import { getLoginUrl, handleLoginCallback } from './auth.js';
+import { getLoginUrl, handleLoginCallback, getMicrosoftLoginUrl, handleMicrosoftLoginCallback } from './auth.js';
 import type { UserSession } from './auth.js';
 import { ingestAllLocations, backfillHistory, todayBusinessDate, dateToBusinessDate } from './toast/ingest.js';
-import { getLocationRanking, getTopItems, getDailyRevenue, getRevenueTrend, getOrderSourceBreakdown, getDiningOptionBreakdown } from './toast/schema.js';
+import { getLocationRanking, getTopItems, getRevenueTrend, getOrderSourceBreakdown, getDiningOptionBreakdown } from './toast/schema.js';
 import { searchOrders, backfillAllOrderEmbeddings } from './toast/embeddings.js';
 import { searchR365 } from './r365/embeddings.js';
-import { canRunCommunityDetection, detectCommunities, getCachedCommunities } from './graph/communities.js';
-import type { CommunityTopic } from './graph/communities.js';
-import { getLatestSales, runScrapeAndStore, runLevel0Sync, buildR365ContextString, toastDateToIso } from './r365/scraper.js';
+import { getLatestSales, runScrapeAndStore, runLevel0Sync, toastDateToIso } from './r365/scraper.js';
 import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
+import { runDSSWorkflow, approveDSSEntries } from './reconciliation/dss-workflow.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -70,19 +70,31 @@ app.use(session({
 app.use(express.static(join(__dirname, '..', 'public')));
 
 // Initialize databases on startup
-import { getDb, ensureIndexes } from './db/mongo.js';
+import { getDb, ensureIndexes, snapshotSet, snapshotWarmAll } from './db/mongo.js';
 
 Promise.all([
   initAllSchemas().catch(err => {
     console.error('[startup] Neo4j schema init failed (will retry on first query):', err.message);
   }),
-  getDb().then(() => ensureIndexes()).catch(err => {
+  getDb().then(async () => {
+    await ensureIndexes();
+    // Pre-warm in-memory cache from persisted snapshots so the first user
+    // after a cold start / Cloud Run restart gets cached responses.
+    const snaps = await snapshotWarmAll();
+    for (const s of snaps) {
+      const remainingMs = s.ttlMs - (Date.now() - s.computedAt.getTime());
+      if (remainingMs > 0) cacheSet(s.key, s.data, remainingMs);
+    }
+    if (snaps.length > 0) console.log(`[startup] Pre-warmed ${snaps.length} snapshot(s) from MongoDB`);
+  }).catch(err => {
     console.error('[startup] MongoDB init failed:', err.message);
   }),
 ]);
 
-// ─── Simple in-process TTL cache ─────────────────────────────────────────────
-// Used to avoid recomputing expensive finance endpoints on every hit.
+// ─── Dual-layer TTL cache ─────────────────────────────────────────────────────
+// Layer 1: in-process Map for sub-millisecond hot reads.
+// Layer 2: MongoDB agent_snapshots collection — survives restarts and Cloud Run
+//          cold starts. Warmed from MongoDB on server startup (see startup block above).
 const _cache = new Map<string, { data: any; expires: number }>();
 function cacheGet(key: string): any | null {
   const e = _cache.get(key);
@@ -90,6 +102,7 @@ function cacheGet(key: string): any | null {
 }
 function cacheSet(key: string, data: any, ttlMs: number): void {
   _cache.set(key, { data, expires: Date.now() + ttlMs });
+  snapshotSet(key, data, ttlMs).catch(() => {}); // persist async — never blocks the response
 }
 
 // Health check (public)
@@ -97,7 +110,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
     platform: 'cao-agent-platform',
-    agents: ['operations', 'sportsbook', 'finance', 'reports', 'assistant', 'email'],
+    agents: ['bakery', 'bakery-sales', 'bakery-menu', 'bakery-labor', 'bakery-finance', 'bakery-reconciliation', 'email', 'sportsbook', 'sportsbook-finance', 'sportsbook-compliance', 'sportsbook-marketing', 'executive', 'property', 'property-finance', 'property-ops', 'property-leasing', 'fitness', 'fitness-finance', 'fitness-ops', 'fitness-marketing'],
     emailSystem: 'dynamic',
     agentLOBMap: Object.fromEntries(
       Object.entries(AGENT_LOB_MAP).map(([agent, client]) => [agent, 'lobs' in client ? client.lobs : ['GLOBAL']]),
@@ -149,6 +162,70 @@ app.get('/auth/login/callback', async (req, res) => {
           <h2 style="font-size:1.3rem;margin-bottom:0.5rem">Sign-in failed</h2>
           <p style="color:rgba(255,255,255,0.5);font-size:0.9rem">${err.message}</p>
           <a href="/" style="display:inline-block;margin-top:1.5rem;background:#dd3333;color:white;padding:8px 20px;border-radius:8px;text-decoration:none;font-weight:600">Try again</a>
+        </div>
+      </body>`);
+  }
+});
+
+// ─── Microsoft / Outlook Login ────────────────────────────────────────────────
+
+app.get('/auth/microsoft', (_req, res) => {
+  try {
+    const url = getMicrosoftLoginUrl();
+    res.redirect(url);
+  } catch (err: any) {
+    res.status(500).send(`
+      <body style="font-family:sans-serif;background:#1e1e2e;color:white;padding:2rem">
+        <h2>Microsoft login unavailable</h2>
+        <p>${err.message}</p>
+      </body>`);
+  }
+});
+
+app.get('/auth/microsoft/callback', async (req, res) => {
+  const code = String(req.query.code || '');
+  const error = String(req.query.error || '');
+
+  if (error) {
+    const desc = String(req.query.error_description || error);
+    res.status(400).send(`
+      <body style="font-family:Nunito,sans-serif;background:#1e1e2e;color:white;display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:1rem">
+        <div style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:2rem 2.5rem;text-align:center;max-width:440px">
+          <div style="font-size:2.5rem;margin-bottom:1rem">&#10060;</div>
+          <h2>Microsoft sign-in cancelled</h2>
+          <p style="color:rgba(255,255,255,0.5);font-size:0.9rem">${desc}</p>
+          <a href="/" style="display:inline-block;margin-top:1.5rem;background:#0078d4;color:white;padding:8px 20px;border-radius:8px;text-decoration:none;font-weight:600">Try again</a>
+        </div>
+      </body>`);
+    return;
+  }
+
+  if (!code) { res.status(400).send('Missing authorization code'); return; }
+
+  try {
+    const user = await handleMicrosoftLoginCallback(code);
+    req.session.user = user;
+    res.redirect('/dashboard.html');
+
+    Promise.all([
+      getRecentR365Rows(1)
+        .then(rows => { return rows.length > 0 ? runScrapeAndStore().then(() => {}) : runLevel0Sync().then(() => {}); })
+        .catch(e => console.warn('[warmup] R365:', e.message)),
+      getLocationRanking(todayBusinessDate(), todayBusinessDate())
+        .then(rows => { return rows.length > 0 ? ingestAllLocations(todayBusinessDate(), true).then(() => {}) : backfillHistory(7); })
+        .catch(e => console.warn('[warmup] Toast:', e.message)),
+      // Pre-fetch Outlook inbox so it's ready when they land on dashboard
+      getInbox(user.userId, user.name, { force: true })
+        .catch(e => console.warn('[warmup] Outlook inbox:', e.message)),
+    ]).then(() => console.log('[warmup] Microsoft login background sync complete')).catch(() => {});
+  } catch (err: any) {
+    res.status(500).send(`
+      <body style="font-family:Nunito,sans-serif;background:#1e1e2e;color:white;display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:1rem">
+        <div style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:2rem 2.5rem;text-align:center;max-width:440px">
+          <div style="font-size:2.5rem;margin-bottom:1rem">&#10060;</div>
+          <h2 style="font-size:1.3rem;margin-bottom:0.5rem">Sign-in failed</h2>
+          <p style="color:rgba(255,255,255,0.5);font-size:0.9rem">${err.message}</p>
+          <a href="/" style="display:inline-block;margin-top:1.5rem;background:#0078d4;color:white;padding:8px 20px;border-radius:8px;text-decoration:none;font-weight:600">Try again</a>
         </div>
       </body>`);
   }
@@ -213,27 +290,51 @@ app.post('/api/chat', async (req, res) => {
       let history   = toolConversations.get(convKey) || [];
 
       // Inject a brief orientation context so the LLM knows today's date & data availability
-      const today = todayBusinessDate();
-      const d7    = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
-      const d28   = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
+      const today    = todayBusinessDate();
+      const d7       = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
+      const d28      = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
+      const todayIso = toastDateToIso(today);
+      const d7iso    = toastDateToIso(d7);
       const dataAvailability =
         `R365 data spans May 2020 to today (26,000+ daily records across all 15 locations — labor, net sales, paidout, over/short). ` +
-        `Toast POS data in Neo4j covers recent months. ` +
+        `Toast POS data in Neo4j covers approximately 1 year of history (up to 365 days back). ` +
         `get_r365_window and get_reconciliation accept any YYYY-MM-DD date range with no cap. ` +
         `get_location_ranking, get_revenue_trend, and get_top_items accept any YYYYMMDD range within Toast history. ` +
         `Always use explicit date ranges in tool calls — never assume a short window is the limit.`;
-      const orientCtx = agent === 'finance'
+      const orientCtx = agent === 'bakery-sales'
         ? `Today: ${today} (YYYYMMDD). Last 7 days for reference: ${d7}–${today}. ${dataAvailability} ` +
-          `Use tools to fetch precise data rather than guessing. Generate charts where helpful.`
-        : agent === 'operations'
-        ? `Today: ${today} (YYYYMMDD). Last 7 days for reference: ${d7}–${today}. ${dataAvailability} ` +
-          `Start by calling get_location_ranking and get_r365_window to get revenue + labor data together, ` +
-          `then generate your Observations → Anomalies → Recommendations → Charts response.`
-        : agent === 'reports'
+          `Start by calling get_location_ranking (last 7 days) and get_revenue_trend in parallel. ` +
+          `Lead with total chain revenue, then location ranking. Flag any location > 15% below peers or prior period. ` +
+          `Include a location ranking bar chart and a revenue trend line chart.`
+        : agent === 'bakery-menu'
         ? `Today: ${today} (YYYYMMDD). Last 28 days for reference: ${d28}–${today}. ${dataAvailability} ` +
-          `Default to 28-day windows for recent operational views, but use longer ranges — quarterly, ` +
-          `year-over-year, or full history — when the user asks about trends, seasonality, or historical patterns. ` +
-          `Show week-over-week deltas. Connect patterns across sources.`
+          `Default to 28-day windows. Start by calling get_top_items (last 28 days, limit 25). ` +
+          `Lead with the top 10 items table (item / qty / revenue / mix%). Flag slow movers and concentration risk. ` +
+          `Include a bar chart of top items by revenue and a doughnut of category mix.`
+        : agent === 'bakery-labor'
+        ? `Today: ${todayIso} (YYYY-MM-DD). Last 7 days for R365: ${d7iso}–${todayIso}. ${dataAvailability} ` +
+          `Start by calling get_r365_window with startDate="${d7iso}" endDate="${todayIso}". ` +
+          `Lead with labor % ranked by location. Flag any > 35% as WARNING, > 40% as CRITICAL. ` +
+          `Include a bar chart of labor % by location with a reference line at 35%.`
+        : agent === 'bakery-finance'
+        ? `Today: ${todayIso} (YYYY-MM-DD for R365 tools; Toast tools use YYYYMMDD e.g. ${today}). ` +
+          `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. ${dataAvailability} ` +
+          `Start by calling get_r365_window (startDate="${d7iso}" endDate="${todayIso}") and get_reconciliation in parallel. ` +
+          `Lead with reconciliation match rate and any cash anomalies. Generate charts where helpful.`
+        : agent === 'bakery'
+        ? `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
+          `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. Last 28 days Toast: ${d28}–${today}. ${dataAvailability} ` +
+          `You are the Bakery LOB master. Pull from all departments in parallel: call get_location_ranking (${d7}–${today}), ` +
+          `get_r365_window (startDate="${d7iso}" endDate="${todayIso}"), ` +
+          `get_reconciliation (days=7), and search_emails for any urgent operational issues simultaneously. ` +
+          `Lead with the single most critical finding, then synthesize across Finance + Operations + Email. ` +
+          `Always include 2–3 charts.`
+        : agent === 'executive'
+        ? `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
+          `Last 28 days — R365: use ISO dates | Toast: ${d28}–${today}. ${dataAvailability} ` +
+          `You are the Executive Operations agent — cross-LOB, strategic view. ` +
+          `Pull the broadest data available: use get_r365_window (startDate/endDate as YYYY-MM-DD) for full chain overview, ` +
+          `get_location_ranking for ranking, search_emails for any cross-LOB issues. Synthesize at the ownership level.`
         : `Today: ${new Date().toISOString().slice(0, 10)}. ${dataAvailability}`;
 
       const enriched = `${orientCtx}\n\nUser: ${message}`;
@@ -344,6 +445,141 @@ app.get('/api/ops/stats', async (req, res) => {
   }
 });
 
+app.use('/api/bakery', requireAuth);
+
+// Bakery period drill-down: today | week | month
+// Returns top items (per-item sales), location ranking, trend, and summary for the period
+app.get('/api/bakery/drill', async (req, res) => {
+  const period = String(req.query.period || 'today');
+  const cacheKey = `bakery:drill:${period}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) { res.json(cached); return; }
+
+  try {
+    const todayNum  = todayBusinessDate();
+    const todayDate = new Date();
+    const todayIso  = toastDateToIso(todayNum);
+    let startNum: number;
+    let startIso: string;
+
+    if (period === 'week') {
+      const dow = todayDate.getDay();
+      const d   = new Date(todayDate);
+      d.setDate(d.getDate() - (dow === 0 ? 6 : dow - 1));
+      startNum = dateToBusinessDate(d);
+      startIso = toastDateToIso(startNum);
+    } else if (period === 'month') {
+      const d = new Date(todayDate.getFullYear(), todayDate.getMonth(), 1);
+      startNum = dateToBusinessDate(d);
+      startIso = toastDateToIso(startNum);
+    } else {
+      startNum = todayNum;
+      startIso = todayIso;
+    }
+
+    let [ranking, topItems, trend, r365Rows] = await Promise.all([
+      getLocationRanking(startNum, todayNum).catch(() => []),
+      getTopItems(startNum, todayNum, 25).catch(() => []),
+      period !== 'today' ? getRevenueTrend(startNum, todayNum).catch(() => []) : Promise.resolve([]),
+      getR365RowsInRange(startIso, todayIso).catch(() => []),
+    ]);
+
+    // ── Today-period live fallback when Neo4j is empty for today ──────────────
+    let drillTodayIsLive = false;
+    if (period === 'today' && (ranking as any[]).length === 0) {
+      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
+      const liveRows: any[] = [];
+      await Promise.all(
+        Object.entries(RESTAURANTS).map(async ([name, guid]) => {
+          try {
+            const orders = await fetchOrders(guid, String(todayNum));
+            let rev = 0, tips = 0, count = 0;
+            for (const o of orders) {
+              if (o.voided || o.deleted) continue;
+              count++;
+              for (const c of o.checks) {
+                const ct = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
+                rev  += (c.totalAmount || 0) - (c.taxAmount || 0) - ct;
+                tips += ct;
+              }
+            }
+            if (count > 0) liveRows.push({
+              location:     name,
+              totalRevenue: Math.round(rev    * 100) / 100,
+              totalOrders:  count,
+              avgCheck:     Math.round(rev / count * 100) / 100,
+              totalTips:    Math.round(tips   * 100) / 100,
+            });
+          } catch { /* skip */ }
+        })
+      );
+      ranking = liveRows;
+      drillTodayIsLive = true;
+      ingestAllLocations(todayNum, true).catch(() => {});
+    }
+
+    // Aggregate R365 per location for labor enrichment
+    const r365ByLoc: Record<string, { laborCost: number; netSales: number; guestCount: number }> = {};
+    let totalLaborCost = 0, totalNetSales = 0;
+    for (const r of r365Rows) {
+      if (!r365ByLoc[r.location]) r365ByLoc[r.location] = { laborCost: 0, netSales: 0, guestCount: 0 };
+      r365ByLoc[r.location].laborCost  += r.laborCost  || 0;
+      r365ByLoc[r.location].netSales   += r.netSales   || 0;
+      r365ByLoc[r.location].guestCount += r.guestCount || 0;
+      totalLaborCost += r.laborCost || 0;
+      totalNetSales  += r.netSales  || 0;
+    }
+
+    const enrichedRanking = ranking.map((r: any) => {
+      const agg = r365ByLoc[r.location];
+      return {
+        location:     r.location,
+        totalRevenue: r.totalRevenue != null ? Number(r.totalRevenue) : null,
+        totalOrders:  r.totalOrders  != null ? Number(r.totalOrders)  : null,
+        avgCheck:     r.avgCheck     != null ? Number(r.avgCheck)     : null,
+        laborPct:     agg && agg.netSales > 0
+          ? Math.round((agg.laborCost / agg.netSales) * 10000) / 100 : null,
+        guestCount: agg?.guestCount ?? null,
+      };
+    });
+
+    const totalRevenue = enrichedRanking.reduce((s, r) => s + Number(r.totalRevenue || 0), 0);
+    const totalOrders  = enrichedRanking.reduce((s, r) => s + Number(r.totalOrders  || 0), 0);
+
+    const payload = {
+      period,
+      dateRange: { from: startNum, to: todayNum },
+      summary: {
+        totalRevenue: Math.round(totalRevenue * 100) / 100,
+        totalOrders:  totalOrders || null,
+        avgCheck:     totalOrders > 0 ? Math.round(totalRevenue / totalOrders * 100) / 100 : null,
+        laborPct:     totalNetSales > 0
+          ? Math.round((totalLaborCost / totalNetSales) * 10000) / 100 : null,
+      },
+      ranking: enrichedRanking,
+      topItems: topItems.map((i: any) => ({
+        item:         i.item,
+        category:     i.category,
+        totalQty:     Number(i.totalQty),
+        totalRevenue: Number(i.totalRevenue),
+      })),
+      trend,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    const drillTtl = drillTodayIsLive ? 30_000 : 60_000;
+    if (!drillTodayIsLive) {
+      cacheSet(cacheKey, payload, drillTtl);
+    } else {
+      _cache.set(cacheKey, { data: payload, expires: Date.now() + drillTtl });
+    }
+    res.json(payload);
+  } catch (err: any) {
+    console.error('[/api/bakery/drill] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Combined ops dashboard: email + Toast 7-day snapshot + R365 labor
 app.get('/api/ops/dashboard', async (req, res) => {
   const cached = cacheGet('ops:dashboard');
@@ -401,9 +637,45 @@ app.get('/api/ops/dashboard', async (req, res) => {
       orders:  toRevenue(t.orders),
     }));
 
-    // Today vs yesterday revenue
-    const todayRevenue = trendPoints.find((t: any) => t.date === today)?.revenue ?? null;
+    // Today vs yesterday revenue — fall back to live Toast API when Neo4j
+    // hasn't ingested today's orders yet (normal mid-day NRT gap).
+    let todayRevenue: number | null = trendPoints.find((t: any) => t.date === today)?.revenue ?? null;
+    let opsTodayIsLive = false;
+    if (todayRevenue === null) {
+      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
+      let liveRev = 0, liveCount = 0;
+      await Promise.all(
+        Object.entries(RESTAURANTS).map(async ([, guid]) => {
+          try {
+            const orders = await fetchOrders(guid, String(today));
+            for (const o of orders) {
+              if (o.voided || o.deleted) continue;
+              liveCount++;
+              for (const c of o.checks) {
+                const ct = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
+                liveRev += (c.totalAmount || 0) - (c.taxAmount || 0) - ct;
+              }
+            }
+          } catch { /* skip */ }
+        })
+      );
+      if (liveCount > 0) {
+        todayRevenue = Math.round(liveRev * 100) / 100;
+        opsTodayIsLive = true;
+        ingestAllLocations(today, true).catch(() => {});
+      }
+    }
     const yesterdayRevenue = trendPoints.find((t: any) => t.date === yesterday)?.revenue ?? null;
+
+    // If today came from live API and isn't already in the trend, inject it so
+    // the 7-day chart shows today's bar rather than ending at yesterday.
+    if (opsTodayIsLive && todayRevenue !== null) {
+      const alreadyInTrend = trendPoints.some((t: any) => t.date === today);
+      if (!alreadyInTrend) {
+        trendPoints.push({ date: today, revenue: todayRevenue, orders: null });
+        trendPoints.sort((a: any, b: any) => a.date - b.date);
+      }
+    }
 
     // R365 labor by location
     const windowStart = toastDateToIso(d7);
@@ -448,6 +720,7 @@ app.get('/api/ops/dashboard', async (req, res) => {
         ranking: enrichedRanking,
         trend: trendPoints,
         todayRevenue,
+        todayIsLive: opsTodayIsLive,
         yesterdayRevenue,
         totalRevenue7d: enrichedRanking.reduce((s: number, r: any) => s + (r.totalRevenue || 0), 0),
         sourceBreakdown,
@@ -461,7 +734,12 @@ app.get('/api/ops/dashboard', async (req, res) => {
       fetchedAt: new Date().toISOString(),
     };
 
-    cacheSet('ops:dashboard', result, 5 * 60 * 1000); // 5-min cache
+    const opsTtl = opsTodayIsLive ? 30_000 : 5 * 60 * 1000;
+    if (!opsTodayIsLive) {
+      cacheSet('ops:dashboard', result, opsTtl);         // in-memory + snapshot
+    } else {
+      _cache.set('ops:dashboard', { data: result, expires: Date.now() + opsTtl }); // in-memory only
+    }
     res.json(result);
   } catch (err: any) {
     console.error('[/api/ops/dashboard] Error:', err.message);
@@ -487,469 +765,85 @@ app.get('/api/ops/reconciliation', async (req, res) => {
   }
 });
 
-// ─── Reports / Topics endpoint ───────────────────────────────────────────────
+// ─── DSS Reconciliation Workflow ─────────────────────────────────────────────
 
-app.use('/api/reports', requireAuth);
+app.use('/api/reconciliation', requireAuth);
 
-app.get('/api/reports/topics', async (req, res) => {
-  try {
-    const user = req.session.user!;
-    const inbox = await getInbox(user.userId, user.name);
-    const allEmails = [...inbox.urgent, ...inbox.high, ...inbox.normal, ...inbox.low, ...inbox.junk];
+// SSE stream — runs the full DSS workflow and streams events in real time
+app.get('/api/reconciliation/workflow/stream', async (req, res) => {
+  const date = String(req.query.date || '');
 
-    // ── Role detection: analyze email patterns ──
-    const categories = new Set(allEmails.map(e => e.category));
-    const businessLines = new Set(allEmails.map(e => e.businessLine));
-    const hasFinancial = allEmails.some(e => e.category === 'financial');
-    const hasLegal = allEmails.some(e => e.category === 'legal_compliance');
-    const hasHR = allEmails.some(e => e.category === 'hr_staffing');
-    const hasVendor = allEmails.some(e => e.category === 'vendor_supplier');
-    const actionCount = allEmails.filter(e => e.actionNeeded && e.actionNeeded !== 'None').length;
-    const accountCount = Object.keys(inbox.byAccount).length;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no'); // disable nginx buffering on Cloud Run
+  res.flushHeaders();
 
-    const ceoScore =
-      (businessLines.size > 1 ? 2 : 0) +
-      (accountCount > 2 ? 2 : 0) +
-      (hasFinancial ? 1 : 0) +
-      (hasLegal ? 2 : 0) +
-      (hasHR ? 1 : 0) +
-      (hasVendor ? 1 : 0) +
-      (categories.size > 4 ? 2 : 0) +
-      (actionCount > allEmails.length * 0.3 ? 1 : 0);
-
-    const userRole = ceoScore >= 5 ? 'executive' : ceoScore >= 3 ? 'manager' : 'individual';
-
-    // ── Topic clustering: try graph communities, fall back to category grouping ──
-    let topics: Array<{
-      id: string; name: string; count: number; unread: number;
-      urgency: string; topSenders: string[]; tags: string[];
-      actionRequired: number; latestSubject: string;
-    }>;
-    let clusteringMethod = 'category'; // track which method was used
-
-    const gdsCheck = await canRunCommunityDetection(user.userId);
-    if (gdsCheck.available) {
-      // Try cached communities first, run detection if stale or missing
-      const forceRefresh = req.query.refresh === '1';
-      let communityTopics = forceRefresh ? null : await getCachedCommunities(user.userId);
-      if (!communityTopics) {
-        const result = await detectCommunities(user.userId);
-        communityTopics = result.topics;
-      }
-
-      if (communityTopics && communityTopics.length > 0) {
-        clusteringMethod = 'gds-louvain';
-        // Build an inbox email lookup by uid for enrichment
-        const emailLookup = new Map(allEmails.map(e => [e.uid, e]));
-
-        topics = communityTopics.map(ct => {
-          const senders = new Set<string>();
-          const tags = new Set<string>();
-          let urgency = 'low';
-          let unread = 0;
-          let actionRequired = 0;
-          let latestSubject = '';
-
-          for (const ge of ct.emails) {
-            // Try to match back to inbox email for live priority/read state
-            const inboxEmail = emailLookup.get(ge.uid);
-            const sender = ge.fromName || ge.from;
-            if (sender) senders.add(sender);
-
-            const emailTags = ge.tags || (inboxEmail as any)?.tags || [];
-            for (const tag of emailTags) tags.add(tag);
-
-            const emailUrgency = ge.urgency || (inboxEmail as any)?.priority;
-            if (emailUrgency === 'urgent') urgency = 'urgent';
-            else if (emailUrgency === 'high' && urgency !== 'urgent') urgency = 'high';
-            else if (emailUrgency === 'normal' && urgency === 'low') urgency = 'normal';
-
-            if (ge.isRead === false || (inboxEmail && !(inboxEmail as any).isRead)) unread++;
-
-            const action = ge.actionRequired || (inboxEmail as any)?.actionNeeded;
-            if (action && action !== 'None') actionRequired++;
-
-            if (!latestSubject) latestSubject = ge.subject || '';
-          }
-
-          return {
-            id: `community-${ct.communityId}`,
-            name: ct.label,
-            count: ct.emails.length,
-            unread,
-            urgency,
-            topSenders: [...senders].slice(0, 3),
-            tags: [...tags].slice(0, 5),
-            actionRequired,
-            latestSubject,
-          };
-        })
-        .filter(t => t.count > 0)
-        .sort((a, b) => {
-          const urgencyOrder: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
-          return (urgencyOrder[a.urgency] || 3) - (urgencyOrder[b.urgency] || 3) || b.count - a.count;
-        });
-      } else {
-        // GDS ran but produced no communities — fall through to category grouping
-        topics = buildCategoryTopics(allEmails);
-      }
-    } else {
-      // GDS not available — use category grouping
-      topics = buildCategoryTopics(allEmails);
-    }
-
-    // ── Sender analysis ──
-    const senderMap: Record<string, { count: number; urgent: number; categories: Set<string> }> = {};
-    for (const e of allEmails) {
-      const sender = e.fromName || e.from;
-      if (!senderMap[sender]) senderMap[sender] = { count: 0, urgent: 0, categories: new Set() };
-      senderMap[sender].count++;
-      if (e.priority === 'urgent' || e.priority === 'high') senderMap[sender].urgent++;
-      senderMap[sender].categories.add(e.category);
-    }
-
-    const topSenders = Object.entries(senderMap)
-      .map(([name, s]) => ({ name, count: s.count, urgent: s.urgent, categories: [...s.categories] }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5);
-
-    // ── Trend detection ──
-    const trends: Array<{ type: string; label: string; detail: string }> = [];
-    if (inbox.urgent.length > 0) {
-      trends.push({ type: 'alert', label: 'Urgent Items', detail: `${inbox.urgent.length} email(s) need immediate action` });
-    }
-    const pendingActions = allEmails.filter(e => e.actionNeeded && e.actionNeeded !== 'None');
-    if (pendingActions.length > 2) {
-      trends.push({ type: 'warning', label: 'Action Backlog', detail: `${pendingActions.length} emails awaiting your response` });
-    }
-    if (inbox.junk.length > allEmails.length * 0.3) {
-      trends.push({ type: 'info', label: 'High Noise Ratio', detail: `${Math.round(inbox.junk.length / allEmails.length * 100)}% of inbox is junk/promo` });
-    }
-
-    // ── Per-inbox breakdown ──
-    const inboxMap: Record<string, { label: string; emails: typeof allEmails }> = {};
-    for (const e of allEmails) {
-      const key = e.accountLabel || e.businessLine || 'Unknown';
-      if (!inboxMap[key]) inboxMap[key] = { label: key, emails: [] };
-      inboxMap[key].emails.push(e);
-    }
-
-    const inboxes = Object.entries(inboxMap).map(([key, data]) => {
-      const emails = data.emails;
-      const unread = emails.filter(e => !e.isRead).length;
-      const urgent = emails.filter(e => e.priority === 'urgent').length;
-      const high = emails.filter(e => e.priority === 'high').length;
-      const actions = emails.filter(e => e.actionNeeded && e.actionNeeded !== 'None').length;
-
-      // Category breakdown within this inbox
-      const cats: Record<string, number> = {};
-      for (const e of emails) {
-        const cat = e.category || 'other';
-        cats[cat] = (cats[cat] || 0) + 1;
-      }
-
-      // Top senders within this inbox
-      const senders: Record<string, number> = {};
-      for (const e of emails) {
-        const s = e.fromName || e.from;
-        if (s) senders[s] = (senders[s] || 0) + 1;
-      }
-      const inboxTopSenders = Object.entries(senders)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 3)
-        .map(([name, count]) => ({ name, count }));
-
-      // Topics for this inbox (filter from global topics by matching emails)
-      const inboxUids = new Set(emails.map(e => e.uid));
-      const inboxTopics = topics
-        .map(t => {
-          // For community-based topics, we don't have uid lists — use businessLine match
-          // For category topics, filter by the emails in this inbox
-          return t;
-        })
-        .filter(t => t.count > 0);
-
-      return {
-        id: key,
-        label: data.label,
-        businessLine: emails[0]?.businessLine || key,
-        count: emails.length,
-        unread,
-        urgent,
-        high,
-        actionRequired: actions,
-        categories: cats,
-        topSenders: inboxTopSenders,
-        latestSubject: emails[0]?.subject || '',
-        latestFrom: emails[0]?.fromName || emails[0]?.from || '',
-      };
-    }).sort((a, b) => {
-      // Sort by urgency first, then count
-      if (a.urgent !== b.urgent) return b.urgent - a.urgent;
-      return b.count - a.count;
-    });
-
-    res.json({
-      userRole,
-      ceoScore,
-      totalEmails: allEmails.length,
-      totalUnread: inbox.totalUnread,
-      inboxes,
-      topics,
-      topSenders,
-      trends,
-      clusteringMethod,
-      fetchedAt: inbox.fetchedAt,
-    });
-  } catch (err: any) {
-    console.error('[/api/reports/topics] Error:', err.message);
-    res.status(500).json({ detail: err.message });
-  }
-});
-
-// ─── Reports: 4-week business intelligence endpoint ──────────────────────────
-
-app.get('/api/reports/insights', async (req, res) => {
-  const cached = cacheGet('reports:insights');
-  if (cached) { res.json(cached); return; }
-
-  try {
-    const user = req.session.user!;
-    const now  = new Date();
-    const today = todayBusinessDate();
-
-    // Week boundaries: w4 = most recent 7 days, w1 = oldest (21-28 days ago)
-    const day = (offset: number) => dateToBusinessDate(new Date(now.getTime() - offset * 86400000));
-    const w1s = day(27), w1e = day(21);
-    const w2s = day(20), w2e = day(14);
-    const w3s = day(13), w3e = day(7);
-    const w4s = day(6),  w4e = day(0);
-    const d28 = day(27);
-
-    // Current month for pace calculation
-    const monthStart = dateToBusinessDate(new Date(now.getFullYear(), now.getMonth(), 1));
-
-    const isoFromBd = (bd: number) => { const s = String(bd); return `${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}`; };
-    const d28Iso   = isoFromBd(d28);
-    const todayIso = isoFromBd(today);
-    const [trend30, dailyByLoc, r365Rows, topItems30, inbox] = await Promise.all([
-      getRevenueTrend(d28, today).catch(() => []),
-      getDailyRevenue(d28, today).catch(() => []),
-      getR365RowsInRange(d28Iso, todayIso).catch(() => []),
-      getTopItems(d28, today, 10).catch(() => []),
-      getInbox(user.userId, user.name).catch(() => null),
-    ]);
-
-    const toN = (v: any) => v != null ? Number(v) : 0;
-
-    // Chain-level daily trend
-    const trendPoints = (trend30 as any[]).map(t => ({
-      date: toN(t.date), revenue: toN(t.revenue), orders: toN(t.orders),
-    }));
-
-    const sumRev = (s: number, e: number) =>
-      trendPoints.filter(t => t.date >= s && t.date <= e).reduce((acc, t) => acc + t.revenue, 0);
-    const sumOrd = (s: number, e: number) =>
-      trendPoints.filter(t => t.date >= s && t.date <= e).reduce((acc, t) => acc + t.orders, 0);
-
-    const w1rev = sumRev(w1s, w1e), w2rev = sumRev(w2s, w2e);
-    const w3rev = sumRev(w3s, w3e), w4rev = sumRev(w4s, w4e);
-
-    // Toast WoW is reliable only when the prior week has ≥20% of current week revenue.
-    // If Toast history is sparse (e.g. Neo4j backfill is recent), fall back to R365 net sales.
-    // R365 WoW is computed after laborWeeks is built below — placeholder here, filled after.
-    const toastWowReliable = w3rev > 0 && w3rev >= w4rev * 0.2;
-
-    // Monthly pace
-    const monthRevenue = trendPoints
-      .filter(t => t.date >= monthStart && t.date <= today)
-      .reduce((s, t) => s + t.revenue, 0);
-    const daysElapsed  = now.getDate();
-    const daysInMonth  = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-    const projectedRev = daysElapsed > 0 ? (monthRevenue / daysElapsed) * daysInMonth : 0;
-
-    // Per-location weekly revenue from daily data
-    const locDailyMap: Record<string, Record<number, number>> = {};
-    for (const row of dailyByLoc as any[]) {
-      const loc  = row.location as string;
-      const date = toN(row.date);
-      if (!locDailyMap[loc]) locDailyMap[loc] = {};
-      locDailyMap[loc][date] = (locDailyMap[loc][date] || 0) + toN(row.revenue);
-    }
-
-    const locWeekRev = (loc: string, s: number, e: number) =>
-      Object.entries(locDailyMap[loc] || {})
-        .filter(([d]) => Number(d) >= s && Number(d) <= e)
-        .reduce((acc, [, r]) => acc + r, 0);
-
-    const locationTrajectory = Object.keys(locDailyMap).map(location => {
-      const w = [w1s,w1e,w2s,w2e,w3s,w3e,w4s,w4e];
-      const weeks = [
-        Math.round(locWeekRev(location, w[0], w[1]) * 100) / 100,
-        Math.round(locWeekRev(location, w[2], w[3]) * 100) / 100,
-        Math.round(locWeekRev(location, w[4], w[5]) * 100) / 100,
-        Math.round(locWeekRev(location, w[6], w[7]) * 100) / 100,
-      ];
-      const [, , prev, curr] = weeks;
-      const delta = prev > 0 ? Math.round(((curr - prev) / prev) * 1000) / 10 : 0;
-      return {
-        location,
-        weeks,
-        current: weeks[3],
-        trend: delta > 5 ? 'up' : delta < -5 ? 'down' : 'flat',
-        delta,
-      };
-    }).sort((a, b) => b.current - a.current);
-
-    // R365 labor by week
-    const bdToIso = (bd: number) => {
-      const s = String(bd);
-      return `${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}`;
-    };
-    const [w1si, w1ei, w2si, w2ei, w3si, w3ei, w4si, w4ei] =
-      [w1s,w1e,w2s,w2e,w3s,w3e,w4s,w4e].map(bdToIso);
-    const laborWeeks = [
-      { label: '3 weeks ago', lc: 0, ns: 0 }, { label: '2 weeks ago', lc: 0, ns: 0 },
-      { label: 'Last week',   lc: 0, ns: 0 }, { label: 'This week',   lc: 0, ns: 0 },
-    ];
-    const wRanges = [[w1si,w1ei],[w2si,w2ei],[w3si,w3ei],[w4si,w4ei]];
-    for (const row of r365Rows as any[]) {
-      for (let i = 0; i < 4; i++) {
-        if (row.date >= wRanges[i][0] && row.date <= wRanges[i][1]) {
-          laborWeeks[i].lc += row.laborCost || 0;
-          laborWeeks[i].ns += row.netSales  || 0;
-        }
-      }
-    }
-    // R365 weekly net sales (full history — always reliable)
-    const r365w3 = laborWeeks[2].ns, r365w4 = laborWeeks[3].ns;
-    const r365WowDelta = r365w3 > 0 ? Math.round(((r365w4 - r365w3) / r365w3) * 1000) / 10 : null;
-
-    const wowDelta    = toastWowReliable ? (w3rev > 0 ? Math.round(((w4rev - w3rev) / w3rev) * 1000) / 10 : 0) : (r365WowDelta ?? 0);
-    const wowSource   = toastWowReliable ? 'toast' : 'r365';
-    const trajectory  = wowDelta > 5 ? 'growing' : wowDelta < -5 ? 'declining' : 'stable';
-
-    // When Toast history is sparse, substitute R365 net sales as the weekly revenue bars
-    const weeklyRevenueSource = toastWowReliable ? [
-      { label: '3 weeks ago', revenue: Math.round(w1rev*100)/100 },
-      { label: '2 weeks ago', revenue: Math.round(w2rev*100)/100 },
-      { label: 'Last week',   revenue: Math.round(w3rev*100)/100 },
-      { label: 'This week',   revenue: Math.round(w4rev*100)/100 },
-    ] : laborWeeks.map(w => ({ label: w.label, revenue: Math.round(w.ns*100)/100 }));
-
-    const laborByWeek = laborWeeks.map(w => ({
-      label:    w.label,
-      laborPct: w.ns > 0 ? Math.round((w.lc / w.ns) * 10000) / 100 : null,
-    }));
-
-    // Email intelligence
-    const emailStats = inbox ? (() => {
-      const all = [...inbox.urgent, ...inbox.high, ...inbox.normal, ...inbox.low, ...inbox.junk];
-      const actionItems = all.filter(e => e.actionNeeded && e.actionNeeded !== 'None');
-      const catBreak = all.reduce((m: Record<string, number>, e: any) => {
-        m[e.category] = (m[e.category] || 0) + 1; return m;
-      }, {});
-      return {
-        total: all.length,
-        urgent: inbox.urgent.length,
-        actionRequired: actionItems.length,
-        topCategories: Object.entries(catBreak)
-          .sort((a, b) => (b[1] as number) - (a[1] as number))
-          .slice(0, 5)
-          .map(([cat, count]) => ({ cat: cat.replace(/_/g, ' '), count })),
-        urgentItems: inbox.urgent.slice(0, 3).map((e: any) => ({
-          subject: e.subject || '',
-          from:    e.fromName || e.from || '',
-        })),
-      };
-    })() : null;
-
-    const result = {
-      trajectory,
-      wowDelta,
-      wowSource,
-      weeklyRevenue: weeklyRevenueSource,
-      trend30: trendPoints,
-      monthlyPace: {
-        current:    Math.round(monthRevenue * 100) / 100,
-        projected:  Math.round(projectedRev  * 100) / 100,
-        daysElapsed,
-        daysInMonth,
-        pctComplete: Math.round((daysElapsed / daysInMonth) * 100),
-      },
-      locationTrajectory,
-      laborByWeek,
-      topItems: (topItems30 as any[]).map(r => ({
-        item: r.item, totalQty: toN(r.totalQty), totalRevenue: toN(r.totalRevenue),
-      })),
-      email: emailStats,
-      fetchedAt: new Date().toISOString(),
-    };
-
-    cacheSet('reports:insights', result, 10 * 60 * 1000); // 10-min cache
-    res.json(result);
-  } catch (err: any) {
-    console.error('[/api/reports/insights] Error:', err.message);
-    res.status(500).json({ detail: err.message });
-  }
-});
-
-// ─── Category-based topic fallback (used when GDS is not available) ──────────
-
-function buildCategoryTopics(allEmails: Array<any>) {
-  const topicMap: Record<string, { emails: typeof allEmails; urgency: string; senders: Set<string>; tags: Set<string> }> = {};
-
-  for (const e of allEmails) {
-    const topicKey = e.category || 'other';
-    if (!topicMap[topicKey]) {
-      topicMap[topicKey] = { emails: [], urgency: 'low', senders: new Set(), tags: new Set() };
-    }
-    topicMap[topicKey].emails.push(e);
-
-    const senderName = e.fromName || e.from;
-    if (senderName) topicMap[topicKey].senders.add(senderName);
-    for (const tag of e.tags || []) topicMap[topicKey].tags.add(tag);
-
-    if (e.priority === 'urgent') topicMap[topicKey].urgency = 'urgent';
-    else if (e.priority === 'high' && topicMap[topicKey].urgency !== 'urgent') topicMap[topicKey].urgency = 'high';
-    else if (e.priority === 'normal' && topicMap[topicKey].urgency === 'low') topicMap[topicKey].urgency = 'normal';
-  }
-
-  const topicNames: Record<string, string> = {
-    action_required: 'Action Required',
-    financial: 'Financial',
-    legal_compliance: 'Legal & Compliance',
-    operations: 'Operations',
-    hr_staffing: 'HR & Staffing',
-    vendor_supplier: 'Vendors & Suppliers',
-    customer: 'Customer Communications',
-    newsletter_promo: 'Newsletters & Promos',
-    internal: 'Internal',
-    notification: 'Notifications',
-    spam_junk: 'Spam & Junk',
-    other: 'Other',
+  const send = (event: object) => {
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+    (res as any).flush?.(); // flush if available (compression middleware)
   };
 
-  return Object.entries(topicMap)
-    .map(([key, t]) => ({
-      id: key,
-      name: topicNames[key] || key.replace(/_/g, ' '),
-      count: t.emails.length,
-      unread: t.emails.filter(e => !e.isRead).length,
-      urgency: t.urgency,
-      topSenders: [...t.senders].slice(0, 3),
-      tags: [...t.tags].slice(0, 5),
-      actionRequired: t.emails.filter(e => e.actionNeeded && e.actionNeeded !== 'None').length,
-      latestSubject: t.emails[0]?.subject || '',
-    }))
-    .filter(t => t.count > 0)
-    .sort((a, b) => {
-      const urgencyOrder: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
-      return (urgencyOrder[a.urgency] || 3) - (urgencyOrder[b.urgency] || 3) || b.count - a.count;
-    });
-}
+  try {
+    for await (const event of runDSSWorkflow(date || undefined)) {
+      send(event);
+    }
+  } catch (err: any) {
+    send({ type: 'error', message: err.message });
+  } finally {
+    res.end();
+  }
+});
 
-// ─── Add additional Gmail account ────────────────────────────────────────────
+// Approve & save — runs Playwright to save approved DSS entries in R365
+app.post('/api/reconciliation/workflow/approve', async (req, res) => {
+  const { date, locations, depositAmounts } = req.body as { date?: string; locations?: string[]; depositAmounts?: Record<string, number> };
+  if (!locations || !Array.isArray(locations) || locations.length === 0) {
+    res.status(400).json({ error: 'locations array required' });
+    return;
+  }
+  const targetDate = date || new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  try {
+    const result = await approveDSSEntries(targetDate, locations, depositAmounts);
+    res.json(result);
+  } catch (err: any) {
+    console.error('[/api/reconciliation/workflow/approve] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── Menu items endpoint ─────────────────────────────────────────────────────
+// Lightweight endpoint for the Menu agent dashboard — top items only, no BI overhead.
+
+app.use('/api/menu', requireAuth);
+
+app.get('/api/menu/items', async (req, res) => {
+  const cached = cacheGet('menu:items');
+  if (cached) { res.json(cached); return; }
+  try {
+    const today = todayBusinessDate();
+    const d28   = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
+    const items = await getTopItems(d28, today, 20).catch(() => []);
+    const toN = (v: any) => v != null ? Number(v) : 0;
+    const result = {
+      topItems: (items as any[]).map(r => ({
+        item:         r.item,
+        category:     r.category || '',
+        totalQty:     toN(r.totalQty),
+        totalRevenue: toN(r.totalRevenue),
+      })),
+      dateRange: { from: d28, to: today },
+      fetchedAt: new Date().toISOString(),
+    };
+    cacheSet('menu:items', result, 10 * 60 * 1000); // 10-min cache
+    res.json(result);
+  } catch (err: any) {
+    console.error('[/api/menu/items] Error:', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Email account setup ──────────────────────────────────────────────────────
 
 app.get('/auth/setup', async (req, res) => {
   if (!req.session.user) { res.redirect('/'); return; }
@@ -958,20 +852,27 @@ app.get('/auth/setup', async (req, res) => {
   const accounts = await getUserAccounts(user.userId);
 
   const rows = accounts.map(a => {
-    const authorized = hasToken(user.userId, a.id);
+    const isOutlook = a.provider === 'outlook';
+    const authorized = isOutlook
+      ? hasOutlookToken(user.userId, a.id)
+      : hasToken(user.userId, a.id);
     const icon = authorized ? '\u2705' : '\u274C';
+    const providerBadge = isOutlook
+      ? `<span style="font-size:0.7rem;background:rgba(0,120,212,0.2);color:#4da6ff;padding:2px 7px;border-radius:4px;font-weight:700">OUTLOOK</span>`
+      : `<span style="font-size:0.7rem;background:rgba(234,67,53,0.2);color:#f47a7a;padding:2px 7px;border-radius:4px;font-weight:700">GMAIL</span>`;
     const status = authorized
       ? `<span style="color:#00b894">Connected</span>`
       : `<span style="color:#f47a7a">No token</span>`;
     return `<tr style="border-bottom:1px solid rgba(255,255,255,0.06)">
       <td style="padding:12px 16px">${icon}</td>
-      <td style="padding:12px 16px;font-weight:600">${a.label}</td>
+      <td style="padding:12px 16px;font-weight:600">${a.label} ${providerBadge}</td>
       <td style="padding:12px 16px;color:rgba(255,255,255,0.5);font-size:0.85rem">${a.email}</td>
       <td style="padding:12px 16px">${status}</td>
     </tr>`;
   }).join('');
 
-  const addUrl = getAuthUrl(user.userId);
+  const gmailUrl = getAuthUrl(user.userId);
+  const outlookUrl = getMicrosoftAuthUrl(user.userId);
 
   res.send(`<!DOCTYPE html>
 <html>
@@ -988,18 +889,30 @@ app.get('/auth/setup', async (req, res) => {
     a { color: #f47a7a; }
     .back { display:inline-block; margin-bottom:1.5rem; color: rgba(255,255,255,0.4); text-decoration:none; font-size:0.85rem; }
     .back:hover { color: white; }
-    .btn-add { display:inline-block; margin-top:1.5rem; background:#dd3333; color:white; padding:10px 20px; border-radius:8px; text-decoration:none; font-weight:600; }
+    .actions { display:flex; gap:0.75rem; margin-top:1.5rem; flex-wrap:wrap; }
+    .btn-add { display:inline-flex; align-items:center; gap:0.5rem; background:#dd3333; color:white; padding:10px 20px; border-radius:8px; text-decoration:none; font-weight:600; }
+    .btn-ms { display:inline-flex; align-items:center; gap:0.5rem; background:rgba(0,120,212,0.2); border:1px solid rgba(0,120,212,0.4); color:white; padding:10px 20px; border-radius:8px; text-decoration:none; font-weight:600; }
+    .btn-ms:hover { background:rgba(0,120,212,0.35); }
   </style>
 </head>
 <body>
   <a href="/dashboard.html" class="back">&larr; Back to Command Center</a>
   <h1>&#9993; Your Email Accounts</h1>
-  <p>Your connected Gmail accounts. Add more accounts to expand the Email agent's access.</p>
+  <p>Connected Gmail and Outlook accounts. Add accounts to expand the Email agent's access.</p>
   ${accounts.length > 0 ? `<table>
     <thead><tr><th></th><th>Account</th><th>Email</th><th>Status</th></tr></thead>
     <tbody>${rows}</tbody>
-  </table>` : '<p>No accounts connected yet.</p>'}
-  <a href="${addUrl}" class="btn-add">+ Add Gmail Account</a>
+  </table>` : '<p style="color:rgba(255,255,255,0.4)">No accounts connected yet.</p>'}
+  <div class="actions">
+    <a href="${gmailUrl}" class="btn-add">
+      <svg width="16" height="16" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+      + Add Gmail Account
+    </a>
+    <a href="${outlookUrl}" class="btn-ms">
+      <svg width="16" height="16" viewBox="0 0 21 21"><rect x="1" y="1" width="9" height="9" fill="#F25022"/><rect x="11" y="1" width="9" height="9" fill="#7FBA00"/><rect x="1" y="11" width="9" height="9" fill="#00A4EF"/><rect x="11" y="11" width="9" height="9" fill="#FFB900"/></svg>
+      + Add Outlook Account
+    </a>
+  </div>
 </body>
 </html>`);
 });
@@ -1084,6 +997,93 @@ app.get('/auth/google/callback', async (req, res) => {
   }
 });
 
+// Outlook callback — for adding additional Outlook accounts when already logged in
+app.get('/auth/outlook/callback', async (req, res) => {
+  const code = String(req.query.code || '');
+  const state = String(req.query.state || '');
+  const error = String(req.query.error || '');
+
+  if (error) {
+    res.status(400).send(`<body style="font-family:sans-serif;background:#1e1e2e;color:white;padding:2rem">
+      <h2>&#10060; Microsoft authorization cancelled</h2>
+      <p>${req.query.error_description || error}</p>
+      <a href="/auth/setup" style="color:#4da6ff">Back to Setup</a></body>`);
+    return;
+  }
+
+  if (!code || !state) { res.status(400).send('Missing code or state'); return; }
+
+  const userId = state.replace('add:', '');
+  if (!userId || !req.session.user || req.session.user.userId !== userId) {
+    res.status(403).send('Invalid session. Please sign in again.');
+    return;
+  }
+
+  try {
+    const token = await handleOutlookCallback(code, userId, 'pending');
+    const actualEmail = token.email || '';
+    const accountId = emailToAccountId(actualEmail);
+
+    // Re-save under correct accountId
+    const { saveOutlookToken } = await import('./email/outlook-oauth.js');
+    saveOutlookToken(userId, accountId, { ...token, email: actualEmail });
+
+    const { upsertEmailAccount } = await import('./db/mongo.js');
+    await upsertEmailAccount({
+      _id: accountId,
+      userId,
+      address: actualEmail,
+      provider: 'outlook',
+      label: token.display_name || actualEmail.split('@')[0],
+      businessLine: actualEmail,
+    });
+    await write(EMAIL_QUERIES.registerEmailAccount, {
+      userId,
+      accountId,
+      address: actualEmail,
+      label: token.display_name || actualEmail.split('@')[0],
+      businessLine: actualEmail,
+    });
+
+    invalidateCache(userId);
+
+    // Background: fetch last 50 Outlook emails immediately so they're ready
+    const sessionUser = req.session.user!;
+    getInbox(sessionUser.userId, sessionUser.name, { force: true })
+      .then(() => console.log(`[outlook] Initial 50-email sync complete for ${actualEmail}`))
+      .catch(e => console.warn(`[outlook] Initial sync failed for ${actualEmail}:`, e.message));
+
+    res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <title>Outlook Connected!</title>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;900&display=swap" rel="stylesheet">
+  <style>body{font-family:Nunito,sans-serif;background:#1e1e2e;color:white;display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:1rem;}
+  .card{background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:2rem 2.5rem;text-align:center;max-width:440px;}
+  h2{font-size:1.3rem;margin-bottom:0.5rem;} p{color:rgba(255,255,255,0.5);font-size:0.9rem;}
+  a{display:inline-block;margin-top:1.5rem;background:#0078d4;color:white;padding:8px 20px;border-radius:8px;text-decoration:none;font-weight:600;}</style>
+</head>
+<body>
+  <div class="card">
+    <div style="font-size:2.5rem;margin-bottom:1rem">&#9989;</div>
+    <h2>Outlook connected!</h2>
+    <p>Authorized as <strong>${actualEmail}</strong>.<br>The Email agent can now access this inbox.</p>
+    <a href="/auth/setup">Back to Setup</a>
+    &nbsp;
+    <a href="/dashboard.html" style="background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.12)">Open Command Center</a>
+  </div>
+</body>
+</html>`);
+  } catch (err: any) {
+    res.status(500).send(`
+      <body style="font-family:sans-serif;background:#1e1e2e;color:white;padding:2rem">
+        <h2>&#10060; Outlook authorization failed</h2>
+        <p>${err.message}</p>
+        <a href="/auth/setup" style="color:#4da6ff">Back to Setup</a>
+      </body>`);
+  }
+});
+
 // ─── Email agent routes ───────────────────────────────────────────────────────
 
 app.post('/api/email/chat', async (req, res) => {
@@ -1143,11 +1143,14 @@ app.get('/api/email/accounts', async (req, res) => {
     const accounts = await getUserAccounts(user.userId);
     const enriched = accounts.map(a => ({
       ...a,
-      hasToken: hasToken(user.userId, a.id),
+      hasToken: a.provider === 'outlook'
+        ? hasOutlookToken(user.userId, a.id)
+        : hasToken(user.userId, a.id),
     }));
     res.json({
       accounts: enriched,
       addAccountUrl: getAuthUrl(user.userId),
+      addOutlookUrl: getMicrosoftAuthUrl(user.userId),
     });
   } catch (err: any) {
     res.status(500).json({ detail: err.message });
@@ -1238,29 +1241,111 @@ app.get('/api/finance/dashboard', async (req, res) => {
   if (cached) { res.json(cached); return; }
 
   try {
-    const today = todayBusinessDate();
-    const d7  = dateToBusinessDate(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+    const todayNum  = todayBusinessDate();
+    const todayDate = new Date();
 
-    const d7Iso    = toastDateToIso(d7);
-    const todayIso = toastDateToIso(today);
-    const [ranking7, topItems7, trend7, r365Rows] = await Promise.all([
-      getLocationRanking(d7, today).catch(() => []),
-      getTopItems(d7, today, 10).catch(() => []),
-      getRevenueTrend(d7, today).catch(() => []),
-      getR365RowsInRange(d7Iso, todayIso).catch(() => []),
+    // Week start: Monday of current week
+    const dow       = todayDate.getDay(); // 0=Sun, 1=Mon
+    const daysToMon = dow === 0 ? 6 : dow - 1;
+    const weekStartD = new Date(todayDate);
+    weekStartD.setDate(todayDate.getDate() - daysToMon);
+    const weekStartNum = dateToBusinessDate(weekStartD);
+
+    // Month start: 1st of current month
+    const monthStartD   = new Date(todayDate.getFullYear(), todayDate.getMonth(), 1);
+    const monthStartNum = dateToBusinessDate(monthStartD);
+
+    const todayIso      = toastDateToIso(todayNum);
+    const weekStartIso  = toastDateToIso(weekStartNum);
+    const monthStartIso = toastDateToIso(monthStartNum);
+
+    const [
+      rankingToday, rankingWeek, rankingMonth,
+      topItems, trend,
+      r365WeekRows, r365MonthRows,
+    ] = await Promise.all([
+      getLocationRanking(todayNum, todayNum).catch(() => []),
+      getLocationRanking(weekStartNum, todayNum).catch(() => []),
+      getLocationRanking(monthStartNum, todayNum).catch(() => []),
+      getTopItems(monthStartNum, todayNum, 10).catch(() => []),
+      getRevenueTrend(weekStartNum, todayNum).catch(() => []),
+      getR365RowsInRange(weekStartIso, todayIso).catch(() => []),
+      getR365RowsInRange(monthStartIso, todayIso).catch(() => []),
     ]);
 
-    // Aggregate R365 rows by location (always available from MongoDB)
-    const windowStart = toastDateToIso(d7);
-    const windowEnd   = toastDateToIso(today);
+    // Summarize a Toast ranking result into totals
+    function rankSum(rows: any[]) {
+      const rev    = rows.reduce((s: number, r: any) => s + Number(r.totalRevenue || 0), 0);
+      const orders = rows.reduce((s: number, r: any) => s + Number(r.totalOrders  || 0), 0);
+      const tips   = rows.reduce((s: number, r: any) => s + Number(r.totalTips    || 0), 0);
+      return {
+        totalRevenue: Math.round(rev * 100) / 100,
+        totalOrders:  orders || null,
+        avgCheck:     orders > 0 ? Math.round(rev / orders * 100) / 100 : null,
+        totalTips:    tips   || null,
+      };
+    }
 
-    const r365ByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number; laborHours: number; days: number }> = {};
-    for (const row of r365Rows) {
-      if (row.date < windowStart || row.date > windowEnd) continue;
-      if (!r365ByLocation[row.location]) {
-        r365ByLocation[row.location] = { laborCost: 0, netSales: 0, guestCount: 0, laborHours: 0, days: 0 };
+    // Summarize R365 rows for labor metrics
+    function laborSum(rows: any[]) {
+      let laborCost = 0, netSales = 0;
+      for (const r of rows) { laborCost += r.laborCost || 0; netSales += r.netSales || 0; }
+      return {
+        laborPct:  netSales > 0 ? Math.round((laborCost / netSales) * 10000) / 100 : null,
+        laborCost: Math.round(laborCost * 100) / 100,
+      };
+    }
+
+    // ── Today: live fallback when Neo4j hasn't ingested today yet ──────────────
+    // This is the normal NRT case mid-day: historical Neo4j data is present but
+    // today's orders haven't been synced yet. Fetch directly from Toast API so
+    // the Today KPI row is always accurate rather than showing $0.00.
+    let todayRows = rankingToday as any[];
+    let todayIsLive = false;
+    if (todayRows.length === 0) {
+      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
+      const liveRows: any[] = [];
+      await Promise.all(
+        Object.entries(RESTAURANTS).map(async ([name, guid]) => {
+          try {
+            const orders = await fetchOrders(guid, String(todayNum));
+            let rev = 0, tips = 0, count = 0;
+            for (const o of orders) {
+              if (o.voided || o.deleted) continue;
+              count++;
+              for (const c of o.checks) {
+                const checkTips = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
+                rev  += (c.totalAmount || 0) - (c.taxAmount || 0) - checkTips;
+                tips += checkTips;
+              }
+            }
+            if (count > 0) liveRows.push({
+              location:     name,
+              totalRevenue: Math.round(rev    * 100) / 100,
+              totalOrders:  count,
+              avgCheck:     Math.round(rev / count * 100) / 100,
+              totalTips:    Math.round(tips   * 100) / 100,
+            });
+          } catch { /* skip location */ }
+        })
+      );
+      todayRows   = liveRows;
+      todayIsLive = true;
+      // Kick off background Neo4j ingest so subsequent calls use the fast path
+      ingestAllLocations(todayNum, true).catch(() => {});
+    }
+
+    const windowToday: any = rankSum(todayRows);
+    const windowWeek: any  = { ...rankSum(rankingWeek),  ...laborSum(r365WeekRows),  weekStart:  weekStartNum  };
+    const windowMonth: any = { ...rankSum(rankingMonth), ...laborSum(r365MonthRows), monthStart: monthStartNum };
+
+    // ── Enrich month ranking for the location table ──────────────────────────
+    const r365MonthByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number; laborHours: number; days: number }> = {};
+    for (const row of r365MonthRows) {
+      if (!r365MonthByLocation[row.location]) {
+        r365MonthByLocation[row.location] = { laborCost: 0, netSales: 0, guestCount: 0, laborHours: 0, days: 0 };
       }
-      const agg = r365ByLocation[row.location];
+      const agg = r365MonthByLocation[row.location];
       agg.laborCost  += row.laborCost  || 0;
       agg.netSales   += row.netSales   || 0;
       agg.guestCount += row.guestCount || 0;
@@ -1268,17 +1353,14 @@ app.get('/api/finance/dashboard', async (req, res) => {
       agg.days       += 1;
     }
 
-    let dataSource: 'toast' | 'r365' = 'toast';
+    let dataSource: 'toast' | 'r365' | 'live-toast' = 'toast';
     let enrichedRanking: any[];
-    let topItems = topItems7;
-    let trend = trend7;
 
-    if (ranking7.length > 0) {
-      // Toast data in Neo4j — use it as primary, enrich with R365 labor
-      enrichedRanking = ranking7.map((r: any) => {
-        const agg = r365ByLocation[r.location];
+    if (rankingMonth.length > 0) {
+      // Toast Neo4j has data — enrich with R365 labor
+      enrichedRanking = rankingMonth.map((r: any) => {
+        const agg = r365MonthByLocation[r.location];
         const laborPct = agg && agg.netSales > 0 ? Math.round((agg.laborCost / agg.netSales) * 10000) / 100 : null;
-        // Neo4j count() returns BigInt — convert all numeric fields to Number
         return {
           location:     r.location,
           city:         r.city,
@@ -1294,13 +1376,12 @@ app.get('/api/finance/dashboard', async (req, res) => {
           r365Days:   agg?.days       ?? 0,
         };
       });
-    } else if (Object.keys(r365ByLocation).length > 0) {
-      // Toast Neo4j not yet populated (backfill still running) — derive ranking from R365
-      // The CEO sees real net sales and labor % immediately; Toast order detail fills in on re-render
+    } else if (Object.keys(r365MonthByLocation).length > 0) {
+      // Toast Neo4j not yet populated — derive ranking from R365
       dataSource = 'r365';
-      enrichedRanking = Object.entries(r365ByLocation).map(([location, d]) => ({
+      enrichedRanking = Object.entries(r365MonthByLocation).map(([location, d]) => ({
         location,
-        totalRevenue: Math.round(d.netSales * 100) / 100,   // net sales as revenue proxy
+        totalRevenue: Math.round(d.netSales * 100) / 100,
         totalOrders:  null,
         avgCheck:     null,
         totalTips:    null,
@@ -1312,20 +1393,20 @@ app.get('/api/finance/dashboard', async (req, res) => {
         r365Days:     d.days,
       })).sort((a, b) => b.totalRevenue - a.totalRevenue);
     } else {
-      // Both Neo4j and R365 empty — fetch today's live data directly from Toast API.
-      // getToken() deduplicates the auth request across all 15 concurrent fetches.
+      // Both empty — live Toast fallback for today
       const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
       const locationData: any[] = [];
       await Promise.all(
         Object.entries(RESTAURANTS).map(async ([name, guid]) => {
           try {
-            const orders = await fetchOrders(guid, String(today));
+            const orders = await fetchOrders(guid, String(todayNum));
             let rev = 0, tips = 0, count = 0;
             for (const o of orders) {
               if (o.voided || o.deleted) continue;
               count++;
               for (const c of o.checks) {
-                rev += c.totalAmount || 0;
+                const checkTips = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
+                rev += (c.totalAmount || 0) - (c.taxAmount || 0) - checkTips;
                 for (const p of c.payments) tips += p.tipAmount || 0;
               }
             }
@@ -1336,34 +1417,37 @@ app.get('/api/finance/dashboard', async (req, res) => {
                 totalOrders:  count,
                 avgCheck:     Math.round(rev / count * 100) / 100,
                 totalTips:    Math.round(tips * 100) / 100,
-                laborPct:     null,
-                laborCost:    null,
-                laborHours:   null,
-                netSales:     null,
-                guestCount:   null,
-                r365Days:     0,
+                laborPct:     null, laborCost: null, laborHours: null,
+                netSales:     null, guestCount: null, r365Days: 0,
               });
             }
-          } catch { /* skip location on error */ }
+          } catch { /* skip */ }
         })
       );
-      if (locationData.length > 0) {
-        enrichedRanking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
-        dataSource = 'live-toast' as any;
-      } else {
-        enrichedRanking = [];
+      enrichedRanking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
+      dataSource = 'live-toast';
+    }
+
+    const totalRevenue   = enrichedRanking.reduce((s, r) => s + Number(r.totalRevenue || 0), 0);
+    const totalOrders    = enrichedRanking.reduce((s, r) => s + Number(r.totalOrders  || 0), 0);
+    const totalTips      = enrichedRanking.reduce((s, r) => s + Number(r.totalTips    || 0), 0);
+    const chainLaborCost = enrichedRanking.reduce((s, r) => s + Number(r.laborCost    || 0), 0);
+    const chainNetSales  = enrichedRanking.reduce((s, r) => s + Number(r.netSales     || 0), 0);
+    const avgLaborPct    = chainNetSales > 0 ? Math.round((chainLaborCost / chainNetSales) * 10000) / 100 : null;
+
+    // Inject today's live revenue into the weekly trend so the chart bar shows up.
+    // Same pattern as ops dashboard — trend comes from Neo4j which won't have today yet.
+    const trendArr = trend as any[];
+    if (todayIsLive && windowToday.totalRevenue > 0) {
+      const alreadyInTrend = trendArr.some((t: any) => t.date === todayNum);
+      if (!alreadyInTrend) {
+        trendArr.push({ date: todayNum, revenue: windowToday.totalRevenue, orders: windowToday.totalOrders ?? null });
+        trendArr.sort((a: any, b: any) => a.date - b.date);
       }
     }
 
-    // Neo4j count() returns BigInt — convert all numeric fields to Number before arithmetic
-    const totalRevenue = enrichedRanking.reduce((s, r) => s + Number(r.totalRevenue || 0), 0);
-    const totalOrders  = enrichedRanking.reduce((s, r) => s + Number(r.totalOrders  || 0), 0);
-    const totalTips    = enrichedRanking.reduce((s, r) => s + Number(r.totalTips    || 0), 0);
-    const chainLaborCost = enrichedRanking.reduce((s, r) => s + Number(r.laborCost  || 0), 0);
-    const chainNetSales  = enrichedRanking.reduce((s, r) => s + Number(r.netSales   || 0), 0);
-    const avgLaborPct    = chainNetSales > 0 ? Math.round((chainLaborCost / chainNetSales) * 10000) / 100 : null;
-
     const payload = {
+      windows: { today: windowToday, week: windowWeek, month: windowMonth },
       summary: {
         totalRevenue,
         totalOrders:  totalOrders  || null,
@@ -1371,20 +1455,27 @@ app.get('/api/finance/dashboard', async (req, res) => {
         totalTips:    totalTips    || null,
         avgLaborPct,
         locations:    enrichedRanking.length,
-        dateRange:    { from: d7, to: today },
+        dateRange:    { from: monthStartNum, to: todayNum },
       },
-      ranking: enrichedRanking,
-      trend,
+      ranking:     enrichedRanking,
+      trend:       trendArr,
       topItems,
-      r365RowCount: r365Rows.length,
-      dataSource,   // 'toast' = full data, 'r365' = partial (Toast still loading)
-      fetchedAt: new Date().toISOString(),
+      r365RowCount: r365MonthRows.length,
+      dataSource,
+      todayIsLive:  todayIsLive,
+      fetchedAt:    new Date().toISOString(),
     };
 
-    // Cache durations: Toast Neo4j = 60s, R365-only = 20s (Toast backfill coming soon), live-Toast = 15s (trigger background ingest)
-    if (enrichedRanking.length > 0) {
-      const ttl = dataSource === 'toast' ? 60_000 : dataSource === 'r365' ? 20_000 : 15_000;
-      cacheSet('finance:dashboard', payload, ttl);
+    if (enrichedRanking.length > 0 || todayRows.length > 0) {
+      // Use a short TTL when today's data came from the live API so it refreshes
+      // frequently throughout the day. Don't persist live-today responses to the
+      // snapshot cache (MongoDB) — only stable Neo4j / R365 results are snapshotted.
+      const ttl = todayIsLive ? 30_000 : dataSource === 'toast' ? 60_000 : dataSource === 'r365' ? 20_000 : 15_000;
+      if (!todayIsLive) {
+        cacheSet('finance:dashboard', payload, ttl);  // cacheSet also writes snapshot
+      } else {
+        _cache.set('finance:dashboard', { data: payload, expires: Date.now() + ttl }); // in-memory only
+      }
     }
     res.json(payload);
   } catch (err: any) {
@@ -1428,6 +1519,39 @@ app.post('/api/admin/reembed', async (req, res) => {
     .catch(e => console.error('[toast-reembed] error:', e.message));
 });
 
+// Backfill embeddings for Email nodes that are missing them
+app.post('/api/admin/reembed-emails', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  try {
+    const { query: neo4jQuery } = await import('./graph/driver.js');
+    const { embedEmailsBatch } = await import('./graph/embeddings.js');
+    // Fetch all unembedded email nodes with their stored fields
+    const unembedded = await neo4jQuery<{
+      uid: string; subject: string; from: string; fromName: string;
+      summary: string; category: string; actionRequired: string; tags: string[];
+    }>(`MATCH (e:Email) WHERE e.embedding IS NULL
+        RETURN e.uid AS uid, e.subject AS subject, e.from AS from,
+               e.fromName AS fromName, e.summary AS summary,
+               e.category AS category, e.actionRequired AS actionRequired,
+               e.tags AS tags`, {});
+    if (unembedded.length === 0) {
+      res.json({ status: 'ok', embedded: 0, message: 'All emails already embedded' });
+      return;
+    }
+    const embedded = await embedEmailsBatch(unembedded.map(e => ({
+      uid: e.uid, subject: e.subject || '', from: e.from, fromName: e.fromName,
+      summary: e.summary, category: e.category, actionRequired: e.actionRequired, tags: e.tags,
+    })));
+    console.log(`[admin-reembed-emails] Embedded ${embedded} emails`);
+    res.json({ status: 'ok', embedded, total: unembedded.length });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.post('/api/admin/backfill', async (req, res) => {
   if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
     res.status(403).json({ error: 'Forbidden' });
@@ -1443,6 +1567,52 @@ app.post('/api/admin/backfill', async (req, res) => {
       console.log(`[admin-backfill] Complete (${days} days), caches cleared`);
     })
     .catch(e => console.error('[admin-backfill] error:', e.message));
+});
+
+/**
+ * Streaming SSE backfill endpoint — keeps Cloud Run instance alive for multi-hour runs.
+ * Usage: curl -N -X GET "https://HOST/api/admin/backfill-stream?days=365" \
+ *             -H "x-internal-secret: SECRET"
+ * Streams one SSE event per day ingested, then embeds all new orders, clears caches.
+ */
+app.get('/api/admin/backfill-stream', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const days = Number(req.query.days) || 30;
+  const skipDays = Number(req.query.skipDays) || 0;
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const send = (msg: string) => {
+    res.write(`data: ${msg}\n\n`);
+    // Express with compression may buffer — flush if available
+    if (typeof (res as any).flush === 'function') (res as any).flush();
+  };
+
+  const rangeDesc = skipDays > 0
+    ? `days ${skipDays + 1}–${skipDays + days} ago`
+    : `last ${days} days`;
+  send(`Starting Toast backfill: ${rangeDesc} across all 15 locations...`);
+
+  try {
+    await backfillHistory(days, send, skipDays);
+    send('Backfill complete. Starting embedding pass...');
+    await backfillAllOrderEmbeddings(send);
+    _cache.delete('finance:dashboard');
+    _cache.delete('ops:dashboard');
+    _cache.delete('reports:insights');
+    send('All done. Caches cleared. Database is up to date.');
+  } catch (e: any) {
+    send(`ERROR: ${e.message}`);
+    console.error('[admin-backfill-stream] error:', e.message);
+  }
+
+  res.end();
 });
 
 // Import R365 rows from external CSV merge — accepts batches of pre-merged rows
@@ -1478,6 +1648,7 @@ app.get('/api/admin/db-counts', async (req, res) => {
       r365Mongo, r365Neo4j, r365Embedded,
       toastNeo4j, toastEmbedded, toastVoided, toastUnembeddedNonVoided,
       r365DateRange, toastDateRange, toastLocationCounts,
+      emailNeo4j, emailEmbedded, emailMongo,
     ] = await Promise.all([
       db.collection('r365_rows').countDocuments(),
       neo4jQuery<{ c: number }>('MATCH (n:R365DaySummary) RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
@@ -1513,6 +1684,9 @@ app.get('/api/admin/db-counts', async (req, res) => {
         to: row.maxDate,
         firstBusinessDate: row.firstBusinessDate ?? null,
       }))),
+      neo4jQuery<{ c: number }>('MATCH (n:Email) RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      neo4jQuery<{ c: number }>('MATCH (n:Email) WHERE n.embedding IS NOT NULL RETURN count(n) AS c', {}).then(r => Number(r[0]?.c ?? 0)),
+      db.collection('emails').countDocuments().catch(() => 0),
     ]);
     res.json({
       r365: {
@@ -1526,6 +1700,13 @@ app.get('/api/admin/db-counts', async (req, res) => {
         gap: toastNeo4j - toastEmbedded,
         coverage: toastDateRange,
         byLocation: toastLocationCounts,
+      },
+      email: {
+        mongo: emailMongo,
+        neo4jNodes: emailNeo4j,
+        neo4jEmbedded: emailEmbedded,
+        unembedded: emailNeo4j - emailEmbedded,
+        note: emailNeo4j === 0 ? 'No emails synced yet — connect Gmail to populate' : null,
       },
     });
   } catch (e: any) {
@@ -1634,6 +1815,6 @@ app.get('*', (req, res) => {
 app.listen(PORT, () => {
   console.log(`\n  Agent Platform`);
   console.log(`  Running at http://localhost:${PORT}`);
-  console.log(`  Agents: operations, sportsbook, finance, workflows, reports, assistant, email`);
+  console.log(`  Agents: bakery, bakery-sales, bakery-menu, bakery-labor, bakery-finance, email, sportsbook, executive, property, fitness`);
   console.log(`  Email system: dynamic (accounts registered on login)\n`);
 });

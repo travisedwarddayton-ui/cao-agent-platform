@@ -7,6 +7,7 @@ export interface EmailAccount {
   label: string;
   businessLine: string;
   active: boolean;
+  provider?: string; // 'gmail' | 'outlook'
 }
 
 /**
