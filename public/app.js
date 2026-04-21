@@ -818,6 +818,179 @@ function updateEmailBadge(urgentCount) {
     }
 }
 
+// ─── Email modal ──────────────────────────────────────────────────────────────
+
+let _currentEmail = null; // email context for the open modal
+const _emailStore = {};   // id → email data, avoids encoding issues in onclick attrs
+let _emailStoreCounter = 0;
+
+function emailRow(e, num, actionNeeded) {
+    // Store email data by ID — passing JSON through onclick attrs breaks on special chars
+    const id = ++_emailStoreCounter;
+    _emailStore[id] = {
+        uid: e.uid, accountId: e.accountId, subject: e.subject,
+        from: e.from, fromName: e.fromName, summary: e.summary,
+        actionNeeded: e.actionNeeded, suggestedReply: e.suggestedReply,
+    };
+    const action = actionNeeded && actionNeeded !== 'None'
+        ? `<br><strong>Action:</strong> ${actionNeeded}` : '';
+    return `<div class="md-li email-row-clickable" onclick="openEmailById(${id})">
+        <strong>${num}. ${e.subject}</strong>
+        <br><span style="opacity:0.6">From: ${e.fromName || e.from} &nbsp;|&nbsp; ${e.accountLabel}</span>
+        <br>${e.summary || ''}${action}
+        <br><span style="opacity:0.4;font-size:0.78rem">&#9993; Click to open &amp; reply</span>
+    </div>`;
+}
+
+function openEmailById(id) {
+    const email = _emailStore[id];
+    if (email) openEmailModal(email);
+}
+
+function openEmailModal(emailData) {
+    _currentEmail = emailData;
+
+    document.getElementById('modal-subject').textContent = emailData.subject || '(no subject)';
+    document.getElementById('modal-from').textContent = `From: ${emailData.fromName || emailData.from} <${emailData.from}>`;
+    document.getElementById('modal-date').textContent = '';
+    document.getElementById('modal-body').textContent = 'Loading…';
+    document.getElementById('reply-textarea').value = emailData.suggestedReply || '';
+    document.getElementById('send-status').textContent = '';
+    document.getElementById('send-status').className = 'email-send-status';
+
+    document.getElementById('email-modal-overlay').classList.add('open');
+
+    // Fetch full body in background
+    fetch(`/api/email/message/${emailData.accountId}/${emailData.uid}`)
+        .then(r => r.json())
+        .then(msg => {
+            _currentEmail = { ..._currentEmail, ...msg };
+            document.getElementById('modal-body').textContent = msg.body || '(no body)';
+            document.getElementById('modal-from').textContent =
+                `From: ${msg.fromName || msg.from} <${msg.from}>  →  To: ${msg.to}`;
+            if (msg.receivedAt) {
+                document.getElementById('modal-date').textContent =
+                    new Date(msg.receivedAt).toLocaleString();
+            }
+        })
+        .catch(() => {
+            document.getElementById('modal-body').textContent =
+                emailData.summary || '(Could not load full body)';
+        });
+}
+
+function closeEmailModal() {
+    document.getElementById('email-modal-overlay').classList.remove('open');
+    _currentEmail = null;
+}
+
+async function draftReply() {
+    if (!_currentEmail) return;
+    const btn = document.getElementById('draft-btn');
+    btn.disabled = true;
+    btn.textContent = 'Drafting…';
+
+    try {
+        const resp = await fetch('/api/email/draft-reply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                subject: _currentEmail.subject,
+                from: _currentEmail.from,
+                fromName: _currentEmail.fromName,
+                body: document.getElementById('modal-body').textContent,
+                summary: _currentEmail.summary,
+                actionNeeded: _currentEmail.actionNeeded,
+            }),
+        });
+        const data = await resp.json();
+        if (data.draft) {
+            document.getElementById('reply-textarea').value = data.draft;
+        }
+    } catch (err) {
+        console.error('[draftReply]', err);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '✨ Draft with AI';
+    }
+}
+
+async function sendReply() {
+    if (!_currentEmail) return;
+    const replyBody = document.getElementById('reply-textarea').value.trim();
+    if (!replyBody) return;
+
+    const sendBtn = document.getElementById('send-btn');
+    const status = document.getElementById('send-status');
+    sendBtn.disabled = true;
+    status.textContent = 'Sending…';
+    status.className = 'email-send-status';
+
+    try {
+        const resp = await fetch('/api/email/send-reply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                accountId: _currentEmail.accountId,
+                uid: _currentEmail.uid,
+                to: _currentEmail.from,
+                subject: _currentEmail.subject,
+                threadId: _currentEmail.threadId || '',
+                messageId: _currentEmail.messageId || '',
+                replyBody,
+                provider: _currentEmail.provider || 'gmail',
+            }),
+        });
+        const data = await resp.json();
+        if (data.ok) {
+            status.textContent = 'Sent!';
+            status.className = 'email-send-status success';
+            setTimeout(closeEmailModal, 1500);
+        } else {
+            throw new Error(data.detail || 'Send failed');
+        }
+    } catch (err) {
+        status.textContent = `Error: ${err.message}`;
+        status.className = 'email-send-status error';
+        sendBtn.disabled = false;
+    }
+}
+
+// Dismiss modal on Escape key
+document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeEmailModal();
+});
+
+// ─── Re-auth prompt ───────────────────────────────────────────────────────────
+
+function showReauthPrompt(accounts) {
+    // Remove any existing banner
+    document.querySelectorAll('.reauth-banner').forEach(b => b.remove());
+
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const banner = document.createElement('div');
+    banner.className = 'reauth-banner';
+
+    const names = accounts.map(a => a.label || a.accountId).join(', ');
+    const links = accounts.map(a => {
+        const url = a.provider === 'outlook' ? '/auth/microsoft' : '/auth/login';
+        const label = a.provider === 'outlook' ? 'Reconnect Outlook' : 'Reconnect Gmail';
+        return `<a href="${url}" class="reauth-link">${label} (${a.label || a.accountId})</a>`;
+    }).join('');
+
+    banner.innerHTML = `
+        <span class="reauth-icon">&#9888;</span>
+        <span class="reauth-text">Email access expired for <strong>${names}</strong>. Please reconnect to restore inbox access.</span>
+        <span class="reauth-actions">${links}</span>
+        <button class="reauth-dismiss" onclick="this.parentElement.remove()">&#10005;</button>
+    `;
+
+    // Insert before the first message
+    thread.insertBefore(banner, thread.firstChild);
+}
+
 // Poll inbox stats silently on load to show badge
 async function pollEmailBadge() {
     try {
@@ -865,6 +1038,11 @@ async function renderCEOBriefing() {
 
         updateEmailBadge(urgentCount);
 
+        // Show re-auth prompt if any accounts have expired tokens
+        if (data.reauthRequired && data.reauthRequired.length > 0) {
+            showReauthPrompt(data.reauthRequired);
+        }
+
         // Build the 3-tier briefing
         let html = `<div class="msg msg-agent"><div class="msg-avatar">\u2709</div><div class="msg-body msg-body-md"><span class="msg-sender">Email Agent</span>`;
 
@@ -876,7 +1054,7 @@ async function renderCEOBriefing() {
         html += `<div class="md-h3" style="color:#ff6b6b">HIGH PRIORITY — Action Required Today</div>`;
         if (high.length > 0) {
             high.forEach((e, i) => {
-                html += `<div class="md-li"><strong>${i+1}. ${e.subject}</strong><br><span style="opacity:0.6">From: ${e.fromName || e.from} &nbsp;|&nbsp; ${e.accountLabel}</span><br>${e.summary || ''} ${e.actionNeeded && e.actionNeeded !== 'None' ? '<br><strong>Action:</strong> ' + e.actionNeeded : ''}</div>`;
+                html += emailRow(e, i + 1, e.actionNeeded);
             });
         } else {
             html += `<p style="opacity:0.5">No urgent items.</p>`;
@@ -886,7 +1064,7 @@ async function renderCEOBriefing() {
         html += `<div class="md-h3" style="color:#f0a500">MEDIUM PRIORITY — Needs Attention</div>`;
         if (medium.length > 0) {
             medium.forEach((e, i) => {
-                html += `<div class="md-li"><strong>${i+1}. ${e.subject}</strong><br><span style="opacity:0.6">From: ${e.fromName || e.from} &nbsp;|&nbsp; ${e.accountLabel}</span><br>${e.summary || ''}</div>`;
+                html += emailRow(e, i + 1, null);
             });
         } else {
             html += `<p style="opacity:0.5">Nothing at medium priority.</p>`;
