@@ -1,0 +1,24 @@
+[Unit]
+Description=Winin FortiGate VPN tunnel (openfortivpn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/openfortivpn --config=/etc/winin-worker/vpn.conf
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+# openfortivpn needs CAP_NET_ADMIN to manage routes; run as root but restrict.
+User=root
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/winin-worker
+# Allow the tunnel to actually create routes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

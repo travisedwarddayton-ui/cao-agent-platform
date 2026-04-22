@@ -6,10 +6,15 @@ import { getLocationRanking, getTopItems, getRevenueTrend } from '../toast/schem
 import { searchOrders } from '../toast/embeddings.js';
 import { searchR365 } from '../r365/embeddings.js';
 import { searchSimilarEmails } from '../graph/embeddings.js';
-import { getLatestSales, buildR365ContextString, toastDateToIso } from '../r365/scraper.js';
 import { getRecentR365Rows, getR365RowsInRange } from '../r365/store.js';
 import { ingestAllLocations, todayBusinessDate } from '../toast/ingest.js';
 import { runReconciliation } from '../reconciliation/engine.js';
+import {
+  listProposals as listWininProposals,
+  getProposal as getWininProposal,
+  summarizeDay as summarizeWininDay,
+  type WininDepositStatus,
+} from '../winin/store.js';
 
 // ─── Tool schemas ─────────────────────────────────────────────────────────────
 
@@ -106,6 +111,50 @@ export const RECON_TOOLS: Tool[] = [
   },
 ];
 
+export const WININ_TOOLS: Tool[] = [
+  {
+    name: 'list_winin_deposits',
+    description: 'List Winin deposit proposals from the Sportsbook Finance ledger. Filter by status (pending/approved/rejected/executed/failed), amount, phone, or date range. Returns up to `limit` rows sorted newest-first. Use this to show Carlos the current queue or investigate a specific customer. Approvals/rejections must go through the dashboard UI — this tool is read-only.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        status:    {
+          type: 'string',
+          description: 'Comma-separated list of statuses to include. Valid values: pending, approved, rejected, executed, failed. Omit for all statuses.',
+        },
+        limit:     { type: 'number', description: 'Max rows to return (default 50, max 500)' },
+        phone:     { type: 'string', description: 'Digits-only exact phone match to pull a customer\'s history' },
+        minAmount: { type: 'number', description: 'Only return deposits with amount >= this value (USD)' },
+        since:     { type: 'string', description: 'ISO date-time; only rows where createdAt >= since' },
+        until:     { type: 'string', description: 'ISO date-time; only rows where createdAt < until' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_winin_deposit',
+    description: 'Fetch a single Winin deposit proposal by its ID. Returns the full record including extracted email fields, IWCS wallet lookup, match verdict, status history, and execution result when available.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string', description: 'Deposit ID (e.g. "winin-em-0001"). IDs are returned by list_winin_deposits.' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'summarize_winin_deposits_today',
+    description: 'Aggregate summary of today\'s Winin deposit activity: counts by status, total approved/executed amount, match rate, mismatch rate, phone-not-found rate, high-value pending rows, recent mismatches. Use this for a quick ledger snapshot when Carlos opens the tile.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        date: { type: 'string', description: 'ISO date (YYYY-MM-DD) to summarize. Defaults to today.' },
+      },
+      required: [],
+    },
+  },
+];
+
 export const EMAIL_TOOLS: Tool[] = [
   {
     name: 'search_emails',
@@ -124,12 +173,35 @@ export const EMAIL_TOOLS: Tool[] = [
 
 // Per-agent tool sets
 export const AGENT_TOOLS: Record<string, Tool[]> = {
-  finance:    [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS],
-  operations: [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS],
-  reports:    [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
-  email:      [...EMAIL_TOOLS],
-  assistant:  [...TOAST_TOOLS, ...R365_TOOLS, ...EMAIL_TOOLS],
-  sportsbook: [],
+  // ── Bakery LOB ──────────────────────────────────────────────────────────────
+  'bakery':                    [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS],
+  'bakery-sales':              [TOAST_TOOLS[1], TOAST_TOOLS[3], TOAST_TOOLS[0]],
+  'bakery-menu':               [TOAST_TOOLS[2], TOAST_TOOLS[0]],
+  'bakery-labor':              [...R365_TOOLS],
+  'bakery-finance':            [...R365_TOOLS, ...RECON_TOOLS],
+  'bakery-reconciliation':     [],  // dashboard-driven workflow — no LLM tools needed
+
+  // ── Cross-LOB ───────────────────────────────────────────────────────────────
+  'executive':         [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS],
+  'assistant':         [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS],
+
+  // ── Sportsbook LOB ──────────────────────────────────────────────────────────
+  'sportsbook':            [...WININ_TOOLS],
+  'sportsbook-finance':    [...WININ_TOOLS],
+  'sportsbook-compliance': [],
+  'sportsbook-marketing':  [],
+
+  // ── Property LOB ────────────────────────────────────────────────────────────
+  'property':          [],
+  'property-finance':  [],
+  'property-ops':      [],
+  'property-leasing':  [],
+
+  // ── Fitness LOB ─────────────────────────────────────────────────────────────
+  'fitness':           [],
+  'fitness-finance':   [],
+  'fitness-ops':       [],
+  'fitness-marketing': [],
 };
 
 // ─── Tool executor ────────────────────────────────────────────────────────────
@@ -166,7 +238,9 @@ export async function executeTool(
                 if (o.voided || o.deleted) continue;
                 count++;
                 for (const c of o.checks) {
-                  rev += c.totalAmount || 0;
+                  // Net revenue = totalAmount - taxAmount - tipAmount (matches Toast admin "Net Sales")
+                  const checkTips = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
+                  rev += (c.totalAmount || 0) - (c.taxAmount || 0) - checkTips;
                   for (const p of c.payments) tips += p.tipAmount || 0;
                 }
               }
@@ -218,7 +292,8 @@ export async function executeTool(
               for (const ord of o) {
                 if (ord.voided || ord.deleted) continue;
                 orders++;
-                for (const c of ord.checks) rev += c.totalAmount || 0;
+                // Net revenue = totalAmount - taxAmount (matches Toast admin "Net Sales")
+                for (const c of ord.checks) rev += (c.totalAmount || 0) - (c.taxAmount || 0);
               }
             } catch { /* skip */ }
           })
@@ -288,6 +363,85 @@ export async function executeTool(
         pending:         pending.slice(0, 10).map(r => ({ location: r.location, date: r.date, r365NetSales: r.r365NetSales })),
         missing:         missing.slice(0, 10).map(r => ({ location: r.location, date: r.date, status: r.status })),
         fetchedAt:       summary.fetchedAt,
+      };
+    }
+
+    case 'list_winin_deposits': {
+      const statuses: WininDepositStatus[] | undefined = typeof input.status === 'string' && input.status
+        ? input.status.split(',').map((s: string) => s.trim()).filter(Boolean) as WininDepositStatus[]
+        : undefined;
+      const limit = input.limit ? Math.min(500, Number(input.limit) || 50) : 50;
+      const sinceDate = input.since ? new Date(input.since) : undefined;
+      const untilDate = input.until ? new Date(input.until) : undefined;
+      if (sinceDate && Number.isNaN(sinceDate.getTime())) {
+        return { error: `Invalid 'since' date: ${input.since}` };
+      }
+      if (untilDate && Number.isNaN(untilDate.getTime())) {
+        return { error: `Invalid 'until' date: ${input.until}` };
+      }
+      const rows = await listWininProposals({
+        status:    statuses && statuses.length > 0 ? statuses : undefined,
+        limit,
+        phone:     typeof input.phone === 'string' ? input.phone : undefined,
+        minAmount: typeof input.minAmount === 'number' ? input.minAmount : undefined,
+        sinceDate, untilDate,
+      });
+      // Return a compact shape so the LLM doesn't drown in fields. Include the
+      // information needed to talk about each row: identity, amounts, match, status.
+      return {
+        count: rows.length,
+        deposits: rows.map(r => ({
+          id:                 r._id,
+          emailId:            r.emailId,
+          receivedAt:         r.receivedAt,
+          status:             r.status,
+          match:              r.match.overall,
+          matchNotes:         r.match.notes,
+          emailName:          r.extracted.customerName,
+          walletName:         r.wallet.customer,
+          phone:              r.extracted.phone,
+          amount:             r.extracted.amount,
+          promoCode:          r.extracted.promoCode,
+          isFirstDeposit:     r.extracted.isFirstDeposit,
+          balanceBefore:      r.wallet.balance,
+          balanceAfter:       r.execution?.balanceAfter ?? null,
+          txId:               r.execution?.txId ?? null,
+          rejectionReason:    r.rejectionReason,
+        })),
+      };
+    }
+
+    case 'get_winin_deposit': {
+      if (!input.id || typeof input.id !== 'string') {
+        return { error: 'id is required' };
+      }
+      const doc = await getWininProposal(input.id);
+      if (!doc) return { error: `Deposit ${input.id} not found` };
+      return doc;
+    }
+
+    case 'summarize_winin_deposits_today': {
+      const day = typeof input.date === 'string' && input.date ? new Date(input.date) : new Date();
+      if (Number.isNaN(day.getTime())) {
+        return { error: `Invalid date: ${input.date}` };
+      }
+      const summary = await summarizeWininDay(day);
+      return {
+        date:               summary.date,
+        total:              summary.total,
+        totalAmount:        summary.totalAmount,
+        byStatus:           summary.byStatus,
+        matchRate:          summary.matchRate,
+        mismatchRate:       summary.mismatchRate,
+        phoneNotFoundRate:  summary.phoneNotFoundRate,
+        largestPending:     summary.largestPending,
+        highValuePending:   summary.highValuePending.map(r => ({
+          id: r._id, name: r.extracted.customerName, phone: r.extracted.phone, amount: r.extracted.amount,
+        })),
+        recentMismatches:   summary.recentMismatches.map(r => ({
+          id: r._id, name: r.extracted.customerName, phone: r.extracted.phone, amount: r.extracted.amount,
+          notes: r.match.notes,
+        })),
       };
     }
 

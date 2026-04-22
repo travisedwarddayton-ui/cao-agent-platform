@@ -1,0 +1,7 @@
+{
+  "id":         "em-0002",
+  "from":       "deposits@winpr.notifications",
+  "subject":    "Deposit request #44813",
+  "receivedAt": "2026-04-22T08:34:00-04:00",
+  "body":       "Nombre: Ana Rivera\nTelefono: 787-555-9999\nMonto: $200.00\nMensaje: PRIMERA - primer deposito codigo WELCOME250"
+}
