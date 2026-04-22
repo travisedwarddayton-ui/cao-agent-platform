@@ -101,6 +101,7 @@ export interface EmailDoc {
 export async function ensureIndexes(): Promise<void> {
   const db = await getDb();
 
+  // ── emails ──
   const emails = db.collection<EmailDoc>('emails');
   await emails.createIndex({ accountId: 1, receivedAt: -1 });
   await emails.createIndex({ userId: 1, receivedAt: -1 });
@@ -111,10 +112,74 @@ export async function ensureIndexes(): Promise<void> {
     { name: 'email_text_search' },
   );
 
+  // ── emailAccounts ──
   const accounts = db.collection<EmailAccountDoc>('emailAccounts');
-  await accounts.createIndex({ userId: 1 });
+  await accounts.createIndex({ userId: 1, label: 1 }); // covers sorted find({ userId })
+
+  // ── r365_daily_sales ──
+  const r365Sales = db.collection('r365_daily_sales');
+  await r365Sales.createIndex({ reportDate: 1 }, { unique: true });
+  await r365Sales.createIndex({ savedAt: -1 });
+
+  // ── r365_rows ──
+  const r365Rows = db.collection('r365_rows');
+  await r365Rows.createIndex({ location: 1, date: 1 }, { unique: true }); // upsert filter + aggregation
+  await r365Rows.createIndex({ date: 1 });                                 // range queries and sorts
+
+  // ── agent_snapshots (materialized view cache) ──
+  const snapshots = db.collection('agent_snapshots');
+  await snapshots.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // MongoDB TTL auto-delete
+
+  // ── winin_deposits ──
+  const wininDeposits = db.collection('winin_deposits');
+  await wininDeposits.createIndex({ status: 1, createdAt: -1 });              // ledger listing by status
+  await wininDeposits.createIndex({ createdAt: -1 });                          // daily/summary queries
+  await wininDeposits.createIndex({ 'extracted.phone': 1, createdAt: -1 });   // per-customer history
+  await wininDeposits.createIndex({ emailId: 1 }, { unique: true });          // idempotency guard
 
   console.log('[mongo] Indexes ensured');
+}
+
+// ─── Persistent snapshot cache (materialized views) ──────────────────────────
+// Survives server restarts / Cloud Run cold starts. Backed by agent_snapshots
+// collection with a TTL index — MongoDB auto-deletes expired entries.
+
+const SNAPSHOTS = 'agent_snapshots';
+
+/** Read a non-expired snapshot from MongoDB. Returns null on miss or expiry. */
+export async function snapshotGet(key: string): Promise<any | null> {
+  const db = await getDb();
+  const doc = await db.collection(SNAPSHOTS).findOne(
+    { _id: key, expiresAt: { $gt: new Date() } } as any,
+  );
+  return doc ? (doc as any).data : null;
+}
+
+/** Write a snapshot to MongoDB. Overwrites any existing entry for the same key. */
+export async function snapshotSet(key: string, data: any, ttlMs: number): Promise<void> {
+  const db = await getDb();
+  await db.collection(SNAPSHOTS).updateOne(
+    { _id: key } as any,
+    { $set: { data, computedAt: new Date(), expiresAt: new Date(Date.now() + ttlMs), ttlMs } },
+    { upsert: true },
+  );
+}
+
+/**
+ * Load all non-expired snapshots so the in-memory cache can be pre-warmed on
+ * server startup without re-running any expensive queries.
+ */
+export async function snapshotWarmAll(): Promise<Array<{ key: string; data: any; ttlMs: number; computedAt: Date }>> {
+  const db = await getDb();
+  const docs = await db.collection(SNAPSHOTS)
+    .find({ expiresAt: { $gt: new Date() } })
+    .toArray();
+  return docs.map(d => ({
+    key:         d._id as unknown as string,
+    data:        (d as any).data,
+    ttlMs:       (d as any).ttlMs as number,
+    computedAt:  (d as any).computedAt as Date,
+  }));
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────

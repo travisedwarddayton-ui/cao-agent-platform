@@ -716,8 +716,10 @@ body {
 }
 .msg:has(.chart-embed),
 .msg:has(.md-table-wrap),
-.msg:has(.md-h2) {
-    max-width: 90%;
+.msg:has(.md-h2),
+.msg#winin-ledger,
+.msg#recon-dashboard {
+    max-width: 98%;
 }
 .msg-agent { align-self: flex-start; }
 .msg-user {

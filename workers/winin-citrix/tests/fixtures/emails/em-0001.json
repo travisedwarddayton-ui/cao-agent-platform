@@ -1,0 +1,7 @@
+{
+  "id":         "em-0001",
+  "from":       "deposits@winpr.notifications",
+  "subject":    "Deposit request #44812",
+  "receivedAt": "2026-04-22T08:21:00-04:00",
+  "body":       "Nombre: Yamil Moreli\nTelefono: 787-555-1234\nMonto: $130.00\nMensaje: por favor acreditar a mi cuenta"
+}

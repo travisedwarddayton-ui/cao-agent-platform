@@ -34,6 +34,27 @@ import { getLatestSales, runScrapeAndStore, runLevel0Sync, toastDateToIso } from
 import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
 import { runDSSWorkflow, approveDSSEntries } from './reconciliation/dss-workflow.js';
+import {
+  submitProposal as submitWininProposal,
+  approveProposal as approveWininProposal,
+  rejectProposal as rejectWininProposal,
+  recordExecution as recordWininExecution,
+  listProposals as listWininProposals,
+  getProposal as getWininProposal,
+  summarizeDay as summarizeWininDay,
+  type WininDepositStatus,
+  type WininProposalInput,
+  type WininExecutionResult,
+} from './winin/store.js';
+import {
+  getWininDepositSource,
+  setWininDepositSource,
+  clearWininDepositSource,
+} from './winin/user_config.js';
+import {
+  fetchWorkerDepositEmails,
+  markGmailMessageRead,
+} from './winin/emails.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -47,31 +68,66 @@ const __dirname = dirname(__filename);
 const app = express();
 const PORT = parseInt(process.env.PORT || '3100', 10);
 
+// Prevent MongoDB / other infrastructure errors from crashing the process in Cloud Run
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[unhandledRejection] Non-fatal:', reason?.message ?? reason);
+});
+
 // Middleware
 app.use(express.json());
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://cao:cao_platform_2026@localhost:27018/cao_platform?authSource=admin';
+
+const _mongoStore = MongoStore.create({
+  mongoUrl: MONGO_URI,
+  dbName: 'cao_platform',
+  collectionName: 'sessions',
+  ttl: 7 * 24 * 60 * 60, // 7 days in seconds
+  autoRemove: 'native',
+});
+// Prevent MongoDB connection failures from crashing the process (e.g. Cloud Run without local Mongo)
+(_mongoStore as any).on?.('error', (err: Error) => {
+  console.error('[session-store] MongoDB error (non-fatal):', err.message);
+});
 
 app.use(session({
   secret: process.env.SESSION_SECRET || 'cao-platform-secret-change-me',
   resave: false,
   saveUninitialized: false,
-  store: MongoStore.create({
-    mongoUrl: MONGO_URI,
-    dbName: 'cao_platform',
-    collectionName: 'sessions',
-    ttl: 7 * 24 * 60 * 60, // 7 days in seconds
-    autoRemove: 'native',
-  }),
+  store: _mongoStore,
   cookie: {
     secure: false,
     httpOnly: true,
     maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
   },
 }));
-app.use(express.static(join(__dirname, '..', 'public')));
+// Build hash changes on every deploy — forces browsers to reload JS/CSS
+const BUILD_HASH = Date.now().toString(36);
+import { readFileSync } from 'fs';
+
+// dashboard.html route MUST come before express.static so the route handler wins
+app.get('/dashboard.html', (_req, res) => {
+  const htmlPath = join(__dirname, '..', 'public', 'dashboard.html');
+  const html = readFileSync(htmlPath, 'utf-8')
+    .replace(/\/app\.js"/g,    `/app.js?v=${BUILD_HASH}"`)
+    .replace(/\/style\.css"/g, `/style.css?v=${BUILD_HASH}"`);
+  res.setHeader('Content-Type', 'text/html');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(html);
+});
+
+app.use(express.static(join(__dirname, '..', 'public'), {
+  setHeaders(res, filePath) {
+    // app.js and style.css change every deploy — never let the browser cache them long-term
+    if (filePath.endsWith('/app.js') || filePath.endsWith('/style.css')) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    }
+  },
+}));
 
 // Initialize databases on startup
-import { getDb, ensureIndexes, snapshotSet, snapshotWarmAll } from './db/mongo.js';
+import { getDb, ensureIndexes, snapshotSet, snapshotWarmAll, getUserAccountsMongo } from './db/mongo.js';
 
 Promise.all([
   initAllSchemas().catch(err => {
@@ -311,6 +367,7 @@ app.post('/api/chat', async (req, res) => {
 
       // Inject a brief orientation context so the LLM knows today's date & data availability
       const today    = todayBusinessDate();
+      const d1       = dateToBusinessDate(new Date(Date.now() - 1  * 24 * 60 * 60 * 1000)); // yesterday (today often incomplete)
       const d7       = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
       const d28      = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
       const todayIso = toastDateToIso(today);
@@ -327,10 +384,18 @@ app.post('/api/chat', async (req, res) => {
           `Lead with total chain revenue, then location ranking. Flag any location > 15% below peers or prior period. ` +
           `Include a location ranking bar chart and a revenue trend line chart.`
         : agent === 'bakery-menu'
-        ? `Today: ${today} (YYYYMMDD). Last 28 days for reference: ${d28}–${today}. ${dataAvailability} ` +
-          `Default to 28-day windows. Start by calling get_top_items (last 28 days, limit 25). ` +
-          `Lead with the top 10 items table (item / qty / revenue / mix%). Flag slow movers and concentration risk. ` +
-          `Include a bar chart of top items by revenue and a doughnut of category mix.`
+        ? `Today: ${today} (YYYYMMDD). Yesterday: ${d1}. Last 7 days: ${d7}–${today}. Last 28 days: ${d28}–${today}. ${dataAvailability} ` +
+          `Your FIRST message must be a full menu analytics briefing covering three periods in parallel. ` +
+          `Call get_top_items THREE times simultaneously: (1) today: startDate=${today} endDate=${today} limit=15, ` +
+          `(2) this week: startDate=${d7} endDate=${today} limit=15, ` +
+          `(3) this month: startDate=${d28} endDate=${today} limit=20. ` +
+          `Structure your response as: ` +
+          `**Today** — top items sold, any standout or missing items. ` +
+          `**This Week** — top 10 table (item / qty / revenue / mix%). Include a bar chart of top 10 items by revenue. ` +
+          `**This Month** — full top 20, category mix doughnut chart, concentration risk (what % of revenue comes from top 5). ` +
+          `**Key Insights** — 2-3 bullets on what the data reveals (bestsellers, slow movers, daypart patterns, category imbalance). ` +
+          `**One Suggestion** — one specific, actionable menu recommendation based on the data (e.g. push an underperforming item, retire a slow mover, add a high-margin variant). ` +
+          `Use only data from the tool calls — no invented numbers.`
         : agent === 'bakery-labor'
         ? `Today: ${todayIso} (YYYY-MM-DD). Last 7 days for R365: ${d7iso}–${todayIso}. ${dataAvailability} ` +
           `Start by calling get_r365_window with startDate="${d7iso}" endDate="${todayIso}". ` +
@@ -355,6 +420,17 @@ app.post('/api/chat', async (req, res) => {
           `You are the Executive Operations agent — cross-LOB, strategic view. ` +
           `Pull the broadest data available: use get_r365_window (startDate/endDate as YYYY-MM-DD) for full chain overview, ` +
           `get_location_ranking for ranking, search_emails for any cross-LOB issues. Synthesize at the ownership level.`
+        : agent === 'sportsbook-finance'
+        ? `Today: ${todayIso}. You own the Winin deposit reconciliation ledger. ` +
+          `On the user's FIRST message of a conversation, call summarize_winin_deposits_today (no arguments) and list_winin_deposits (status="pending", limit=20) in parallel. ` +
+          `Lead with the ledger headline: X pending, Y approved today, Z executed, total $ matched vs mismatched, any HIGH-VALUE pending (> $500), any name mismatches needing attention. ` +
+          `If the user asks about a specific customer, call list_winin_deposits with phone=<digits>. ` +
+          `If they ask about a specific proposal ID (format "winin-<emailId>"), call get_winin_deposit. ` +
+          `Never claim you approved or executed a deposit — those actions require a button click in the ledger UI. ` +
+          `Apply the anomaly thresholds in your system prompt (mismatch rate > 10%, deposits > $500, etc.) and call them out explicitly.`
+        : agent === 'sportsbook'
+        ? `Today: ${todayIso}. Sportsbook LOB master. For any deposit / cashier / reconciliation question, delegate to the Sportsbook Finance agent's tools: ` +
+          `summarize_winin_deposits_today and list_winin_deposits are available. Other Sportsbook data sources (compliance, marketing) are Phase 2.`
         : `Today: ${new Date().toISOString().slice(0, 10)}. ${dataAvailability}`;
 
       const enriched = `${orientCtx}\n\nUser: ${message}`;
@@ -832,6 +908,411 @@ app.post('/api/reconciliation/workflow/approve', async (req, res) => {
   }
 });
 
+// ─── Winin deposit reconciliation (Sportsbook Finance) ──────────────────────
+// Ledger for operator-approved deposits. The Winin worker agent (Python, on a
+// dedicated VM) POSTs proposals after email+Citrix verification; Carlos reviews
+// in the Sportsbook Finance tile and approves/rejects; the worker polls for
+// approved rows, executes the IWCS deposit, and POSTs the result back.
+//
+// Worker-only endpoints accept either a session user OR a WININ_WORKER_TOKEN
+// shared secret passed in X-Winin-Worker-Token. Approve/reject require a real
+// user session so we can attribute the decision.
+
+/**
+ * Auth guard that accepts session users OR a worker with a matching
+ * X-Winin-Worker-Token header. If WININ_WORKER_TOKEN is unset in the env,
+ * worker auth is disabled and only session users pass.
+ */
+function requireWininWorkerOrAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
+  if (req.session.user) return next();
+  const wanted = process.env.WININ_WORKER_TOKEN;
+  const got    = req.header('X-Winin-Worker-Token');
+  if (wanted && got && wanted === got) {
+    (req as any).wininWorkerAuthenticated = true;
+    return next();
+  }
+  if (req.originalUrl.startsWith('/api/')) {
+    res.status(401).json({ detail: 'Not authenticated. Provide a session or X-Winin-Worker-Token.' });
+    return;
+  }
+  res.redirect('/');
+}
+
+/** Refuse a request whose authentication is only worker-token. Used by routes
+ *  that must attribute an action to a specific logged-in human (approve, reject). */
+function requireSessionUser(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
+  if (req.session.user) return next();
+  res.status(403).json({
+    detail: 'This action requires a logged-in user; worker token is not sufficient.',
+  });
+}
+
+// All Winin deposit routes accept either a session user OR the worker token.
+// Approve/reject then additionally require a session user at the handler level
+// so human attribution is captured.
+app.use('/api/winin/deposits', requireWininWorkerOrAuth);
+
+// POST /api/winin/deposits — worker submits a new proposal (or upserts an
+// existing pending one for the same emailId).
+app.post('/api/winin/deposits', async (req, res) => {
+  try {
+    const input = req.body as WininProposalInput;
+    if (!input || typeof input !== 'object') {
+      res.status(400).json({ error: 'JSON body required' });
+      return;
+    }
+    const doc = await submitWininProposal(input);
+    res.status(201).json(doc);
+  } catch (err: any) {
+    console.error('[/api/winin/deposits POST] Error:', err.message);
+    // Validation errors thrown by submitProposal are 400; idempotency conflicts are 409.
+    const code = /already in status/.test(err.message) ? 409
+               : /required|must be|Invalid/.test(err.message) ? 400
+               : 500;
+    res.status(code).json({ error: err.message });
+  }
+});
+
+// GET /api/winin/deposits — list proposals with optional filters.
+// Query params:
+//   status   = pending | approved | rejected | executed | failed (csv accepted)
+//   limit    = number (default 200, cap 1000)
+//   phone    = digits-only exact match
+//   minAmount= number
+//   since    = ISO date; filters createdAt >= since
+//   until    = ISO date; filters createdAt < until
+app.get('/api/winin/deposits', async (req, res) => {
+  try {
+    const statusParam = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const statuses: WininDepositStatus[] | undefined = statusParam
+      ? statusParam.split(',').map(s => s.trim()).filter(Boolean) as WininDepositStatus[]
+      : undefined;
+    const limit     = req.query.limit     ? Math.min(1000, Number(req.query.limit) || 200) : 200;
+    const phone     = typeof req.query.phone === 'string' ? req.query.phone : undefined;
+    const minAmount = req.query.minAmount ? Number(req.query.minAmount) : undefined;
+    const sinceDate = typeof req.query.since === 'string' ? new Date(req.query.since) : undefined;
+    const untilDate = typeof req.query.until === 'string' ? new Date(req.query.until) : undefined;
+    if (sinceDate && Number.isNaN(sinceDate.getTime())) {
+      res.status(400).json({ error: `Invalid 'since' date: ${req.query.since}` });
+      return;
+    }
+    if (untilDate && Number.isNaN(untilDate.getTime())) {
+      res.status(400).json({ error: `Invalid 'until' date: ${req.query.until}` });
+      return;
+    }
+    const rows = await listWininProposals({
+      status: statuses && statuses.length > 0 ? statuses : undefined,
+      limit, phone, minAmount, sinceDate, untilDate,
+    });
+    res.json({ deposits: rows, count: rows.length });
+  } catch (err: any) {
+    console.error('[/api/winin/deposits GET] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/winin/deposits/summary — daily summary aggregation for the
+// Sportsbook Finance orient context and the ledger's dashboard banner.
+app.get('/api/winin/deposits/summary', async (req, res) => {
+  try {
+    const dateParam = typeof req.query.date === 'string' ? req.query.date : undefined;
+    const day = dateParam ? new Date(dateParam) : new Date();
+    if (dateParam && Number.isNaN(day.getTime())) {
+      res.status(400).json({ error: `Invalid 'date' parameter: ${dateParam}` });
+      return;
+    }
+    const summary = await summarizeWininDay(day);
+    res.json(summary);
+  } catch (err: any) {
+    console.error('[/api/winin/deposits/summary] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/winin/deposits/:id — single proposal
+app.get('/api/winin/deposits/:id', async (req, res) => {
+  try {
+    const doc = await getWininProposal(req.params.id);
+    if (!doc) {
+      res.status(404).json({ error: `Deposit ${req.params.id} not found` });
+      return;
+    }
+    res.json(doc);
+  } catch (err: any) {
+    console.error(`[/api/winin/deposits/${req.params.id}] Error:`, err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/winin/deposits/:id/approve — a logged-in human approves.
+// Session auth is required here so approvedBy captures who clicked.
+// Body may include:
+//   { amount?: number } — deposit amount Carlos confirmed in the Sportsbook
+//                         Value input. If omitted, extracted.amount is used.
+//   { note?: string   } — free-text note Carlos confirmed in the Note input.
+//                         The worker pastes this into IWCS's deposit-note field
+//                         on execute. Omit (or empty) → no note captured.
+app.post('/api/winin/deposits/:id/approve', requireSessionUser, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const user = req.session.user!;
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+
+    let approvedAmount: number | null = null;
+    if (Object.prototype.hasOwnProperty.call(body, 'amount')) {
+      const raw = body.amount;
+      if (raw === null) {
+        approvedAmount = null;
+      } else {
+        const n = Number(raw);
+        if (!isFinite(n) || n <= 0) {
+          res.status(400).json({ error: `amount must be a positive number, got ${raw}` });
+          return;
+        }
+        approvedAmount = n;
+      }
+    }
+
+    let approvedNote: string | null = null;
+    if (Object.prototype.hasOwnProperty.call(body, 'note')) {
+      const raw = body.note;
+      if (raw === null || raw === undefined) {
+        approvedNote = null;
+      } else if (typeof raw !== 'string') {
+        res.status(400).json({ error: `note must be a string, got ${typeof raw}` });
+        return;
+      } else {
+        approvedNote = raw;
+      }
+    }
+
+    const doc = await approveWininProposal(id, user.userId, approvedAmount, approvedNote);
+    res.json(doc);
+  } catch (err: any) {
+    console.error(`[/api/winin/deposits/${id}/approve] Error:`, err.message);
+    const code = /not found/.test(err.message) ? 404
+               : /cannot be approved/.test(err.message) ? 409
+               : /must be a positive|exceeds \d+ char/.test(err.message) ? 400
+               : 500;
+    res.status(code).json({ error: err.message });
+  }
+});
+
+// POST /api/winin/deposits/:id/reject — a logged-in human rejects.
+app.post('/api/winin/deposits/:id/reject', requireSessionUser, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const user   = req.session.user!;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : null;
+    const doc    = await rejectWininProposal(id, user.userId, reason);
+    res.json(doc);
+  } catch (err: any) {
+    console.error(`[/api/winin/deposits/${id}/reject] Error:`, err.message);
+    const code = /not found/.test(err.message) ? 404
+               : /cannot be rejected/.test(err.message) ? 409
+               : 500;
+    res.status(code).json({ error: err.message });
+  }
+});
+
+// POST /api/winin/deposits/:id/executed — worker reports execution outcome.
+app.post('/api/winin/deposits/:id/executed', async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const body = req.body as Omit<WininExecutionResult, 'executedAt'> & { executedAt?: string | Date };
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'JSON body required' });
+      return;
+    }
+    if (!body.txId) {
+      res.status(400).json({ error: 'txId is required' });
+      return;
+    }
+    const doc = await recordWininExecution(id, body);
+    res.json(doc);
+  } catch (err: any) {
+    console.error(`[/api/winin/deposits/${id}/executed] Error:`, err.message);
+    const code = /not found/.test(err.message) ? 404
+               : /cannot record execution|required/.test(err.message) ? 409
+               : 500;
+    res.status(code).json({ error: err.message });
+  }
+});
+
+// ─── Winin email source: connect, config, fetch, mark-read ──────────────────
+// These endpoints let the Sportsbook Finance tile set up the designated
+// deposit inbox (OAuth flow → tokens stored via src/email/oauth.ts), and
+// let the Winin worker replace its filesystem fixture source with real
+// Gmail fetches.
+//
+// Auth:
+//   GET  /config         session — shows "is a source configured? what is it?"
+//   POST /config         session — explicitly set or clear the source
+//   GET  /connect-url    session — returns Google OAuth URL with state=add:<uid>:winin
+//   GET  /unprocessed    worker-or-session — worker poll endpoint
+//   POST /:id/processed  worker-or-session — worker marks a message read after use
+
+app.use('/api/winin/emails', requireWininWorkerOrAuth);
+
+/** GET /api/winin/emails/config — current state of the deposit email source. */
+app.get('/api/winin/emails/config', async (req, res) => {
+  try {
+    const src = await getWininDepositSource();
+    if (!src) {
+      res.json({ configured: false, connectUrlPath: '/api/winin/emails/connect-url' });
+      return;
+    }
+    // Confirm the OAuth token is still on disk. If the tokens file was
+    // deleted (e.g. manual wipe), we surface that as "reauth needed".
+    const tokenPresent = hasToken(src.userId, src.accountId);
+    res.json({
+      configured:       true,
+      tokenPresent,
+      address:          src.address,
+      provider:         src.provider,
+      accountId:        src.accountId,
+      setAt:            src.setAt,
+      connectUrlPath:   '/api/winin/emails/connect-url',
+    });
+  } catch (err: any) {
+    console.error('[/api/winin/emails/config GET]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** POST /api/winin/emails/config — explicit set or clear (session only).
+ *  Body: { accountId: string | null }  */
+app.post('/api/winin/emails/config', requireSessionUser, async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+    if (body.accountId === null || body.accountId === undefined) {
+      await clearWininDepositSource();
+      res.json({ configured: false });
+      return;
+    }
+    const accountId = String(body.accountId);
+    const userAccounts = await getUserAccountsMongo(user.userId);
+    const match = userAccounts.find(a => a._id === accountId);
+    if (!match) {
+      res.status(404).json({
+        error: `accountId ${accountId} is not linked to user ${user.userId}`,
+      });
+      return;
+    }
+    if (match.provider !== 'gmail') {
+      res.status(400).json({
+        error: `Winin deposit source requires a Gmail account; got provider=${match.provider}`,
+      });
+      return;
+    }
+    if (!hasToken(user.userId, accountId)) {
+      res.status(409).json({
+        error: `account ${accountId} has no OAuth token yet — re-run the connect flow`,
+      });
+      return;
+    }
+    const saved = await setWininDepositSource({
+      userId:    user.userId,
+      accountId,
+      address:   match.address,
+      provider:  match.provider,
+    });
+    res.json({ configured: true, ...saved });
+  } catch (err: any) {
+    console.error('[/api/winin/emails/config POST]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** GET /api/winin/emails/connect-url — returns Google OAuth consent URL.
+ *  State encodes "add:<userId>:winin" so the /auth/google/callback handler
+ *  both stores tokens AND calls setWininDepositSource for the new account. */
+app.get('/api/winin/emails/connect-url', requireSessionUser, async (req, res) => {
+  try {
+    const user = req.session.user!;
+    // getAuthUrl() sets state=add:<userId>; override with the winin-tagged variant.
+    const u = new URL(getAuthUrl(user.userId));
+    u.searchParams.set('state', `add:${user.userId}:winin`);
+    res.json({ url: u.toString() });
+  } catch (err: any) {
+    console.error('[/api/winin/emails/connect-url]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** GET /api/winin/emails/unprocessed — worker fetches deposit emails. */
+app.get('/api/winin/emails/unprocessed', async (req, res) => {
+  try {
+    const src = await getWininDepositSource();
+    if (!src) {
+      res.status(404).json({
+        error: 'No deposit inbox configured. Use POST /api/winin/emails/config or the connect-url flow.',
+      });
+      return;
+    }
+    if (!hasToken(src.userId, src.accountId)) {
+      res.status(401).json({
+        error: `OAuth token missing for ${src.address} — user must reconnect via connect-url`,
+      });
+      return;
+    }
+    const limit = req.query.limit ? Math.min(200, Number(req.query.limit) || 50) : 50;
+    // We need an EmailAccount shape for fetchGmailMessages; look it up.
+    const accounts = await getUserAccountsMongo(src.userId);
+    const account = accounts.find(a => a._id === src.accountId);
+    if (!account) {
+      res.status(500).json({
+        error: `deposit source account ${src.accountId} no longer registered — reconfigure`,
+      });
+      return;
+    }
+    const emails = await fetchWorkerDepositEmails(src.userId, {
+      id:           account._id,
+      email:        account.address,
+      label:        account.label,
+      businessLine: account.businessLine,
+      active:       true,
+      provider:     account.provider,
+    }, limit);
+    res.json({ count: emails.length, emails });
+  } catch (err: any) {
+    console.error('[/api/winin/emails/unprocessed]', err.message);
+    // Gmail auth failures are worth surfacing as 401 so the worker/UI can react.
+    if (/invalid_grant|invalid_credentials|unauthorized|token.*expired/i.test(err.message)) {
+      res.status(401).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** POST /api/winin/emails/:messageId/processed — mark a Gmail msg read. */
+app.post('/api/winin/emails/:messageId/processed', async (req, res) => {
+  const messageId = String(req.params.messageId);
+  try {
+    const src = await getWininDepositSource();
+    if (!src) {
+      res.status(404).json({ error: 'No deposit inbox configured' });
+      return;
+    }
+    await markGmailMessageRead(src.userId, src.accountId, messageId);
+    res.json({ ok: true, messageId });
+  } catch (err: any) {
+    console.error(`[/api/winin/emails/${messageId}/processed]`, err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+
 // ─── Menu items endpoint ─────────────────────────────────────────────────────
 // Lightweight endpoint for the Menu agent dashboard — top items only, no BI overhead.
 
@@ -842,20 +1323,35 @@ app.get('/api/menu/items', async (req, res) => {
   if (cached) { res.json(cached); return; }
   try {
     const today = todayBusinessDate();
+    const d7    = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
     const d28   = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
-    const items = await getTopItems(d28, today, 20).catch(() => []);
+    const [items28, items7, itemsToday] = await Promise.all([
+      getTopItems(d28, today, 20).catch(() => []),
+      getTopItems(d7,  today, 15).catch(() => []),
+      getTopItems(today, today, 10).catch(() => []),
+    ]);
     const toN = (v: any) => v != null ? Number(v) : 0;
+    const mapItems = (rows: any[]) => rows.map(r => ({
+      item:         r.item,
+      category:     r.category || '',
+      totalQty:     toN(r.totalQty),
+      totalRevenue: toN(r.totalRevenue),
+    }));
     const result = {
-      topItems: (items as any[]).map(r => ({
-        item:         r.item,
-        category:     r.category || '',
-        totalQty:     toN(r.totalQty),
-        totalRevenue: toN(r.totalRevenue),
-      })),
+      topItems:      mapItems(items28 as any[]),
+      topItemsWeek:  mapItems(items7  as any[]),
+      topItemsToday: mapItems(itemsToday as any[]),
       dateRange: { from: d28, to: today },
+      building: false,
       fetchedAt: new Date().toISOString(),
     };
-    cacheSet('menu:items', result, 10 * 60 * 1000); // 10-min cache
+    // If no MenuItem data exists yet, kick off a background ingest and signal the UI
+    if (result.topItems.length === 0) {
+      console.log('[/api/menu/items] No MenuItem nodes — triggering background backfill');
+      backfillHistory(7).catch(e => console.error('[menu-backfill]', e.message));
+      result.building = true;
+    }
+    if (!result.building) cacheSet('menu:items', result, 10 * 60 * 1000); // cache only when we have data
     res.json(result);
   } catch (err: any) {
     console.error('[/api/menu/items] Error:', err.message);
@@ -947,8 +1443,17 @@ app.get('/auth/google/callback', async (req, res) => {
     return;
   }
 
-  // Parse state: "add:<userId>"
-  const userId = state.replace('add:', '');
+  // Parse state: "add:<userId>" or "add:<userId>:<tag>"
+  // Supported tags:
+  //   (none)   — link an account for general use (existing behavior)
+  //   winin    — also mark this account as the Winin deposit source
+  const stateParts = state.split(':');
+  if (stateParts[0] !== 'add' || !stateParts[1]) {
+    res.status(400).send('Malformed state parameter');
+    return;
+  }
+  const userId    = stateParts[1];
+  const stateTag  = stateParts[2] || '';
   if (!userId || !req.session.user || req.session.user.userId !== userId) {
     res.status(403).send('Invalid session. Please sign in again.');
     return;
@@ -985,6 +1490,18 @@ app.get('/auth/google/callback', async (req, res) => {
     });
 
     invalidateCache(userId);
+
+    // If the OAuth flow was initiated from the Winin setup UI (state tag
+    // "winin"), also designate this newly-linked account as the deposit
+    // source so the Sportsbook Finance tile + worker can find it.
+    if (stateTag === 'winin') {
+      await setWininDepositSource({
+        userId,
+        accountId,
+        address:  actualEmail,
+        provider: 'gmail',
+      });
+    }
 
     res.send(`<!DOCTYPE html>
 <html>

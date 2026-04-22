@@ -21,7 +21,7 @@ const AGENTS = {
         icon: '\uD83C\uDF73',
         hint: 'Bakery · Item performance, category mix & top sellers',
         greeting: null,
-        autoBrief: null, // renderReportsDashboard handles briefing
+        autoBrief: 'Run the full menu analysis now. Call get_top_items three times simultaneously — today, this week, and this month — exactly as specified in your context. Show all results immediately.',
     },
     'bakery-labor': {
         name: 'Labor',
@@ -62,8 +62,9 @@ const AGENTS = {
     'sportsbook-finance': {
         name: 'Finance',
         icon: '\uD83D\uDCB0',
-        hint: 'Sportsbook · Handle volume, revenue & P&L',
-        greeting: "I'm the Sportsbook Finance Agent. Data integrations are in development (Phase 1). I'll track handle volume, revenue, and P&L when connected. What do you need?",
+        hint: 'Sportsbook · Winin deposit ledger & P&L',
+        greeting: null,            // renderWininLedger handles the initial view
+        autoBrief: null,
     },
     'sportsbook-compliance': {
         name: 'Compliance',
@@ -312,8 +313,9 @@ function switchAgent(btn) {
     // visit schedules a fresh auto-refresh timer rather than skipping it.
     if (currentAgent) {
         agentUserEngaged[currentAgent] = false;
-        if (currentAgent === 'bakery-finance') _financeRefreshScheduled = false;
-        if (currentAgent === 'bakery-sales')   _salesRefreshScheduled   = false;
+        if (currentAgent === 'bakery-finance')     _financeRefreshScheduled = false;
+        if (currentAgent === 'bakery-sales')       _salesRefreshScheduled   = false;
+        if (currentAgent === 'sportsbook-finance') stopWininRefresh();
     }
 
     document.querySelectorAll('.agent-item').forEach(b => b.classList.remove('active'));
@@ -331,8 +333,11 @@ function switchAgent(btn) {
     const staleTyping = document.getElementById('typing-indicator');
     if (staleTyping && staleTyping.dataset.agentId !== agentId) staleTyping.remove();
 
-    // Restore saved thread if we've been here before (must have real content)
-    const hasSaved = agentThreads[agentId] && agentThreads[agentId].trim();
+    // Agents with a live data view always re-render on entry so the user
+    // sees fresh state, not a cached snapshot from the previous visit.
+    const liveAgents = new Set(['sportsbook-finance']);
+    const hasSaved = !liveAgents.has(agentId)
+                   && agentThreads[agentId] && agentThreads[agentId].trim();
     if (hasSaved) {
         thread.innerHTML = agentThreads[agentId];
         reRenderCharts(agentId);
@@ -354,10 +359,6 @@ function switchAgent(btn) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderOpsDashboard();
-    } else if (agentId === 'bakery-menu' && !agentBriefed[agentId]) {
-        thread.innerHTML = '';
-        agentBriefed[agentId] = true;
-        renderReportsDashboard();
     } else if (agentId === 'bakery-finance' && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -366,6 +367,12 @@ function switchAgent(btn) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderReconciliationDashboard();
+    } else if (agentId === 'sportsbook-finance') {
+        // Always re-render the ledger on switch so returning to the tab shows
+        // live data, not the cached snapshot from the previous visit.
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderWininLedger();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -1429,7 +1436,7 @@ async function renderReportsDashboard() {
 
     if (isActive()) thread.innerHTML = `
         <div class="msg msg-agent">
-            <div class="msg-avatar">\uD83C\uDF73</div>
+            <div class="msg-avatar">&#127859;</div>
             <div class="msg-body">
                 <span class="msg-sender">Menu Agent</span>
                 <div class="typing-dots"><span></span><span></span><span></span></div>
@@ -1442,119 +1449,243 @@ async function renderReportsDashboard() {
 
         agentChartData['bakery-menu'] = {};
 
-        const fmt  = n => n != null ? '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
-        const fmtD = n => n != null ? '$' + Number(n).toFixed(2) : '—';
+        const fmt  = n => n != null ? '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '\u2014';
+        const fmtD = n => n != null ? '$' + Number(n).toFixed(2) : '\u2014';
+        const CAT_COLORS = ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#a855f7','#e17055','#74b9ff','#fd79a8','#00cec9','#6c5ce7'];
 
-        const topItems = data?.topItems || [];
-        const barId    = `chart-menu-${_chartCounter++}`;
-        const catId    = `chart-menu-${_chartCounter++}`;
+        const topItems      = data?.topItems      || [];
+        const topItemsWeek  = data?.topItemsWeek  || [];
+        const topItemsToday = data?.topItemsToday || [];
+        const building      = data?.building || false;
 
-        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83C\uDF73</div><div class="msg-body msg-body-md"><span class="msg-sender">Menu Agent</span>`;
+        const barId = `chart-menu-${_chartCounter++}`;
+        const catId = `chart-menu-${_chartCounter++}`;
+        const wkId  = `chart-menu-${_chartCounter++}`;
 
-        html += `<div class="md-h2">Menu \u2014 ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
-        html += `<div style="opacity:0.5;font-size:0.8rem;margin-bottom:12px">28-day window</div>`;
+        const now = new Date();
+        const dateLabel = now.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
 
-        // ── Menu content ──
-        if (topItems.length > 0) {
+        let html = `<div class="msg msg-agent"><div class="msg-avatar">&#127859;</div><div class="msg-body msg-body-md"><span class="msg-sender">Menu Agent</span>`;
+
+        // ── Hero header ──────────────────────────────────────────────────────────
+        html += `<div style="
+            background: linear-gradient(135deg, rgba(245,166,35,0.18) 0%, rgba(79,143,247,0.14) 60%, rgba(168,85,247,0.10) 100%);
+            border: 1px solid rgba(245,166,35,0.2);
+            border-radius: 14px;
+            padding: 20px 22px 18px;
+            margin: 8px 0 16px;
+            position: relative;
+            overflow: hidden;
+        ">
+            <div style="font-size:0.65rem;text-transform:uppercase;letter-spacing:.1em;opacity:.5;margin-bottom:6px">CAO Bakery & Cafe</div>
+            <div style="font-size:1.5rem;font-weight:800;line-height:1.15;margin-bottom:4px">Menu Performance</div>
+            <div style="font-size:0.82rem;opacity:.55">${dateLabel} &nbsp;&#183;&nbsp; 15 locations &nbsp;&#183;&nbsp; 28-day view</div>
+        </div>`;
+
+        if (building) {
+            // ── Building state ───────────────────────────────────────────────────
+            html += `<div style="
+                background: rgba(245,166,35,0.08);
+                border: 1px solid rgba(245,166,35,0.25);
+                border-radius: 12px;
+                padding: 22px 20px;
+                text-align: center;
+                margin: 8px 0;
+            ">
+                <div style="font-size:1.6rem;margin-bottom:10px">&#9201;</div>
+                <div style="font-weight:700;font-size:1rem;margin-bottom:6px">Building Menu Database</div>
+                <div style="opacity:0.55;font-size:0.85rem;line-height:1.5">
+                    Importing 7 days of item-level data across all 15 locations.<br>
+                    This takes 3\u20135 minutes. The page will update automatically.
+                </div>
+            </div>`;
+            // Auto-retry after 60s
+            setTimeout(() => {
+                agentRendering['bakery-menu'] = false;
+                agentBriefed['bakery-menu'] = false;
+                if (currentAgent === 'bakery-menu') renderReportsDashboard();
+            }, 60000);
+        } else if (topItems.length > 0) {
             const totalQty = topItems.reduce((s, i) => s + (i.totalQty || 0), 0);
             const totalRev = topItems.reduce((s, i) => s + (i.totalRevenue || 0), 0);
+            const top5Rev  = topItems.slice(0, 5).reduce((s, i) => s + (i.totalRevenue || 0), 0);
+            const top5Pct  = totalRev > 0 ? Math.round((top5Rev / totalRev) * 100) : 0;
             const topItem  = topItems[0];
-            // KPI strip
-            html += `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0">`;
-            html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
-                <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">#1 Item</div>
-                <div style="font-size:1.05rem;font-weight:700;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${topItem.item}</div>
-                <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${(topItem.totalQty || 0).toLocaleString()} sold · 28d</div>
-            </div>`;
-            html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
-                <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Units Sold</div>
-                <div style="font-size:1.35rem;font-weight:700">${totalQty.toLocaleString()}</div>
-                <div style="font-size:0.72rem;opacity:.45;margin-top:3px">top ${topItems.length} items · 28d</div>
-            </div>`;
-            html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
-                <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Item Revenue</div>
-                <div style="font-size:1.35rem;font-weight:700">${fmt(totalRev)}</div>
-                <div style="font-size:0.72rem;opacity:.45;margin-top:3px">tracked items only</div>
-            </div>`;
+
+            // ── Period toggle tabs ───────────────────────────────────────────────
+            html += `<div style="display:flex;gap:6px;margin-bottom:14px">`;
+            for (const [label, active] of [['Today', topItemsToday.length > 0], ['This Week', true], ['28 Days', false]]) {
+                const isActive2 = label === 'This Week';
+                html += `<div style="
+                    padding: 5px 14px;
+                    border-radius: 20px;
+                    font-size: 0.75rem;
+                    font-weight: 600;
+                    cursor: pointer;
+                    border: 1px solid ${isActive2 ? 'rgba(79,143,247,0.6)' : 'rgba(255,255,255,0.1)'};
+                    background: ${isActive2 ? 'rgba(79,143,247,0.15)' : 'transparent'};
+                    color: ${isActive2 ? '#7cb8ff' : 'rgba(255,255,255,0.45)'};
+                    transition: all .15s;
+                ">${label}</div>`;
+            }
             html += `</div>`;
 
-            // Bar chart: top items by qty
-            html += `<div class="md-h3">Top Items by Units Sold (28d)</div>`;
-            html += `<div class="chart-container"><canvas id="${barId}" style="max-height:280px"></canvas></div>`;
+            // ── KPI cards ────────────────────────────────────────────────────────
+            html += `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px">`;
 
-            // Items table
-            html += `<div class="md-h3">Item Detail</div>`;
-            html += `<table style="width:100%;border-collapse:collapse;font-size:0.82rem">`;
-            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
-                <th style="text-align:left;padding:6px 8px;opacity:0.5;font-weight:600">#</th>
-                <th style="text-align:left;padding:6px 8px;opacity:0.5;font-weight:600">Item</th>
-                <th style="text-align:right;padding:6px 8px;opacity:0.5;font-weight:600">Qty</th>
-                <th style="text-align:right;padding:6px 8px;opacity:0.5;font-weight:600">Revenue</th>
-                <th style="text-align:right;padding:6px 8px;opacity:0.5;font-weight:600">Avg</th>
+            const kpis = [
+                { label: '#1 Seller', value: topItem.item, sub: `${(topItem.totalQty||0).toLocaleString()} sold`, accent: '#f0a500' },
+                { label: 'Total Units', value: totalQty.toLocaleString(), sub: `top ${topItems.length} items · 28d`, accent: '#4f8ff7' },
+                { label: 'Top-5 Share', value: `${top5Pct}%`, sub: 'of tracked revenue', accent: top5Pct > 60 ? '#ff6b6b' : '#00b894' },
+            ];
+            for (const k of kpis) {
+                html += `<div style="
+                    background: rgba(255,255,255,0.05);
+                    border: 1px solid rgba(255,255,255,0.08);
+                    border-top: 2px solid ${k.accent};
+                    border-radius: 12px;
+                    padding: 14px 16px;
+                ">
+                    <div style="font-size:0.65rem;text-transform:uppercase;letter-spacing:.07em;opacity:.45;margin-bottom:6px">${k.label}</div>
+                    <div style="font-size:${k.label==='#1 Seller'?'0.95':'1.3'}rem;font-weight:800;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${k.value}</div>
+                    <div style="font-size:0.7rem;opacity:.4;margin-top:4px">${k.sub}</div>
+                </div>`;
+            }
+            html += `</div>`;
+
+            // ── Today's movers (if data) ─────────────────────────────────────────
+            if (topItemsToday.length > 0) {
+                html += `<div style="margin-bottom:14px">`;
+                html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.08em;opacity:.45;margin-bottom:8px">Today&#8217;s Top Sellers</div>`;
+                html += `<div style="display:flex;flex-wrap:wrap;gap:6px">`;
+                for (let i = 0; i < Math.min(topItemsToday.length, 6); i++) {
+                    const it = topItemsToday[i];
+                    const color = CAT_COLORS[i % CAT_COLORS.length];
+                    html += `<div style="
+                        background: rgba(255,255,255,0.05);
+                        border: 1px solid ${color}40;
+                        border-left: 3px solid ${color};
+                        border-radius: 8px;
+                        padding: 6px 12px;
+                        font-size: 0.78rem;
+                    ">
+                        <span style="font-weight:700">${it.item}</span>
+                        <span style="opacity:.45;margin-left:6px">${(it.totalQty||0).toLocaleString()} sold</span>
+                    </div>`;
+                }
+                html += `</div></div>`;
+            }
+
+            // ── Bar chart: top 10 by revenue (week) ─────────────────────────────
+            const weekItems = topItemsWeek.length > 0 ? topItemsWeek : topItems;
+            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.08em;opacity:.45;margin-bottom:8px">Top Items by Revenue &mdash; ${topItemsWeek.length > 0 ? 'This Week' : '28 Days'}</div>`;
+            html += `<div class="chart-container"><canvas id="${barId}" style="max-height:240px"></canvas></div>`;
+
+            agentChartData['bakery-menu'][barId] = {
+                type: 'bar',
+                title: 'Top Items by Revenue',
+                labels: weekItems.slice(0, 10).map(i => i.item.length > 16 ? i.item.slice(0, 14) + '\u2026' : i.item),
+                datasets: [{ label: 'Revenue ($)', data: weekItems.slice(0, 10).map(i => Math.round(i.totalRevenue || 0)), backgroundColor: CAT_COLORS }],
+            };
+
+            // ── Items table ──────────────────────────────────────────────────────
+            html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.08em;opacity:.45;margin:14px 0 8px">28-Day Item Detail</div>`;
+            html += `<table style="width:100%;border-collapse:collapse;font-size:0.8rem">`;
+            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.08)">
+                <th style="text-align:left;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">#</th>
+                <th style="text-align:left;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">Item</th>
+                <th style="text-align:right;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">Qty</th>
+                <th style="text-align:right;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">Revenue</th>
+                <th style="text-align:right;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">Avg</th>
+                <th style="text-align:right;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">Mix</th>
             </tr></thead><tbody>`;
+
+            const medal = ['&#127947;','&#129352;','&#129353;'];
             for (let i = 0; i < Math.min(topItems.length, 15); i++) {
-                const it = topItems[i];
+                const it  = topItems[i];
                 const avg = it.totalQty > 0 ? it.totalRevenue / it.totalQty : null;
-                const pct = totalRev > 0 ? Math.round((it.totalRevenue / totalRev) * 100) : 0;
-                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.05)">
-                    <td style="padding:5px 8px;opacity:0.4">${i + 1}</td>
-                    <td style="padding:5px 8px">${it.item}</td>
-                    <td style="padding:5px 8px;text-align:right">${(it.totalQty || 0).toLocaleString()}</td>
-                    <td style="padding:5px 8px;text-align:right">${fmt(it.totalRevenue)} <span style="opacity:0.35;font-size:0.75rem">${pct}%</span></td>
-                    <td style="padding:5px 8px;text-align:right;opacity:0.7">${fmtD(avg)}</td>
+                const pct = totalRev > 0 ? (it.totalRevenue / totalRev * 100) : 0;
+                const barW = Math.round(pct / (totalRev > 0 ? (topItems[0].totalRevenue / totalRev * 100) : 1) * 100);
+                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.04)" class="menu-row">
+                    <td style="padding:7px 8px;opacity:.35;font-size:.75rem">${i < 3 ? medal[i] : i+1}</td>
+                    <td style="padding:7px 8px;font-weight:${i < 3 ? 600 : 400}">${it.item}${it.category ? `<span style="font-size:.65rem;opacity:.35;margin-left:6px">${it.category}</span>` : ''}</td>
+                    <td style="padding:7px 8px;text-align:right">${(it.totalQty||0).toLocaleString()}</td>
+                    <td style="padding:7px 8px;text-align:right;font-weight:${i < 5 ? 600 : 400}">${fmt(it.totalRevenue)}</td>
+                    <td style="padding:7px 8px;text-align:right;opacity:.6">${fmtD(avg)}</td>
+                    <td style="padding:7px 8px;text-align:right">
+                        <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px">
+                            <div style="width:40px;height:4px;background:rgba(255,255,255,.1);border-radius:2px;overflow:hidden">
+                                <div style="width:${barW}%;height:100%;background:${CAT_COLORS[i % CAT_COLORS.length]};border-radius:2px"></div>
+                            </div>
+                            <span style="font-size:.72rem;opacity:.5;min-width:28px;text-align:right">${pct.toFixed(1)}%</span>
+                        </div>
+                    </td>
                 </tr>`;
             }
             html += `</tbody></table>`;
 
-            // Category mix doughnut if categories available
+            // ── Category mix doughnut ────────────────────────────────────────────
             const byCat = {};
             for (const it of topItems) {
                 if (it.category) byCat[it.category] = (byCat[it.category] || 0) + (it.totalRevenue || 0);
             }
             const catEntries = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
             if (catEntries.length > 1) {
-                html += `<div class="md-h3">Category Mix (revenue)</div>`;
-                html += `<div class="chart-container"><canvas id="${catId}" style="max-height:220px"></canvas></div>`;
+                html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px;align-items:center">`;
+                html += `<div>`;
+                html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.08em;opacity:.45;margin-bottom:8px">Category Mix</div>`;
+                html += `<div class="chart-container"><canvas id="${catId}" style="max-height:180px"></canvas></div>`;
+                html += `</div>`;
+                html += `<div>`;
+                html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.08em;opacity:.45;margin-bottom:10px">Breakdown</div>`;
+                for (let i = 0; i < catEntries.length; i++) {
+                    const [cat, rev] = catEntries[i];
+                    const catPct = totalRev > 0 ? Math.round(rev / totalRev * 100) : 0;
+                    html += `<div style="display:flex;align-items:center;gap:8px;margin-bottom:7px">
+                        <div style="width:10px;height:10px;border-radius:50%;background:${CAT_COLORS[i % CAT_COLORS.length]};flex-shrink:0"></div>
+                        <div style="flex:1;font-size:.78rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${cat}</div>
+                        <div style="font-size:.75rem;font-weight:600;opacity:.7">${catPct}%</div>
+                    </div>`;
+                }
+                html += `</div></div>`;
                 agentChartData['bakery-menu'][catId] = {
                     type: 'doughnut',
                     title: 'Category Revenue Mix',
                     labels: catEntries.map(([cat]) => cat),
-                    datasets: [{ data: catEntries.map(([, rev]) => Math.round(rev)), backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7','#e17055','#74b9ff'] }],
+                    datasets: [{ data: catEntries.map(([, rev]) => Math.round(rev)), backgroundColor: CAT_COLORS }],
                 };
             }
-
-            agentChartData['bakery-menu'][barId] = {
-                type: 'bar',
-                title: 'Top Items by Units Sold (28d)',
-                labels: topItems.slice(0, 12).map(i => i.item.length > 18 ? i.item.slice(0, 16) + '\u2026' : i.item),
-                datasets: [{ label: 'Units Sold', data: topItems.slice(0, 12).map(i => i.totalQty || 0), backgroundColor: '#4f8ff7' }],
-            };
         } else {
-            html += `<p style="opacity:0.5;padding:12px 0">No menu data for the last 28 days. Try asking directly.</p>`;
+            html += `<div style="text-align:center;padding:32px 0;opacity:.45">
+                <div style="font-size:2rem;margin-bottom:10px">&#127859;</div>
+                <div style="font-weight:600;margin-bottom:6px">No item data yet</div>
+                <div style="font-size:0.82rem">Ask me about item trends, slow movers, or category mix.</div>
+            </div>`;
         }
 
-        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.8rem">Ask about item trends, slow movers, pricing, or category mix.</p>`;
+        html += `<div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.07);font-size:0.75rem;opacity:.35">
+            Ask about item trends, slow movers, pricing, or category mix
+        </div>`;
         html += `</div></div>`;
 
-        // Build menu-focused briefing prompt
+        // Build briefing prompt for AI analysis
         const brief = topItems.length > 0 ? (() => {
-            const totalQty2 = topItems.reduce((s, i) => s + (i.totalQty || 0), 0);
             const totalRev2 = topItems.reduce((s, i) => s + (i.totalRevenue || 0), 0);
+            const totalQty2 = topItems.reduce((s, i) => s + (i.totalQty || 0), 0);
             const top3RevPct = totalRev2 > 0 ? Math.round((topItems.slice(0, 3).reduce((s, i) => s + i.totalRevenue, 0) / totalRev2) * 100) : null;
             const top5 = topItems.slice(0, 5).map(i => `${i.item} (${i.totalQty} sold, ${fmt(i.totalRevenue)})`).join('; ');
-            return `28-day menu data: ${topItems.length} items tracked. Top 5: ${top5}. Total units sold: ${totalQty2.toLocaleString()}. ` +
+            const todayStr = topItemsToday.length > 0 ? `Today so far: ${topItemsToday.slice(0,3).map(i=>`${i.item} (${i.totalQty} sold)`).join(', ')}. ` : '';
+            const weekStr  = topItemsWeek.length > 0  ? `This week: ${topItemsWeek.slice(0,3).map(i=>`${i.item} (${i.totalQty} sold)`).join(', ')}. ` : '';
+            return `${todayStr}${weekStr}28-day menu data: ${topItems.length} items tracked. Top 5: ${top5}. Total units: ${totalQty2.toLocaleString()}. ` +
                 `Top 3 items = ${top3RevPct ?? '?'}% of tracked revenue. ` +
-                `Analyze: concentration risk (if top 3 > 50%), slow movers worth promoting, avg price vs mix opportunities. 3 actionable insights max.`;
+                `Give 3 specific insights: concentration risk, slow movers, and one actionable suggestion.`;
         })() : null;
 
         agentThreads['bakery-menu'] = html;
         agentBriefed['bakery-menu'] = true;
         agentRendering['bakery-menu'] = false;
 
-        // Fire briefing before the isActive guard so backgroundWarmup pre-renders
-        // still get the AI analysis. requestBriefing handles the not-active case by
-        // silently appending to agentThreads so it's ready on first tab visit.
-        if (brief) {
+        if (brief && !building) {
             setTimeout(() => requestBriefing('bakery-menu', brief), 200);
         }
 
@@ -1569,7 +1700,7 @@ async function renderReportsDashboard() {
         if (!isActive()) return;
         thread.innerHTML = `
             <div class="msg msg-agent">
-                <div class="msg-avatar">\uD83C\uDF73</div>
+                <div class="msg-avatar">&#127859;</div>
                 <div class="msg-body">
                     <span class="msg-sender">Menu Agent</span>
                     <p>Could not load menu data. Try sending a message.</p>
@@ -1586,7 +1717,6 @@ async function backgroundWarmup() {
     renderCEOBriefing().catch(() => {});
     renderFinanceDashboard().catch(() => {});
     renderOpsDashboard().catch(() => {});
-    renderReportsDashboard().catch(() => {});
 }
 
 // ── Agent ID aliases — map new IDs to legacy render functions ────────────────
@@ -2273,6 +2403,559 @@ async function renderFinanceDashboard() {
             </div>`;
     }
 }
+
+
+// ─── Sportsbook Finance — Winin Deposit Ledger ───────────────────────────────
+// Live reconciliation ledger. Automation agent (VM) POSTs proposals; this tile
+// shows them to Carlos with Approve/Reject buttons. Approvals queue the worker
+// executor to complete the deposit in IWCS via Citrix and record the result.
+
+let _wininRefreshTimer = null;   // setInterval handle for auto-refresh
+let _wininInFlight     = {};     // { proposalId: true } while a button action is pending
+let _wininLastLoadedAt = null;   // timestamp of last successful fetch
+
+function stopWininRefresh() {
+    if (_wininRefreshTimer) {
+        clearInterval(_wininRefreshTimer);
+        _wininRefreshTimer = null;
+    }
+}
+
+function renderWininLedger() {
+    const agentId = 'sportsbook-finance';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="winin-ledger">
+            <div class="msg-avatar">💰</div>
+            <div class="msg-body">
+                <span class="msg-sender">Sportsbook Finance Agent</span>
+                <div style="margin-top:12px">
+                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">Winin Deposit Ledger</div>
+                    <p style="font-size:0.9rem;opacity:0.7;margin-bottom:16px">
+                        Deposit emails are verified against IWCS by the automation agent on the Winin VM.
+                        Approve to queue the IWCS deposit; the worker completes it via Citrix and records
+                        the transaction. Mismatches (phone not found, name doesn't match) cannot be approved.
+                    </p>
+                    <div id="winin-summary" style="margin-bottom:14px"></div>
+                    <div id="winin-table-wrap" style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:0;overflow:hidden">
+                        <div id="winin-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:rgba(255,255,255,0.4);font-size:0.85rem">
+                            Loading ledger…
+                        </div>
+                    </div>
+                    <div id="winin-footer" style="margin-top:10px;font-size:0.72rem;opacity:0.35;display:flex;justify-content:space-between;align-items:center"></div>
+                </div>
+            </div>
+        </div>`;
+
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+
+    // Immediate first load, then schedule refresh
+    loadWininLedger();
+    stopWininRefresh();
+    _wininRefreshTimer = setInterval(() => {
+        if (currentAgent !== 'sportsbook-finance') {
+            stopWininRefresh();
+            return;
+        }
+        loadWininLedger();
+    }, 4000);
+}
+
+async function loadWininLedger() {
+    const agentId = 'sportsbook-finance';
+    if (currentAgent !== agentId) return;
+
+    try {
+        // Before loading the ledger we check whether a deposit inbox is
+        // configured. If not, show the connect flow — no point fetching an
+        // empty ledger and leaving the user wondering why.
+        const cfgResp = await fetch('/api/winin/emails/config');
+        if (cfgResp.status === 401) {
+            renderWininError('Session expired. Refresh the page to sign in again.');
+            return;
+        }
+        if (!cfgResp.ok) throw new Error(`emails/config ${cfgResp.status}`);
+        const cfg = await cfgResp.json();
+        if (!cfg.configured || !cfg.tokenPresent) {
+            renderWininInboxSetup(cfg);
+            return;
+        }
+
+        const [summaryResp, listResp] = await Promise.all([
+            fetch('/api/winin/deposits/summary'),
+            fetch('/api/winin/deposits?limit=200'),
+        ]);
+
+        if (summaryResp.status === 401 || listResp.status === 401) {
+            renderWininError('Session expired. Refresh the page to sign in again.');
+            return;
+        }
+        if (!summaryResp.ok) throw new Error(`summary ${summaryResp.status}`);
+        if (!listResp.ok)    throw new Error(`list ${listResp.status}`);
+
+        const summary = await summaryResp.json();
+        const { deposits } = await listResp.json();
+
+        _wininLastLoadedAt = new Date();
+        renderWininConnectedBanner(cfg);
+        renderWininSummary(summary);
+        renderWininTable(deposits);
+        updateWininFooter(summary.total);
+        // Refresh cached HTML so switching away/back shows the latest snapshot
+        const ledgerEl = document.getElementById('winin-ledger');
+        if (ledgerEl) agentThreads[agentId] = ledgerEl.outerHTML;
+    } catch (err) {
+        console.error('[winin] ledger load failed:', err);
+        renderWininError(`Failed to load ledger: ${err.message || err}`);
+    }
+}
+
+// Show the "connect your deposit inbox" setup screen when no Gmail account
+// is yet linked + designated as the Winin source. Clicking the button opens
+// Google's OAuth consent page; on success the backend stores the refresh
+// token and the user returns here to see the ledger.
+function renderWininInboxSetup(cfg) {
+    const host = document.getElementById('winin-table-wrap');
+    const summary = document.getElementById('winin-summary');
+    if (!host) return;
+    if (summary) summary.innerHTML = '';
+    const reason = cfg.configured && !cfg.tokenPresent
+        ? `The previously-connected inbox <b>${escapeHtml(cfg.address || '')}</b> lost its authorization token and needs to be reconnected.`
+        : 'No deposit inbox has been connected yet. The Winin automation agent needs Gmail access to the accounting mailbox (typically <code>accounting@winpr.*</code>) so it can read incoming deposit emails and drive the IWCS lookup.';
+    host.innerHTML = `
+        <div style="padding:32px 36px;max-width:640px;margin:0 auto">
+          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Setup required</div>
+          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 10px">Connect the Winin deposit inbox</h3>
+          <p style="font-size:0.9rem;opacity:0.75;line-height:1.5;margin-bottom:18px">${reason}</p>
+          <ul style="font-size:0.85rem;opacity:0.7;line-height:1.7;margin-bottom:22px;padding-left:22px">
+            <li>Sign in with the Google account that owns the deposit inbox (not your personal account).</li>
+            <li>Grant read + modify permissions — the worker marks processed emails as read so they don't reappear.</li>
+            <li>Tokens are stored securely and auto-refresh. You won't need to re-consent.</li>
+          </ul>
+          <button onclick="connectWininInbox()"
+             style="background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:10px 22px;font-size:0.88rem;font-weight:800;cursor:pointer;letter-spacing:0.02em">
+            Connect deposit inbox &rarr;
+          </button>
+          <div style="margin-top:16px;font-size:0.72rem;opacity:0.45">Uses Google OAuth 2.0 · refresh token stored server-side · revoke any time at myaccount.google.com/permissions</div>
+        </div>`;
+    // Clear the ledger footer so "auto-refreshes every 4s" doesn't linger
+    const footer = document.getElementById('winin-footer');
+    if (footer) footer.innerHTML = '';
+}
+
+async function connectWininInbox() {
+    try {
+        const r = await fetch('/api/winin/emails/connect-url');
+        if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            alert(`Failed to start OAuth: ${err.error || r.status}`);
+            return;
+        }
+        const { url } = await r.json();
+        // Navigate the top-level window to the OAuth consent page. After
+        // Google bounces back to /auth/google/callback, the user lands on
+        // the connected-success page and can return to the dashboard.
+        window.location.href = url;
+    } catch (err) {
+        alert(`Failed to start OAuth: ${err.message || err}`);
+    }
+}
+
+// Small banner above the summary strip showing which inbox is feeding the
+// ledger — so operators can see at a glance which Gmail account is active.
+function renderWininConnectedBanner(cfg) {
+    const summary = document.getElementById('winin-summary');
+    if (!summary || !cfg || !cfg.configured) return;
+    // Prepend a single "source" chip to the summary; it'll sit above the
+    // stat tiles that renderWininSummary will write next.
+    const existing = document.getElementById('winin-source-banner');
+    if (existing) existing.remove();
+    const banner = document.createElement('div');
+    banner.id = 'winin-source-banner';
+    banner.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:0.78rem;opacity:0.7';
+    banner.innerHTML = `
+        <span style="padding:3px 10px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-weight:600">● connected</span>
+        <span>Reading deposit emails from <b>${escapeHtml(cfg.address)}</b></span>
+        <span style="opacity:0.5">· <a href="#" onclick="disconnectWininInbox();return false;" style="color:#ff6b6b;text-decoration:none">disconnect</a></span>
+    `;
+    summary.parentNode.insertBefore(banner, summary);
+}
+
+async function disconnectWininInbox() {
+    if (!confirm('Disconnect the Winin deposit inbox? The OAuth token stays on disk so you can reconnect without re-consenting.')) return;
+    try {
+        const r = await fetch('/api/winin/emails/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountId: null }),
+        });
+        if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            alert(`Disconnect failed: ${err.error || r.status}`);
+            return;
+        }
+        await loadWininLedger();
+    } catch (err) {
+        alert(`Disconnect failed: ${err.message || err}`);
+    }
+}
+
+function renderWininSummary(s) {
+    const host = document.getElementById('winin-summary');
+    if (!host) return;
+    const stat = (label, value, color) => `
+        <div style="flex:1;min-width:110px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+            <div style="font-size:0.68rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">${label}</div>
+            <div style="font-size:1.1rem;font-weight:800;color:${color || '#f1f5f9'};font-variant-numeric:tabular-nums">${value}</div>
+        </div>`;
+
+    const pendingCount  = s.byStatus.pending;
+    const approvedCount = s.byStatus.approved;
+    const executedCount = s.byStatus.executed;
+    const failedCount   = s.byStatus.failed;
+    const rejectedCount = s.byStatus.rejected;
+
+    const matchRateColor =
+        s.mismatchRate > 10 ? '#ff6b6b'
+      : s.mismatchRate > 5  ? '#f0a500'
+      : '#00b894';
+
+    const highValueCount = (s.highValuePending || []).length;
+
+    host.innerHTML = `
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+            ${stat('Pending',   pendingCount,  pendingCount  > 0 ? '#f0a500' : null)}
+            ${stat('Approved',  approvedCount, approvedCount > 0 ? '#4a90d9' : null)}
+            ${stat('Executed',  executedCount, executedCount > 0 ? '#00b894' : null)}
+            ${stat('Rejected',  rejectedCount)}
+            ${stat('Failed',    failedCount,   failedCount   > 0 ? '#ff6b6b' : null)}
+            ${stat('Total $',   formatMoney(s.totalAmount || 0))}
+            ${stat('Match rate', (s.matchRate ?? 0) + '%', matchRateColor)}
+        </div>
+        ${highValueCount > 0 ? `
+            <div style="background:rgba(240,165,0,0.08);border:1px solid rgba(240,165,0,0.3);border-radius:8px;padding:8px 12px;margin-bottom:4px;font-size:0.78rem;color:#f0a500">
+                ⚠ ${highValueCount} pending high-value (&gt; $500) — verify before approving
+            </div>` : ''}
+    `;
+}
+
+function renderWininTable(deposits) {
+    const host = document.getElementById('winin-table-inner');
+    if (!host) return;
+
+    if (!deposits || deposits.length === 0) {
+        host.innerHTML = `
+            <div style="text-align:center;padding:36px;color:rgba(255,255,255,0.45);font-size:0.88rem">
+                No deposit proposals yet today.<br>
+                <span style="font-size:0.76rem;opacity:0.6">The Winin worker will post here as accounting emails arrive.</span>
+            </div>`;
+        return;
+    }
+
+    const rows = deposits.map(d => renderWininRow(d)).join('');
+    const th = (label) => `<th style="padding:10px 14px;font-size:0.68rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.5;font-weight:700">${label}</th>`;
+    host.innerHTML = `
+        <table style="width:100%;border-collapse:collapse;font-size:0.82rem">
+            <thead>
+                <tr style="background:rgba(255,255,255,0.04);text-align:left">
+                    ${th('Email')}${th('Name')}${th('Value (email)')}${th('Sportsbook Value')}${th('Note')}${th('Status')}${th('Action / Audit')}
+                </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+        </table>`;
+}
+
+function renderWininRow(d) {
+    // d is a WininDepositDoc from GET /api/winin/deposits — nested shape.
+    const id          = d._id;
+    const email       = d.extracted || {};
+    const wallet      = d.wallet    || {};
+    const execution   = d.execution;
+    const pending     = _wininInFlight[id];
+
+    const statusColors  = {
+        pending:  { bg: 'rgba(240,165,0,0.08)',  badge: '#f0a500', text: '#422006' },
+        approved: { bg: 'rgba(74,144,217,0.10)', badge: '#4a90d9', text: '#0b1220' },
+        executed: { bg: 'rgba(0,184,148,0.10)',  badge: '#00b894', text: '#042f2e' },
+        rejected: { bg: 'transparent',           badge: 'rgba(255,255,255,0.25)', text: '#0f172a' },
+        failed:   { bg: 'rgba(255,107,107,0.10)',badge: '#ff6b6b', text: '#fff' },
+    };
+    const sc = statusColors[d.status] || statusColors.pending;
+
+    // Trust the backend's verdict (match.overall + match.notes) rather than
+    // re-running the name comparison here. Server uses token-subset matching
+    // to tolerate middle names / suffixes; front-end must agree.
+    const matchOverall = (d.match && d.match.overall) || (wallet.customer ? 'match' : 'mismatch');
+    const nameCell =
+        !wallet.customer
+            ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
+               <div style="font-size:0.7rem;color:#ff6b6b;margin-top:2px">⚠ phone not in IWCS</div>
+               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>`
+        : matchOverall === 'match'
+            ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
+               <div style="font-size:0.7rem;color:#00b894;margin-top:2px">✓ matches IWCS${
+                   email.customerName.toLowerCase() !== wallet.customer.toLowerCase()
+                       ? ` (${escapeHtml(wallet.customer)})` : ''}</div>
+               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>`
+        /* mismatch with a found customer */
+            : `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
+               <div style="font-size:0.7rem;color:#ff6b6b;margin-top:2px">⚠ IWCS: ${escapeHtml(wallet.customer)}</div>
+               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>`;
+
+    const valueCell = `
+        <div style="font-weight:700;font-variant-numeric:tabular-nums">${formatMoney(email.amount)}</div>
+        ${email.isFirstDeposit ? `<div style="font-size:0.68rem;color:#4a90d9;margin-top:2px">FIRST_DEP</div>` : ''}
+        ${email.promoCode ? `<div style="font-size:0.68rem;opacity:0.6;margin-top:2px">promo ${escapeHtml(email.promoCode)}</div>` : ''}
+    `;
+
+    // Sportsbook Value: editable deposit amount, auto-populated from the
+    // email. Carlos confirms the number (or overrides) before clicking
+    // Approve. On submit the current input value is sent to /approve as
+    // `amount`. Once the row is approved/executed the input is frozen and
+    // shows the captured amount.
+    const emailAmount    = Number(email.amount) || 0;
+    const approvedAmount = d.approvedAmount ?? null;
+    const sportsbookCell = (() => {
+        if (d.status === 'pending') {
+            const canApprove = !!wallet.customer;
+            const amountId   = 'winin-amt-' + id;
+            return `
+                <input type="number" step="0.01" min="0.01"
+                       id="${amountId}"
+                       value="${emailAmount.toFixed(2)}"
+                       data-email-amount="${emailAmount}"
+                       ${canApprove ? '' : 'disabled'}
+                       oninput="onWininAmountChange('${encodeURIComponent(id)}')"
+                       style="width:110px;padding:5px 8px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;color:#f1f5f9;font-weight:600;font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums;font-size:13px${canApprove ? '' : ';opacity:0.4'}">
+                <div id="${amountId}-hint" class="name-sub" style="margin-top:4px;opacity:0.55">deposit amount</div>`;
+        }
+        const shown = approvedAmount !== null ? approvedAmount : emailAmount;
+        const override = approvedAmount !== null && Math.abs(approvedAmount - emailAmount) > 0.001;
+        return `
+            <div style="font-weight:600;font-variant-numeric:tabular-nums">${formatMoney(shown)}</div>
+            <div class="name-sub" style="margin-top:2px;opacity:0.55">
+              ${override ? `<span style="color:#f0a500">overrode email ($${emailAmount.toFixed(2)})</span>` : 'deposit amount'}
+            </div>`;
+    })();
+
+    const statusBadge = `<span style="display:inline-block;padding:3px 10px;border-radius:10px;font-size:0.7rem;font-weight:700;background:${sc.badge};color:${sc.text};text-transform:uppercase;letter-spacing:0.05em">${d.status}</span>`;
+
+    let actionCell = '';
+    if (d.status === 'pending') {
+        const canApprove = !!wallet.customer;
+        const btnStyle = 'padding:5px 12px;border-radius:6px;border:none;cursor:pointer;font-weight:700;font-size:0.74rem;font-family:inherit;margin-right:4px';
+        actionCell = `
+            <button
+                style="${btnStyle};background:#00b894;color:#052e16;${canApprove ? '' : 'opacity:0.3;cursor:not-allowed'}"
+                ${canApprove ? `onclick="approveWininDeposit('${encodeURIComponent(id)}')"` : 'disabled title="Cannot approve: IWCS did not verify this customer"'}
+                ${pending ? 'disabled' : ''}>${pending ? '…' : 'Approve'}</button>
+            <button
+                style="${btnStyle};background:#ef4444;color:#fff"
+                onclick="rejectWininDeposit('${encodeURIComponent(id)}')"
+                ${pending ? 'disabled' : ''}>${pending ? '…' : 'Reject'}</button>
+        `;
+    } else if (d.status === 'approved') {
+        actionCell = `<div style="font-size:0.72rem;opacity:0.55">queued for Citrix execution…</div>`;
+    } else if (d.status === 'executed') {
+        const before = execution?.balanceBefore ?? 0;
+        const after  = execution?.balanceAfter  ?? 0;
+        actionCell = `
+            <div style="font-size:0.72rem;color:#00b894;font-weight:600">✓ tx ${escapeHtml(execution?.txId || '')}</div>
+            <div style="font-size:0.72rem;opacity:0.6;margin-top:2px;font-variant-numeric:tabular-nums">
+                ${formatMoney(before)} → <span style="color:#00b894;font-weight:700">${formatMoney(after)}</span>
+            </div>`;
+    } else if (d.status === 'rejected') {
+        actionCell = `<div style="font-size:0.72rem;opacity:0.45">${d.rejectionReason ? escapeHtml(d.rejectionReason) : 'no action taken'}</div>`;
+    } else if (d.status === 'failed') {
+        const errMsg = execution?.error || 'execution failed—see logs';
+        actionCell = `<div style="font-size:0.72rem;color:#ff6b6b">${escapeHtml(errMsg)}</div>`;
+    }
+
+    // Note cell — free-text comment Carlos types into IWCS's deposit-note
+    // field. Pre-populated with "Customer Name M/D/YYYY h:MM AM" from the
+    // email (the format Carlos uses by hand today, per the original transcript).
+    // Editable while pending; frozen once approved/executed.
+    const defaultNote = _defaultWininNoteFor(d);
+    const storedNote  = d.approvedNote || null;
+    const noteCell = (() => {
+        if (d.status === 'pending') {
+            const canApprove = !!wallet.customer;
+            const noteId = 'winin-note-' + id;
+            return `
+                <input type="text" maxlength="500"
+                       id="${noteId}"
+                       value="${escapeHtml(defaultNote)}"
+                       data-default-note="${escapeHtml(defaultNote)}"
+                       ${canApprove ? '' : 'disabled'}
+                       style="width:210px;padding:5px 8px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;color:#f1f5f9;font-family:ui-monospace,monospace;font-size:11.5px${canApprove ? '' : ';opacity:0.4'}">
+                <div class="name-sub" style="margin-top:4px;opacity:0.55">IWCS deposit note</div>`;
+        }
+        const shown = storedNote || defaultNote;
+        return `
+            <div class="name-sub" style="font-family:ui-monospace,monospace;color:#cbd5e1;font-size:11px;max-width:210px;white-space:normal;word-break:break-word">${escapeHtml(shown)}</div>
+            <div class="name-sub" style="margin-top:2px;opacity:0.55">${storedNote ? 'captured' : 'default'}</div>`;
+    })();
+
+    // Email column: show the sender's address as the primary identifier,
+    // with the email ID + timestamp below it as secondary audit metadata.
+    const senderFrom = d.emailFrom || '(unknown sender)';
+    return `
+        <tr style="background:${sc.bg};border-top:1px solid rgba(255,255,255,0.05)">
+            <td style="padding:12px 14px;vertical-align:top">
+                <div style="font-weight:600;color:#f1f5f9;word-break:break-word;max-width:200px">${escapeHtml(senderFrom)}</div>
+                <div style="font-size:0.7rem;opacity:0.5;margin-top:3px;font-family:ui-monospace,monospace">${escapeHtml(d.emailId || id)}</div>
+                <div style="font-size:0.7rem;opacity:0.5;margin-top:1px">${formatWininTimestamp(d.receivedAt)}</div>
+            </td>
+            <td style="padding:12px 14px;vertical-align:top">${nameCell}</td>
+            <td style="padding:12px 14px;vertical-align:top">${valueCell}</td>
+            <td style="padding:12px 14px;vertical-align:top">${sportsbookCell}</td>
+            <td style="padding:12px 14px;vertical-align:top">${noteCell}</td>
+            <td style="padding:12px 14px;vertical-align:top">${statusBadge}</td>
+            <td style="padding:12px 14px;vertical-align:top">${actionCell}</td>
+        </tr>`;
+}
+
+// Build the default IWCS deposit-note string for a proposal, matching the
+// format Carlos uses by hand: "Customer Name M/D/YYYY h:MM AM".
+function _defaultWininNoteFor(d) {
+    const name = (d.extracted && d.extracted.customerName) || '';
+    const recv = d.receivedAt ? new Date(d.receivedAt) : null;
+    if (!recv || isNaN(recv.getTime())) return name;
+    const date = (recv.getMonth() + 1) + '/' + recv.getDate() + '/' + recv.getFullYear();
+    const time = recv.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+    return `${name} ${date} ${time}`.trim();
+}
+
+function renderWininError(msg) {
+    const host = document.getElementById('winin-table-inner');
+    if (!host) return;
+    host.innerHTML = `
+        <div style="text-align:center;padding:28px;color:#ff6b6b;font-size:0.85rem">
+            ${escapeHtml(msg)}
+        </div>`;
+}
+
+function updateWininFooter(count) {
+    const host = document.getElementById('winin-footer');
+    if (!host) return;
+    const lastLoaded = _wininLastLoadedAt
+        ? _wininLastLoadedAt.toLocaleTimeString()
+        : '—';
+    host.innerHTML = `
+        <span>Auto-refreshes every 4s · ${count} proposal${count === 1 ? '' : 's'} today</span>
+        <span>Last refresh: ${lastLoaded}</span>
+    `;
+}
+
+async function approveWininDeposit(encodedId) {
+    const id = decodeURIComponent(encodedId);
+    if (_wininInFlight[id]) return;
+
+    // Read the deposit amount and IWCS note from the two editable fields.
+    // Both get sent so the server captures what Carlos actually confirmed.
+    const amountInput = document.getElementById('winin-amt-' + id);
+    const noteInput   = document.getElementById('winin-note-' + id);
+    const parsed = amountInput ? parseFloat(amountInput.value) : NaN;
+    if (amountInput && (isNaN(parsed) || parsed <= 0)) {
+        alert('Deposit amount must be a positive number before approving.');
+        amountInput.focus();
+        return;
+    }
+    const body = {};
+    if (amountInput && !isNaN(parsed)) body.amount = parsed;
+    if (noteInput) {
+        const noteVal = (noteInput.value || '').trim();
+        if (noteVal.length > 500) {
+            alert('IWCS note is over 500 characters — trim it before approving.');
+            noteInput.focus();
+            return;
+        }
+        body.note = noteVal;
+    }
+
+    _wininInFlight[id] = true;
+    try {
+        const resp = await fetch(`/api/winin/deposits/${encodeURIComponent(id)}/approve`, {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    JSON.stringify(body),
+        });
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            alert(`Approve failed: ${err.error || resp.status}`);
+        }
+    } catch (err) {
+        alert(`Approve failed: ${err.message || err}`);
+    } finally {
+        _wininInFlight[id] = false;
+        await loadWininLedger();
+    }
+}
+
+// Visual hint when the deposit-amount input diverges from the email's amount
+// so Carlos sees at a glance that the approval will override the email value.
+function onWininAmountChange(encodedId) {
+    const id    = decodeURIComponent(encodedId);
+    const input = document.getElementById('winin-amt-' + id);
+    const hint  = document.getElementById('winin-amt-' + id + '-hint');
+    if (!input || !hint) return;
+    const email   = parseFloat(input.dataset.emailAmount || '0');
+    const current = parseFloat(input.value);
+    if (isNaN(current)) {
+        hint.innerHTML = '<span style="color:#ff6b6b">invalid number</span>';
+        return;
+    }
+    if (Math.abs(current - email) < 0.001) {
+        hint.innerHTML = 'deposit amount';
+        hint.style.color = '';
+    } else {
+        hint.innerHTML = `<span style="color:#f0a500">⚠ overrides email ($${email.toFixed(2)})</span>`;
+    }
+}
+
+async function rejectWininDeposit(encodedId) {
+    const id = decodeURIComponent(encodedId);
+    if (_wininInFlight[id]) return;
+
+    const reason = prompt('Reject this proposal? (optional: reason)');
+    if (reason === null) return;  // user hit cancel
+
+    _wininInFlight[id] = true;
+    try {
+        const resp = await fetch(`/api/winin/deposits/${encodeURIComponent(id)}/reject`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason: reason || null }),
+        });
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            alert(`Reject failed: ${err.error || resp.status}`);
+        }
+    } catch (err) {
+        alert(`Reject failed: ${err.message || err}`);
+    } finally {
+        _wininInFlight[id] = false;
+        await loadWininLedger();
+    }
+}
+
+function formatMoney(n) {
+    if (n === null || n === undefined || Number.isNaN(n)) return '$0.00';
+    return '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function formatWininTimestamp(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return escapeHtml(String(ts));
+    return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+// (escapeHtml is defined earlier at line 500 — reuse it)
 
 
 // ─── Reconciliation Dashboard ─────────────────────────────────────────────────
