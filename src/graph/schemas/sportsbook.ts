@@ -22,6 +22,22 @@ const SPORTSBOOK_CONSTRAINTS = [
 
   `CREATE INDEX sportsbook_customer_phone IF NOT EXISTS
    FOR (c:Customer) ON (c.phone)`,
+
+  // Compliance subgraph
+  `CREATE CONSTRAINT compliance_source_id IF NOT EXISTS
+   FOR (s:ComplianceSource) REQUIRE s.id IS UNIQUE`,
+
+  `CREATE CONSTRAINT compliance_item_id IF NOT EXISTS
+   FOR (i:ComplianceItem) REQUIRE i.id IS UNIQUE`,
+
+  `CREATE INDEX compliance_item_published IF NOT EXISTS
+   FOR (i:ComplianceItem) ON (i.publishedAt)`,
+
+  `CREATE INDEX compliance_item_severity IF NOT EXISTS
+   FOR (i:ComplianceItem) ON (i.severity)`,
+
+  `CREATE INDEX compliance_deadline_due IF NOT EXISTS
+   FOR (d:Deadline) ON (d.dueDate)`,
 ];
 
 const SPORTSBOOK_SEED = `

@@ -21,14 +21,14 @@ const AGENTS = {
         icon: '\uD83C\uDF73',
         hint: 'Bakery · Item performance, category mix & top sellers',
         greeting: null,
-        autoBrief: 'Run the full menu analysis now. Call get_top_items three times simultaneously — today, this week, and this month — exactly as specified in your context. Show all results immediately.',
+        autoBrief: null, // renderMenuDashboard streams the data
     },
     'bakery-labor': {
         name: 'Labor',
         icon: '\uD83D\uDC65',
         hint: 'Bakery · Labor %, hours, cost & scheduling — 15 locations',
         greeting: null,
-        autoBrief: 'Pull get_r365_window for the last 7 days (startDate/endDate as YYYY-MM-DD). Show: 1) Labor % ranked by location — highlight any > 35% as WARNING, > 40% as CRITICAL. 2) Total labor cost and hours chain-wide. 3) Labor cost per guest by location. 4) Any week-over-week spikes. Include a bar chart of labor % by location with a reference line at 35%. Be direct — lead with the locations that need attention.',
+        autoBrief: null, // renderLaborDashboard streams the data
     },
     'bakery-finance': {
         name: 'Finance',
@@ -69,8 +69,8 @@ const AGENTS = {
     'sportsbook-compliance': {
         name: 'Compliance',
         icon: '\u2696',
-        hint: 'Sportsbook · PRGC filings & regulatory deadlines',
-        greeting: "I'm the Sportsbook Compliance Agent. I'll track PRGC regulatory filings, report deadlines, and flag late or missing submissions. Data integrations coming in Phase 1. What do you need?",
+        hint: 'Sportsbook · PRGC, FinCEN, IRS — hourly digest',
+        greeting: null,
     },
     'sportsbook-marketing': {
         name: 'Marketing',
@@ -156,8 +156,7 @@ let agentThreads = {};       // preserve chat thread HTML per agent
 let agentBriefed = {};       // track which agents have already been briefed
 let agentChartData = {};     // preserve chart configs per agent for re-rendering
 let agentRendering = {};     // true while a background render is in-flight for that agent
-let _financeRefreshScheduled = false;  // prevent duplicate auto-refresh timers
-let _salesRefreshScheduled   = false;
+// _financeRefreshScheduled / _salesRefreshScheduled removed — AJAX shell pattern uses stopFinRefresh / stopOpsRefresh
 let agentUserEngaged = {};             // true once user sends a message to that agent
 let userName = 'User';
 let userPicture = null;
@@ -313,9 +312,14 @@ function switchAgent(btn) {
     // visit schedules a fresh auto-refresh timer rather than skipping it.
     if (currentAgent) {
         agentUserEngaged[currentAgent] = false;
-        if (currentAgent === 'bakery-finance')     _financeRefreshScheduled = false;
-        if (currentAgent === 'bakery-sales')       _salesRefreshScheduled   = false;
-        if (currentAgent === 'sportsbook-finance') stopWininRefresh();
+        if (currentAgent === 'bakery')                stopBakeryRefresh();
+        if (currentAgent === 'bakery-finance')        stopFinRefresh();
+        if (currentAgent === 'bakery-sales')          stopOpsRefresh();
+        if (currentAgent === 'bakery-menu')           stopMenuRefresh();
+        if (currentAgent === 'bakery-labor')          stopLaborRefresh();
+        if (currentAgent === 'bakery-reconciliation') stopReconQueueRefresh();
+        if (currentAgent === 'sportsbook-finance')    stopWininRefresh();
+        if (currentAgent === 'sportsbook-compliance') stopComplianceRefresh();
     }
 
     document.querySelectorAll('.agent-item').forEach(b => b.classList.remove('active'));
@@ -335,7 +339,7 @@ function switchAgent(btn) {
 
     // Agents with a live data view always re-render on entry so the user
     // sees fresh state, not a cached snapshot from the previous visit.
-    const liveAgents = new Set(['sportsbook-finance']);
+    const liveAgents = new Set(['sportsbook-finance', 'sportsbook-compliance', 'bakery-sales', 'bakery-finance', 'bakery', 'bakery-menu', 'bakery-labor', 'bakery-reconciliation']);
     const hasSaved = !liveAgents.has(agentId)
                    && agentThreads[agentId] && agentThreads[agentId].trim();
     if (hasSaved) {
@@ -351,19 +355,27 @@ function switchAgent(btn) {
                     <div class="typing-dots"><span></span><span></span><span></span></div>
                 </div>
             </div>`;
-    } else if (agentId === 'bakery' && !agentBriefed[agentId]) {
+    } else if (agentId === 'bakery') {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderBakeryDashboard();
-    } else if (agentId === 'bakery-sales' && !agentBriefed[agentId]) {
+    } else if (agentId === 'bakery-sales') {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderOpsDashboard();
-    } else if (agentId === 'bakery-finance' && !agentBriefed[agentId]) {
+    } else if (agentId === 'bakery-finance') {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderFinanceDashboard();
-    } else if (agentId === 'bakery-reconciliation' && !agentBriefed[agentId]) {
+    } else if (agentId === 'bakery-menu') {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderMenuDashboard();
+    } else if (agentId === 'bakery-labor') {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderLaborDashboard();
+    } else if (agentId === 'bakery-reconciliation') {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderReconciliationDashboard();
@@ -373,6 +385,10 @@ function switchAgent(btn) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderWininLedger();
+    } else if (agentId === 'sportsbook-compliance') {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderComplianceTile();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -618,26 +634,44 @@ function reRenderCharts(agentId) {
 
 /**
  * Render a Chart.js chart from a parsed config object onto a canvas.
+ * Update-aware: if a Chart already exists on the canvas, mutate its data
+ * and call .update() so it animates in place. Only creates a new instance
+ * on first render. This is what makes AJAX-style tile updates non-flickery.
  */
 function renderChartFromConfig(canvas, config) {
     const chartType = config.type || 'bar';
+    const datasets = (config.datasets || []).map(ds => ({
+        label: ds.label || '',
+        data: ds.data || [],
+        backgroundColor: ds.backgroundColor || '#4f8ff7',
+        borderColor: ds.borderColor || ds.backgroundColor || '#4f8ff7',
+        borderWidth: ds.borderWidth || (chartType === 'line' ? 2 : 0),
+        fill: ds.fill !== undefined ? ds.fill : (chartType === 'line' ? false : undefined),
+        tension: ds.tension || 0.3,
+        borderRadius: ds.borderRadius || 0,
+        pointRadius: ds.pointRadius || 3,
+        pointBackgroundColor: ds.pointBackgroundColor || ds.borderColor || '#4f8ff7',
+    }));
+
+    const existing = (typeof Chart !== 'undefined' && Chart.getChart) ? Chart.getChart(canvas) : null;
+    if (existing && existing.config?.type === chartType) {
+        // In-place update — no new instance, no animation flash.
+        existing.data.labels   = config.labels || [];
+        existing.data.datasets = datasets;
+        if (existing.options?.plugins?.title) {
+            existing.options.plugins.title.text    = config.title || '';
+            existing.options.plugins.title.display = !!config.title;
+        }
+        existing.update('none');
+        return;
+    }
+    if (existing) existing.destroy();
 
     new Chart(canvas.getContext('2d'), {
         type: chartType,
         data: {
             labels: config.labels || [],
-            datasets: (config.datasets || []).map(ds => ({
-                label: ds.label || '',
-                data: ds.data || [],
-                backgroundColor: ds.backgroundColor || '#4f8ff7',
-                borderColor: ds.borderColor || ds.backgroundColor || '#4f8ff7',
-                borderWidth: ds.borderWidth || (chartType === 'line' ? 2 : 0),
-                fill: ds.fill !== undefined ? ds.fill : (chartType === 'line' ? false : undefined),
-                tension: ds.tension || 0.3,
-                borderRadius: ds.borderRadius || 0,
-                pointRadius: ds.pointRadius || 3,
-                pointBackgroundColor: ds.pointBackgroundColor || ds.borderColor || '#4f8ff7',
-            })),
+            datasets,
         },
         options: {
             responsive: true,
@@ -1121,214 +1155,238 @@ async function renderCEOBriefing() {
 /**
  * Operations Dashboard — KPI cards, revenue trend, location ranking, email intel, then AI analysis.
  */
-async function renderOpsDashboard() {
-    const agentId = 'bakery-sales';
-    const isActive = () => currentAgent === agentId;
-    const thread = document.getElementById('chat-thread');
-    if (!thread) return;
-    if (agentRendering[agentId]) return;
-    agentRendering[agentId] = true;
+// ─── Bakery Sales — AJAX-style tile ──────────────────────────────────────────
+// Shell renders once on agent switch; loadOpsData() pulls fresh numbers every
+// 15s and per-section painters mutate only their own subtree. Charts use
+// Chart.update() in place — see renderChartFromConfig.
 
-    if (isActive()) thread.innerHTML = `
-        <div class="msg msg-agent">
-            <div class="msg-avatar">\uD83D\uDCC8</div>
-            <div class="msg-body">
+let _opsRefreshTimer = null;
+
+function stopOpsRefresh() {
+    if (_opsRefreshTimer) { clearInterval(_opsRefreshTimer); _opsRefreshTimer = null; }
+}
+
+function renderOpsDashboard() {
+    const agentId = 'bakery-sales';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const today = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="ops-tile">
+            <div class="msg-avatar">📈</div>
+            <div class="msg-body msg-body-md">
                 <span class="msg-sender">Sales Agent</span>
-                <div class="typing-dots"><span></span><span></span><span></span></div>
+                <div class="md-h2">Sales — <span id="ops-today-label">${today}</span></div>
+
+                <div id="ops-kpis" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0">
+                    ${opsKpiSkeleton('Today Revenue')}${opsKpiSkeleton('7-Day Revenue')}${opsKpiSkeleton('Avg Check (7d)')}
+                </div>
+                <div id="ops-today-drill" data-open="0" style="max-height:0;opacity:0;overflow:hidden;transition:max-height .3s ease,opacity .3s ease,margin .3s ease"></div>
+
+                <div id="ops-trend-section" style="display:none">
+                    <div class="md-h3">7-Day Revenue Trend</div>
+                    <div class="chart-container"><canvas id="ops-trend-chart" style="max-height:240px"></canvas></div>
+                </div>
+
+                <div id="ops-ranking-section" style="display:none">
+                    <div class="md-h3">Location Performance (7-day revenue)</div>
+                    <div class="chart-container"><canvas id="ops-ranking-chart" style="max-height:320px"></canvas></div>
+                </div>
+
+                <div id="ops-channels-section" style="display:none">
+                    <div class="md-h3">Order Channels (7-day)</div>
+                    <div id="ops-channels-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">
+                        <div class="chart-container"><canvas id="ops-source-chart" style="max-height:220px"></canvas></div>
+                        <div class="chart-container"><canvas id="ops-dining-chart" style="max-height:220px"></canvas></div>
+                    </div>
+                </div>
+
+                <div id="ops-empty" style="display:none;padding:24px;text-align:center;opacity:0.5;font-size:0.9rem">Loading sales data…</div>
+                <div id="ops-footer" style="margin-top:14px;font-size:0.72rem;opacity:0.35;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"></div>
+
+                <hr class="md-hr">
+                <p style="opacity:0.4;font-size:0.82rem">Ask me anything about sales — locations, dayparts, channels, slow movers.</p>
             </div>
         </div>`;
 
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+    agentChartData['bakery-sales'] = {};
+
+    loadOpsData();
+    stopOpsRefresh();
+    _opsRefreshTimer = setInterval(() => {
+        if (currentAgent !== agentId) { stopOpsRefresh(); return; }
+        loadOpsData();
+    }, 15000);
+}
+
+function opsKpiSkeleton(label) {
+    return `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+        <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">${label}</div>
+        <div style="font-size:1.35rem;font-weight:700;opacity:0.5">…</div>
+        <div style="font-size:0.72rem;opacity:.45;margin-top:3px">&nbsp;</div>
+    </div>`;
+}
+
+async function loadOpsData() {
+    const agentId = 'bakery-sales';
+    if (currentAgent !== agentId) return;
     try {
         const resp = await fetch('/api/ops/dashboard');
-        if (!resp.ok) throw new Error('Failed to load sales dashboard');
+        if (!resp.ok) throw new Error(`/api/ops/dashboard ${resp.status}`);
         const data = await resp.json();
-
         const toast = data.toast || {};
-        const ranking = toast.ranking || [];
-        const trend   = toast.trend   || [];
-        const sourceBreakdown = toast.sourceBreakdown || [];
-        const diningBreakdown = toast.diningBreakdown || [];
+        paintOpsKpis(toast);
+        paintOpsTrend(toast.trend || []);
+        paintOpsRanking(toast.ranking || []);
+        paintOpsChannels(toast.sourceBreakdown || [], toast.diningBreakdown || []);
+        paintOpsFooter(toast);
+        const tile = document.getElementById('ops-tile');
+        if (tile) agentThreads[agentId] = tile.outerHTML;
+    } catch (err) {
+        console.error('[ops] load failed:', err);
+        const empty = document.getElementById('ops-empty');
+        if (empty) {
+            empty.style.display = 'block';
+            empty.textContent = `Could not load sales data: ${err.message || err}`;
+        }
+    }
+}
 
-        const trendId   = `chart-sales-${_chartCounter++}`;
-        const rankingId = `chart-sales-${_chartCounter++}`;
-        const sourceId  = `chart-sales-${_chartCounter++}`;
-        const diningId  = `chart-sales-${_chartCounter++}`;
+function _opsFmt(v) {
+    return v != null ? '$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
+}
+function _opsDeltaSpan(now, prev) {
+    if (now == null || prev == null || prev === 0) return '';
+    const d = ((now - prev) / prev) * 100;
+    const sign = d >= 0 ? '▲' : '▼';
+    const color = d >= 0 ? '#00b894' : '#ff6b6b';
+    return ` <span style="color:${color};font-size:0.78rem">${sign}${Math.abs(d).toFixed(1)}%</span>`;
+}
 
-        const fmt = v => v != null ? '$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }) : '—';
-        const delta = (now, prev) => {
-            if (now == null || prev == null || prev === 0) return '';
-            const d = ((now - prev) / prev) * 100;
-            const sign = d >= 0 ? '▲' : '▼';
-            const color = d >= 0 ? '#00b894' : '#ff6b6b';
-            return ` <span style="color:${color};font-size:0.78rem">${sign}${Math.abs(d).toFixed(1)}%</span>`;
-        };
+function paintOpsKpis(toast) {
+    const ranking = toast.ranking || [];
+    const total7d = toast.totalRevenue7d || ranking.reduce((s, r) => s + (r.totalRevenue || 0), 0);
+    const totalOrders7d = ranking.reduce((s, r) => s + (r.totalOrders || 0), 0);
+    const avgCheck7d = totalOrders7d > 0 ? total7d / totalOrders7d : null;
+    const todayRev = toast.todayRevenue;
+    const yestRev  = toast.yesterdayRevenue;
 
-        const total7d = toast.totalRevenue7d || ranking.reduce((s, r) => s + (r.totalRevenue || 0), 0);
-        const totalOrders7d = ranking.reduce((s, r) => s + (r.totalOrders || 0), 0);
-        const avgCheck7d = totalOrders7d > 0 ? total7d / totalOrders7d : null;
-        const todayRev = toast.todayRevenue;
-        const yestRev  = toast.yesterdayRevenue;
-
-        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCC8</div><div class="msg-body msg-body-md"><span class="msg-sender">Sales Agent</span>`;
-        html += `<div class="md-h2">Sales — ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>`;
-
-        // ── KPI cards (3-col: revenue only domain) ──
-        const _opsTodayPanelId = `today-drill-ops-${_chartCounter++}`;
-        const _opsTodayChevId  = `today-chev-ops-${_chartCounter++}`;
-        html += `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0">`;
-        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px;cursor:pointer" onclick="toggleTodayDrill('${_opsTodayPanelId}','${_opsTodayChevId}')">
+    const kpis = document.getElementById('ops-kpis');
+    if (!kpis) return;
+    kpis.innerHTML = `
+        <div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px;cursor:pointer" onclick="toggleTodayDrill('ops-today-drill','ops-today-chev')">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
                 <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5">Today Revenue</div>
-                <svg id="${_opsTodayChevId}" width="18" height="18" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <svg id="ops-today-chev" width="18" height="18" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </div>
-            <div style="font-size:1.35rem;font-weight:700">${fmt(todayRev)}${delta(todayRev, yestRev)}</div>
+            <div style="font-size:1.35rem;font-weight:700">${_opsFmt(todayRev)}${_opsDeltaSpan(todayRev, yestRev)}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">vs. yesterday · tap to expand</div>
-        </div>`;
-        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+        </div>
+        <div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
             <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">7-Day Revenue</div>
-            <div style="font-size:1.35rem;font-weight:700">${fmt(total7d)}</div>
+            <div style="font-size:1.35rem;font-weight:700">${_opsFmt(total7d)}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${totalOrders7d.toLocaleString()} orders</div>
-        </div>`;
-        html += `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+        </div>
+        <div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
             <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Avg Check (7d)</div>
             <div style="font-size:1.35rem;font-weight:700">${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : '—'}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${ranking.length} locations</div>
         </div>`;
-        html += `</div>`;
-        html += `<div id="${_opsTodayPanelId}" data-open="0" style="max-height:0;opacity:0;overflow:hidden;transition:max-height .3s ease,opacity .3s ease,margin .3s ease"></div>`;
+}
 
-        // ── Revenue trend ──
-        if (trend.length > 0) {
-            html += `<div class="md-h3">7-Day Revenue Trend</div>`;
-            html += `<div class="chart-container"><canvas id="${trendId}" style="max-height:240px"></canvas></div>`;
-        }
+function paintOpsTrend(trend) {
+    const section = document.getElementById('ops-trend-section');
+    if (!section) return;
+    if (!trend || trend.length === 0) { section.style.display = 'none'; return; }
+    section.style.display = '';
+    const config = {
+        type: 'line',
+        title: '7-Day Revenue Trend',
+        labels: trend.map(t => { const s = String(t.date); return `${s.slice(4,6)}/${s.slice(6,8)}`; }),
+        datasets: [{
+            label: 'Revenue',
+            data: trend.map(t => t.revenue || 0),
+            borderColor: '#4f8ff7',
+            backgroundColor: 'rgba(79,143,247,0.12)',
+            fill: true, tension: 0.35, borderWidth: 2.5, pointRadius: 4,
+            pointBackgroundColor: trend.map((t, i) => i === trend.length - 1 ? '#f0a500' : '#4f8ff7'),
+        }],
+    };
+    agentChartData['bakery-sales']['ops-trend-chart'] = config;
+    const canvas = document.getElementById('ops-trend-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
 
-        // ── Location ranking ──
-        if (ranking.length > 0) {
-            html += `<div class="md-h3">Location Performance (7-day revenue)</div>`;
-            html += `<div class="chart-container"><canvas id="${rankingId}" style="max-height:320px"></canvas></div>`;
-        }
+function paintOpsRanking(ranking) {
+    const section = document.getElementById('ops-ranking-section');
+    if (!section) return;
+    if (!ranking || ranking.length === 0) { section.style.display = 'none'; return; }
+    section.style.display = '';
+    const sorted = [...ranking].sort((a, b) => (b.totalRevenue || 0) - (a.totalRevenue || 0));
+    const config = {
+        type: 'bar',
+        title: 'Revenue by Location (7 days)',
+        labels: sorted.map(r => r.location),
+        datasets: [{
+            label: 'Revenue',
+            data: sorted.map(r => r.totalRevenue || 0),
+            backgroundColor: sorted.map((_, i) => i === 0 ? '#00b894' : i >= sorted.length - 2 ? '#ff6b6b' : '#4f8ff7'),
+            borderRadius: 5,
+        }],
+    };
+    agentChartData['bakery-sales']['ops-ranking-chart'] = config;
+    const canvas = document.getElementById('ops-ranking-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
 
-        // ── Order channel split ──
-        const hasSources = sourceBreakdown.length > 0;
-        const hasDining  = diningBreakdown.length > 1;
-        if (hasSources || hasDining) {
-            html += `<div class="md-h3">Order Channels (7-day)</div>`;
-            html += `<div style="display:grid;grid-template-columns:${hasSources && hasDining ? '1fr 1fr' : '1fr'};gap:12px;margin-bottom:14px">`;
-            if (hasSources) html += `<div class="chart-container"><canvas id="${sourceId}" style="max-height:220px"></canvas></div>`;
-            if (hasDining)  html += `<div class="chart-container"><canvas id="${diningId}" style="max-height:220px"></canvas></div>`;
-            html += `</div>`;
-        }
+function paintOpsChannels(sources, dining) {
+    const section = document.getElementById('ops-channels-section');
+    const grid    = document.getElementById('ops-channels-grid');
+    if (!section || !grid) return;
+    const hasSources = sources && sources.length > 0;
+    const hasDining  = dining  && dining.length  > 1;
+    if (!hasSources && !hasDining) { section.style.display = 'none'; return; }
+    section.style.display = '';
+    grid.style.gridTemplateColumns = hasSources && hasDining ? '1fr 1fr' : '1fr';
+    document.getElementById('ops-source-chart').parentElement.style.display = hasSources ? '' : 'none';
+    document.getElementById('ops-dining-chart').parentElement.style.display = hasDining  ? '' : 'none';
 
-        html += `<hr class="md-hr"><p style="opacity:0.4;font-size:0.82rem">Analyzing sales — observations loading below...</p>`;
-        html += `</div></div>`;
-
-        // ── Chart configs ──
-        agentChartData['bakery-sales'] = {};
-
-        if (trend.length > 0) {
-            agentChartData['bakery-sales'][trendId] = {
-                type: 'line',
-                title: '7-Day Revenue Trend',
-                labels: trend.map(t => { const s = String(t.date); return `${s.slice(4,6)}/${s.slice(6,8)}`; }),
-                datasets: [{
-                    label: 'Revenue',
-                    data: trend.map(t => t.revenue || 0),
-                    borderColor: '#4f8ff7',
-                    backgroundColor: 'rgba(79,143,247,0.12)',
-                    fill: true, tension: 0.35, borderWidth: 2.5, pointRadius: 4,
-                    pointBackgroundColor: trend.map((t, i) => i === trend.length - 1 ? '#f0a500' : '#4f8ff7'),
-                }],
-            };
-        }
-
-        if (ranking.length > 0) {
-            const sorted = [...ranking].sort((a, b) => (b.totalRevenue || 0) - (a.totalRevenue || 0));
-            agentChartData['bakery-sales'][rankingId] = {
-                type: 'bar',
-                title: 'Revenue by Location (7 days)',
-                labels: sorted.map(r => r.location),
-                datasets: [{
-                    label: 'Revenue',
-                    data: sorted.map(r => r.totalRevenue || 0),
-                    backgroundColor: sorted.map((_, i) => i === 0 ? '#00b894' : i >= sorted.length - 2 ? '#ff6b6b' : '#4f8ff7'),
-                    borderRadius: 5,
-                }],
-            };
-        }
-
-        if (sourceBreakdown.length > 0) {
-            agentChartData['bakery-sales'][sourceId] = {
-                type: 'doughnut',
-                title: 'Orders by Source',
-                labels: sourceBreakdown.map(s => s.source),
-                datasets: [{ data: sourceBreakdown.map(s => s.orders), backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'] }],
-            };
-        }
-
-        if (diningBreakdown.length > 1) {
-            agentChartData['bakery-sales'][diningId] = {
-                type: 'doughnut',
-                title: 'Orders by Dining Type',
-                labels: diningBreakdown.map(d => d.diningOption),
-                datasets: [{ data: diningBreakdown.map(d => d.orders), backgroundColor: ['#4a90d9','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'] }],
-            };
-        }
-
-        agentThreads['bakery-sales'] = html;
-        agentRendering['bakery-sales'] = false;
-
-        // Schedule auto-refresh before isActive guard (same fix as Finance).
-        if (!_salesRefreshScheduled) {
-            _salesRefreshScheduled = true;
-            const salesTodayIsLive = !!toast.todayIsLive;
-            if (salesTodayIsLive) fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
-            const delay = salesTodayIsLive ? 15000 : 3 * 60 * 1000;
-            setTimeout(() => {
-                _salesRefreshScheduled = false;
-                if (agentUserEngaged['bakery-sales']) return;
-                agentThreads['bakery-sales'] = '';
-                agentBriefed['bakery-sales']   = false;
-                if (currentAgent === 'bakery-sales') renderOpsDashboard().catch(() => {});
-            }, delay);
-        }
-
-        // Build and fire AI brief before isActive guard — requestBriefing handles
-        // the not-active case by silently appending to agentThreads.
-        const topLoc = ranking.length > 0 ? ranking[0]?.location : null;
-        const botLoc = ranking.length > 0 ? ranking[ranking.length - 1]?.location : null;
-        const totalOrders = sourceBreakdown.reduce((s, r) => s + r.orders, 0);
-        const onlineOrders = sourceBreakdown.filter(s => /online|web|app|uber|doordash|delivery/i.test(s.source)).reduce((s, r) => s + r.orders, 0);
-        const onlinePct = totalOrders > 0 ? Math.round(onlineOrders / totalOrders * 100) : null;
-
-        const brief = [
-            `Today: ${new Date().toISOString().slice(0, 10)} (${new Date().toLocaleDateString('en-US', { weekday: 'long' })}).`,
-            `7-day chain revenue: ${fmt(total7d)} across ${ranking.length} locations, ${totalOrders7d.toLocaleString()} orders, avg check ${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : 'unknown'}.`,
-            todayRev != null ? `Today so far: ${fmt(todayRev)}${yestRev != null ? ` (yesterday was ${fmt(yestRev)})` : ''}.` : '',
-            topLoc ? `Top performer: ${topLoc} (${fmt(ranking[0]?.totalRevenue)}). Lowest: ${botLoc} (${fmt(ranking[ranking.length-1]?.totalRevenue)}).` : '',
-            onlinePct != null ? `Online/digital orders: ${onlinePct}% of total.` : '',
-        ].filter(Boolean).join(' ');
-
-        requestBriefing('bakery-sales', brief);
-
-        if (!isActive()) return;
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
-        setTimeout(() => reRenderCharts('bakery-sales'), 100);
-
-    } catch (err) {
-        console.error('[sales dashboard]', err);
-        agentRendering['bakery-sales'] = false;
-        if (isActive()) thread.innerHTML = `
-            <div class="msg msg-agent">
-                <div class="msg-avatar">\uD83D\uDCC8</div>
-                <div class="msg-body">
-                    <span class="msg-sender">Sales Agent</span>
-                    <p>Could not load sales data. Try sending a message.</p>
-                </div>
-            </div>`;
+    if (hasSources) {
+        const config = {
+            type: 'doughnut',
+            title: 'Orders by Source',
+            labels: sources.map(s => s.source),
+            datasets: [{ data: sources.map(s => s.orders), backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'] }],
+        };
+        agentChartData['bakery-sales']['ops-source-chart'] = config;
+        const canvas = document.getElementById('ops-source-chart');
+        if (canvas) renderChartFromConfig(canvas, config);
+    }
+    if (hasDining) {
+        const config = {
+            type: 'doughnut',
+            title: 'Orders by Dining Type',
+            labels: dining.map(d => d.diningOption),
+            datasets: [{ data: dining.map(d => d.orders), backgroundColor: ['#4a90d9','#00b894','#f0a500','#ff6b6b','#8b8b8b','#a855f7'] }],
+        };
+        agentChartData['bakery-sales']['ops-dining-chart'] = config;
+        const canvas = document.getElementById('ops-dining-chart');
+        if (canvas) renderChartFromConfig(canvas, config);
     }
 }
+
+function paintOpsFooter(toast) {
+    const el = document.getElementById('ops-footer');
+    if (!el) return;
+    const fetched = toast.fetchedAt ? new Date(toast.fetchedAt) : new Date();
+    el.innerHTML = `<div>Source: Toast POS · refreshed ${formatRelativeTime(fetched)}</div><div>${toast.todayIsLive ? '<span style="color:#00b894">● live</span>' : '<span>historical</span>'}</div>`;
+}
+
 
 /**
  * Build the HTML for the reconciliation panel.
@@ -1725,119 +1783,120 @@ async function backgroundWarmup() {
 // ─── Bakery Master Dashboard ──────────────────────────────────────────────────
 // Three period cards (Today / This Week / This Month) — click to drill down.
 
-async function renderBakeryDashboard() {
-    const agentId = 'bakery';
-    const isActive = () => currentAgent === agentId;
-    const thread = document.getElementById('chat-thread');
-    if (!thread) return;
-    if (agentRendering[agentId]) return;
-    agentRendering[agentId] = true;
+// ─── Bakery Master — AJAX-style tile ─────────────────────────────────────────
+// Three period cards (Today / Week / Month). Shell renders once; the period
+// cards re-paint every 20s with fresh numbers from /api/finance/dashboard.
+// No full re-render, no scroll jump, no triggering Toast sync from the click
+// path (the bakery poller handles ingest on its own cadence).
 
-    if (isActive()) thread.innerHTML = `
-        <div class="msg msg-agent">
-            <div class="msg-avatar">\uD83E\uDD50</div>
-            <div class="msg-body">
-                <span class="msg-sender">Bakery Agent</span>
-                <div class="typing-dots"><span></span><span></span><span></span></div>
+let _bakeryRefreshTimer = null;
+
+function stopBakeryRefresh() {
+    if (_bakeryRefreshTimer) { clearInterval(_bakeryRefreshTimer); _bakeryRefreshTimer = null; }
+}
+
+function renderBakeryDashboard() {
+    const agentId = 'bakery';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="bakery-tile">
+            <div class="msg-avatar">🥐</div>
+            <div class="msg-body msg-body-md">
+                <span class="msg-sender">Bakery &amp; Cafe</span>
+                <p style="opacity:0.4;font-size:0.78rem;margin:2px 0 12px">15 locations · tap a period to drill down</p>
+                <div id="bakery-period-cards" class="bakery-period-cards">
+                    ${bakeryPeriodSkeleton('Today')}${bakeryPeriodSkeleton('This Week')}${bakeryPeriodSkeleton('This Month')}
+                </div>
+                <p id="bakery-footer" style="opacity:0.3;font-size:0.75rem;margin-top:12px">Loading…</p>
             </div>
         </div>`;
 
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+
+    loadBakeryData();
+    stopBakeryRefresh();
+    _bakeryRefreshTimer = setInterval(() => {
+        if (currentAgent !== agentId) { stopBakeryRefresh(); return; }
+        loadBakeryData();
+    }, 20000);
+}
+
+function bakeryPeriodSkeleton(title) {
+    return `<div class="bakery-period-card" style="opacity:0.5">
+        <div class="bpc-header"><span class="bpc-title">${title}</span><span class="bpc-date">…</span></div>
+        <div class="bpc-metrics"><div class="bpc-metric"><span class="bpc-value">…</span><span class="bpc-label">Revenue</span></div></div>
+    </div>`;
+}
+
+async function loadBakeryData() {
+    const agentId = 'bakery';
+    if (currentAgent !== agentId) return;
     try {
         const resp = await fetch('/api/finance/dashboard');
-        if (!resp.ok) throw new Error('Failed to load data');
+        if (!resp.ok) throw new Error(`/api/finance/dashboard ${resp.status}`);
         const data = await resp.json();
-        const w = data.windows || {};
-
-        const fmt  = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        const fmtN = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
-        const fmtP = (n) => n == null ? '—' : Number(n).toFixed(1) + '%';
-        const laborColor = (p) => p == null ? 'rgba(255,255,255,0.3)' : p > 35 ? '#ff6b6b' : p > 30 ? '#f0a500' : '#00b894';
-
-        const todayStr = new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
-        const fmtBD = (num) => {
-            if (!num) return '';
-            const s = String(num);
-            return new Date(+s.slice(0,4), +s.slice(4,6)-1, +s.slice(6,8))
-                .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-        };
-        const weekLabel  = w.week?.weekStart  ? `${fmtBD(w.week.weekStart)} – today`  : 'Mon – today';
-        const monthLabel = new Date().toLocaleDateString('en-US', { month: 'long' });
-
-        const periodCard = (period, title, dateLabel, d, accentColor) => {
-            const lc = laborColor(d.laborPct);
-            return `
-            <button class="bakery-period-card" onclick="drillIntoPeriod('${period}')" style="border-top-color:${accentColor}">
-                <div class="bpc-header">
-                    <span class="bpc-title">${title}</span>
-                    <span class="bpc-date">${dateLabel}</span>
-                    <span class="bpc-arrow">→</span>
-                </div>
-                <div class="bpc-metrics">
-                    <div class="bpc-metric">
-                        <span class="bpc-value" style="color:${accentColor}">${fmt(d.totalRevenue)}</span>
-                        <span class="bpc-label">Revenue</span>
-                    </div>
-                    <div class="bpc-metric">
-                        <span class="bpc-value">${fmtN(d.totalOrders)}</span>
-                        <span class="bpc-label">Orders</span>
-                    </div>
-                    <div class="bpc-metric">
-                        <span class="bpc-value">${fmt(d.avgCheck)}</span>
-                        <span class="bpc-label">Avg Check</span>
-                    </div>
-                    ${d.laborPct != null ? `
-                    <div class="bpc-metric">
-                        <span class="bpc-value" style="color:${lc}">${fmtP(d.laborPct)}</span>
-                        <span class="bpc-label">Labor</span>
-                    </div>` : ''}
-                </div>
-            </button>`;
-        };
-
-        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83E\uDD50</div><div class="msg-body msg-body-md"><span class="msg-sender">Bakery &amp; Cafe</span>`;
-        html += `<p style="opacity:0.4;font-size:0.78rem;margin:2px 0 12px">15 locations · tap a period to drill down</p>`;
-        html += `<div class="bakery-period-cards">`;
-        html += periodCard('today', 'Today',      todayStr,  w.today || {}, '#00b894');
-        html += periodCard('week',  'This Week',  weekLabel, w.week  || {}, '#4a90d9');
-        html += periodCard('month', 'This Month', monthLabel, w.month || {}, '#a78bfa');
-        html += `</div>`;
-        html += `<p style="opacity:0.3;font-size:0.75rem;margin-top:12px">Ask a question or tap a card to see items, locations &amp; trends.</p>`;
-        html += `</div></div>`;
-
-        agentThreads[agentId] = html;
-        agentBriefed[agentId] = true;
-        agentRendering[agentId] = false;
-
-        if (isActive()) {
-            thread.innerHTML = html;
-            thread.scrollTop = 0;
-        }
-
-        // Auto-refresh when today's data came from the live API — same pattern as finance
-        if (data.todayIsLive && !agentUserEngaged[agentId]) {
-            fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
-            setTimeout(() => {
-                if (agentUserEngaged[agentId]) return;
-                agentThreads[agentId] = '';
-                agentBriefed[agentId] = false;
-                agentRendering[agentId] = false;
-                if (currentAgent === agentId) renderBakeryDashboard().catch(() => {});
-            }, 30000);
-        }
+        paintBakeryCards(data.windows || {});
+        paintBakeryFooter(data);
+        const tile = document.getElementById('bakery-tile');
+        if (tile) agentThreads[agentId] = tile.outerHTML;
     } catch (err) {
-        console.error('[bakery dashboard]', err);
-        agentRendering[agentId] = false;
-        if (isActive()) {
-            thread.innerHTML = `
-                <div class="msg msg-agent">
-                    <div class="msg-avatar">\uD83E\uDD50</div>
-                    <div class="msg-body">
-                        <span class="msg-sender">Bakery Agent</span>
-                        <p>Could not load dashboard. Try sending a message.</p>
-                    </div>
-                </div>`;
-        }
+        console.error('[bakery] load failed:', err);
+        const footer = document.getElementById('bakery-footer');
+        if (footer) footer.textContent = `Could not load: ${err.message || err}`;
     }
+}
+
+function _bkFmt(n)  { return n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function _bkFmtN(n) { return n == null ? '—' : Number(n).toLocaleString('en-US'); }
+function _bkFmtP(n) { return n == null ? '—' : Number(n).toFixed(1) + '%'; }
+function _bkLaborColor(p) { return p == null ? 'rgba(255,255,255,0.3)' : p > 35 ? '#ff6b6b' : p > 30 ? '#f0a500' : '#00b894'; }
+function _bkFmtBD(num) {
+    if (!num) return '';
+    const s = String(num);
+    return new Date(+s.slice(0,4), +s.slice(4,6)-1, +s.slice(6,8))
+        .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+function paintBakeryCards(w) {
+    const el = document.getElementById('bakery-period-cards');
+    if (!el) return;
+    const todayStr   = new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+    const weekLabel  = w.week?.weekStart ? `${_bkFmtBD(w.week.weekStart)} – today` : 'Mon – today';
+    const monthLabel = new Date().toLocaleDateString('en-US', { month: 'long' });
+
+    el.innerHTML =
+        bakeryPeriodCard('today', 'Today',      todayStr,  w.today || {}, '#00b894') +
+        bakeryPeriodCard('week',  'This Week',  weekLabel, w.week  || {}, '#4a90d9') +
+        bakeryPeriodCard('month', 'This Month', monthLabel, w.month || {}, '#a78bfa');
+}
+
+function bakeryPeriodCard(period, title, dateLabel, d, accentColor) {
+    const lc = _bkLaborColor(d.laborPct);
+    return `<button class="bakery-period-card" onclick="drillIntoPeriod('${period}')" style="border-top-color:${accentColor}">
+        <div class="bpc-header">
+            <span class="bpc-title">${title}</span>
+            <span class="bpc-date">${dateLabel}</span>
+            <span class="bpc-arrow">→</span>
+        </div>
+        <div class="bpc-metrics">
+            <div class="bpc-metric"><span class="bpc-value" style="color:${accentColor}">${_bkFmt(d.totalRevenue)}</span><span class="bpc-label">Revenue</span></div>
+            <div class="bpc-metric"><span class="bpc-value">${_bkFmtN(d.totalOrders)}</span><span class="bpc-label">Orders</span></div>
+            <div class="bpc-metric"><span class="bpc-value">${_bkFmt(d.avgCheck)}</span><span class="bpc-label">Avg Check</span></div>
+            ${d.laborPct != null ? `<div class="bpc-metric"><span class="bpc-value" style="color:${lc}">${_bkFmtP(d.laborPct)}</span><span class="bpc-label">Labor</span></div>` : ''}
+        </div>
+    </button>`;
+}
+
+function paintBakeryFooter(data) {
+    const el = document.getElementById('bakery-footer');
+    if (!el) return;
+    const fetchedAt = data.fetchedAt ? new Date(data.fetchedAt) : new Date();
+    const live = data.todayIsLive ? '<span style="color:#00b894">● live</span> · ' : '';
+    el.innerHTML = `${live}Updated ${formatRelativeTime(fetchedAt)} · Ask a question or tap a card to see items, locations &amp; trends.`;
 }
 
 // ─── Today Revenue — inline explodable breakdown ──────────────────────────────
@@ -2097,311 +2156,366 @@ async function drillIntoPeriod(period) {
 
 // ─── Finance Dashboard ────────────────────────────────────────────────────────
 
-async function renderFinanceDashboard() {
-    const agentId = 'bakery-finance';
-    const isActive = () => currentAgent === agentId;
-    const thread = document.getElementById('chat-thread');
-    if (!thread) return;
-    if (agentRendering[agentId]) return;  // already in-flight
-    agentRendering[agentId] = true;
+// ─── Bakery Finance — AJAX-style tile ────────────────────────────────────────
+// Same pattern as Sales: shell once, painters mutate by id, charts update in
+// place via Chart.update(). Refresh interval = 20s (faster than the 15-min
+// poller cadence — picks up freshly-ingested numbers within seconds).
 
-    if (isActive()) thread.innerHTML = `
-        <div class="msg msg-agent">
-            <div class="msg-avatar">\uD83D\uDCB0</div>
-            <div class="msg-body">
+let _finRefreshTimer = null;
+let _finBriefSent    = false;
+
+function stopFinRefresh() {
+    if (_finRefreshTimer) { clearInterval(_finRefreshTimer); _finRefreshTimer = null; }
+    _finBriefSent = false;
+}
+
+function renderFinanceDashboard() {
+    const agentId = 'bakery-finance';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const todayStr  = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+    const monthName = new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="fin-tile">
+            <div class="msg-avatar">💰</div>
+            <div class="msg-body msg-body-md">
                 <span class="msg-sender">Finance Agent</span>
-                <div class="typing-dots"><span></span><span></span><span></span></div>
+                <div class="md-h2">Financial Dashboard</div>
+                <p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations &nbsp;·&nbsp; <span id="fin-fetched-label">syncing…</span></p>
+
+                <div id="fin-status-banner"></div>
+
+                <div style="display:flex;align-items:center;gap:10px;margin:20px 0 10px;cursor:pointer;user-select:none" onclick="toggleTodayDrill('fin-today-drill','fin-today-chev')">
+                    <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;white-space:nowrap">Today</div>
+                    <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
+                    <div style="display:flex;align-items:center;gap:6px;background:rgba(0,184,148,0.1);border:1px solid rgba(0,184,148,0.2);border-radius:20px;padding:3px 10px">
+                        <div style="font-size:0.68rem;color:rgba(255,255,255,0.6);white-space:nowrap">${todayStr}</div>
+                        <svg id="fin-today-chev" width="16" height="16" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </div>
+                </div>
+                <div id="fin-today-kpis" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px"></div>
+                <div id="fin-today-drill" data-open="0" style="max-height:0;opacity:0;overflow:hidden;transition:max-height .3s ease,opacity .3s ease,margin .3s ease"></div>
+
+                ${finSectionHeader('This Week', '<span id="fin-week-label">…</span>')}
+                <div id="fin-week-kpis" style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px"></div>
+
+                ${finSectionHeader('This Month', monthName)}
+                <div id="fin-month-kpis" style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px"></div>
+
+                <div id="fin-trend-section" style="display:none">
+                    ${finSectionHeader('Revenue Trend', 'This week · daily')}
+                    <div class="chart-container"><canvas id="fin-trend-chart" style="max-height:220px"></canvas></div>
+                </div>
+
+                <div id="fin-ranking-section">
+                    ${finSectionHeader('By Location', 'Month-to-date revenue')}
+                    <div class="chart-container"><canvas id="fin-ranking-chart" style="max-height:280px"></canvas></div>
+                </div>
+
+                <div id="fin-labor-section" style="display:none">
+                    ${finSectionHeader('Labor %', 'By location · month-to-date · target &lt; 35%')}
+                    <div class="chart-container"><canvas id="fin-labor-chart" style="max-height:240px"></canvas></div>
+                </div>
+
+                ${finSectionHeader('Location Performance', 'Month-to-date')}
+                <div style="overflow-x:auto;margin:4px 0 8px"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">
+                    <thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                        <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Location</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Orders</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Avg Check</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Labor %</th>
+                    </tr></thead>
+                    <tbody id="fin-table-body"><tr><td colspan="5" style="padding:18px;text-align:center;opacity:0.5">Loading…</td></tr></tbody>
+                </table></div>
+
+                <div id="fin-insights-wrap" style="display:none">
+                    ${finSectionHeader('Prescriptive Insights', 'Rule-based detection · LLM-written recommendations · refreshed every 30 min')}
+                    <div id="fin-insights-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:4px 0 12px"></div>
+                </div>
+
+                <hr class="md-hr">
+                <p id="fin-brief-prompt" style="opacity:0.45;font-size:0.8rem">Ask me about cash reconciliation, deposit discrepancies, paidout anomalies, or P&amp;L for any period.</p>
             </div>
         </div>`;
 
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+    agentChartData['bakery-finance'] = {};
+
+    loadFinData();
+    stopFinRefresh();
+    _finRefreshTimer = setInterval(() => {
+        if (currentAgent !== agentId) { stopFinRefresh(); return; }
+        loadFinData();
+    }, 20000);
+}
+
+function finSectionHeader(title, subtitle) {
+    return `<div style="display:flex;align-items:baseline;gap:10px;margin:20px 0 10px">
+        <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;white-space:nowrap">${title}</div>
+        <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
+        <div style="font-size:0.7rem;opacity:0.35;white-space:nowrap">${subtitle}</div>
+    </div>`;
+}
+
+function _finFmt(n)    { return n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function _finFmtN(n)   { return n == null ? '—' : Number(n).toLocaleString('en-US'); }
+function _finFmtPct(n) { return n == null ? '—' : Number(n).toFixed(1) + '%'; }
+function _finLaborColor(p) { return p == null ? '#8b8b8b' : p > 35 ? '#ff6b6b' : p > 30 ? '#f0a500' : '#00b894'; }
+function _finFmtBD(num) {
+    if (!num) return '';
+    const s = String(num);
+    return new Date(+s.slice(0,4), +s.slice(4,6)-1, +s.slice(6,8))
+        .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+function _finKpiCard(label, value, color, sublabel) {
+    return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${color};border-radius:12px;padding:12px 14px;min-width:0">
+        <div style="font-size:1.3rem;font-weight:800;color:${color};letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${value}</div>
+        <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
+        ${sublabel ? `<div style="font-size:0.68rem;opacity:0.3;margin-top:1px">${sublabel}</div>` : ''}
+    </div>`;
+}
+
+async function loadFinData() {
+    const agentId = 'bakery-finance';
+    if (currentAgent !== agentId) return;
     try {
         const [resp, insightsResp] = await Promise.all([
             fetch('/api/finance/dashboard'),
             fetch('/api/finance/insights').catch(() => null),
         ]);
-        if (!resp.ok) throw new Error('Failed to load finance data');
-        const [data, insights] = await Promise.all([
-            resp.json(),
-            insightsResp?.ok ? insightsResp.json() : Promise.resolve(null),
-        ]);
+        if (!resp.ok) throw new Error(`/api/finance/dashboard ${resp.status}`);
+        const data = await resp.json();
+        const insights = insightsResp?.ok ? await insightsResp.json() : null;
 
-        const s = data.summary || {};
-        const w = data.windows || {};
-        const isR365Only   = data.dataSource === 'r365';
-        const isLiveToast  = data.dataSource === 'live-toast';
-        const isTodayLive  = !!data.todayIsLive; // today's window came from live API, month from Neo4j
+        paintFinFetchedLabel(data);
+        paintFinStatusBanner(data);
+        paintFinTodayKpis(data.windows?.today || {});
+        paintFinWeekSection(data.windows?.week || {});
+        paintFinMonthSection(data.windows?.month || {});
+        paintFinTrend(data.trend || []);
+        paintFinRanking(data.ranking || []);
+        paintFinLabor(data.ranking || []);
+        paintFinTable(data.ranking || []);
+        paintFinInsights(insights);
+        maybeFireFinBrief(data);
 
-        const fmt    = (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        const fmtN   = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
-        const fmtPct = (n) => n == null ? '—' : Number(n).toFixed(1) + '%';
-        const laborColor = (pct) => pct == null ? '#8b8b8b' : pct > 35 ? '#ff6b6b' : pct > 30 ? '#f0a500' : '#00b894';
-
-        // Format a YYYYMMDD integer to "Apr 16" style
-        const fmtBD = (num) => {
-            if (!num) return '';
-            const s = String(num);
-            return new Date(+s.slice(0,4), +s.slice(4,6)-1, +s.slice(6,8))
-                .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-        };
-
-        const todayStr    = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
-        const monthName   = new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-        const weekLabel   = w.week?.weekStart ? `${fmtBD(w.week.weekStart)} – today` : 'This Week';
-        const fetchedLabel = data.fetchedAt ? new Date(data.fetchedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }) : '';
-
-        let html = `<div class="msg msg-agent"><div class="msg-avatar">\uD83D\uDCB0</div><div class="msg-body msg-body-md"><span class="msg-sender">Finance Agent</span>`;
-        html += `<div class="md-h2">Financial Dashboard</div>`;
-        html += `<p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe · 15 locations${fetchedLabel ? ' &nbsp;·&nbsp; updated ' + fetchedLabel : ''}</p>`;
-
-        if (isR365Only) {
-            html += `<div style="background:rgba(240,165,0,0.1);border:1px solid rgba(240,165,0,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#f0a500">
-                ⏳ <strong>R365 data</strong> — Toast POS syncing in background. Order counts and tips will appear shortly.
-            </div>`;
-        }
-        if (isLiveToast) {
-            html += `<div style="background:rgba(74,144,217,0.1);border:1px solid rgba(74,144,217,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#4a90d9">
-                ⚡ <strong>Live data</strong> — Pulled directly from Toast POS. Background sync in progress — labor % and trends will populate shortly.
-            </div>`;
-        }
-
-        // ── Helper: render a row of KPI cards ────────────────────────────────
-        const kpiCard = (label, value, color, sublabel) => `
-            <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${color};border-radius:12px;padding:12px 14px;min-width:0">
-                <div style="font-size:1.3rem;font-weight:800;color:${color};letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${value}</div>
-                <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
-                ${sublabel ? `<div style="font-size:0.68rem;opacity:0.3;margin-top:1px">${sublabel}</div>` : ''}
-            </div>`;
-
-        const sectionHeader = (title, subtitle) => `
-            <div style="display:flex;align-items:baseline;gap:10px;margin:20px 0 10px">
-                <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;white-space:nowrap">${title}</div>
-                <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
-                <div style="font-size:0.7rem;opacity:0.35;white-space:nowrap">${subtitle}</div>
-            </div>`;
-
-        // ── TODAY ─────────────────────────────────────────────────────────────
-        const td = w.today || {};
-        const _finTodayPanelId = `today-drill-fin-${_chartCounter++}`;
-        const _finTodayChevId  = `today-chev-fin-${_chartCounter++}`;
-        html += `<div style="display:flex;align-items:center;gap:10px;margin:20px 0 10px;cursor:pointer;user-select:none" onclick="toggleTodayDrill('${_finTodayPanelId}','${_finTodayChevId}')">
-            <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;white-space:nowrap">Today</div>
-            <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
-            <div style="display:flex;align-items:center;gap:6px;background:rgba(0,184,148,0.1);border:1px solid rgba(0,184,148,0.2);border-radius:20px;padding:3px 10px 3px 10px">
-                <div style="font-size:0.68rem;color:rgba(255,255,255,0.6);white-space:nowrap">${todayStr}</div>
-                <svg id="${_finTodayChevId}" width="16" height="16" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </div>
-        </div>`;
-        html += `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">`;
-        html += kpiCard('Revenue', fmt(td.totalRevenue), '#00b894');
-        html += kpiCard('Orders',  fmtN(td.totalOrders),  '#4a90d9');
-        html += kpiCard('Avg Check', fmt(td.avgCheck),    '#a78bfa');
-        html += `</div>`;
-        html += `<div id="${_finTodayPanelId}" data-open="0" style="max-height:0;opacity:0;overflow:hidden;transition:max-height .3s ease,opacity .3s ease,margin .3s ease"></div>`;
-
-        // ── THIS WEEK ─────────────────────────────────────────────────────────
-        const wk = w.week || {};
-        const weekLaborColor = laborColor(wk.laborPct);
-        html += sectionHeader('This Week', weekLabel);
-        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px">`;
-        html += kpiCard('Revenue',   fmt(wk.totalRevenue), '#00b894');
-        html += kpiCard('Orders',    fmtN(wk.totalOrders),  '#4a90d9');
-        html += kpiCard('Avg Check', fmt(wk.avgCheck),      '#a78bfa');
-        html += kpiCard('Labor %',   fmtPct(wk.laborPct),   weekLaborColor, wk.laborPct == null ? 'R365 syncing' : null);
-        html += `</div>`;
-
-        // ── THIS MONTH ────────────────────────────────────────────────────────
-        const mo = w.month || {};
-        const monthLaborColor = laborColor(mo.laborPct);
-        html += sectionHeader('This Month', monthName);
-        html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px">`;
-        html += kpiCard('Revenue',   fmt(mo.totalRevenue), '#00b894');
-        html += kpiCard('Orders',    fmtN(mo.totalOrders),  '#4a90d9');
-        html += kpiCard('Avg Check', fmt(mo.avgCheck),      '#a78bfa');
-        html += kpiCard('Labor %',   fmtPct(mo.laborPct),   monthLaborColor, mo.laborPct == null ? 'R365 syncing' : null);
-        html += `</div>`;
-
-        // ── Revenue trend (this week) ─────────────────────────────────────────
-        const trend = data.trend || [];
-        const trendChartId = 'fin-trend-' + Date.now();
-        if (trend.length > 1) {
-            html += sectionHeader('Revenue Trend', 'This week · daily');
-            html += `<div class="chart-container"><canvas id="${trendChartId}" style="max-height:220px"></canvas></div>`;
-        }
-
-        // ── Revenue by location chart (month) ─────────────────────────────────
-        const ranking = (data.ranking || []).slice(0, 15);
-        const revChartId = 'fin-rev-' + Date.now();
-        html += sectionHeader('By Location', 'Month-to-date revenue');
-        html += `<div class="chart-container"><canvas id="${revChartId}" style="max-height:280px"></canvas></div>`;
-
-        // ── Labor % by location ───────────────────────────────────────────────
-        const laborData = ranking.filter(r => r.laborPct !== null && r.laborPct > 0);
-        const laborChartId = 'fin-labor-' + Date.now();
-        if (laborData.length > 0) {
-            html += sectionHeader('Labor %', 'By location · month-to-date · target < 35%');
-            html += `<div class="chart-container"><canvas id="${laborChartId}" style="max-height:240px"></canvas></div>`;
-        }
-
-        // Top Items intentionally omitted — see Menu agent
-
-        // ── Location performance table ────────────────────────────────────────
-        html += sectionHeader('Location Performance', 'Month-to-date');
-        html += `<div style="overflow-x:auto;margin:4px 0 8px"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">`;
-        html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
-            <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Location</th>
-            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue</th>
-            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Orders</th>
-            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Avg Check</th>
-            <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Labor %</th>
-        </tr></thead><tbody>`;
-
-        for (let i = 0; i < ranking.length; i++) {
-            const r = ranking[i];
-            const lc = laborColor(r.laborPct);
-            const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
-            html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
-                <td style="padding:7px 10px;font-weight:600">${i + 1}. ${r.location}</td>
-                <td style="padding:7px 10px;text-align:right;color:#00b894">${fmt(r.totalRevenue)}</td>
-                <td style="padding:7px 10px;text-align:right;opacity:0.7">${fmtN(r.totalOrders)}</td>
-                <td style="padding:7px 10px;text-align:right;opacity:0.7">${fmt(r.avgCheck)}</td>
-                <td style="padding:7px 10px;text-align:right;color:${lc};font-weight:700">${fmtPct(r.laborPct)}</td>
-            </tr>`;
-        }
-        html += `</tbody></table></div>`;
-
-        // ── AI Semantic Insights ──────────────────────────────────────────────
-        if (insights) {
-            html += sectionHeader('AI Insights', 'VoyageAI vector search across R365 + Toast');
-            html += `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:4px 0 12px">`;
-
-            if (insights.laborAlerts && insights.laborAlerts.length > 0) {
-                html += `<div style="background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.2);border-top:3px solid #ff6b6b;border-radius:12px;padding:14px 16px">`;
-                html += `<div style="font-weight:700;font-size:0.85rem;color:#ff6b6b;margin-bottom:8px">⚠️ Labor Concerns</div>`;
-                for (const r of insights.laborAlerts.slice(0, 3)) {
-                    const lp = r.laborPct ? r.laborPct.toFixed(1) + '%' : '—';
-                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
-                        <span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>
-                        <span style="float:right;color:#ff6b6b">${lp} labor</span></div>`;
-                }
-                html += `</div>`;
-            }
-
-            if (insights.revenuePatterns && insights.revenuePatterns.length > 0) {
-                html += `<div style="background:rgba(0,184,148,0.08);border:1px solid rgba(0,184,148,0.2);border-top:3px solid #00b894;border-radius:12px;padding:14px 16px">`;
-                html += `<div style="font-weight:700;font-size:0.85rem;color:#00b894;margin-bottom:8px">📈 Strong Order Patterns</div>`;
-                for (const r of insights.revenuePatterns.slice(0, 3)) {
-                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
-                        <span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>
-                        <span style="float:right;color:#00b894">$${Number(r.revenue).toFixed(0)}</span></div>`;
-                }
-                html += `</div>`;
-            }
-
-            if (insights.bestDays && insights.bestDays.length > 0) {
-                html += `<div style="background:rgba(74,144,217,0.08);border:1px solid rgba(74,144,217,0.2);border-top:3px solid #4a90d9;border-radius:12px;padding:14px 16px">`;
-                html += `<div style="font-weight:700;font-size:0.85rem;color:#4a90d9;margin-bottom:8px">🏆 High Guest-Count Days</div>`;
-                for (const r of insights.bestDays.slice(0, 3)) {
-                    html += `<div style="font-size:0.78rem;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
-                        <span style="font-weight:600">${r.location}</span> <span style="opacity:0.5">${r.date}</span>
-                        <span style="float:right;color:#4a90d9">${r.guestCount} guests</span></div>`;
-                }
-                html += `</div>`;
-            }
-
-            // High-Value Orders panel intentionally omitted — see Menu agent
-
-            html += `</div>`;
-        }
-
-        html += `<hr class="md-hr"><p style="opacity:0.45;font-size:0.8rem">Ask me about cash reconciliation, deposit discrepancies, paidout anomalies, or P&amp;L for any period.</p>`;
-        html += `</div></div>`;
-
-        // ── Chart configs ─────────────────────────────────────────────────────
-        agentChartData['bakery-finance'] = agentChartData['bakery-finance'] || {};
-        const revColors = ranking.map((_, i) => `hsl(${(i * 23) % 360}, 65%, 55%)`);
-        agentChartData['bakery-finance'][revChartId] = {
-            type: 'bar',
-            title: 'Revenue by Location (MTD)',
-            labels: ranking.map(r => r.location),
-            datasets: [{ label: 'Revenue', data: ranking.map(r => r.totalRevenue || 0), backgroundColor: revColors, borderRadius: 6 }],
-        };
-        if (laborData.length > 0) {
-            agentChartData['bakery-finance'][laborChartId] = {
-                type: 'bar',
-                title: 'Labor % by Location',
-                labels: laborData.map(r => r.location),
-                datasets: [{
-                    label: 'Labor %',
-                    data: laborData.map(r => r.laborPct),
-                    backgroundColor: laborData.map(r => laborColor(r.laborPct)),
-                    borderRadius: 6,
-                }],
-                yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
-            };
-        }
-        if (trend.length > 1) {
-            const trendLabels = trend.map(t => {
-                const s = String(t.date);
-                return `${s.slice(4,6)}/${s.slice(6,8)}`;
-            });
-            agentChartData['bakery-finance'][trendChartId] = {
-                type: 'line',
-                title: 'Daily Revenue',
-                labels: trendLabels,
-                datasets: [{
-                    label: 'Revenue',
-                    data: trend.map(t => Number(t.revenue)),
-                    borderColor: '#00b894',
-                    backgroundColor: 'rgba(0,184,148,0.1)',
-                    fill: true,
-                    tension: 0.4,
-                    borderWidth: 2,
-                    pointRadius: 4,
-                    pointBackgroundColor: '#00b894',
-                }],
-            };
-        }
-
-        agentThreads['bakery-finance'] = html;
-        agentRendering['bakery-finance'] = false;
-
-        // Schedule auto-refresh BEFORE the isActive guard so it fires even when
-        // this render ran in the background (backgroundWarmup). The timer callback
-        // already checks currentAgent before re-rendering.
-        if (!_financeRefreshScheduled) {
-            _financeRefreshScheduled = true;
-            if (isLiveToast || isTodayLive) {
-                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
-            } else if (!isR365Only) {
-                fetch('/api/toast/sync', { method: 'POST' }).catch(() => {});
-            }
-            const delay = isLiveToast ? 15000 : isTodayLive ? 30000 : isR365Only ? 20000 : (ranking.length > 0 ? 65000 : 15000);
-            setTimeout(() => {
-                _financeRefreshScheduled = false;
-                if (agentUserEngaged['bakery-finance']) return;
-                agentThreads['bakery-finance'] = '';
-                agentBriefed['bakery-finance'] = false;
-                if (currentAgent === 'bakery-finance') renderFinanceDashboard().catch(() => {});
-            }, delay);
-        }
-
-        if (!isActive()) return;
-        thread.innerHTML = html;
-        thread.scrollTop = thread.scrollHeight;
-        setTimeout(() => reRenderCharts('bakery-finance'), 100);
-
+        const tile = document.getElementById('fin-tile');
+        if (tile) agentThreads[agentId] = tile.outerHTML;
     } catch (err) {
-        console.error('[finance dashboard]', err);
-        agentRendering['bakery-finance'] = false;
-        if (isActive()) thread.innerHTML = `
-            <div class="msg msg-agent">
-                <div class="msg-avatar">\uD83D\uDCB0</div>
-                <div class="msg-body">
-                    <span class="msg-sender">Finance Agent</span>
-                    <p>Could not load financial data. Try sending a message.</p>
+        console.error('[finance] load failed:', err);
+    }
+}
+
+function paintFinFetchedLabel(data) {
+    const el = document.getElementById('fin-fetched-label');
+    if (!el) return;
+    const fetchedAt = data.fetchedAt ? new Date(data.fetchedAt) : new Date();
+    el.textContent = `updated ${formatRelativeTime(fetchedAt)}`;
+}
+
+function paintFinStatusBanner(data) {
+    const el = document.getElementById('fin-status-banner');
+    if (!el) return;
+    const isR365Only  = data.dataSource === 'r365';
+    const isLiveToast = data.dataSource === 'live-toast';
+    if (isR365Only) {
+        el.innerHTML = `<div style="background:rgba(240,165,0,0.1);border:1px solid rgba(240,165,0,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#f0a500">⏳ <strong>R365 data</strong> — Toast POS syncing in background. Order counts and tips will appear shortly.</div>`;
+    } else if (isLiveToast) {
+        el.innerHTML = `<div style="background:rgba(74,144,217,0.1);border:1px solid rgba(74,144,217,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#4a90d9">⚡ <strong>Live data</strong> — Pulled directly from Toast POS. Background sync in progress — labor % and trends will populate shortly.</div>`;
+    } else {
+        el.innerHTML = '';
+    }
+}
+
+function paintFinTodayKpis(td) {
+    const el = document.getElementById('fin-today-kpis');
+    if (!el) return;
+    el.innerHTML = _finKpiCard('Revenue', _finFmt(td.totalRevenue), '#00b894')
+                 + _finKpiCard('Orders',  _finFmtN(td.totalOrders), '#4a90d9')
+                 + _finKpiCard('Avg Check', _finFmt(td.avgCheck),   '#a78bfa');
+}
+
+function paintFinWeekSection(wk) {
+    const lbl = document.getElementById('fin-week-label');
+    if (lbl) lbl.textContent = wk.weekStart ? `${_finFmtBD(wk.weekStart)} – today` : 'This Week';
+    const el = document.getElementById('fin-week-kpis');
+    if (!el) return;
+    const c = _finLaborColor(wk.laborPct);
+    el.innerHTML = _finKpiCard('Revenue',   _finFmt(wk.totalRevenue), '#00b894')
+                 + _finKpiCard('Orders',    _finFmtN(wk.totalOrders),  '#4a90d9')
+                 + _finKpiCard('Avg Check', _finFmt(wk.avgCheck),      '#a78bfa')
+                 + _finKpiCard('Labor %',   _finFmtPct(wk.laborPct),   c, wk.laborPct == null ? 'R365 syncing' : null);
+}
+
+function paintFinMonthSection(mo) {
+    const el = document.getElementById('fin-month-kpis');
+    if (!el) return;
+    const c = _finLaborColor(mo.laborPct);
+    el.innerHTML = _finKpiCard('Revenue',   _finFmt(mo.totalRevenue), '#00b894')
+                 + _finKpiCard('Orders',    _finFmtN(mo.totalOrders),  '#4a90d9')
+                 + _finKpiCard('Avg Check', _finFmt(mo.avgCheck),      '#a78bfa')
+                 + _finKpiCard('Labor %',   _finFmtPct(mo.laborPct),   c, mo.laborPct == null ? 'R365 syncing' : null);
+}
+
+function paintFinTrend(trend) {
+    const section = document.getElementById('fin-trend-section');
+    if (!section) return;
+    if (!trend || trend.length <= 1) { section.style.display = 'none'; return; }
+    section.style.display = '';
+    const config = {
+        type: 'line',
+        title: 'Daily Revenue',
+        labels: trend.map(t => { const s = String(t.date); return `${s.slice(4,6)}/${s.slice(6,8)}`; }),
+        datasets: [{
+            label: 'Revenue',
+            data: trend.map(t => Number(t.revenue)),
+            borderColor: '#00b894',
+            backgroundColor: 'rgba(0,184,148,0.1)',
+            fill: true, tension: 0.4, borderWidth: 2, pointRadius: 4,
+            pointBackgroundColor: '#00b894',
+        }],
+    };
+    agentChartData['bakery-finance']['fin-trend-chart'] = config;
+    const canvas = document.getElementById('fin-trend-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
+
+function paintFinRanking(ranking) {
+    const r = (ranking || []).slice(0, 15);
+    const config = {
+        type: 'bar',
+        title: 'Revenue by Location (MTD)',
+        labels: r.map(x => x.location),
+        datasets: [{
+            label: 'Revenue',
+            data: r.map(x => x.totalRevenue || 0),
+            backgroundColor: r.map((_, i) => `hsl(${(i * 23) % 360}, 65%, 55%)`),
+            borderRadius: 6,
+        }],
+    };
+    agentChartData['bakery-finance']['fin-ranking-chart'] = config;
+    const canvas = document.getElementById('fin-ranking-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
+
+function paintFinLabor(ranking) {
+    const section = document.getElementById('fin-labor-section');
+    if (!section) return;
+    const data = (ranking || []).filter(r => r.laborPct !== null && r.laborPct > 0);
+    if (data.length === 0) { section.style.display = 'none'; return; }
+    section.style.display = '';
+    const config = {
+        type: 'bar',
+        title: 'Labor % by Location',
+        labels: data.map(r => r.location),
+        datasets: [{
+            label: 'Labor %',
+            data: data.map(r => r.laborPct),
+            backgroundColor: data.map(r => _finLaborColor(r.laborPct)),
+            borderRadius: 6,
+        }],
+        yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
+    };
+    agentChartData['bakery-finance']['fin-labor-chart'] = config;
+    const canvas = document.getElementById('fin-labor-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
+
+function paintFinTable(ranking) {
+    const tbody = document.getElementById('fin-table-body');
+    if (!tbody) return;
+    if (!ranking || ranking.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" style="padding:18px;text-align:center;opacity:0.5">No location data yet — Toast ingest is running.</td></tr>`;
+        return;
+    }
+    let html = '';
+    for (let i = 0; i < ranking.length; i++) {
+        const r = ranking[i];
+        const lc = _finLaborColor(r.laborPct);
+        const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
+        html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
+            <td style="padding:7px 10px;font-weight:600">${i + 1}. ${r.location}</td>
+            <td style="padding:7px 10px;text-align:right;color:#00b894">${_finFmt(r.totalRevenue)}</td>
+            <td style="padding:7px 10px;text-align:right;opacity:0.7">${_finFmtN(r.totalOrders)}</td>
+            <td style="padding:7px 10px;text-align:right;opacity:0.7">${_finFmt(r.avgCheck)}</td>
+            <td style="padding:7px 10px;text-align:right;color:${lc};font-weight:700">${_finFmtPct(r.laborPct)}</td>
+        </tr>`;
+    }
+    tbody.innerHTML = html;
+}
+
+// Prescriptive insights — rule-based detection + LLM-generated recommendation.
+// New shape from /api/finance/insights: { cards: InsightCard[], generatedAt }.
+// Old card shapes (laborAlerts/revenuePatterns/bestDays) are gone.
+function paintFinInsights(insights) {
+    const wrap = document.getElementById('fin-insights-wrap');
+    const grid = document.getElementById('fin-insights-grid');
+    if (!wrap || !grid) return;
+
+    const cards = insights?.cards;
+    if (!Array.isArray(cards) || cards.length === 0) {
+        // Show an explicit "all clear" state so the section doesn't look broken.
+        wrap.style.display = '';
+        grid.innerHTML = `
+            <div style="grid-column:1 / -1;background:rgba(0,184,148,0.06);border:1px solid rgba(0,184,148,0.2);border-radius:12px;padding:18px 20px;text-align:center">
+                <div style="font-weight:700;color:#00b894;font-size:0.95rem">✓ No prescriptive alerts</div>
+                <div style="font-size:0.8rem;opacity:0.6;margin-top:4px">Labor, cash control, OT risk, SPLH and revenue baselines all within tolerance.</div>
+            </div>`;
+        return;
+    }
+
+    const KIND_META = {
+        labor_alert:      { icon: '⚠️', label: 'Labor Alert' },
+        cash_flag:        { icon: '💵', label: 'Cash Control' },
+        revenue_anomaly:  { icon: '📉', label: 'Revenue Dip' },
+        ot_risk:          { icon: '⏰', label: 'OT Risk' },
+        splh_opportunity: { icon: '📊', label: 'SPLH Opportunity' },
+    };
+    const SEV_COLOR = {
+        critical: { border: '#ff6b6b', tint: 'rgba(255,107,107,0.08)', text: '#ff6b6b' },
+        warning:  { border: '#f0a500', tint: 'rgba(240,165,0,0.08)',   text: '#f0a500' },
+        info:     { border: '#4a90d9', tint: 'rgba(74,144,217,0.08)',  text: '#4a90d9' },
+    };
+
+    let html = '';
+    for (const c of cards) {
+        const meta  = KIND_META[c.kind] || { icon: '•', label: c.kind };
+        const color = SEV_COLOR[c.severity] || SEV_COLOR.info;
+        const supportEntries = Object.entries(c.supportingData || {})
+            .filter(([k, v]) => k !== 'worst_3' && k !== 'same_dow_history' && typeof v !== 'object')
+            .slice(0, 4)
+            .map(([k, v]) => `<span style="display:inline-block;font-size:0.65rem;padding:2px 7px;background:rgba(255,255,255,0.05);border-radius:4px;margin-right:4px;opacity:.75">${escapeHtml(k)}: ${escapeHtml(String(v))}</span>`)
+            .join('');
+
+        html += `
+            <div style="background:${color.tint};border:1px solid ${color.border}40;border-left:3px solid ${color.border};border-radius:12px;padding:14px 16px">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:6px">
+                    <div style="font-weight:700;font-size:0.88rem;color:${color.text};line-height:1.35">${meta.icon} ${escapeHtml(c.title)}</div>
+                    <span style="font-size:0.62rem;padding:2px 7px;background:${color.border}25;color:${color.text};border-radius:4px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;white-space:nowrap">${c.severity}</span>
                 </div>
+                <div style="font-size:0.85rem;line-height:1.5;margin-bottom:8px">${escapeHtml(c.recommendation)}</div>
+                ${supportEntries ? `<div style="display:flex;flex-wrap:wrap;gap:0">${supportEntries}</div>` : ''}
             </div>`;
     }
+
+    wrap.style.display = '';
+    grid.innerHTML = html;
+}
+
+function maybeFireFinBrief(_data) {
+    if (_finBriefSent) return;
+    if ((!_data.ranking || _data.ranking.length === 0) && !_data.windows?.today?.totalRevenue) return;
+    _finBriefSent = true;
+    const prompt = document.getElementById('fin-brief-prompt');
+    if (prompt) prompt.style.opacity = '0.65';
+    // Brief intentionally short for finance — KPIs are self-explanatory; user
+    // engages with chat for analysis. The original code fired a brief but the
+    // shell already shows all the numbers; double-rendering is noise.
 }
 
 
@@ -2982,11 +3096,21 @@ function renderReconciliationDashboard() {
                 <span class="msg-sender">Reconciliation Agent</span>
                 <div style="margin-top:12px">
                     <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Daily DSS Close</div>
-                    <p style="font-size:0.9rem;opacity:0.7;margin-bottom:16px">
+                    <p style="font-size:0.9rem;opacity:0.7;margin-bottom:14px">
                         Compares R365 In Progress entries against Toast POS for the target date.
                         Checks Net Sales match, cash accountability, and Journal Entry balance.
                         Clean entries can be approved &amp; saved directly from this dashboard.
                     </p>
+
+                    <!-- Streaming queue summary — refreshes every 30s while tile is open -->
+                    <div style="background:rgba(0,0,0,0.2);border:1px solid rgba(255,255,255,0.05);border-radius:12px;padding:14px 16px;margin-bottom:18px">
+                        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
+                            <div style="font-size:0.7rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.5">Reconciliation Queue · Last 7 Days</div>
+                            <div style="font-size:0.7rem;opacity:0.4" id="recon-queue-fetched">syncing…</div>
+                        </div>
+                        <div id="recon-queue-summary"><div style="opacity:0.5;font-size:0.85rem">Loading…</div></div>
+                    </div>
+
                     <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">
                         <label style="font-size:0.82rem;opacity:0.6">Date:</label>
                         <input type="date" id="recon-date-input" value="${yesterday}"
@@ -3014,6 +3138,14 @@ function renderReconciliationDashboard() {
     thread.innerHTML = html;
     agentThreads[agentId] = html;
     agentRendering[agentId] = false;
+
+    // Stream queue summary — independent of the click-driven SSE workflow.
+    loadReconQueue();
+    stopReconQueueRefresh();
+    _reconQueueRefreshTimer = setInterval(() => {
+        if (currentAgent !== agentId) { stopReconQueueRefresh(); return; }
+        loadReconQueue();
+    }, 30000);
 }
 
 function startReconciliation() {
@@ -3362,5 +3494,754 @@ async function approveAndSave() {
     }
 }
 
+// ─── Sportsbook Compliance — hourly digest tile ──────────────────────────────
+// The compliance poller runs hourly server-side; this tile reads what's there
+// and re-polls the API every 60s while the tile is open so a manual /refresh
+// or a freshly-completed hourly poll is reflected without a page reload.
+
+let _complianceRefreshTimer = null;
+let _complianceLastLoadedAt = null;
+
+function stopComplianceRefresh() {
+    if (_complianceRefreshTimer) {
+        clearInterval(_complianceRefreshTimer);
+        _complianceRefreshTimer = null;
+    }
+}
+
+function renderComplianceTile() {
+    const agentId = 'sportsbook-compliance';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="compliance-tile">
+            <div class="msg-avatar">⚖</div>
+            <div class="msg-body">
+                <span class="msg-sender">Sportsbook Compliance Agent</span>
+                <div style="margin-top:14px">
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px;gap:14px;flex-wrap:wrap">
+                        <div>
+                            <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35">Regulatory Digest</div>
+                            <div style="font-size:1.4rem;font-weight:700;margin-top:4px">Today's Briefing</div>
+                            <div id="compliance-briefing" style="font-size:0.92rem;opacity:0.78;margin-top:8px;max-width:640px;line-height:1.55">Loading…</div>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:10px">
+                            <button id="compliance-refresh-btn" onclick="manualComplianceRefresh()"
+                                    style="background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.14);color:#fff;padding:7px 13px;border-radius:8px;font-size:0.78rem;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.15s">
+                                <span style="font-size:0.95rem">↻</span> Refresh
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="compliance-counts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:18px"></div>
+
+                    <div style="display:grid;grid-template-columns:1fr;gap:18px">
+                        <div>
+                            <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.5;margin-bottom:8px">📅 Upcoming Deadlines</div>
+                            <div id="compliance-deadlines" style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:0;overflow:hidden">
+                                <div style="padding:24px;color:rgba(255,255,255,0.4);font-size:0.85rem;text-align:center">Loading deadlines…</div>
+                            </div>
+                        </div>
+                        <div>
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                                <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.5">📰 What's New</div>
+                                <div id="compliance-jurisdiction-filter" style="display:flex;gap:5px"></div>
+                            </div>
+                            <div id="compliance-news" style="display:grid;grid-template-columns:1fr;gap:10px"></div>
+                        </div>
+                    </div>
+
+                    <div id="compliance-footer" style="margin-top:14px;font-size:0.72rem;opacity:0.35;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"></div>
+                </div>
+            </div>
+        </div>`;
+
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+
+    loadComplianceTile();
+    stopComplianceRefresh();
+    _complianceRefreshTimer = setInterval(() => {
+        if (currentAgent !== agentId) {
+            stopComplianceRefresh();
+            return;
+        }
+        loadComplianceTile();
+    }, 60_000);
+}
+
+let _complianceJurisdictionFilter = null;  // null = all
+
+async function loadComplianceTile() {
+    const agentId = 'sportsbook-compliance';
+    if (currentAgent !== agentId) return;
+
+    try {
+        const [digestResp, itemsResp, deadlinesResp, sourcesResp] = await Promise.all([
+            fetch('/api/compliance/digest'),
+            fetch('/api/compliance/items?sinceDays=14&limit=60'),
+            fetch('/api/compliance/deadlines?withinDays=90'),
+            fetch('/api/compliance/sources'),
+        ]);
+        if (digestResp.status === 401) {
+            renderComplianceError('Session expired. Refresh the page to sign in again.');
+            return;
+        }
+        for (const r of [digestResp, itemsResp, deadlinesResp, sourcesResp]) {
+            if (!r.ok) throw new Error(`${r.url} → ${r.status}`);
+        }
+        const { digest, pollerStatus } = await digestResp.json();
+        const { items }     = await itemsResp.json();
+        const { deadlines } = await deadlinesResp.json();
+        const { sources }   = await sourcesResp.json();
+        _complianceLastLoadedAt = new Date();
+
+        renderComplianceBriefing(digest);
+        renderComplianceCounts(digest, sources);
+        renderComplianceDeadlines(deadlines);
+        renderComplianceJurisdictionFilter(items);
+        renderComplianceNews(items);
+        renderComplianceFooter(pollerStatus, sources);
+
+        const tile = document.getElementById('compliance-tile');
+        if (tile) agentThreads[agentId] = tile.outerHTML;
+    } catch (err) {
+        console.error('[compliance] load failed:', err);
+        renderComplianceError(`Failed to load: ${err.message || err}`);
+    }
+}
+
+function renderComplianceError(msg) {
+    const briefing = document.getElementById('compliance-briefing');
+    if (briefing) briefing.innerHTML = `<span style="color:#ff8989">${escapeHtml(msg)}</span>`;
+}
+
+function renderComplianceBriefing(digest) {
+    const el = document.getElementById('compliance-briefing');
+    if (!el) return;
+    if (!digest) {
+        el.innerHTML = '<span style="opacity:0.6">No digest yet — the hourly poll runs after server boot. Hit refresh to trigger one now.</span>';
+        return;
+    }
+    el.innerHTML = digest.briefing
+        ? markdownInline(digest.briefing)
+        : '<span style="opacity:0.6">Quiet day — nothing new to report.</span>';
+}
+
+function renderComplianceCounts(digest, sources) {
+    const el = document.getElementById('compliance-counts');
+    if (!el) return;
+    const c = digest?.counts ?? { totalItems: 0, newItems: 0, deadlinesThisWeek: 0, deadlinesThisMonth: 0, overdue: 0 };
+    const ok = sources.filter(s => s.lastFetch && s.lastFetch.ok).length;
+
+    const pill = (label, value, color, sub) => `
+        <div style="background:rgba(0,0,0,0.25);border:1px solid ${color};border-radius:10px;padding:11px 13px">
+            <div style="font-size:0.65rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.55">${label}</div>
+            <div style="font-size:1.45rem;font-weight:700;color:${color};margin-top:2px">${value}</div>
+            ${sub ? `<div style="font-size:0.7rem;opacity:.5;margin-top:2px">${sub}</div>` : ''}
+        </div>`;
+
+    el.innerHTML = [
+        pill('Overdue',          c.overdue,           c.overdue           > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.12)', c.overdue > 0 ? 'needs attention' : 'all clear'),
+        pill('This Week',        c.deadlinesThisWeek, c.deadlinesThisWeek > 0 ? '#f0a500' : 'rgba(255,255,255,0.12)', 'next 7 days'),
+        pill('This Month',       c.deadlinesThisMonth, 'rgba(255,255,255,0.7)',                                      'next 30 days'),
+        pill('New Items (24h)',  c.newItems,           c.newItems          > 0 ? '#4a90d9' : 'rgba(255,255,255,0.12)', 'across all sources'),
+        pill('Sources OK',       `${ok}/${sources.length}`, ok === sources.length ? '#00b894' : '#f0a500',           'last fetch'),
+    ].join('');
+}
+
+function severityColor(sev) {
+    return ({
+        critical: '#ff6b6b',
+        high:     '#f0a500',
+        medium:   '#f5c542',
+        low:      '#4a90d9',
+        info:     'rgba(255,255,255,0.4)',
+    })[sev] || 'rgba(255,255,255,0.4)';
+}
+function severityEmoji(sev) {
+    return ({ critical: '🔴', high: '🟠', medium: '🟡', low: '🔵', info: '⚪' })[sev] || '⚪';
+}
+
+function renderComplianceDeadlines(deadlines) {
+    const el = document.getElementById('compliance-deadlines');
+    if (!el) return;
+    if (!deadlines || deadlines.length === 0) {
+        el.innerHTML = `<div style="padding:24px;color:rgba(255,255,255,0.4);font-size:0.85rem;text-align:center">No deadlines in the next 90 days. ✅</div>`;
+        return;
+    }
+    const now = Date.now();
+    const rows = deadlines.slice(0, 10).map(d => {
+        const due = new Date(d.dueDate);
+        const days = Math.floor((due.getTime() - now) / 86_400_000);
+        const overdue = days < 0;
+        const daysLabel = overdue ? `${Math.abs(days)}d ago` : days === 0 ? 'today' : `in ${days}d`;
+        const color = severityColor(d.severity);
+        return `
+            <div style="display:grid;grid-template-columns:90px 90px 1fr 110px;gap:12px;align-items:center;padding:12px 14px;border-bottom:1px solid rgba(255,255,255,0.05)">
+                <div style="font-weight:700;color:${color}">${formatShortDate(due)}</div>
+                <div style="font-size:0.75rem;font-weight:600;color:${overdue ? '#ff6b6b' : 'rgba(255,255,255,0.7)'}">${overdue ? '⚠ ' : ''}${daysLabel}</div>
+                <div style="font-size:0.88rem;line-height:1.45">
+                    <div style="font-weight:600">${severityEmoji(d.severity)} ${escapeHtml(d.label || d.itemTitle || 'Deadline')}</div>
+                    <div style="font-size:0.72rem;opacity:0.55;margin-top:2px">${escapeHtml(d.sourceName || '')} · ${escapeHtml(d.type)}</div>
+                </div>
+                <div style="text-align:right">
+                    <a href="${escapeAttr(d.itemUrl)}" target="_blank" rel="noopener noreferrer"
+                       style="font-size:0.74rem;color:#88c0ff;text-decoration:none;border:1px solid rgba(136,192,255,0.3);padding:4px 10px;border-radius:6px;display:inline-block">Source ↗</a>
+                </div>
+            </div>`;
+    }).join('');
+    el.innerHTML = rows;
+}
+
+function renderComplianceJurisdictionFilter(items) {
+    const el = document.getElementById('compliance-jurisdiction-filter');
+    if (!el) return;
+    const counts = items.reduce((acc, i) => {
+        if (!i.isRegulatory) return acc;
+        acc[i.jurisdiction] = (acc[i.jurisdiction] || 0) + 1;
+        return acc;
+    }, {});
+    const tags = [
+        { key: null,         label: `All (${items.filter(i => i.isRegulatory).length})` },
+        { key: 'PR',         label: `🇵🇷 PR (${counts.PR || 0})` },
+        { key: 'US',         label: `🇺🇸 US (${counts.US || 0})` },
+        { key: 'INDUSTRY',   label: `🏛 Industry (${counts.INDUSTRY || 0})` },
+    ];
+    el.innerHTML = tags.map(t => {
+        const active = t.key === _complianceJurisdictionFilter;
+        return `<button onclick="setComplianceJurisdiction(${t.key === null ? 'null' : `'${t.key}'`})"
+                style="font-size:0.7rem;padding:4px 9px;border-radius:6px;border:1px solid ${active ? '#4a90d9' : 'rgba(255,255,255,0.12)'};background:${active ? 'rgba(74,144,217,0.15)' : 'transparent'};color:#fff;cursor:pointer;transition:all 0.15s">${t.label}</button>`;
+    }).join('');
+}
+
+function setComplianceJurisdiction(j) {
+    _complianceJurisdictionFilter = j;
+    loadComplianceTile();
+}
+
+function renderComplianceNews(items) {
+    const el = document.getElementById('compliance-news');
+    if (!el) return;
+    let filtered = items.filter(i => i.isRegulatory);
+    if (_complianceJurisdictionFilter) {
+        filtered = filtered.filter(i => i.jurisdiction === _complianceJurisdictionFilter);
+    }
+    if (filtered.length === 0) {
+        el.innerHTML = `<div style="padding:24px;color:rgba(255,255,255,0.4);font-size:0.85rem;text-align:center;background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px">No items match this filter.</div>`;
+        return;
+    }
+    el.innerHTML = filtered.slice(0, 25).map(i => {
+        const sevColor = severityColor(i.severity);
+        const published = new Date(i.publishedAt);
+        const isNew = i.firstSeenAt && (Date.now() - new Date(i.firstSeenAt).getTime()) < 24 * 3600 * 1000;
+        const topics = (i.topics || []).slice(0, 4).map(t =>
+            `<span style="font-size:0.66rem;padding:2px 7px;background:rgba(255,255,255,0.06);border-radius:4px;opacity:.75">${escapeHtml(t)}</span>`,
+        ).join(' ');
+        return `
+            <div style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-left:3px solid ${sevColor};border-radius:10px;padding:13px 15px">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:6px">
+                    <div style="font-weight:600;font-size:0.95rem;line-height:1.35">
+                        ${severityEmoji(i.severity)} ${escapeHtml(i.title)}
+                        ${isNew ? '<span style="font-size:0.6rem;background:#4a90d9;color:#fff;padding:1px 6px;border-radius:4px;margin-left:6px;vertical-align:middle">NEW</span>' : ''}
+                    </div>
+                    <div style="font-size:0.7rem;opacity:0.55;white-space:nowrap">${formatShortDate(published)}</div>
+                </div>
+                <div style="font-size:0.85rem;opacity:0.78;line-height:1.5;margin-bottom:8px">${escapeHtml(i.summary || '(no summary)')}</div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                        <span style="font-size:0.7rem;padding:2px 8px;background:rgba(255,255,255,0.08);border-radius:4px;font-weight:600">${escapeHtml(i.source)}</span>
+                        ${topics}
+                        ${i.actionableForWinin ? '<span style="font-size:0.65rem;padding:2px 7px;background:rgba(240,165,0,0.2);color:#ffb84a;border-radius:4px;font-weight:700">ACTION</span>' : ''}
+                    </div>
+                    <a href="${escapeAttr(i.url)}" target="_blank" rel="noopener noreferrer"
+                       style="font-size:0.74rem;color:#88c0ff;text-decoration:none">Read source ↗</a>
+                </div>
+            </div>`;
+    }).join('');
+}
+
+function renderComplianceFooter(pollerStatus, sources) {
+    const el = document.getElementById('compliance-footer');
+    if (!el) return;
+    const last = pollerStatus && pollerStatus.lastResult && pollerStatus.lastResult.finishedAt
+        ? new Date(pollerStatus.lastResult.finishedAt)
+        : null;
+    const failing = sources.filter(s => s.lastFetch && !s.lastFetch.ok);
+    el.innerHTML = `
+        <div>${last ? `Last hourly poll: ${formatRelativeTime(last)}` : 'No poll completed yet'}${pollerStatus?.running ? ' · <span style="color:#4a90d9">running now</span>' : ''}</div>
+        <div>${failing.length > 0 ? `<span style="color:#f0a500">⚠ ${failing.length} source${failing.length === 1 ? '' : 's'} failing</span>` : `${sources.length} sources tracked`} · <a href="https://github.com/" style="color:rgba(255,255,255,0.4);text-decoration:none">view ${sources.length} sources</a></div>`;
+}
+
+async function manualComplianceRefresh() {
+    const btn = document.getElementById('compliance-refresh-btn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Refreshing…'; }
+    try {
+        await fetch('/api/compliance/refresh', { method: 'POST' });
+    } catch (err) {
+        console.error('[compliance] refresh failed:', err);
+    }
+    setTimeout(() => {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<span style="font-size:0.95rem">↻</span> Refresh'; }
+        loadComplianceTile();
+    }, 4000);
+}
+
+function formatShortDate(d) {
+    const opts = { month: 'short', day: 'numeric' };
+    if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+    return d.toLocaleDateString('en-US', opts);
+}
+
+function formatRelativeTime(d) {
+    const diff = Date.now() - d.getTime();
+    const min = Math.floor(diff / 60000);
+    if (min < 1) return 'just now';
+    if (min < 60) return `${min}m ago`;
+    const h = Math.floor(min / 60);
+    if (h < 24) return `${h}h ago`;
+    return `${Math.floor(h / 24)}d ago`;
+}
+
+// escapeHtml() is defined earlier in the file (DOM-based). escapeAttr is just an alias for our needs.
+function escapeAttr(s) { return escapeHtml(String(s ?? '')); }
+
+function markdownInline(text) {
+    // Tiny inline markdown — bold/italic/links/code only. Used for the briefing.
+    return escapeHtml(text)
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" style="color:#88c0ff">$1</a>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+        .replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:3px;font-size:0.85em">$1</code>');
+}
+
 // Default agent + badge poll are triggered inside loadSession() after auth is confirmed
+// ─── Bakery Menu — AJAX-style tile ───────────────────────────────────────────
+// Center of responsibility: item performance — top sellers, category mix,
+// today vs week vs month movers. Reads /api/menu/items every 60s (the data
+// updates only after Toast ingest, which is on a 15-min cadence).
+
+let _menuRefreshTimer = null;
+
+function stopMenuRefresh() {
+    if (_menuRefreshTimer) { clearInterval(_menuRefreshTimer); _menuRefreshTimer = null; }
+}
+
+function renderMenuDashboard() {
+    const agentId = 'bakery-menu';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="menu-tile">
+            <div class="msg-avatar">🍳</div>
+            <div class="msg-body msg-body-md">
+                <span class="msg-sender">Menu Agent</span>
+                <div class="md-h2">Menu Performance</div>
+                <p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe — top sellers, category mix &nbsp;·&nbsp; <span id="menu-fetched-label">syncing…</span></p>
+
+                <div id="menu-status-banner"></div>
+
+                <div id="menu-kpis" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0">
+                    ${_kpiSkeleton('Top Today')}${_kpiSkeleton('Top This Week')}${_kpiSkeleton('Top 28 Days')}
+                </div>
+
+                <div id="menu-bar-section">
+                    ${finSectionHeader('Top Items by Revenue', 'Last 28 days')}
+                    <div class="chart-container"><canvas id="menu-bar-chart" style="max-height:340px"></canvas></div>
+                </div>
+
+                <div id="menu-category-section" style="display:none">
+                    ${finSectionHeader('Category Mix', 'Last 28 days · share of revenue')}
+                    <div class="chart-container"><canvas id="menu-category-chart" style="max-height:240px"></canvas></div>
+                </div>
+
+                ${finSectionHeader("Today's Movers", 'Top 10 items today')}
+                <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">
+                    <thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                        <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Item</th>
+                        <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Category</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Qty</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue</th>
+                    </tr></thead>
+                    <tbody id="menu-today-body"><tr><td colspan="4" style="padding:18px;text-align:center;opacity:0.5">Loading…</td></tr></tbody>
+                </table></div>
+
+                <hr class="md-hr">
+                <p style="opacity:0.45;font-size:0.8rem">Ask me about category mix, slow movers, price-per-item trends, or anything else menu-related.</p>
+            </div>
+        </div>`;
+
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+    agentChartData['bakery-menu'] = {};
+
+    loadMenuData();
+    stopMenuRefresh();
+    _menuRefreshTimer = setInterval(() => {
+        if (currentAgent !== agentId) { stopMenuRefresh(); return; }
+        loadMenuData();
+    }, 60000);
+}
+
+function _kpiSkeleton(label) {
+    return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid rgba(255,255,255,0.1);border-radius:12px;padding:12px 14px">
+        <div style="font-size:1.0rem;font-weight:700;opacity:0.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">…</div>
+        <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
+    </div>`;
+}
+
+async function loadMenuData() {
+    const agentId = 'bakery-menu';
+    if (currentAgent !== agentId) return;
+    try {
+        const resp = await fetch('/api/menu/items');
+        if (!resp.ok) throw new Error(`/api/menu/items ${resp.status}`);
+        const data = await resp.json();
+        paintMenuFetchedLabel(data);
+        paintMenuStatusBanner(data);
+        paintMenuKpis(data);
+        paintMenuBar(data.topItems || []);
+        paintMenuCategory(data.topItems || []);
+        paintMenuTodayTable(data.topItemsToday || []);
+        const tile = document.getElementById('menu-tile');
+        if (tile) agentThreads[agentId] = tile.outerHTML;
+    } catch (err) {
+        console.error('[menu] load failed:', err);
+    }
+}
+
+function paintMenuFetchedLabel(data) {
+    const el = document.getElementById('menu-fetched-label');
+    if (!el) return;
+    const t = data.fetchedAt ? new Date(data.fetchedAt) : new Date();
+    el.textContent = `updated ${formatRelativeTime(t)}`;
+}
+
+function paintMenuStatusBanner(data) {
+    const el = document.getElementById('menu-status-banner');
+    if (!el) return;
+    if (data.building) {
+        el.innerHTML = `<div style="background:rgba(240,165,0,0.1);border:1px solid rgba(240,165,0,0.3);border-radius:10px;padding:8px 14px;margin-bottom:12px;font-size:0.8rem;color:#f0a500">⏳ <strong>Building menu data</strong> — Toast backfill in progress. Items will populate as ingest completes.</div>`;
+    } else {
+        el.innerHTML = '';
+    }
+}
+
+function paintMenuKpis(data) {
+    const el = document.getElementById('menu-kpis');
+    if (!el) return;
+    const top = (arr) => arr && arr.length > 0 ? arr[0] : null;
+    const cell = (item, accent) => {
+        if (!item) return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid rgba(255,255,255,0.1);border-radius:12px;padding:12px 14px">
+            <div style="font-size:1.0rem;font-weight:700;opacity:0.4">No data yet</div>
+            <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">&nbsp;</div></div>`;
+        return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px">
+            <div style="font-size:1.0rem;font-weight:700;color:${accent};white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml(item.item)}">${escapeHtml(item.item)}</div>
+            <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${item.totalQty.toLocaleString()} sold · $${item.totalRevenue.toLocaleString('en-US', { maximumFractionDigits: 0 })}</div>
+        </div>`;
+    };
+    el.innerHTML = `<div>${(() => {
+        const t = top(data.topItemsToday);
+        return cell(t, '#00b894').replace(/^<div /, '<div data-kpi="today" ');
+    })()}</div>` +
+    `<div>${cell(top(data.topItemsWeek), '#4a90d9')}</div>` +
+    `<div>${cell(top(data.topItems), '#a78bfa')}</div>`;
+    // The above wraps each cell so the grid layout still has 3 children. Simpler: write three back-to-back.
+    el.innerHTML = `${cell(top(data.topItemsToday), '#00b894')}${cell(top(data.topItemsWeek), '#4a90d9')}${cell(top(data.topItems), '#a78bfa')}`;
+}
+
+function paintMenuBar(items) {
+    const top = items.slice(0, 15);
+    const config = {
+        type: 'bar',
+        title: 'Top Items by Revenue (28d)',
+        labels: top.map(i => i.item),
+        datasets: [{
+            label: 'Revenue',
+            data: top.map(i => i.totalRevenue),
+            backgroundColor: top.map((_, i) => `hsl(${(i * 31) % 360}, 60%, 55%)`),
+            borderRadius: 5,
+        }],
+    };
+    agentChartData['bakery-menu']['menu-bar-chart'] = config;
+    const canvas = document.getElementById('menu-bar-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
+
+function paintMenuCategory(items) {
+    const section = document.getElementById('menu-category-section');
+    if (!section) return;
+    const byCat = {};
+    for (const i of items) {
+        const c = i.category || 'Uncategorized';
+        byCat[c] = (byCat[c] || 0) + (i.totalRevenue || 0);
+    }
+    const entries = Object.entries(byCat).sort((a, b) => b[1] - a[1]).slice(0, 8);
+    if (entries.length < 2) { section.style.display = 'none'; return; }
+    section.style.display = '';
+    const config = {
+        type: 'doughnut',
+        title: 'Revenue by Category',
+        labels: entries.map(([k]) => k),
+        datasets: [{
+            data: entries.map(([, v]) => v),
+            backgroundColor: ['#4f8ff7','#00b894','#f0a500','#ff6b6b','#a855f7','#4a90d9','#8b8b8b','#22c55e'],
+        }],
+    };
+    agentChartData['bakery-menu']['menu-category-chart'] = config;
+    const canvas = document.getElementById('menu-category-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
+
+function paintMenuTodayTable(items) {
+    const tbody = document.getElementById('menu-today-body');
+    if (!tbody) return;
+    if (!items || items.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" style="padding:18px;text-align:center;opacity:0.5">No items sold yet today.</td></tr>`;
+        return;
+    }
+    let html = '';
+    for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
+        html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
+            <td style="padding:7px 10px;font-weight:600">${escapeHtml(it.item)}</td>
+            <td style="padding:7px 10px;opacity:0.7">${escapeHtml(it.category)}</td>
+            <td style="padding:7px 10px;text-align:right">${it.totalQty.toLocaleString()}</td>
+            <td style="padding:7px 10px;text-align:right;color:#00b894">$${Number(it.totalRevenue).toLocaleString('en-US', { maximumFractionDigits: 0 })}</td>
+        </tr>`;
+    }
+    tbody.innerHTML = html;
+}
+
+// ─── Bakery Labor — AJAX-style tile ──────────────────────────────────────────
+// Center of responsibility: labor % per location, hours, scheduling concerns.
+// Reads /api/finance/dashboard (which already returns labor% per location)
+// every 30s. Threshold colors match the agent's autoBrief: > 35% warning,
+// > 40% critical.
+
+let _laborRefreshTimer = null;
+
+function stopLaborRefresh() {
+    if (_laborRefreshTimer) { clearInterval(_laborRefreshTimer); _laborRefreshTimer = null; }
+}
+
+function renderLaborDashboard() {
+    const agentId = 'bakery-labor';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="labor-tile">
+            <div class="msg-avatar">👥</div>
+            <div class="msg-body msg-body-md">
+                <span class="msg-sender">Labor Agent</span>
+                <div class="md-h2">Labor Performance</div>
+                <p style="opacity:0.45;font-size:0.8rem">CAO Bakery &amp; Cafe — labor % by location · target &lt; 35% &nbsp;·&nbsp; <span id="labor-fetched-label">syncing…</span></p>
+
+                <div id="labor-kpis" style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0">
+                    ${_kpiSkeleton('Chain Labor %')}${_kpiSkeleton('Critical')}${_kpiSkeleton('Best')}${_kpiSkeleton('Worst')}
+                </div>
+
+                <div id="labor-chart-section">
+                    ${finSectionHeader('Labor % by Location', 'Month-to-date · target &lt; 35%')}
+                    <div class="chart-container"><canvas id="labor-chart" style="max-height:340px"></canvas></div>
+                </div>
+
+                ${finSectionHeader('Labor Concerns', 'Locations exceeding 35%')}
+                <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">
+                    <thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                        <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Location</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue (MTD)</th>
+                        <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Labor %</th>
+                        <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Status</th>
+                    </tr></thead>
+                    <tbody id="labor-table-body"><tr><td colspan="4" style="padding:18px;text-align:center;opacity:0.5">Loading…</td></tr></tbody>
+                </table></div>
+
+                <hr class="md-hr">
+                <p style="opacity:0.45;font-size:0.8rem">Ask me about labor cost per guest, week-over-week labor trends, or scheduling efficiency.</p>
+            </div>
+        </div>`;
+
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+    agentChartData['bakery-labor'] = {};
+
+    loadLaborData();
+    stopLaborRefresh();
+    _laborRefreshTimer = setInterval(() => {
+        if (currentAgent !== agentId) { stopLaborRefresh(); return; }
+        loadLaborData();
+    }, 30000);
+}
+
+async function loadLaborData() {
+    const agentId = 'bakery-labor';
+    if (currentAgent !== agentId) return;
+    try {
+        const resp = await fetch('/api/finance/dashboard');
+        if (!resp.ok) throw new Error(`/api/finance/dashboard ${resp.status}`);
+        const data = await resp.json();
+        paintLaborFetchedLabel(data);
+        paintLaborKpis(data);
+        paintLaborChart(data.ranking || []);
+        paintLaborTable(data.ranking || []);
+        const tile = document.getElementById('labor-tile');
+        if (tile) agentThreads[agentId] = tile.outerHTML;
+    } catch (err) {
+        console.error('[labor] load failed:', err);
+    }
+}
+
+function paintLaborFetchedLabel(data) {
+    const el = document.getElementById('labor-fetched-label');
+    if (!el) return;
+    const t = data.fetchedAt ? new Date(data.fetchedAt) : new Date();
+    el.textContent = `updated ${formatRelativeTime(t)}`;
+}
+
+function paintLaborKpis(data) {
+    const el = document.getElementById('labor-kpis');
+    if (!el) return;
+    const ranking = (data.ranking || []).filter(r => r.laborPct != null && r.laborPct > 0);
+    if (ranking.length === 0) {
+        el.innerHTML = `${_kpiSkeleton('Chain Labor %')}${_kpiSkeleton('Critical')}${_kpiSkeleton('Best')}${_kpiSkeleton('Worst')}`;
+        return;
+    }
+    const sorted = [...ranking].sort((a, b) => a.laborPct - b.laborPct);
+    const best = sorted[0];
+    const worst = sorted[sorted.length - 1];
+    const chainAvg = data.windows?.month?.laborPct;
+    const critical = ranking.filter(r => r.laborPct > 40).length;
+    const warning  = ranking.filter(r => r.laborPct > 35).length;
+
+    const kpi = (label, value, accent, sub) => `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px">
+        <div style="font-size:1.3rem;font-weight:800;color:${accent};letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${value}</div>
+        <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
+        ${sub ? `<div style="font-size:0.68rem;opacity:0.3;margin-top:1px">${sub}</div>` : ''}
+    </div>`;
+    el.innerHTML = kpi('Chain Labor %', _finFmtPct(chainAvg), _finLaborColor(chainAvg))
+                 + kpi('Critical (>40%)', String(critical), critical > 0 ? '#ff6b6b' : '#00b894', warning > critical ? `${warning - critical} warning` : null)
+                 + kpi('Best', `${best.location.split(' ')[0]} · ${_finFmtPct(best.laborPct)}`, '#00b894')
+                 + kpi('Worst', `${worst.location.split(' ')[0]} · ${_finFmtPct(worst.laborPct)}`, _finLaborColor(worst.laborPct));
+}
+
+function paintLaborChart(ranking) {
+    const data = (ranking || []).filter(r => r.laborPct != null && r.laborPct > 0).sort((a, b) => b.laborPct - a.laborPct);
+    if (data.length === 0) {
+        const section = document.getElementById('labor-chart-section');
+        if (section) section.style.display = 'none';
+        return;
+    }
+    const section = document.getElementById('labor-chart-section');
+    if (section) section.style.display = '';
+    const config = {
+        type: 'bar',
+        title: 'Labor % by Location (MTD)',
+        labels: data.map(r => r.location),
+        datasets: [{
+            label: 'Labor %',
+            data: data.map(r => r.laborPct),
+            backgroundColor: data.map(r => _finLaborColor(r.laborPct)),
+            borderRadius: 5,
+        }],
+        yOptions: { suggestedMin: 0, suggestedMax: 50, ticks: { callback: v => v + '%' } },
+    };
+    agentChartData['bakery-labor']['labor-chart'] = config;
+    const canvas = document.getElementById('labor-chart');
+    if (canvas) renderChartFromConfig(canvas, config);
+}
+
+function paintLaborTable(ranking) {
+    const tbody = document.getElementById('labor-table-body');
+    if (!tbody) return;
+    const concerns = (ranking || []).filter(r => r.laborPct != null && r.laborPct > 35).sort((a, b) => b.laborPct - a.laborPct);
+    if (concerns.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="4" style="padding:18px;text-align:center;opacity:0.5;color:#00b894">✓ All locations under 35% labor — no concerns.</td></tr>`;
+        return;
+    }
+    let html = '';
+    for (let i = 0; i < concerns.length; i++) {
+        const r = concerns[i];
+        const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
+        const status = r.laborPct > 40 ? '<span style="color:#ff6b6b;font-weight:700">CRITICAL</span>' : '<span style="color:#f0a500;font-weight:700">WARNING</span>';
+        html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
+            <td style="padding:7px 10px;font-weight:600">${escapeHtml(r.location)}</td>
+            <td style="padding:7px 10px;text-align:right;opacity:0.7">${_finFmt(r.totalRevenue)}</td>
+            <td style="padding:7px 10px;text-align:right;color:${_finLaborColor(r.laborPct)};font-weight:700">${_finFmtPct(r.laborPct)}</td>
+            <td style="padding:7px 10px">${status}</td>
+        </tr>`;
+    }
+    tbody.innerHTML = html;
+}
+
+// ─── Bakery Reconciliation — streaming queue summary ─────────────────────────
+// The active "Run Reconciliation" flow already streams via SSE. This adds a
+// passive queue summary that streams the recent reconciliation state every
+// 30s so Carlos sees today's match rate and any unresolved discrepancies
+// without having to click Run.
+
+let _reconQueueRefreshTimer = null;
+
+function stopReconQueueRefresh() {
+    if (_reconQueueRefreshTimer) { clearInterval(_reconQueueRefreshTimer); _reconQueueRefreshTimer = null; }
+}
+
+async function loadReconQueue() {
+    const agentId = 'bakery-reconciliation';
+    if (currentAgent !== agentId) return;
+    try {
+        const resp = await fetch('/api/ops/reconciliation?days=7');
+        if (!resp.ok) throw new Error(`/api/ops/reconciliation ${resp.status}`);
+        const data = await resp.json();
+        paintReconQueue(data);
+        paintReconFetched(data);
+    } catch (err) {
+        console.error('[recon-queue] load failed:', err);
+    }
+}
+
+function paintReconFetched(data) {
+    const el = document.getElementById('recon-queue-fetched');
+    if (!el) return;
+    const t = data.fetchedAt ? new Date(data.fetchedAt) : new Date();
+    el.textContent = `updated ${formatRelativeTime(t)}`;
+}
+
+function paintReconQueue(data) {
+    const el = document.getElementById('recon-queue-summary');
+    if (!el) return;
+    const stats = data.byStatus || {};
+    const total = Object.values(stats).reduce((s, v) => s + Number(v), 0);
+    const matched = stats.matched || 0;
+    const discrepancy = stats.discrepancy || 0;
+    const r365Pending = stats.r365_pending || 0;
+    const matchRate = total > 0 ? Math.round(matched / total * 100) : 0;
+
+    const pillColor = discrepancy > 0 ? '#ff6b6b' : r365Pending > 0 ? '#f0a500' : '#00b894';
+    const pillText  = discrepancy > 0 ? 'discrepancies' : r365Pending > 0 ? 'pending' : 'all clear';
+
+    const kpi = (label, value, accent) => `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px;flex:1;min-width:120px">
+        <div style="font-size:1.4rem;font-weight:800;color:${accent}">${value}</div>
+        <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
+    </div>`;
+
+    el.innerHTML = `
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+            ${kpi('Match Rate (7d)', matchRate + '%', matchRate >= 95 ? '#00b894' : matchRate >= 85 ? '#f0a500' : '#ff6b6b')}
+            ${kpi('Matched', matched, '#00b894')}
+            ${kpi('Discrepancies', discrepancy, discrepancy > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.1)')}
+            ${kpi('R365 Pending', r365Pending, r365Pending > 0 ? '#f0a500' : 'rgba(255,255,255,0.1)')}
+        </div>
+        <div style="font-size:0.78rem;opacity:0.6">
+            <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${pillColor};margin-right:6px;vertical-align:middle"></span>
+            Status: <strong style="color:${pillColor}">${pillText}</strong> across last 7 days · ${total} location-days compared
+        </div>`;
+}
 document.getElementById('chat-input')?.focus();

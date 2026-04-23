@@ -137,6 +137,47 @@ export async function ensureIndexes(): Promise<void> {
   await wininDeposits.createIndex({ 'extracted.phone': 1, createdAt: -1 });   // per-customer history
   await wininDeposits.createIndex({ emailId: 1 }, { unique: true });          // idempotency guard
 
+  // ── compliance_items ──
+  const complianceItems = db.collection('compliance_items');
+  await complianceItems.createIndex({ publishedAt: -1 });                     // tile listing
+  await complianceItems.createIndex({ firstSeenAt: -1 });                     // "new since last visit"
+  await complianceItems.createIndex({ sourceId: 1, publishedAt: -1 });        // per-source views
+  await complianceItems.createIndex({ severity: 1, publishedAt: -1 });        // severity filter
+  await complianceItems.createIndex({ jurisdiction: 1, publishedAt: -1 });    // jurisdiction filter
+  await complianceItems.createIndex({ 'deadlines.dueDate': 1 });              // upcoming deadline scans
+  await complianceItems.createIndex({ actionableForWinin: 1, publishedAt: -1 });
+
+  // ── compliance_fetches ──
+  const complianceFetches = db.collection('compliance_fetches');
+  await complianceFetches.createIndex({ sourceId: 1, startedAt: -1 });
+
+  // ── compliance_digests ──
+  const complianceDigests = db.collection('compliance_digests');
+  await complianceDigests.createIndex({ generatedAt: -1 });
+
+  // ── per-bakery collections (15 each: labor, cash, employees, jobs, scheduled shifts, info, r365) ──
+  const { ensureLaborIndexes }            = await import('../bakery/labor_store.js');
+  const { ensureCashIndexes }             = await import('../bakery/cash_store.js');
+  const { ensureEmployeesIndexes }        = await import('../bakery/employees_store.js');
+  const { ensureJobsIndexes }             = await import('../bakery/jobs_store.js');
+  const { ensureScheduledShiftsIndexes }  = await import('../bakery/scheduled_shifts_store.js');
+  const { ensureInfoIndexes }             = await import('../bakery/info_store.js');
+  const { ensureR365Indexes, migrateFromGlobalR365 } = await import('../bakery/r365_store.js');
+  await ensureLaborIndexes();
+  await ensureCashIndexes();
+  await ensureEmployeesIndexes();
+  await ensureJobsIndexes();
+  await ensureScheduledShiftsIndexes();
+  await ensureInfoIndexes();
+  await ensureR365Indexes();
+  // One-shot migration of legacy `r365_rows` → per-bakery `bakery_<slug>_r365`.
+  // Idempotent — checks if per-bakery is already populated; no-op on re-runs.
+  await migrateFromGlobalR365();
+
+  // ── DSS approval audit log (cross-cutting, single global collection) ──
+  const { ensureDSSApprovalsIndexes } = await import('../reconciliation/audit_store.js');
+  await ensureDSSApprovalsIndexes();
+
   console.log('[mongo] Indexes ensured');
 }
 
