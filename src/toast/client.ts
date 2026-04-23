@@ -64,19 +64,33 @@ async function toastFetch(path: string, restaurantGuid: string): Promise<any> {
   return resp.json();
 }
 
-/** Fetch all orders for a business date (YYYYMMDD). Handles pagination via pageToken. */
+/** Fetch all orders for a business date (YYYYMMDD).
+ *
+ *  Toast paginates `/orders/v2/ordersBulk` via RFC-5988 Link headers with
+ *  query params `?page=N&pageSize=100` (max page size 100). The original
+ *  implementation read a `data.nextPageToken` that doesn't exist on this
+ *  endpoint — silently capped every store at the first 100 orders, missing
+ *  ~70-90% of revenue on busy days. Audit results 2026-04-23: Coral Way Sat
+ *  had 752 real orders vs 100 ingested. We now iterate `?page=N` until a
+ *  short page is returned (length < pageSize ⇒ last page). */
 export async function fetchOrders(restaurantGuid: string, businessDate: string): Promise<ToastOrder[]> {
+  const PAGE_SIZE = 100;
   const all: ToastOrder[] = [];
-  let pageToken: string | undefined;
-
-  do {
-    const url = `/orders/v2/ordersBulk?businessDate=${businessDate}${pageToken ? `&pageToken=${pageToken}` : ''}`;
+  let page = 1;
+  for (;;) {
+    const url = `/orders/v2/ordersBulk?businessDate=${businessDate}&pageSize=${PAGE_SIZE}&page=${page}`;
     const data = await toastFetch(url, restaurantGuid) as any;
     const orders: ToastOrder[] = Array.isArray(data) ? data : (data.orders || []);
+    if (orders.length === 0) break;
     all.push(...orders);
-    pageToken = data.nextPageToken;
-  } while (pageToken);
-
+    if (orders.length < PAGE_SIZE) break;
+    page++;
+    // Safety cap — no single restaurant-day should ever realistically exceed
+    // 5,000 orders. If we hit it, the loop is broken; fail loudly.
+    if (page > 50) {
+      throw new Error(`fetchOrders: ${restaurantGuid} ${businessDate} exceeded 50 pages (${all.length} orders) — pagination loop suspected`);
+    }
+  }
   return all;
 }
 
@@ -84,8 +98,53 @@ export async function fetchMenu(restaurantGuid: string): Promise<ToastMenu> {
   return toastFetch('/menus/v2/menus', restaurantGuid);
 }
 
+/** Fetch cash management entries for a business date (YYYYMMDD).
+ *  Drawer close-outs, paid-ins/outs, deposits, no-sales — anything that
+ *  moves cash in or out of the drawer outside of order payments.
+ *  Used by DSS reconciliation to compute Expected Deposit. */
+export async function fetchCashEntries(restaurantGuid: string, businessDate: string): Promise<ToastCashEntry[]> {
+  const all: ToastCashEntry[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const url = `/cashmgmt/v1/entries?businessDate=${businessDate}${pageToken ? `&pageToken=${pageToken}` : ''}`;
+    const data = await toastFetch(url, restaurantGuid) as any;
+    const entries: ToastCashEntry[] = Array.isArray(data) ? data : (data.entries || []);
+    all.push(...entries);
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+
+  return all;
+}
+
 export async function fetchEmployees(restaurantGuid: string): Promise<ToastEmployee[]> {
   return toastFetch('/labor/v1/employees', restaurantGuid);
+}
+
+/** Fetch the job-title catalog for a restaurant (Cashier, Baker, Manager, …).
+ *  Time entries reference these via jobReference.guid; without this lookup
+ *  we can't translate a shift to a role. Low-churn — refresh hourly is fine. */
+export async function fetchJobs(restaurantGuid: string): Promise<ToastJob[]> {
+  return toastFetch('/labor/v1/jobs', restaurantGuid);
+}
+
+/** Fetch *scheduled* shifts (forecast) for a restaurant in a date range.
+ *  Note: this endpoint takes startDate/endDate (ISO 8601 yyyy-MM-dd), NOT
+ *  businessDate. Compare against TimeEntry actuals to compute schedule
+ *  variance per location. */
+export async function fetchScheduledShifts(restaurantGuid: string, startDateIso: string, endDateIso: string): Promise<ToastScheduledShift[]> {
+  const data = await toastFetch(`/labor/v1/shifts?startDate=${startDateIso}&endDate=${endDateIso}`, restaurantGuid);
+  return Array.isArray(data) ? data : [];
+}
+
+/** Fetch all clock-in/clock-out time entries for a business date (YYYYMMDD).
+ *  Source of truth for labor cost — each entry has regularHours / overtimeHours
+ *  and a per-shift hourlyWage that we multiply to derive cost. Entries with
+ *  outDate=null are currently-clocked-in employees. Pagination unused here
+ *  (the endpoint returns all entries for the date in one call). */
+export async function fetchTimeEntries(restaurantGuid: string, businessDate: string): Promise<ToastTimeEntry[]> {
+  const data = await toastFetch(`/labor/v1/timeEntries?businessDate=${businessDate}`, restaurantGuid);
+  return Array.isArray(data) ? data : [];
 }
 
 export async function fetchRestaurantInfo(restaurantGuid: string): Promise<ToastRestaurantInfo> {
@@ -131,6 +190,7 @@ export interface ToastOrder {
 
 export interface ToastCheck {
   guid: string;
+  amount: number;
   totalAmount: number;
   taxAmount: number;
   tipAmount?: number;
@@ -156,22 +216,112 @@ export interface ToastPayment {
   tipAmount?: number;
 }
 
+/** Toast /menus/v2/menus response shape.
+ *  IMPORTANT: Toast uses `menuGroups` and `menuItems` (camelCase), and
+ *  menuGroups can nest. Earlier this interface declared `groups`/`items`
+ *  which compiled fine but never matched runtime data → every MenuItem
+ *  defaulted to category="Other". See getMenuCategoryMap in toast/ingest.ts. */
 export interface ToastMenu {
   restaurantGuid: string;
   menus: Array<{
     name: string;
     guid: string;
-    groups: Array<{
-      name: string;
-      guid: string;
-      items: Array<{
-        name: string;
-        guid: string;
-        price: number;
-        description?: string;
-      }>;
-    }>;
+    menuGroups: Array<ToastMenuGroup>;
   }>;
+}
+
+export interface ToastMenuGroup {
+  name: string;
+  guid: string;
+  menuItems?: Array<ToastMenuItem>;
+  menuGroups?: Array<ToastMenuGroup>;   // nested sub-categories
+}
+
+export interface ToastMenuItem {
+  name: string;
+  guid: string;
+  price?: number;
+  description?: string;
+}
+
+export interface ToastCashEntry {
+  guid: string;
+  businessDate: number;
+  date?: string;
+  type: string;
+  amount: number;
+  employee?: { guid: string };
+  cashDrawer?: { guid: string };
+  noSale?: boolean;
+  reason?: { name?: string; guid?: string };
+}
+
+export interface ToastJob {
+  guid: string;
+  entityType: 'RestaurantJob';
+  externalId: string | null;
+  title: string;
+  /** True when the job is paid by hourly wage (vs salary or non-wage). */
+  wageBased: boolean;
+  /** Default hourly wage when no per-employee override is set. */
+  defaultWage: number | null;
+  tipped: boolean;
+  exemptFromBreakAttestation: boolean;
+  deleted: boolean;
+  deletedDate: string | null;
+  createdDate: string;
+  modifiedDate: string;
+}
+
+export interface ToastScheduledShift {
+  guid: string;
+  entityType: 'Shift';
+  externalId: string | null;
+  /** Calendar date the shift falls on (YYYYMMDD). */
+  businessDate?: string | number;
+  /** Scheduled clock-in / clock-out (ISO 8601). */
+  inDate:  string;
+  outDate: string;
+  /** Optional break window scheduled inside the shift. */
+  scheduledBreakInDate?:  string | null;
+  scheduledBreakOutDate?: string | null;
+  employee:      { guid: string; entityType: 'RestaurantUser'; externalId: string | null };
+  jobReference:  { guid: string; entityType: 'RestaurantJob';  externalId: string | null };
+  deleted: boolean;
+  deletedDate: string | null;
+  createdDate: string;
+  modifiedDate: string;
+}
+
+export interface ToastTimeEntry {
+  guid: string;
+  entityType: 'TimeEntry';
+  externalId: string | null;
+  businessDate: string | number;            // Toast returns string YYYYMMDD
+  inDate: string;                           // ISO 8601
+  outDate: string | null;                   // null = currently clocked in
+  regularHours: number;
+  overtimeHours: number;
+  hourlyWage: number;
+  breaks: Array<{
+    inDate: string; outDate: string | null;
+    paid?: boolean; auditResponse?: string | null;
+  }>;
+  cashSales: number;
+  nonCashSales: number;
+  declaredCashTips: number | null;
+  nonCashTips: number;
+  cashGratuityServiceCharges: number;
+  nonCashGratuityServiceCharges: number;
+  tipsWithheld: number;
+  autoClockedOut: boolean;
+  deleted: boolean;
+  deletedDate: string | null;
+  createdDate: string;
+  modifiedDate: string;
+  employeeReference: { guid: string; entityType: 'RestaurantUser'; externalId: string | null };
+  jobReference:      { guid: string; entityType: 'RestaurantJob';  externalId: string | null };
+  shiftReference:    { guid: string; entityType: 'Shift';          externalId: string | null } | null;
 }
 
 export interface ToastEmployee {

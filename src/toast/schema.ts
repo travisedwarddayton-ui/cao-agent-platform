@@ -103,14 +103,17 @@ export const TOAST_QUERIES = {
         m.locationGuid = $locationGuid
     RETURN m`,
 
-  // Batch upsert MenuItem nodes by display name (selections have no stable item guid)
+  // Batch upsert MenuItem nodes by display name (selections have no stable item guid).
+  // Categories are SET on every ingest (not just ON CREATE) so a corrected
+  // category map propagates to existing nodes — needed because the original
+  // ingest mis-read Toast's menuGroups field and locked every node at "Other".
   upsertMenuItemBatch: `
     UNWIND $items AS item
     MERGE (m:MenuItem {name: item.name})
-    ON CREATE SET m.category = item.category,
-                  m.menuName = item.menuName,
-                  m.createdAt = datetime()
-    SET m.updatedAt = datetime()`,
+    ON CREATE SET m.createdAt = datetime()
+    SET m.category = item.category,
+        m.menuName = item.menuName,
+        m.updatedAt = datetime()`,
 
   linkOrderToItem: `
     MATCH (o:ToastOrder {guid: $orderGuid})

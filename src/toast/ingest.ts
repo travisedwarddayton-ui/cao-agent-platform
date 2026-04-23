@@ -18,13 +18,26 @@ async function getMenuCategoryMap(
 
   const map = new Map<string, { category: string; menuName: string }>();
   try {
-    const menu: ToastMenu = await fetchMenu(restaurantGuid);
-    for (const m of menu.menus || []) {
-      for (const group of m.groups || []) {
-        for (const item of group.items || []) {
-          map.set(item.name, { category: group.name, menuName: m.name });
+    // Toast /menus/v2/menus structure: menus[] → menuGroups[] → menuItems[].
+    // The original implementation used `groups`/`items` (camel-vs-snake mismatch)
+    // which silently returned 0 items, defaulting every menu item to "Other".
+    // menuGroups can nest (sub-categories), so we recurse.
+    // Convention: category = top-level menu name (the broad bucket the user
+    // sees in Toast — Bread, Sandwiches, Drinks, etc.); menuName = closest
+    // enclosing menuGroup name (more specific subcategory).
+    const menu: any = await fetchMenu(restaurantGuid);
+    function walk(groups: any[], topMenuName: string, currentGroupName: string) {
+      for (const g of groups || []) {
+        for (const item of g.menuItems || []) {
+          if (item?.name) map.set(item.name, { category: topMenuName, menuName: currentGroupName });
+        }
+        if (Array.isArray(g.menuGroups) && g.menuGroups.length > 0) {
+          walk(g.menuGroups, topMenuName, g.name || currentGroupName);
         }
       }
+    }
+    for (const m of menu.menus || []) {
+      walk(m.menuGroups || [], m.name, m.name);
     }
     console.log(`[toast-ingest] Menu loaded for ${restaurantGuid}: ${map.size} items`);
   } catch (e: any) {

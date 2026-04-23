@@ -6,6 +6,7 @@ import session from 'express-session';
 import MongoStore from 'connect-mongo';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { randomUUID } from 'crypto';
 import dotenv from 'dotenv';
 
 dotenv.config({ override: true }); // override shell env — .env values take precedence
@@ -128,6 +129,10 @@ app.use(express.static(join(__dirname, '..', 'public'), {
 
 // Initialize databases on startup
 import { getDb, ensureIndexes, snapshotSet, snapshotWarmAll, getUserAccountsMongo } from './db/mongo.js';
+import { startPoller as startCompliancePoller, runOnce as runCompliancePollOnce, getPollerStatus as getCompliancePollerStatus } from './compliance/poller.js';
+import { startBakeryPoller, runToastDeltaOnce, runToastBackfillOnce, runR365SyncOnce, getBakeryPollerStatus } from './bakery/poller.js';
+import { listItems as listComplianceItems, getItem as getComplianceItem, listUpcomingDeadlines as listComplianceDeadlines, getLatestDigest as getLatestComplianceDigest, lastFetchPerSource as complianceLastFetches } from './compliance/store.js';
+import { COMPLIANCE_SOURCES } from './compliance/sources.js';
 
 Promise.all([
   initAllSchemas().catch(err => {
@@ -146,7 +151,11 @@ Promise.all([
   }).catch(err => {
     console.error('[startup] MongoDB init failed:', err.message);
   }),
-]);
+]).then(() => {
+  // Pollers depend on schemas + indexes being in place.
+  startCompliancePoller();
+  startBakeryPoller();
+});
 
 // ─── Dual-layer TTL cache ─────────────────────────────────────────────────────
 // Layer 1: in-process Map for sub-millisecond hot reads.
@@ -681,6 +690,7 @@ app.get('/api/ops/dashboard', async (req, res) => {
   const cached = cacheGet('ops:dashboard');
   if (cached) { res.json(cached); return; }
 
+  const tStart = Date.now();
   try {
     const user = req.session.user!;
     const today = todayBusinessDate();
@@ -733,34 +743,15 @@ app.get('/api/ops/dashboard', async (req, res) => {
       orders:  toRevenue(t.orders),
     }));
 
-    // Today vs yesterday revenue — fall back to live Toast API when Neo4j
-    // hasn't ingested today's orders yet (normal mid-day NRT gap).
-    let todayRevenue: number | null = trendPoints.find((t: any) => t.date === today)?.revenue ?? null;
-    let opsTodayIsLive = false;
-    if (todayRevenue === null) {
-      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
-      let liveRev = 0, liveCount = 0;
-      await Promise.all(
-        Object.entries(RESTAURANTS).map(async ([, guid]) => {
-          try {
-            const orders = await fetchOrders(guid, String(today));
-            for (const o of orders) {
-              if (o.voided || o.deleted) continue;
-              liveCount++;
-              for (const c of o.checks) {
-                const ct = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
-                liveRev += (c.totalAmount || 0) - (c.taxAmount || 0) - ct;
-              }
-            }
-          } catch { /* skip */ }
-        })
-      );
-      if (liveCount > 0) {
-        todayRevenue = Math.round(liveRev * 100) / 100;
-        opsTodayIsLive = true;
-        ingestAllLocations(today, true).catch(() => {});
-      }
-    }
+    // Today's revenue is read from Neo4j only. The bakery poller
+    // (src/bakery/poller.ts) ingests Toast every 15 min — until the next
+    // tick, "Today Revenue" surfaces null and the tile shows "—". We never
+    // hit Toast API synchronously in the request path; that path was
+    // measured at 60–90s for 15 stores × paginated /ordersBulk and was
+    // breaking the AJAX-tile UX (slow first paint, repeated cache misses
+    // because the live-API path could only cache for 30s).
+    const todayRevenue: number | null = trendPoints.find((t: any) => t.date === today)?.revenue ?? null;
+    const opsTodayIsLive = false;
     const yesterdayRevenue = trendPoints.find((t: any) => t.date === yesterday)?.revenue ?? null;
 
     // If today came from live API and isn't already in the trend, inject it so
@@ -830,12 +821,9 @@ app.get('/api/ops/dashboard', async (req, res) => {
       fetchedAt: new Date().toISOString(),
     };
 
-    const opsTtl = opsTodayIsLive ? 30_000 : 5 * 60 * 1000;
-    if (!opsTodayIsLive) {
-      cacheSet('ops:dashboard', result, opsTtl);         // in-memory + snapshot
-    } else {
-      _cache.set('ops:dashboard', { data: result, expires: Date.now() + opsTtl }); // in-memory only
-    }
+    cacheSet('ops:dashboard', result, 5 * 60 * 1000);
+    const took = Date.now() - tStart;
+    if (took > 2000) console.warn(`[/api/ops/dashboard] slow build: ${took}ms`);
     res.json(result);
   } catch (err: any) {
     console.error('[/api/ops/dashboard] Error:', err.message);
@@ -891,20 +879,70 @@ app.get('/api/reconciliation/workflow/stream', async (req, res) => {
   }
 });
 
-// Approve & save — runs Playwright to save approved DSS entries in R365
-app.post('/api/reconciliation/workflow/approve', async (req, res) => {
+// Approve & save — runs Playwright to save approved DSS entries in R365.
+//
+// Chain-of-custody: every approval attempt — bulk or per-row — writes an
+// event to `dss_approval_events` BEFORE Playwright runs (status='pending'),
+// then updates the same event after with status='saved' or 'failed'. Repeat
+// approvals for the same (date, location) create separate event documents
+// with attemptNumber=2,3,…  See src/reconciliation/audit_store.ts.
+app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req, res) => {
   const { date, locations, depositAmounts } = req.body as { date?: string; locations?: string[]; depositAmounts?: Record<string, number> };
   if (!locations || !Array.isArray(locations) || locations.length === 0) {
     res.status(400).json({ error: 'locations array required' });
     return;
   }
+  const user       = req.session.user!;
   const targetDate = date || new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const source     = locations.length === 1 ? 'per-row' as const : 'bulk' as const;
+  const bulkBatchId = source === 'bulk' ? randomUUID() : null;
+
+  const { recordApprovalAttempt, completeApprovalAttempt } = await import('./reconciliation/audit_store.js');
+
+  // Pre-write one 'pending' event per location BEFORE Playwright launches so
+  // even a hard crash leaves the attempt on the audit trail.
+  const eventByLocation: Record<string, string> = {};
+  for (const location of locations) {
+    try {
+      const eventId = await recordApprovalAttempt({
+        date:             targetDate,
+        location,
+        approvedBy:       user.userId,
+        approvedByName:   user.name  || '',
+        approvedByEmail:  user.email || '',
+        source,
+        bulkBatchId,
+        bulkBatchSize:    locations.length,
+        depositAmount:    depositAmounts?.[location] ?? null,
+      });
+      eventByLocation[location] = eventId;
+    } catch (auditErr: any) {
+      // Audit must not block an in-progress approval — log and continue.
+      // The route still returns the playwright outcome; only the audit row is missing.
+      console.error(`[approve audit] failed to pre-write event for ${location}: ${auditErr.message}`);
+    }
+  }
+
   try {
     const result = await approveDSSEntries(targetDate, locations, depositAmounts);
-    res.json(result);
+
+    // Update each event with its outcome.
+    for (const location of locations) {
+      const eventId = eventByLocation[location];
+      if (!eventId) continue;
+      const status = result.saved.includes(location) ? 'saved' as const : 'failed' as const;
+      await completeApprovalAttempt(eventId, status, status === 'failed' ? 'vision agent did not return success — see server logs for step trace' : null)
+        .catch(e => console.error(`[approve audit] failed to mark ${eventId} ${status}: ${e.message}`));
+    }
+
+    res.json({ ...result, bulkBatchId, eventIds: eventByLocation });
   } catch (err: any) {
     console.error('[/api/reconciliation/workflow/approve] Error:', err.message);
-    res.status(500).json({ error: err.message });
+    // Mark all pending events as failed with the top-level error.
+    for (const eventId of Object.values(eventByLocation)) {
+      await completeApprovalAttempt(eventId, 'failed', `playwright crashed: ${err.message}`).catch(() => {});
+    }
+    res.status(500).json({ error: err.message, bulkBatchId, eventIds: eventByLocation });
   }
 });
 
@@ -954,6 +992,91 @@ function requireSessionUser(
     detail: 'This action requires a logged-in user; worker token is not sufficient.',
   });
 }
+
+// ── Sportsbook Compliance — read-only API for the tile + agent ──────────────
+// All compliance reads require a logged-in human. The hourly poller runs
+// in-process and does not need a request to fire; the /refresh route is a
+// manual override for ops.
+app.use('/api/compliance', requireAuth);
+
+app.get('/api/compliance/digest', async (_req, res) => {
+  try {
+    const digest = await getLatestComplianceDigest();
+    const status = getCompliancePollerStatus();
+    res.json({ digest, pollerStatus: status });
+  } catch (err: any) {
+    console.error('[/api/compliance/digest] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/compliance/items', async (req, res) => {
+  try {
+    const sinceDays = req.query.sinceDays ? Number(req.query.sinceDays) : 14;
+    const sinceDate = new Date(Date.now() - sinceDays * 86_400_000);
+    const items = await listComplianceItems({
+      jurisdiction:    typeof req.query.jurisdiction === 'string' ? req.query.jurisdiction : undefined,
+      sourceId:        typeof req.query.sourceId === 'string' ? req.query.sourceId : undefined,
+      severity:        typeof req.query.severity === 'string' && req.query.severity
+        ? req.query.severity.split(',') as any
+        : undefined,
+      actionableOnly:  req.query.actionable === 'true',
+      sinceDate,
+      limit:           req.query.limit ? Math.min(200, Number(req.query.limit)) : 100,
+    });
+    res.json({ count: items.length, items });
+  } catch (err: any) {
+    console.error('[/api/compliance/items] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/compliance/items/:id', async (req, res) => {
+  try {
+    const item = await getComplianceItem(req.params.id);
+    if (!item) { res.status(404).json({ error: 'Not found' }); return; }
+    res.json(item);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/compliance/deadlines', async (req, res) => {
+  try {
+    const withinDays = req.query.withinDays ? Number(req.query.withinDays) : 90;
+    const includeOverdue = req.query.includeOverdue !== 'false';
+    const deadlines = await listComplianceDeadlines({ withinDays, includeOverdue });
+    res.json({ count: deadlines.length, deadlines });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/compliance/sources', async (_req, res) => {
+  try {
+    const lastFetches = await complianceLastFetches();
+    res.json({
+      sources: COMPLIANCE_SOURCES.map(s => ({
+        id:           s.id,
+        name:         s.name,
+        url:          s.url,
+        homeUrl:      s.homeUrl ?? s.url,
+        jurisdiction: s.jurisdiction,
+        pillLabel:    s.pillLabel,
+        fetchType:    s.fetchType,
+        lastFetch:    lastFetches[s.id] ?? null,
+      })),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Manual refresh — fire-and-forget. Returns immediately; results land in the next /digest poll.
+app.post('/api/compliance/refresh', async (_req, res) => {
+  res.json({ status: 'refresh started', startedAt: new Date().toISOString() });
+  runCompliancePollOnce().catch(err => console.error('[compliance refresh] error:', err.message));
+});
 
 // All Winin deposit routes accept either a session user OR the worker token.
 // Approve/reject then additionally require a session user at the handler level
@@ -1888,10 +2011,13 @@ app.get('/api/finance/dashboard', async (req, res) => {
     const weekStartIso  = toastDateToIso(weekStartNum);
     const monthStartIso = toastDateToIso(monthStartNum);
 
+    const { sumLaborAllBakeriesByDay } = await import('./bakery/labor_store.js');
+
     const [
       rankingToday, rankingWeek, rankingMonth,
       topItems, trend,
       r365WeekRows, r365MonthRows,
+      toastLaborWeek, toastLaborMonth, toastLaborToday,
     ] = await Promise.all([
       getLocationRanking(todayNum, todayNum).catch(() => []),
       getLocationRanking(weekStartNum, todayNum).catch(() => []),
@@ -1900,7 +2026,27 @@ app.get('/api/finance/dashboard', async (req, res) => {
       getRevenueTrend(weekStartNum, todayNum).catch(() => []),
       getR365RowsInRange(weekStartIso, todayIso).catch(() => []),
       getR365RowsInRange(monthStartIso, todayIso).catch(() => []),
+      sumLaborAllBakeriesByDay(String(weekStartNum),  String(todayNum)).catch(() => []),
+      sumLaborAllBakeriesByDay(String(monthStartNum), String(todayNum)).catch(() => []),
+      sumLaborAllBakeriesByDay(String(todayNum),      String(todayNum)).catch(() => []),
     ]);
+
+    // Build per-location labor totals from Toast (the source of truth for 2026+).
+    // Map: location → { laborCost, regularHours, overtimeHours, liveOnClock }.
+    function aggregateToastLabor(rows: { location: string; laborCost: number; regularHours: number; overtimeHours: number; liveOnClock: number }[]) {
+      const out: Record<string, { laborCost: number; regularHours: number; overtimeHours: number; liveOnClock: number }> = {};
+      for (const r of rows) {
+        if (!out[r.location]) out[r.location] = { laborCost: 0, regularHours: 0, overtimeHours: 0, liveOnClock: 0 };
+        out[r.location].laborCost     += r.laborCost;
+        out[r.location].regularHours  += r.regularHours;
+        out[r.location].overtimeHours += r.overtimeHours;
+        out[r.location].liveOnClock   += r.liveOnClock;
+      }
+      return out;
+    }
+    const toastLaborByLocWeek  = aggregateToastLabor(toastLaborWeek);
+    const toastLaborByLocMonth = aggregateToastLabor(toastLaborMonth);
+    const toastLaborByLocToday = aggregateToastLabor(toastLaborToday);
 
     // Summarize a Toast ranking result into totals
     function rankSum(rows: any[]) {
@@ -1915,58 +2061,46 @@ app.get('/api/finance/dashboard', async (req, res) => {
       };
     }
 
-    // Summarize R365 rows for labor metrics
-    function laborSum(rows: any[]) {
+    // Summarize labor for a window. Prefers Toast (live, 3-min cadence) and
+    // falls back to R365 only when Toast has no data (CAO stopped recording
+    // labor in R365 in 2022, so this fallback is mostly historical).
+    function laborSumPreferToast(
+      toastByLoc: Record<string, { laborCost: number }>,
+      r365Rows:   any[],
+      revenueRows: any[],
+    ) {
+      const toastTotal = Object.values(toastByLoc).reduce((s, v) => s + v.laborCost, 0);
+      if (toastTotal > 0) {
+        // Use Toast labor + Toast revenue (totalRevenue already in revenueRows from Neo4j)
+        const netSales = revenueRows.reduce((s: number, r: any) => s + Number(r.totalRevenue || 0), 0);
+        return {
+          laborPct:    netSales > 0 ? Math.round((toastTotal / netSales) * 10000) / 100 : null,
+          laborCost:   Math.round(toastTotal * 100) / 100,
+          laborSource: 'toast' as const,
+        };
+      }
+      // Fallback: R365 derived
       let laborCost = 0, netSales = 0;
-      for (const r of rows) { laborCost += r.laborCost || 0; netSales += r.netSales || 0; }
+      for (const r of r365Rows) { laborCost += r.laborCost || 0; netSales += r.netSales || 0; }
       return {
-        laborPct:  netSales > 0 ? Math.round((laborCost / netSales) * 10000) / 100 : null,
-        laborCost: Math.round(laborCost * 100) / 100,
+        laborPct:    netSales > 0 ? Math.round((laborCost / netSales) * 10000) / 100 : null,
+        laborCost:   Math.round(laborCost * 100) / 100,
+        laborSource: laborCost > 0 ? 'r365' as const : 'unavailable' as const,
       };
     }
 
-    // ── Today: live fallback when Neo4j hasn't ingested today yet ──────────────
-    // This is the normal NRT case mid-day: historical Neo4j data is present but
-    // today's orders haven't been synced yet. Fetch directly from Toast API so
-    // the Today KPI row is always accurate rather than showing $0.00.
-    let todayRows = rankingToday as any[];
-    let todayIsLive = false;
-    if (todayRows.length === 0) {
-      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
-      const liveRows: any[] = [];
-      await Promise.all(
-        Object.entries(RESTAURANTS).map(async ([name, guid]) => {
-          try {
-            const orders = await fetchOrders(guid, String(todayNum));
-            let rev = 0, tips = 0, count = 0;
-            for (const o of orders) {
-              if (o.voided || o.deleted) continue;
-              count++;
-              for (const c of o.checks) {
-                const checkTips = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
-                rev  += (c.totalAmount || 0) - (c.taxAmount || 0) - checkTips;
-                tips += checkTips;
-              }
-            }
-            if (count > 0) liveRows.push({
-              location:     name,
-              totalRevenue: Math.round(rev    * 100) / 100,
-              totalOrders:  count,
-              avgCheck:     Math.round(rev / count * 100) / 100,
-              totalTips:    Math.round(tips   * 100) / 100,
-            });
-          } catch { /* skip location */ }
-        })
-      );
-      todayRows   = liveRows;
-      todayIsLive = true;
-      // Kick off background Neo4j ingest so subsequent calls use the fast path
-      ingestAllLocations(todayNum, true).catch(() => {});
-    }
+    // Today: read from Neo4j only. The bakery poller (src/bakery/poller.ts)
+    // ingests Toast every 15 min — until then the Today KPIs surface zero/null
+    // and the tile shows "—". The previous live-Toast fallback paginated
+    // /ordersBulk for all 15 stores synchronously and could take 60–90s,
+    // breaking the AJAX-tile UX (slow first paint, repeated cache misses
+    // because the live path could only cache 30s).
+    const todayRows = rankingToday as any[];
+    const todayIsLive = false;
 
-    const windowToday: any = rankSum(todayRows);
-    const windowWeek: any  = { ...rankSum(rankingWeek),  ...laborSum(r365WeekRows),  weekStart:  weekStartNum  };
-    const windowMonth: any = { ...rankSum(rankingMonth), ...laborSum(r365MonthRows), monthStart: monthStartNum };
+    const windowToday: any = { ...rankSum(todayRows),    ...laborSumPreferToast(toastLaborByLocToday, [],            todayRows) };
+    const windowWeek: any  = { ...rankSum(rankingWeek),  ...laborSumPreferToast(toastLaborByLocWeek,  r365WeekRows,  rankingWeek),  weekStart:  weekStartNum  };
+    const windowMonth: any = { ...rankSum(rankingMonth), ...laborSumPreferToast(toastLaborByLocMonth, r365MonthRows, rankingMonth), monthStart: monthStartNum };
 
     // ── Enrich month ranking for the location table ──────────────────────────
     const r365MonthByLocation: Record<string, { laborCost: number; netSales: number; guestCount: number; laborHours: number; days: number }> = {};
@@ -1986,23 +2120,51 @@ app.get('/api/finance/dashboard', async (req, res) => {
     let enrichedRanking: any[];
 
     if (rankingMonth.length > 0) {
-      // Toast Neo4j has data — enrich with R365 labor
+      // Toast Neo4j has data — enrich with Toast labor (preferred) or R365 labor (fallback).
       enrichedRanking = rankingMonth.map((r: any) => {
-        const agg = r365MonthByLocation[r.location];
-        const laborPct = agg && agg.netSales > 0 ? Math.round((agg.laborCost / agg.netSales) * 10000) / 100 : null;
+        const toastLab = toastLaborByLocMonth[r.location];
+        const r365agg  = r365MonthByLocation[r.location];
+        const totalRev = r.totalRevenue != null ? Number(r.totalRevenue) : null;
+
+        let laborPct:    number | null;
+        let laborCost:   number | null;
+        let laborHours:  number | null;
+        let laborSource: 'toast' | 'r365' | 'unavailable';
+        let liveOnClock: number | null = null;
+
+        if (toastLab && toastLab.laborCost > 0 && totalRev && totalRev > 0) {
+          laborCost   = Math.round(toastLab.laborCost * 100) / 100;
+          laborHours  = Math.round((toastLab.regularHours + toastLab.overtimeHours) * 100) / 100;
+          laborPct    = Math.round((toastLab.laborCost / totalRev) * 10000) / 100;
+          laborSource = 'toast';
+          liveOnClock = toastLab.liveOnClock;
+        } else if (r365agg && r365agg.netSales > 0 && r365agg.laborCost > 0) {
+          laborCost   = Math.round(r365agg.laborCost  * 100) / 100;
+          laborHours  = Math.round(r365agg.laborHours * 100) / 100;
+          laborPct    = Math.round((r365agg.laborCost / r365agg.netSales) * 10000) / 100;
+          laborSource = 'r365';
+        } else {
+          laborCost   = null;
+          laborHours  = null;
+          laborPct    = null;
+          laborSource = 'unavailable';
+        }
+
         return {
           location:     r.location,
           city:         r.city,
           totalOrders:  r.totalOrders  != null ? Number(r.totalOrders)  : null,
-          totalRevenue: r.totalRevenue != null ? Number(r.totalRevenue) : null,
+          totalRevenue: totalRev,
           avgCheck:     r.avgCheck     != null ? Number(r.avgCheck)     : null,
           totalTips:    r.totalTips    != null ? Number(r.totalTips)    : null,
           laborPct,
-          laborCost:  agg?.laborCost  ?? null,
-          laborHours: agg?.laborHours ?? null,
-          netSales:   agg?.netSales   ?? null,
-          guestCount: agg?.guestCount ?? null,
-          r365Days:   agg?.days       ?? 0,
+          laborCost,
+          laborHours,
+          laborSource,
+          liveOnClock,
+          netSales:     r365agg?.netSales   ?? null,
+          guestCount:   r365agg?.guestCount ?? null,
+          r365Days:     r365agg?.days       ?? 0,
         };
       });
     } else if (Object.keys(r365MonthByLocation).length > 0) {
@@ -2022,39 +2184,12 @@ app.get('/api/finance/dashboard', async (req, res) => {
         r365Days:     d.days,
       })).sort((a, b) => b.totalRevenue - a.totalRevenue);
     } else {
-      // Both empty — live Toast fallback for today
-      const { fetchOrders, RESTAURANTS } = await import('./toast/client.js');
-      const locationData: any[] = [];
-      await Promise.all(
-        Object.entries(RESTAURANTS).map(async ([name, guid]) => {
-          try {
-            const orders = await fetchOrders(guid, String(todayNum));
-            let rev = 0, tips = 0, count = 0;
-            for (const o of orders) {
-              if (o.voided || o.deleted) continue;
-              count++;
-              for (const c of o.checks) {
-                const checkTips = (c.payments || []).reduce((s: number, p: any) => s + (p.tipAmount || 0), 0);
-                rev += (c.totalAmount || 0) - (c.taxAmount || 0) - checkTips;
-                for (const p of c.payments) tips += p.tipAmount || 0;
-              }
-            }
-            if (count > 0) {
-              locationData.push({
-                location:     name,
-                totalRevenue: Math.round(rev * 100) / 100,
-                totalOrders:  count,
-                avgCheck:     Math.round(rev / count * 100) / 100,
-                totalTips:    Math.round(tips * 100) / 100,
-                laborPct:     null, laborCost: null, laborHours: null,
-                netSales:     null, guestCount: null, r365Days: 0,
-              });
-            }
-          } catch { /* skip */ }
-        })
-      );
-      enrichedRanking = locationData.sort((a, b) => b.totalRevenue - a.totalRevenue);
-      dataSource = 'live-toast';
+      // Both Neo4j and R365 are empty — surface an empty ranking. The poller
+      // will populate Mongo + Neo4j on its 15m / 60m cadence; until then the
+      // tile shows "syncing…". We do NOT hit Toast API synchronously here —
+      // see comment above on `todayRows` for the rationale.
+      enrichedRanking = [];
+      dataSource = 'toast';
     }
 
     const totalRevenue   = enrichedRanking.reduce((s, r) => s + Number(r.totalRevenue || 0), 0);
@@ -2096,15 +2231,8 @@ app.get('/api/finance/dashboard', async (req, res) => {
     };
 
     if (enrichedRanking.length > 0 || todayRows.length > 0) {
-      // Use a short TTL when today's data came from the live API so it refreshes
-      // frequently throughout the day. Don't persist live-today responses to the
-      // snapshot cache (MongoDB) — only stable Neo4j / R365 results are snapshotted.
-      const ttl = todayIsLive ? 30_000 : dataSource === 'toast' ? 60_000 : dataSource === 'r365' ? 20_000 : 15_000;
-      if (!todayIsLive) {
-        cacheSet('finance:dashboard', payload, ttl);  // cacheSet also writes snapshot
-      } else {
-        _cache.set('finance:dashboard', { data: payload, expires: Date.now() + ttl }); // in-memory only
-      }
+      const ttl = dataSource === 'toast' ? 60_000 : 20_000;
+      cacheSet('finance:dashboard', payload, ttl);
     }
     res.json(payload);
   } catch (err: any) {
@@ -2114,21 +2242,21 @@ app.get('/api/finance/dashboard', async (req, res) => {
 });
 
 // AI semantic insights — pre-canned VoyageAI vector queries for the finance dashboard
+// Prescriptive Insights — rule-based detection + LLM-generated recommendation.
+// Replaced the previous vector-search version (returned stale + non-actionable
+// rows because vector similarity ≠ numerical extremes). See
+// src/finance/insights_engine.ts for the rule definitions.
 app.get('/api/finance/insights', async (req, res) => {
   const cached = cacheGet('finance:insights');
   if (cached) { res.json(cached); return; }
-
   try {
-    const [laborAlerts, bestDays, revenuePatterns, topOrderPatterns] = await Promise.all([
-      searchR365('high labor cost over 35 percent inefficient day', 5).catch(() => []),
-      searchR365('high guest count busy weekend peak day', 5).catch(() => []),
-      searchOrders('high revenue large order busy weekend morning', 5).catch(() => []),
-      searchOrders('high tip dine-in large group premium order', 5).catch(() => []),
-    ]);
-    const payload = { laborAlerts, bestDays, revenuePatterns, topOrderPatterns };
-    cacheSet('finance:insights', payload, 300_000); // 5min — only changes when new embeddings written
+    const { getPrescriptiveInsights } = await import('./finance/insights_engine.js');
+    const payload = await getPrescriptiveInsights({ perKindLimit: 3 });
+    // 30 min cache — detection is cheap, LLM recommendations are the expensive bit.
+    cacheSet('finance:insights', payload, 30 * 60 * 1000);
     res.json(payload);
   } catch (err: any) {
+    console.error('[/api/finance/insights] Error:', err.message);
     res.status(500).json({ error: err.message });
   }
 });
