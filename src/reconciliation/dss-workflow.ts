@@ -200,53 +200,64 @@ async function runAutonomousBrowserTask(
       ? `\nActions taken so far:\n${steps.map((s, n) => `${n + 1}. ${s}`).join('\n')}\n`
       : '';
 
-    let raw: string;
+    // Tool-use forces strict structured output — Claude MUST return a tool_use
+    // block matching the schema. Replaces an earlier prefill attempt that
+    // failed because sonnet-4-6 doesn't allow assistant-message prefill, and
+    // replaces the original "system prompt asks for JSON" approach that
+    // occasionally returned prose ("Looking at the screenshot, I see...")
+    // instead of JSON. Observed live on Bird Road 04/22 approval step 2.
+    let action: BrowserAction;
     try {
       const resp = await anthropic.messages.create({
         model:      'claude-sonnet-4-6',
         max_tokens: 800,
         system:     BROWSER_AGENT_SYSTEM,
-        messages:   [
-          {
-            role:    'user',
-            content: [
-              {
-                type:   'image',
-                source: { type: 'base64', media_type: 'image/jpeg', data: screenshot.toString('base64') },
-              },
-              {
-                type: 'text',
-                text: `Task: ${task}${historyText}\nWhat is the next action?`,
-              },
-            ],
+        tool_choice: { type: 'tool', name: 'browser_action' } as any,
+        tools: [{
+          name: 'browser_action',
+          description: 'Emit exactly one browser action to take based on the current screenshot.',
+          input_schema: {
+            type: 'object' as const,
+            properties: {
+              action:      { type: 'string', enum: ['click','click_at','dblclick_at','js_click','js_click_text','press_key','fill','wait','scroll_down','done','fail'] },
+              selector:    { type: 'string', description: 'CSS / Playwright locator (click and js_click only)' },
+              x:           { type: 'number', description: 'Pixel x for click_at / dblclick_at' },
+              y:           { type: 'number', description: 'Pixel y for click_at / dblclick_at' },
+              key:         { type: 'string', description: 'Key to press (press_key only)' },
+              text:        { type: 'string', description: 'Text to search for (js_click_text only)' },
+              value:       { type: 'string', description: 'Text to type (fill only)' },
+              wait_ms:     { type: 'number', description: 'Milliseconds (wait only)' },
+              result:      { type: 'object', additionalProperties: true, description: 'Extracted data (done only)' },
+              reason:      { type: 'string', description: 'Failure reason (fail only)' },
+              description: { type: 'string', description: 'One sentence describing this action' },
+            },
+            required: ['action', 'description'],
           },
-          // Prefill forces Claude to continue in JSON mode. Without this,
-          // claude-sonnet-4-6 occasionally outputs natural-language reasoning
-          // ("Looking at the screenshot, I see...") instead of the required
-          // JSON object — observed 2026-04-24 on Bird Road approval step 2.
-          // The leading `{` is prepended to the response below before parsing.
-          { role: 'assistant', content: '{' },
-        ],
+        }],
+        messages: [{
+          role:    'user',
+          content: [
+            {
+              type:   'image',
+              source: { type: 'base64', media_type: 'image/jpeg', data: screenshot.toString('base64') },
+            },
+            {
+              type: 'text',
+              text: `Task: ${task}${historyText}\nWhat is the next action?`,
+            },
+          ],
+        }],
       });
-      const generated = (resp.content[0] as any).text?.trim() || '';
-      raw = '{' + generated;
+      const toolBlock = resp.content.find((b: any) => b.type === 'tool_use') as any;
+      if (!toolBlock) {
+        const textBlock = resp.content.find((b: any) => b.type === 'text') as any;
+        const text = textBlock?.text ?? '(no content)';
+        console.error(`[browser-agent] No tool_use block on step ${steps.length + 1}. Got text: ${text.slice(0, 500)}`);
+        return { success: false, error: `Claude did not call tool on step ${steps.length + 1}: ${text.slice(0, 200)}`, steps };
+      }
+      action = toolBlock.input as BrowserAction;
     } catch (err: any) {
       return { success: false, error: `Claude API error: ${err.message}`, steps };
-    }
-
-    let action: BrowserAction;
-    try {
-      // Defensive parse: prefer the first balanced JSON object. Greedy match
-      // (first `{` to last `}`) survives the prefill plus any trailing text.
-      const jsonMatch = raw.match(/\{[\s\S]*\}/);
-      action = JSON.parse(jsonMatch?.[0] || '{}') as BrowserAction;
-    } catch (e: any) {
-      // Log the FULL response so we can diagnose. Step count tells us how far
-      // we got. Returning failure stops the flow — the route then marks the
-      // audit event as 'failed' with this error text.
-      console.error(`[browser-agent] JSON parse failure on step ${steps.length + 1}: ${e.message}`);
-      console.error(`[browser-agent] Raw response (first 500 chars): ${raw.slice(0, 500)}`);
-      return { success: false, error: `Claude returned non-JSON on step ${steps.length + 1}: ${raw.slice(0, 200)}`, steps };
     }
 
     steps.push(`${action.action}: ${action.description}`);
