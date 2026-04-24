@@ -34,7 +34,7 @@ import { searchR365 } from './r365/embeddings.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, toastDateToIso } from './r365/scraper.js';
 import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
-import { runDSSWorkflow, approveDSSEntries } from './reconciliation/dss-workflow.js';
+import { runDSSWorkflow, approveDSSEntries, saveDSSDeposits } from './reconciliation/dss-workflow.js';
 import {
   submitProposal as submitWininProposal,
   approveProposal as approveWininProposal,
@@ -928,19 +928,30 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   }
 
   try {
-    const result = await approveDSSEntries(targetDate, locations, depositAmounts);
+    // SAVE-DEPOSIT path (Phase 1, demo-safe): we PUT the deposit value into
+    // R365 with no status flip, no SaveTransaction. Operator does the actual
+    // Approve click in R365's UI. This split avoids the "approve via API"
+    // failure modes that broke Bird Road / Hollywood / Quail Roost 04/22.
+    // Returns the same shape as approveDSSEntries so the audit log pipeline
+    // is unchanged. Coherence check on the journal is included in `reasons`.
+    const result = await saveDSSDeposits(targetDate, depositAmounts || {});
 
-    // Update each event with its outcome. Failure reason comes from
-    // approveDSSEntries' per-location reasons map so the audit log records
-    // the actual R365 message (or our pre-flight guard's diagnosis), not a
-    // generic placeholder.
+    // Locations the caller asked about but didn't have a depositAmount for
+    // skip the save entirely — still need an audit outcome.
+    const requested  = new Set(locations);
+    const handled    = new Set([...result.saved, ...result.failed]);
+    for (const loc of requested) {
+      if (!handled.has(loc)) {
+        result.failed.push(loc);
+        result.reasons[loc] = 'no depositAmount supplied for this location — nothing to save';
+      }
+    }
+
     for (const location of locations) {
       const eventId = eventByLocation[location];
       if (!eventId) continue;
       const status = result.saved.includes(location) ? 'saved' as const : 'failed' as const;
-      const reason = status === 'failed'
-        ? (result.reasons?.[location] || 'R365 API approval failed (no reason captured)')
-        : null;
+      const reason = result.reasons?.[location] || (status === 'failed' ? 'save failed (no reason captured)' : null);
       await completeApprovalAttempt(eventId, status, reason)
         .catch(e => console.error(`[approve audit] failed to mark ${eventId} ${status}: ${e.message}`));
     }

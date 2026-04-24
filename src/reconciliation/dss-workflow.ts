@@ -1046,6 +1046,131 @@ export async function probeDepositEditable(
   return out;
 }
 
+// ─── Probe: capture XHRs fired by R365's "Save and Close" button ────────────
+// Goal: verify what R365's UI actually sends when the Save and Close button is
+// clicked. Two scenarios:
+//   - dryRun=true (no field changes): captures the no-op Save baseline
+//   - dryRun=false + depositOverride: captures Save WITH a Deposit1 change so
+//     we see what Angular computes/transforms before sending
+// Returns the request log (URL, method, body) so we can byte-compare against
+// what `saveDSSDeposits` would send.
+export async function captureSaveAPI(
+  date:            string,
+  location:        string,
+  depositOverride: number | null = null,
+): Promise<any> {
+  const fs = await import('fs');
+  const logPath = '/tmp/r365-save-capture.log';
+  const lines: string[] = [];
+  const requests: any[] = [];
+
+  const log = (s: string) => { console.log(`[save-cap] ${s}`); lines.push(`[${new Date().toISOString()}] ${s}`); };
+
+  log(`=== CAPTURE SaveAndClose: ${location} ${date} depositOverride=${depositOverride ?? 'none'} ===`);
+
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
+  const page = await ctx.newPage();
+
+  try {
+    await r365Login(page);
+    const formUrls = await getDSSFormUrls(page, date);
+    const formUrl = formUrls.get(location);
+    if (!formUrl) throw new Error('no formUrl');
+
+    // Hook request/response logging BEFORE form navigation
+    page.on('request', (req: any) => {
+      const url = req.url();
+      if (/\.(js|css|png|svg|woff|woff2|ico|gif|jpg|jpeg|map)(\?|$)/.test(url)) return;
+      if (url.startsWith('data:') || url.startsWith('blob:')) return;
+      const postData = req.postData();
+      requests.push({ phase: 'req', method: req.method(), url, postData });
+      log(`REQ ${req.method()} ${url.replace(R365_URL, '')} ${postData ? `body=${postData.slice(0, 600)}` : ''}`);
+    });
+    page.on('response', async (resp: any) => {
+      const url = resp.url();
+      if (/\.(js|css|png|svg|woff|woff2|ico|gif|jpg|jpeg|map)(\?|$)/.test(url)) return;
+      if (url.startsWith('data:') || url.startsWith('blob:')) return;
+      const status = resp.status();
+      const ct = resp.headers()['content-type'] || '';
+      let bodyPreview = '';
+      if (status >= 200 && status < 400 && /json|text/.test(ct)) {
+        try { bodyPreview = (await resp.text()).slice(0, 400).replace(/\s+/g, ' '); } catch {}
+      }
+      log(`RES ${status} ${url.replace(R365_URL, '')} ct="${ct}" body="${bodyPreview}"`);
+    });
+
+    log('navigating to form…');
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    await page.waitForTimeout(8000);
+    const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+    if (!frame) throw new Error('no iframe');
+
+    // Wait for the saveAndCloseMenuItem to appear
+    try {
+      await frame.waitForSelector('[data-testid="saveAndCloseMenuItem"]', { timeout: 15_000 });
+    } catch {}
+
+    // Optionally apply a Deposit1 override via Angular scope (so R365 sees a "dirty" form)
+    if (depositOverride !== null) {
+      const setResult = await frame.evaluate((amount) => {
+        const ng = (window as any).angular;
+        if (!ng) return 'no-angular';
+        // The scope holding model.Deposit1 is on the form's controller — find it.
+        const el = document.querySelector('#deposit1') || document.querySelector('[data-testid="approveMenu"]') || document.body;
+        if (!el) return 'no-scope-el';
+        const scope = ng.element(el).scope();
+        if (!scope?.model) return 'no-model-on-scope';
+        const before = scope.model.Deposit1;
+        scope.$apply(() => {
+          scope.model.Deposit1 = amount;
+        });
+        return `before=${before} after=${scope.model.Deposit1}`;
+      }, depositOverride);
+      log(`set Deposit1 override → ${setResult}`);
+      await page.waitForTimeout(800);
+    }
+
+    // Snapshot the request log length BEFORE the click so we know which XHRs were triggered by Save
+    const reqCountBeforeClick = requests.length;
+    log(`REQ_COUNT_BEFORE_CLICK=${reqCountBeforeClick}`);
+
+    // Click Save and Close via Angular scope (matches the captureApproveAPI pattern)
+    const clickResult = await frame.evaluate(() => {
+      const ng = (window as any).angular;
+      if (!ng) return 'no-angular';
+      const li = document.querySelector('[data-testid="saveAndCloseMenuItem"]') as HTMLElement | null;
+      if (!li) return 'no-saveAndCloseMenuItem-li';
+      const scope = ng.element(li).scope();
+      if (!scope) return 'no-scope';
+      const handlerSrc = (typeof scope.subMenu?.handler === 'function') ? scope.subMenu.handler.toString().slice(0, 200) : 'no-handler';
+      try {
+        scope.$apply(() => scope.subMenu.handler());
+        return `invoked: ${handlerSrc}`;
+      } catch (e: any) { return `error: ${e.message}`; }
+    });
+    log(`CLICK_RESULT: ${clickResult}`);
+
+    // Give R365 plenty of time to fire all XHRs
+    await page.waitForTimeout(12000);
+
+    // Identify Save-related requests fired AFTER the click
+    const postClickReqs = requests.slice(reqCountBeforeClick).filter(r =>
+      /\/SaveTransaction|\/DailySalesSummaries|\/GetTransaction/.test(r.url)
+    );
+    log(`POST_CLICK_REQUESTS:`);
+    for (const r of postClickReqs) {
+      log(`  ${r.method} ${r.url.replace(R365_URL, '')} body=${r.postData?.slice(0, 400) || '(none)'}`);
+    }
+
+    return { clickResult, postClickReqs, totalRequests: requests.length, logPath };
+  } finally {
+    await browser.close();
+    fs.writeFileSync(logPath, lines.join('\n'));
+    fs.writeFileSync('/tmp/r365-save-requests.json', JSON.stringify(requests, null, 2));
+  }
+}
+
 // ─── Probe: inspect R365's Angular form logic (READ-ONLY, no writes) ───────
 // Navigates to a healthy DSS form and dumps the Angular scope's Approve menu
 // configuration: handler source, visibility predicate, sub-menu layout,
@@ -1130,6 +1255,26 @@ export async function probeFormLogic(date: string, location: string): Promise<an
             title: apvScope.subMenu?.title,
             handlerSource: typeof apvScope.subMenu?.handler === 'function' ? apvScope.subMenu.handler.toString().slice(0, 3000) : String(apvScope.subMenu?.handler),
           };
+        }
+      }
+
+      // Find the Save sub-menus too (Save + Save and Close)
+      for (const testid of ['saveMenuItem', 'saveAndCloseMenuItem']) {
+        const li = document.querySelector(`[data-testid="${testid}"]`) as HTMLElement | null;
+        if (li) {
+          const sc = ng.element(li).scope();
+          if (sc?.subMenu) {
+            (out[testid] = {
+              testid,
+              found: true,
+              title: sc.subMenu.title,
+              handlerSource: typeof sc.subMenu.handler === 'function' ? sc.subMenu.handler.toString().slice(0, 3000) : String(sc.subMenu.handler),
+            });
+          } else {
+            out[testid] = { testid, found: true, scope: 'no subMenu in scope' };
+          }
+        } else {
+          out[testid] = { testid, found: false };
         }
       }
 
@@ -1548,6 +1693,240 @@ export async function probeDepositWrite(
 // `depositEditable: "0"` in the model is a UI hint (controls Kendo widget
 // rendering), NOT a server enforcement — the API accepts deposit writes
 // regardless. Real readonly is `transactionFlags.depositReadOnly`.
+// ─── Save Deposits Only (the safe, demo-ready flow) ────────────────────────
+// Writes Deposit1 to a DSS row via direct API PUT. NO status mutation, NO
+// SaveTransaction call. Operator still does the final Approve click in R365's
+// UI — which fires the proper qe("Approve") sequence including SaveTransaction.
+//
+// Why this exists separately from approveDSSEntries:
+//   - We empirically validated PUT-only deposit writes 2026-04-24 on Bird Road
+//     (probeDepositWrite) — set Deposit1 cleanly, R365 auto-recalculated
+//     dm_OverShort to 0, no breakage.
+//   - The destructive failure mode is PUT with status mutation but no
+//     SaveTransaction first. We're explicitly NOT touching status here.
+//   - R365's UI Save button is dirty-checked at the Kendo widget layer; we
+//     can't trigger it by setting model fields via Angular $apply (verified
+//     2026-04-24 via captureSaveAPI — qe("Save") fired but no XHR followed).
+//   - So we bypass qe() and go straight to PUT. Same endpoint R365 uses,
+//     just no SaveTransaction (which is journal-level; deposit is form-level).
+//
+// Returns saved/failed/reasons in the same shape as approveDSSEntries so it
+// plugs into the same audit-log pipeline.
+export async function saveDSSDeposits(
+  date:            string,
+  depositAmounts:  Record<string, number>,
+): Promise<{ saved: string[]; failed: string[]; reasons: Record<string, string> }> {
+  const saved:   string[] = [];
+  const failed:  string[] = [];
+  const reasons: Record<string, string> = {};
+  const locations = Object.keys(depositAmounts);
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  });
+  const context = await browser.newContext({
+    viewport:  { width: 1440, height: 900 },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
+
+  try {
+    await r365Login(page);
+    console.log('[dss-save-deposit] Logged in for save-deposit flow');
+
+    const formUrls = await getDSSFormUrls(page, date);
+
+    for (const location of locations) {
+      const deposit = depositAmounts[location];
+      const formUrl = formUrls.get(location);
+      if (!formUrl) {
+        failed.push(location);
+        reasons[location] = `no DSS row found for ${date} in R365 grid`;
+        console.error(`[dss-save-deposit] ${location}: ${reasons[location]}`);
+        continue;
+      }
+      const formId = formUrl.split('/').pop()!;
+
+      try {
+        await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+        await page.waitForTimeout(2500);
+        const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+        if (!frame) throw new Error('iframe did not load');
+
+        // 1. GET form
+        const getResp = await frame.evaluate(async (id) => {
+          const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+            credentials: 'include',
+            headers:     { Accept: 'application/json' },
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, formId);
+        if ((getResp as any).__error) throw new Error(`form GET failed: ${(getResp as any).__error}`);
+        const respBody = getResp as any;
+
+        // GUARD G1: refuse if R365 already considers the row broken
+        const formValidation = respBody?.validation?.validationMessage;
+        if (formValidation || respBody.model == null || respBody.transactionId == null) {
+          throw new Error(
+            `R365 form is in a broken state for ${location} ${date}: ` +
+            `${formValidation || 'model/transactionId is null'}. ` +
+            `Recovery: in R365 → Daily Sales Summary list → delete this row (must be Unapproved). ` +
+            `R365 Connect Tool will auto-repoll from POS within ~30 min and recreate the row with a fresh journal.`
+          );
+        }
+
+        const model = { ...respBody.model };
+        if (!model.Id) throw new Error('form GET returned no model.Id');
+
+        // No-op skip if BOTH Deposit1 AND dm_TotalDeposit already match
+        // (within 1 cent). If only Deposit1 matches but dm_TotalDeposit
+        // doesn't, we still need to save to heal the inconsistency.
+        const currentDeposit      = Number(model.Deposit1) || 0;
+        const currentTotalDeposit = Number(model.dm_TotalDeposit) || 0;
+        if (Math.abs(currentDeposit - deposit) < 0.01 && Math.abs(currentTotalDeposit - deposit) < 0.01) {
+          saved.push(location);
+          reasons[location] = `Deposit1 and dm_TotalDeposit already $${currentDeposit.toFixed(2)} (no change needed)`;
+          console.log(`[dss-save-deposit] ${location} — already at $${currentDeposit.toFixed(2)}, skipping (no-op)`);
+          continue;
+        }
+
+        // userId from model, or fallback to Travis's GUID
+        const userId = model.userId || model.dm_UserId || model.UserId
+                     || 'b0c1b456-c561-4869-b044-ee493814437a';
+
+        // 2. Mutate model: Deposit1 + the grid-visible totals that the UI
+        // normally computes client-side when an operator types.
+        //
+        // CORRECTION 2026-04-24 (second test on Islamorada): R365 does NOT
+        // auto-recalculate dm_TotalDeposit from Deposit1. If we set only
+        // Deposit1, the grid shows TotalDeposit=0 and the books are wrong.
+        // We must also set dm_TotalDeposit (grid visible) and the _Base
+        // mirror. R365 DOES auto-recalculate dm_OverShort from dm_TotalDeposit
+        // vs expected cash — that one we leave alone (proven on Bird Road
+        // earlier: dm_OverShort went -275.9 → 0 without being explicitly set).
+        //
+        // Safe because: setting deposit fields is deposit-only — not the
+        // destructive combo (status fields without SaveTransaction) that
+        // broke Bird Road this morning.
+        model.Deposit1             = deposit;
+        model.dm_TotalDeposit      = deposit;
+        model.dm_totaldeposit_Base = deposit;
+
+        // 3. PUT
+        const putResp = await frame.evaluate(async (args) => {
+          const { id, userId, model } = args as any;
+          const r = await fetch(`/ServiceStack/DailySalesSummaries`, {
+            method:      'PUT',
+            credentials: 'include',
+            headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body:        JSON.stringify({ Id: id, userId, dailySalesSummary: model }),
+          });
+          const text = await r.text();
+          let parsed: any = null;
+          try { parsed = JSON.parse(text); } catch {}
+          return {
+            status:            r.status,
+            validationMessage: parsed?.validation?.validationMessage ?? null,
+            echoDeposit:       parsed?.model?.Deposit1 ?? null,
+            echoOverShort:     parsed?.model?.dm_OverShort ?? null,
+            rawSnippet:        text.slice(0, 400),
+          };
+        }, { id: formId, userId, model });
+
+        if (putResp.status !== 200) {
+          throw new Error(`PUT status=${putResp.status} body=${putResp.rawSnippet}`);
+        }
+        if (putResp.validationMessage) {
+          throw new Error(`R365 validation: ${putResp.validationMessage}`);
+        }
+        if (Math.abs((Number(putResp.echoDeposit) || 0) - deposit) > 0.01) {
+          throw new Error(`PUT echo Deposit1=${putResp.echoDeposit}, expected ${deposit}`);
+        }
+
+        // 4. Independent verify GET — check BOTH Deposit1 AND dm_TotalDeposit
+        // stuck. The grid/report reads from dm_TotalDeposit, so if that
+        // didn't land, the books are still wrong.
+        await page.waitForTimeout(400);
+        const verify = await frame.evaluate(async (id) => {
+          const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+            credentials: 'include',
+            headers:     { Accept: 'application/json' },
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, formId);
+        if ((verify as any).__error) throw new Error(`verify GET failed: ${(verify as any).__error}`);
+        const verifyModel = (verify as any).model || {};
+        if (Math.abs((Number(verifyModel.Deposit1) || 0) - deposit) > 0.01) {
+          throw new Error(`post-PUT GET shows Deposit1=${verifyModel.Deposit1}, expected ${deposit}`);
+        }
+        if (Math.abs((Number(verifyModel.dm_TotalDeposit) || 0) - deposit) > 0.01) {
+          throw new Error(`post-PUT GET shows dm_TotalDeposit=${verifyModel.dm_TotalDeposit}, expected ${deposit} (grid/report layer would be wrong)`);
+        }
+
+        // 5. Journal coherence check — confirm the deposit landed as a real
+        // journal line, and report whether the journal is balanced. We do
+        // NOT fail the save if the journal is imbalanced (R365 may flag
+        // pre-existing imbalances unrelated to our save — Islamorada 04/22
+        // had a $10.80 imbalance independently of any of our writes). We
+        // surface this as info so the operator can resolve in R365 before
+        // approving.
+        const txId = respBody.transactionId;
+        const journalRaw = await frame.evaluate(async (id) => {
+          const r = await fetch(`/ServiceStack/GetTransactionDetails`, {
+            method:      'POST',
+            credentials: 'include',
+            headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body:        JSON.stringify({ transactionId: id }),
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, txId);
+
+        let coherence = '';
+        if ((journalRaw as any).__error) {
+          coherence = ` [journal check skipped: ${(journalRaw as any).__error}]`;
+        } else {
+          const lines: any[] = Array.isArray(journalRaw) ? journalRaw : [];
+          const totalDebit  = lines.reduce((s, l) => s + (Number(l.debit)  || 0), 0);
+          const totalCredit = lines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
+          const diff = Math.round((totalDebit - totalCredit) * 100) / 100;
+          const balanced = Math.abs(diff) < 0.01;
+
+          // Find a journal line that represents our deposit. R365's UI shows
+          // it as `name: "..."` or `comment: "Deposit 1 Amount - <loc>"` on a
+          // 14200 - Undeposited Funds debit. We match either.
+          const depositLine = lines.find(l => {
+            const name = String(l.name || '').toLowerCase();
+            const comment = String(l.comment || '').toLowerCase();
+            const debit = Number(l.debit) || 0;
+            return (name.includes('deposit 1') || comment.includes('deposit 1'))
+                && Math.abs(debit - deposit) < 0.50;
+          });
+          const depositLineAmount = depositLine ? Number(depositLine.debit) || 0 : null;
+          const depositPresent = depositLine != null;
+
+          coherence = ` [journal: D=$${totalDebit.toFixed(2)} C=$${totalCredit.toFixed(2)} ${balanced ? '✓ balanced' : `⚠ off by $${diff.toFixed(2)}`}; deposit line ${depositPresent ? `✓ found ($${depositLineAmount?.toFixed(2)})` : '✗ NOT found'}]`;
+        }
+
+        saved.push(location);
+        reasons[location] = `Deposit1=$${deposit.toFixed(2)}, dm_TotalDeposit=$${verifyModel.dm_TotalDeposit}, dm_OverShort=${verifyModel.dm_OverShort} (was Deposit1=$${currentDeposit.toFixed(2)})${coherence}`;
+        console.log(`[dss-save-deposit] ${location} OK — Deposit1=${verifyModel.Deposit1} dm_TotalDeposit=${verifyModel.dm_TotalDeposit} dm_OverShort=${verifyModel.dm_OverShort}${coherence}`);
+      } catch (err: any) {
+        failed.push(location);
+        reasons[location] = err.message;
+        console.error(`[dss-save-deposit] ${location} FAILED: ${err.message}`);
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+
+  return { saved, failed, reasons };
+}
+
 export async function approveDSSEntries(
   date:            string,
   locations:       string[],

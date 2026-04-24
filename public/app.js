@@ -3403,8 +3403,9 @@ function buildReconResultsHtml(summary) {
                         <td style="padding:8px;text-align:left;white-space:nowrap">${journalCell} ${coherenceCell}</td>
                         <td style="padding:8px;text-align:right">
                             <button onclick="approveLocation('${locSafe}', '${date}', ${depositAmt}, this)"
+                                title="Saves the deposit value into R365 (no status flip). Operator clicks Approve in R365 UI."
                                 style="background:#00b894;color:#0c0f14;border:none;border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:pointer;white-space:nowrap">
-                                Approve
+                                Save Deposit
                             </button>
                         </td>
                     </tr>`;
@@ -3424,7 +3425,7 @@ function buildReconResultsHtml(summary) {
 }
 
 async function approveLocation(location, date, depositAmount, btn) {
-    if (btn) { btn.disabled = true; btn.textContent = 'Approving...'; btn.style.opacity = '0.6'; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; btn.style.opacity = '0.6'; }
     try {
         const resp = await fetch('/api/reconciliation/workflow/approve', {
             method: 'POST',
@@ -3432,9 +3433,11 @@ async function approveLocation(location, date, depositAmount, btn) {
             body: JSON.stringify({ date, locations: [location], depositAmounts: { [location]: depositAmount } }),
         });
         const data = await resp.json();
+        const reason = data.reasons?.[location] || '';
         if (resp.ok && data.saved && data.saved.includes(location)) {
             if (btn) {
-                btn.textContent = '✓ Approved';
+                btn.textContent = '✓ Saved — Approve in R365';
+                btn.title = reason || 'Deposit saved. Click Approve in R365 to finish.';
                 btn.style.background = 'rgba(0,184,148,0.15)';
                 btn.style.color = '#00b894';
                 btn.style.border = '1px solid rgba(0,184,148,0.3)';
@@ -3443,6 +3446,7 @@ async function approveLocation(location, date, depositAmount, btn) {
         } else {
             if (btn) {
                 btn.textContent = 'Failed';
+                btn.title = reason || 'Save failed. See audit log for details.';
                 btn.style.background = 'rgba(255,107,107,0.15)';
                 btn.style.color = '#ff6b6b';
                 btn.disabled = false;
