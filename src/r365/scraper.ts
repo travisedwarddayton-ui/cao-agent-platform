@@ -6,6 +6,7 @@ import { chromium, type Page } from 'playwright';
 import { parse as parseCsv } from 'csv-parse/sync';
 import type { R365DailySalesResult, R365DailySalesRow } from './types.js';
 import { saveR365Result, getLatestR365Result, appendR365Rows } from './store.js';
+import { todayIsoEt } from '../toast/ingest.js';
 
 /** Convert MM/DD/YYYY → YYYY-MM-DD. Returns empty string if unparseable. */
 function toIsoDate(mmddyyyy: string): string {
@@ -123,7 +124,7 @@ async function scrapeCSV(allHistory = false): Promise<R365DailySalesResult> {
 async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult> {
   const errors: string[] = [];
   let rows: R365DailySalesRow[] = [];
-  const reportDate = new Date().toISOString().slice(0, 10);
+  const reportDate = todayIsoEt();
 
   const browser = await chromium.launch({
     headless: true,

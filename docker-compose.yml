@@ -56,6 +56,7 @@ services:
       - MONGO_URI=mongodb://cao:${MONGO_PASSWORD:-cao_platform_2026}@mongodb:27017/cao_platform?authSource=admin
       - PORT=3100
       - NODE_OPTIONS=--max-old-space-size=4096
+      - TZ=America/New_York
     deploy:
       resources:
         limits:

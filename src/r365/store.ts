@@ -12,6 +12,7 @@ import { getDb } from '../db/mongo.js';
 import type { R365DailySalesResult } from './types.js';
 import { embedR365Rows } from './embeddings.js';
 import { upsertR365Rows, getR365InRange } from '../bakery/r365_store.js';
+import { todayIsoEt, dateToBusinessDate } from '../toast/ingest.js';
 
 const COLLECTION = 'r365_daily_sales';
 
@@ -52,8 +53,9 @@ export async function appendR365Rows(rows: R365DailySalesResult['rows']): Promis
 /** Get R365 rows for last N days. Fans in across all 15 per-bakery collections. */
 export async function getRecentR365Rows(days = 7): Promise<R365DailySalesResult['rows']> {
   const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-  const cutoffStr = cutoff.toISOString().slice(0, 10);
-  const todayStr  = new Date().toISOString().slice(0, 10);
+  const cutoffYmd = String(dateToBusinessDate(cutoff));
+  const cutoffStr = `${cutoffYmd.slice(0, 4)}-${cutoffYmd.slice(4, 6)}-${cutoffYmd.slice(6, 8)}`;
+  const todayStr  = todayIsoEt();
   return (await getR365InRange(cutoffStr, todayStr)) as any;
 }
 
