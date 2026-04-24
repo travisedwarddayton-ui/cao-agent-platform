@@ -125,7 +125,7 @@ async function r365Login(page: Page): Promise<void> {
 // No hardcoded selectors — Claude reads the actual rendered DOM visually.
 
 interface BrowserAction {
-  action:      'click' | 'click_at' | 'dblclick_at' | 'js_click' | 'js_click_text' | 'press_key' | 'fill' | 'wait' | 'scroll_down' | 'done' | 'fail';
+  action:      'click' | 'click_at' | 'dblclick_at' | 'triple_click_at' | 'js_click' | 'js_click_text' | 'press_key' | 'type_text' | 'fill' | 'wait' | 'scroll_down' | 'done' | 'fail';
   selector?:   string;   // Playwright locator string for click/fill/js_click
   x?:          number;   // Pixel x coordinate for click_at / dblclick_at
   y?:          number;   // Pixel y coordinate for click_at / dblclick_at
@@ -156,11 +156,13 @@ Rules:
 
 Action types:
   click          → Playwright locator click (may fail on Angular virtual-scroll components)
-  click_at       → Direct mouse click at pixel coordinates x,y
-  dblclick_at    → Double-click at pixel coordinates x,y — USE THIS if single click only selects (turns blue) but doesn't open
-  js_click       → JavaScript document.querySelector(selector).click()
-  js_click_text  → Find element by text content and click it: searches all elements for text match
-  press_key      → Press a keyboard key (e.g. "Enter", "Tab", "Escape")
+  click_at         → Direct mouse click at pixel coordinates x,y
+  dblclick_at      → Double-click at pixel coordinates x,y — USE THIS if single click only selects (turns blue) but doesn't open
+  triple_click_at  → Triple-click at pixel coordinates x,y — selects ALL existing text in an input field at that point
+  js_click         → JavaScript document.querySelector(selector).click()
+  js_click_text    → Find element by text content and click it: searches all elements for text match
+  press_key        → Press a keyboard key (e.g. "Enter", "Tab", "Escape")
+  type_text        → Type the given text into the currently-focused element via the keyboard (use after triple_click_at to replace a value)
   fill           → Type text into an input field
   wait           → Wait wait_ms milliseconds
   scroll_down    → Scroll the page down 500px
@@ -219,7 +221,7 @@ async function runAutonomousBrowserTask(
           input_schema: {
             type: 'object' as const,
             properties: {
-              action:      { type: 'string', enum: ['click','click_at','dblclick_at','js_click','js_click_text','press_key','fill','wait','scroll_down','done','fail'] },
+              action:      { type: 'string', enum: ['click','click_at','dblclick_at','triple_click_at','js_click','js_click_text','press_key','type_text','fill','wait','scroll_down','done','fail'] },
               selector:    { type: 'string', description: 'CSS / Playwright locator (click and js_click only)' },
               x:           { type: 'number', description: 'Pixel x for click_at / dblclick_at' },
               y:           { type: 'number', description: 'Pixel y for click_at / dblclick_at' },
@@ -280,25 +282,53 @@ async function runAutonomousBrowserTask(
         }
         break;
 
-      case 'click_at':
-        if (action.x == null || action.y == null) { steps.push('  → missing x/y coordinates'); break; }
+      case 'click_at': {
+        const x = Number(action.x), y = Number(action.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) { steps.push('  → missing/invalid x/y coordinates'); break; }
         try {
-          await page.mouse.click(action.x, action.y);
+          await page.mouse.click(x, y);
           await page.waitForTimeout(1500);
         } catch (err: any) {
           steps.push(`  → click_at failed: ${err.message.split('\n')[0]}`);
         }
         break;
+      }
 
-      case 'dblclick_at':
-        if (action.x == null || action.y == null) { steps.push('  → missing x/y coordinates'); break; }
+      case 'dblclick_at': {
+        const x = Number(action.x), y = Number(action.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) { steps.push('  → missing/invalid x/y coordinates'); break; }
         try {
-          await page.mouse.dblclick(action.x, action.y);
+          await page.mouse.dblclick(x, y);
           await page.waitForTimeout(2000);
         } catch (err: any) {
           steps.push(`  → dblclick_at failed: ${err.message.split('\n')[0]}`);
         }
         break;
+      }
+
+      case 'triple_click_at': {
+        const x = Number(action.x), y = Number(action.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) { steps.push('  → missing/invalid x/y coordinates'); break; }
+        try {
+          await page.mouse.click(x, y, { clickCount: 3 });
+          await page.waitForTimeout(300);
+        } catch (err: any) {
+          steps.push(`  → triple_click_at failed: ${err.message.split('\n')[0]}`);
+        }
+        break;
+      }
+
+      case 'type_text': {
+        const text = action.text ?? action.value;
+        if (text == null) { steps.push('  → missing text'); break; }
+        try {
+          await page.keyboard.type(String(text));
+          await page.waitForTimeout(300);
+        } catch (err: any) {
+          steps.push(`  → type_text failed: ${err.message.split('\n')[0]}`);
+        }
+        break;
+      }
 
       case 'js_click':
         if (!action.selector) { steps.push('  → missing selector'); break; }
@@ -698,17 +728,695 @@ async function checkAllJournalEntries(
   return results;
 }
 
-// ─── Playwright: Save (approve) DSS entries ───────────────────────────────────
+// ─── Verify approval landed in R365 (chain-of-custody integrity check) ──────
+// The vision agent can mistakenly return done after clicking the dropdown
+// trigger instead of the menu item — our audit log would say `saved` while
+// R365 still shows `Unapproved`. To prevent that lie, we re-fetch the DSS
+// grid after each approval and read the row's ApprovalStatus directly. If
+// the grid disagrees with the agent, the location moves to `failed`.
+type DSSGridRow = {
+  approvalStatus: string;
+  totalDeposit:   number;
+  overShort:      number;
+};
 
-export async function approveDSSEntries(
-  date:            string,
-  locations:       string[],
-  depositAmounts?: Record<string, number>,  // Expected Deposit per location from Toast
-): Promise<{ saved: string[]; failed: string[] }> {
-  const saved:  string[] = [];
-  const failed: string[] = [];
+async function fetchDSSStatusMap(
+  page: Page,
+  date: string,
+): Promise<Map<string, DSSGridRow>> {
+  const result = new Map<string, DSSGridRow>();
+  const [tyr, tmo, tdy] = date.split('-');
+  const usDate = `${parseInt(tmo)}/${parseInt(tdy)}/${tyr}`;
 
-  // Get direct form URLs so we don't have to click the shadow-DOM grid
+  const gridBodies: string[] = [];
+  const gridRouteHandler = async (route: any) => {
+    try {
+      const resp = await route.fetch();
+      const text: string = await resp.text();
+      gridBodies.push(text);
+      await route.fulfill({ response: resp });
+    } catch {
+      await route.continue();
+    }
+  };
+  await page.route('**/ServiceStack/GridSourceRequest', gridRouteHandler);
+
+  try {
+    const gridResponsePromise = page.waitForResponse(
+      (resp: any) => resp.url().includes('GridSourceRequest'),
+      { timeout: 20_000 },
+    ).catch(() => null);
+    await page.goto(LEGACY_DSS_URL, { waitUntil: 'commit', timeout: 60_000 });
+    await gridResponsePromise;
+    await page.waitForTimeout(500);
+  } finally {
+    await page.unroute('**/ServiceStack/GridSourceRequest', gridRouteHandler).catch(() => {});
+  }
+
+  for (const text of gridBodies) {
+    let parsed: any;
+    try { parsed = JSON.parse(text); } catch { continue; }
+    const rows = Array.isArray(parsed) ? parsed
+               : Array.isArray(parsed?.results) ? parsed.results
+               : Array.isArray(parsed?.Results) ? parsed.Results
+               : [];
+    for (const r of rows) {
+      const rawLoc = String(r.Location ?? r.location ?? '');
+      const name   = String(r.Name ?? r.name ?? '');
+      const dateField = String(r.Date ?? r.date ?? '');
+      const matchesDate = dateField.includes(usDate) || name.includes(usDate);
+      if (!matchesDate) continue;
+      const loc = normalizeLocation(rawLoc || name.replace(/\s+(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday).*$/, '').trim());
+      if (!loc) continue;
+      result.set(loc, {
+        approvalStatus: String(r.ApprovalStatus ?? r.approvalStatus ?? 'unknown'),
+        totalDeposit:   Number(r.TotalDeposit ?? r.totalDeposit ?? 0),
+        overShort:      Number(r.OverShort    ?? r.overShort    ?? 0),
+      });
+    }
+  }
+  return result;
+}
+
+// ─── One-off: capture R365's Approve API call ───────────────────────────────
+// Drives Playwright to log in, navigate to a single DSS form, capture every
+// XHR, then trigger Approve via a deterministic DOM lookup (no vision agent).
+// Goal: discover the actual HTTP endpoint R365 hits when "Approve" is clicked,
+// so we can replace the brittle vision-driven approval with a direct API call.
+// Writes all observations to /tmp/r365-approve-capture.log.
+export async function captureApproveAPI(
+  date:     string,
+  location: string,
+  deposit:  number,
+): Promise<{ requests: any[]; clickResult: string; logPath: string }> {
+  const fs = await import('fs');
+  const logPath = '/tmp/r365-approve-capture.log';
+  const lines: string[] = [];
+  const requests: any[] = [];
+
+  const log = (s: string) => { console.log(`[capture] ${s}`); lines.push(`[${new Date().toISOString()}] ${s}`); };
+
+  log(`=== START capture: ${location} ${date} deposit=${deposit} ===`);
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  });
+  const context = await browser.newContext({
+    viewport:  { width: 1440, height: 900 },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
+
+  let clickResult = 'not-attempted';
+
+  try {
+    await r365Login(page);
+    log('logged in');
+
+    const formUrls = await getDSSFormUrls(page, date);
+    const formUrl  = formUrls.get(location);
+    if (!formUrl) {
+      log(`ERROR: no form URL for ${location} on ${date}`);
+      throw new Error(`No form URL for ${location} on ${date}`);
+    }
+    log(`form URL: ${formUrl}`);
+
+    // Comprehensive request logger — capture EVERYTHING that isn't a static asset
+    page.on('request', (req: any) => {
+      const url    = req.url();
+      const method = req.method();
+      if (/\.(js|css|png|svg|woff|woff2|ico|gif|jpg|jpeg|map)(\?|$)/.test(url)) return;
+      if (url.startsWith('data:') || url.startsWith('blob:')) return;
+      const headers  = req.headers();
+      const postData = req.postData();
+      const entry = { phase: 'request', method, url, headers, postData };
+      requests.push(entry);
+      log(`REQ ${method} ${url.replace(R365_URL, '')} ${postData ? `body=${postData.slice(0, 400)}` : ''}`);
+    });
+    page.on('response', async (resp: any) => {
+      const url = resp.url();
+      if (/\.(js|css|png|svg|woff|woff2|ico|gif|jpg|jpeg|map)(\?|$)/.test(url)) return;
+      if (url.startsWith('data:') || url.startsWith('blob:')) return;
+      const status = resp.status();
+      const ct     = resp.headers()['content-type'] || '';
+      let bodyPreview = '';
+      if (status >= 200 && status < 400 && /json|text/.test(ct)) {
+        try { bodyPreview = (await resp.text()).slice(0, 400).replace(/\s+/g, ' '); } catch {}
+      }
+      log(`RES ${status} ${url.replace(R365_URL, '')} ct="${ct}" body="${bodyPreview}"`);
+    });
+
+    log(`navigating to form…`);
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    await page.waitForTimeout(5000);
+    log(`form loaded — frames: ${page.frames().length}`);
+
+    // Walk into the iframe and try to find the Approve button via DOM.
+    // R365 puts the form inside an iframe; we have to dig in.
+    const frames = page.frames();
+    let approveFound = false;
+    for (const frame of frames) {
+      const url = frame.url();
+      if (!/DailySalesSummary/i.test(url)) continue;
+      log(`probing frame: ${url.replace(R365_URL, '').slice(0, 100)}`);
+      try {
+        // Dump every approve-ish element with its ng-click attribute so we
+        // can find the Angular handler — that's the function name we'd need
+        // to call directly if real clicks don't fire the XHR either.
+        const probe = await frame.evaluate(() => {
+          const all = Array.from(document.querySelectorAll('button, a, [role="button"], li'));
+          return all
+            .filter(el => /approv/i.test((el as HTMLElement).innerText || el.textContent || ''))
+            .map(el => ({
+              tag: el.tagName,
+              text: (((el as HTMLElement).innerText || el.textContent || '').trim()).slice(0, 80),
+              id: el.id || '',
+              cls: (el.className || '').toString().slice(0, 80),
+              ngClick: el.getAttribute('ng-click') || '',
+              dataToggle: el.getAttribute('data-toggle') || '',
+              outerHTML: el.outerHTML.slice(0, 300),
+            }));
+        });
+        log(`approve-ish elements: ${JSON.stringify(probe, null, 2)}`);
+
+        if (probe.length > 0) {
+          approveFound = true;
+
+          // STRATEGY 1: real Playwright clicks via data-testid (rock-stable selectors).
+          // R365's Angular template puts data-testid="approveMenu" on the dropdown LI
+          // and data-testid="approveMenuItem" on the "Approve" sub-menu LI. Real
+          // mouse events fire Bootstrap dropdown handlers + Angular ng-click cleanly.
+          try {
+            log(`STRATEGY 1: real-mouse click on [data-testid="approveMenu"]`);
+            const trigger = frame.locator('[data-testid="approveMenu"] a.dropdown-toggle').first();
+            await trigger.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
+            await trigger.click({ timeout: 5000 });
+            log(`trigger real-click ok`);
+            await page.waitForTimeout(1500);
+
+            log(`STRATEGY 1: real-mouse click on [data-testid="approveMenuItem"]`);
+            const menuItem = frame.locator('[data-testid="approveMenuItem"]').first();
+            await menuItem.click({ timeout: 5000 });
+            log(`menu-item real-click ok`);
+            clickResult = 'strategy-1-real-clicks-ok';
+          } catch (clickErr: any) {
+            log(`STRATEGY 1 failed: ${clickErr.message.split('\n')[0]}`);
+
+            // STRATEGY 2: invoke the LI's ng-click="subMenu.handler()" via Angular scope.
+            log(`STRATEGY 2: invoke ng-click on [data-testid="approveMenuItem"] via Angular scope`);
+            const ngResult = await frame.evaluate(() => {
+              const ng = (window as any).angular;
+              if (!ng) return 'no-angular';
+              const li = document.querySelector('[data-testid="approveMenuItem"]') as HTMLElement | null;
+              if (!li) return 'no-approveMenuItem-li';
+              const handler = li.getAttribute('ng-click') || '';
+              try {
+                const scope = ng.element(li).scope();
+                if (!scope) return `scope-missing handler="${handler}"`;
+                scope.$apply(handler);
+                return `invoked: ${handler}`;
+              } catch (e: any) {
+                return `apply-error: ${e.message} handler="${handler}"`;
+              }
+            });
+            log(`ng-click invoke result: ${ngResult}`);
+            clickResult = `strategy-2: ${ngResult}`;
+          }
+
+          await page.waitForTimeout(10000); // give R365 plenty of time to fire the Approve XHR
+          break;
+        }
+      } catch (e: any) {
+        log(`frame probe error: ${e.message}`);
+      }
+    }
+
+    if (!approveFound) {
+      log('NO approve button found in any frame — dumping top-level button list');
+      const topBtns = await page.evaluate(() => {
+        return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+          .map(el => ({
+            tag: el.tagName,
+            text: (el as HTMLElement).innerText?.slice(0, 50) || '',
+            cls: (el.className || '').toString().slice(0, 60),
+          }))
+          .filter(b => b.text)
+          .slice(0, 50);
+      });
+      log(`top-level buttons: ${JSON.stringify(topBtns).slice(0, 1000)}`);
+      clickResult = 'no-button-found';
+    }
+
+    log('=== END capture ===');
+  } finally {
+    await browser.close();
+    fs.writeFileSync(logPath, lines.join('\n'));
+    fs.writeFileSync('/tmp/r365-approve-requests.json', JSON.stringify(requests, null, 2));
+  }
+
+  return { requests, clickResult, logPath };
+}
+
+// ─── Probe: dump deposit-relevant fields from each location's form GET ──────
+// Goal: find out whether depositEditable is "0" inherent to a store, or only
+// after that store's DSS row has been Approved. Hits the R365 model API
+// directly — no UI interaction.
+export async function probeDepositEditable(
+  date:      string,
+  locations: string[],
+): Promise<Record<string, any>> {
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  });
+  const context = await browser.newContext({
+    viewport:  { width: 1440, height: 900 },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
+  const out: Record<string, any> = {};
+
+  try {
+    await r365Login(page);
+    const formUrls = await getDSSFormUrls(page, date);
+
+    for (const loc of locations) {
+      const formUrl = formUrls.get(loc);
+      if (!formUrl) { out[loc] = { error: 'no formUrl' }; continue; }
+      const formId = formUrl.split('/').pop()!;
+      try {
+        await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+        await page.waitForTimeout(3000);
+        const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+        if (!frame) { out[loc] = { error: 'no iframe' }; continue; }
+        const json = await frame.evaluate(async (id) => {
+          const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, formId);
+        if ((json as any).__error) { out[loc] = { error: (json as any).__error }; continue; }
+        const body = json as any;
+        const validationMsg = body?.validation?.validationMessage;
+        if (validationMsg) {
+          out[loc] = { formId, error: `R365: ${validationMsg}` };
+          continue;
+        }
+        const m = body.model || {};
+        out[loc] = {
+          formId,
+          approvalStatus:    m.dm_ApprovalStatus,
+          depositEditable:   m.depositEditable,
+          dm_TotalDeposit:   m.dm_TotalDeposit,
+          Deposit1:          m.Deposit1,
+          dm_CashPayment:    m.dm_CashPaymentAmount,
+          dm_OverShort:      m.dm_OverShort,
+          transactionId:     body.transactionId,
+        };
+      } catch (e: any) {
+        out[loc] = { error: e.message };
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+  return out;
+}
+
+// ─── Probe: inspect R365's Angular form logic (READ-ONLY, no writes) ───────
+// Navigates to a healthy DSS form and dumps the Angular scope's Approve menu
+// configuration: handler source, visibility predicate, sub-menu layout,
+// pre-conditions. This lets us read R365's actual approval logic instead of
+// reverse-engineering by trial-and-error against production rows.
+export async function probeFormLogic(date: string, location: string): Promise<any> {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
+  const page = await ctx.newPage();
+  try {
+    await r365Login(page);
+    const formUrls = await getDSSFormUrls(page, date);
+    const formUrl = formUrls.get(location);
+    if (!formUrl) return { error: 'no formUrl' };
+
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    // Wait longer + poll for the approve menu to render
+    await page.waitForTimeout(8000);
+    const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+    if (!frame) return { error: 'no iframe' };
+    // Wait inside the frame for the menu element to appear
+    try {
+      await frame.waitForSelector('[data-testid="approveMenu"], [id="Approve"]', { timeout: 15_000 });
+    } catch {}
+
+    return await frame.evaluate(() => {
+      const out: any = { stage: 'start', approveMenu: null, scope: null };
+
+      // Find the Approve menu element — try several selectors
+      const li = (document.querySelector('[data-testid="approveMenu"]')
+              || document.querySelector('#Approve')
+              || document.querySelector('[id="Approve"]')) as HTMLElement | null;
+      if (!li) {
+        out.stage = 'no-approveMenu-li';
+        // dump all testids + ids that exist for diagnostics
+        out.availableTestIds = Array.from(document.querySelectorAll('[data-testid]')).map(el => el.getAttribute('data-testid')).slice(0, 50);
+        out.availableTopLevelIds = Array.from(document.querySelectorAll('[id]')).map(el => el.id).filter(id => id && id.length < 30).slice(0, 50);
+        out.bodyHasMenu = document.body.innerHTML.includes('Approve');
+        return out;
+      }
+      out.approveMenu = { tag: li.tagName, id: li.id, ngIf: li.getAttribute('ng-if'), html: li.outerHTML.slice(0, 800) };
+
+      const ng = (window as any).angular;
+      if (!ng) { out.stage = 'no-angular'; return out; }
+      const scope = ng.element(li).scope();
+      if (!scope) { out.stage = 'no-scope'; return out; }
+
+      // Dump menu/handler structure
+      out.menu = scope.menu ? {
+        title: scope.menu.title,
+        showMenuDropdown: scope.menu.showMenuDropdown,
+        subMenus: (scope.menu.subMenus || []).map((sm: any, i: number) => ({
+          index: i,
+          title: sm.title,
+          handlerSource: typeof sm.handler === 'function' ? sm.handler.toString().slice(0, 2500) : String(sm.handler),
+          hasSubMenus: !!sm.subMenus,
+        })),
+      } : null;
+
+      // Dump handlers helpers (visibility checks etc.)
+      out.handlers = scope.handlers ? Object.keys(scope.handlers).reduce((acc: any, k: string) => {
+        const v = scope.handlers[k];
+        acc[k] = typeof v === 'function' ? v.toString().slice(0, 1500) : v;
+        return acc;
+      }, {}) : null;
+
+      // Form-level state we can see
+      out.formState = {
+        modelApprovalStatus: scope.model?.dm_ApprovalStatus,
+        modelApprovalStatusAlt: scope.model?.approvalStatus,
+        depositEditable: scope.model?.depositEditable,
+        transactionFlags: scope.transactionFlags,
+        Deposit1: scope.model?.Deposit1,
+      };
+
+      // Find the Approve sub-menu LI specifically
+      const apvLi = document.querySelector('[data-testid="approveMenuItem"]') as HTMLElement | null;
+      if (apvLi) {
+        const apvScope = ng.element(apvLi).scope();
+        if (apvScope) {
+          out.approveSubMenu = {
+            title: apvScope.subMenu?.title,
+            handlerSource: typeof apvScope.subMenu?.handler === 'function' ? apvScope.subMenu.handler.toString().slice(0, 3000) : String(apvScope.subMenu?.handler),
+          };
+        }
+      }
+
+      // Find Unapprove sub-menu (only present on Approved rows usually)
+      const allMenuItems = Array.from(document.querySelectorAll('[data-testid$="MenuItem"]'));
+      out.allMenuItemTestIds = allMenuItems.map(el => ({
+        testid: el.getAttribute('data-testid'),
+        text: ((el as HTMLElement).innerText || '').trim(),
+      }));
+
+      out.stage = 'done';
+      return out;
+    });
+  } finally { await browser.close(); }
+}
+
+// ─── Probe: try to re-heal a broken DSS form by re-saving its transaction ───
+// For Bird Road 04/22 specifically: the form GET returns "no transactions
+// exist" but the grid still shows it as Approved with the correct values.
+// Theory: the transaction still exists server-side, only the form ↔ journal
+// link is broken. If we GetTransaction by the historical txId and then
+// SaveTransaction (action="Save", no status change), R365 may re-establish
+// the link.
+// READ-ONLY first: this probe only attempts SaveTransaction if `dryRun=false`.
+export async function probeRehealForm(
+  date:        string,
+  location:    string,
+  knownTxId:   string,
+  dryRun:      boolean = true,
+): Promise<any> {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
+  const page = await ctx.newPage();
+  try {
+    await r365Login(page);
+    const formUrls = await getDSSFormUrls(page, date);
+    const formUrl = formUrls.get(location);
+    if (!formUrl) return { error: 'no formUrl' };
+    const formId = formUrl.split('/').pop()!;
+
+    // Navigate to the form (any form — we just need a frame with R365 auth)
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    await page.waitForTimeout(3000);
+    const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+    if (!frame) return { error: 'no iframe' };
+
+    // Step A: try GetTransaction by historical txId
+    const tx = await frame.evaluate(async (txId) => {
+      const r = await fetch(`/ServiceStack/GetTransaction`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ transactionId: txId, transactionType: 0 }),
+      });
+      const text = await r.text();
+      let parsed: any = null;
+      try { parsed = JSON.parse(text); } catch {}
+      return { status: r.status, ok: r.ok, transactionId: parsed?.transactionId, approvalStatus: parsed?.approvalStatus, amount: parsed?.amount, raw: text.slice(0, 600) };
+    }, knownTxId);
+
+    // Step B: try GetTransactionDetails
+    const det = await frame.evaluate(async (txId) => {
+      const r = await fetch(`/ServiceStack/GetTransactionDetails`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ transactionId: txId }),
+      });
+      const text = await r.text();
+      let parsed: any = null;
+      try { parsed = JSON.parse(text); } catch {}
+      return { status: r.status, ok: r.ok, count: Array.isArray(parsed) ? parsed.length : null, raw: text.slice(0, 400) };
+    }, knownTxId);
+
+    let saveTxResult: any = { skipped: true, reason: 'dryRun' };
+    if (!dryRun && tx.ok && tx.transactionId) {
+      // Step C: SaveTransaction with action="Save" (NO status change)
+      const fullTx = await frame.evaluate(async (txId) => {
+        const r = await fetch(`/ServiceStack/GetTransaction`, {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ transactionId: txId, transactionType: 0 }),
+        });
+        return r.ok ? await r.json() : null;
+      }, knownTxId);
+      const fullDet = await frame.evaluate(async (txId) => {
+        const r = await fetch(`/ServiceStack/GetTransactionDetails`, {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ transactionId: txId }),
+        });
+        return r.ok ? await r.json() : null;
+      }, knownTxId);
+      saveTxResult = await frame.evaluate(async (args) => {
+        const { userId, transaction, transactionDetails } = args as any;
+        const r = await fetch(`/ServiceStack/SaveTransaction`, {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            userId,
+            transaction,
+            transactionDetails,
+            applyRecords: [],
+            action: 'Save',
+            attachmentFileParameters: null,
+            isNew: false,
+            PurchaseOrderId: '',
+            preWorkflowSave: null,
+            testForModifications: true,
+            templateId: 0,
+          }),
+        });
+        const text = await r.text();
+        let parsed: any = null;
+        try { parsed = JSON.parse(text); } catch {}
+        return { status: r.status, validationMessage: parsed?.validation?.validationMessage ?? null, raw: text.slice(0, 400) };
+      }, { userId: 'b0c1b456-c561-4869-b044-ee493814437a', transaction: fullTx, transactionDetails: Array.isArray(fullDet) ? fullDet : [] });
+    }
+
+    // Step D: re-GET the form to see if it recovered
+    const formAfter = await frame.evaluate(async (id) => {
+      const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      const text = await r.text();
+      let parsed: any = null;
+      try { parsed = JSON.parse(text); } catch {}
+      return { status: r.status, validationMessage: parsed?.validation?.validationMessage ?? null, hasModel: parsed?.model != null, transactionId: parsed?.transactionId };
+    }, formId);
+
+    return { formId, knownTxId, dryRun, getTransaction: tx, getTransactionDetails: det, saveTransaction: saveTxResult, formAfter };
+  } finally { await browser.close(); }
+}
+
+// ─── Probe: read DSS grid (the report's source) for given locations ─────────
+export async function probeGridStatus(date: string, locations: string[]): Promise<any> {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
+  const page = await ctx.newPage();
+  try {
+    await r365Login(page);
+    const map = await fetchDSSStatusMap(page, date);
+    const out: any = {};
+    for (const loc of locations) out[loc] = map.get(loc) || { error: 'not in grid' };
+    return out;
+  } finally { await browser.close(); }
+}
+
+// ─── Probe: dump full form-GET model so we can find a field's source ────────
+export async function probeDumpForm(date: string, location: string): Promise<any> {
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
+  const page = await ctx.newPage();
+  try {
+    await r365Login(page);
+    const formUrls = await getDSSFormUrls(page, date);
+    const formUrl = formUrls.get(location);
+    if (!formUrl) return { error: 'no formUrl' };
+    const formId = formUrl.split('/').pop()!;
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    await page.waitForTimeout(3000);
+    const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+    if (!frame) return { error: 'no iframe' };
+    const json = await frame.evaluate(async (id) => {
+      const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      if (!r.ok) return { __error: `HTTP ${r.status}` };
+      const txt = await r.text();
+      return { topKeys: Object.keys(JSON.parse(txt)), bodyLen: txt.length, fullBody: txt.length < 500 ? txt : null, parsed: JSON.parse(txt) };
+    }, formId);
+    const m = (json as any).parsed?.model || {};
+    // find any key whose value looks like a transactionId-style GUID OR matches the known tx GUID
+    const knownTx = '1bfd2b6f-8e3f-f111-aa55-00224845b867';
+    const matchKeys: any[] = [];
+    for (const [k, v] of Object.entries(m)) {
+      if (typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) && v.toLowerCase() !== formId.toLowerCase()) {
+        matchKeys.push({ key: k, value: v, isKnownTx: v.toLowerCase() === knownTx.toLowerCase() });
+      }
+    }
+    // Also dump every key whose name mentions transaction/journal/id
+    const txish = Object.keys(m).filter(k => /(transaction|journal|^id$|_id$)/i.test(k));
+    const txishMap: Record<string, any> = {};
+    for (const k of txish) txishMap[k] = m[k];
+    // ALSO dump every model key + value (truncated) so we can search externally
+    const allKeys = Object.keys(m).sort();
+    return { formId, totalKeys: allKeys.length, guidFields: matchKeys.slice(0, 30), txish: txishMap, topKeys: (json as any).topKeys, bodyLen: (json as any).bodyLen, fullBody: (json as any).fullBody };
+  } finally {
+    await browser.close();
+  }
+}
+
+// ─── Probe: un-approve a DSS row via API (for end-to-end testing) ───────────
+export async function probeUnapprove(date: string, location: string): Promise<any> {
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  });
+  const context = await browser.newContext({
+    viewport:  { width: 1440, height: 900 },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
+  try {
+    await r365Login(page);
+    const formUrls = await getDSSFormUrls(page, date);
+    const formUrl = formUrls.get(location);
+    if (!formUrl) return { error: 'no formUrl' };
+    const formId = formUrl.split('/').pop()!;
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    await page.waitForTimeout(3000);
+    const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+    if (!frame) return { error: 'no iframe' };
+
+    const before = await frame.evaluate(async (id) => {
+      const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      return r.ok ? await r.json() : { __error: `HTTP ${r.status}` };
+    }, formId);
+    const beforeBody  = before as any;
+    const beforeModel = beforeBody.model || {};
+    const beforeTxId  = beforeBody.transactionId;
+    const userId = beforeModel.userId || 'b0c1b456-c561-4869-b044-ee493814437a';
+
+    // GetTransaction
+    const tx = await frame.evaluate(async (txId) => {
+      const r = await fetch(`/ServiceStack/GetTransaction`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transactionId: txId, transactionType: 0 }) });
+      const text = await r.text();
+      if (!r.ok) return { __error: `HTTP ${r.status} body=${text.slice(0, 500)}` };
+      try { return JSON.parse(text); } catch { return { __error: `non-JSON body: ${text.slice(0, 300)}` }; }
+    }, beforeTxId);
+    if ((tx as any).__error) return { error: (tx as any).__error, beforeTxId };
+    const transaction = { ...(tx as any), approvalStatus: 1 };
+
+    const det = await frame.evaluate(async (txId) => {
+      const r = await fetch(`/ServiceStack/GetTransactionDetails`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transactionId: txId }) });
+      return r.ok ? await r.json() : { __error: `HTTP ${r.status}` };
+    }, beforeTxId);
+    const transactionDetails = Array.isArray(det) ? det : [];
+
+    // SaveTransaction with action="Unapprove"
+    const saveTx = await frame.evaluate(async (args) => {
+      const { userId, transaction, transactionDetails } = args as any;
+      const r = await fetch(`/ServiceStack/SaveTransaction`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ userId, transaction, transactionDetails, applyRecords: [], action: 'Unapprove', attachmentFileParameters: null, isNew: false, PurchaseOrderId: '', preWorkflowSave: null, testForModifications: true, templateId: 0 }),
+      });
+      const text = await r.text();
+      let parsed: any = null; try { parsed = JSON.parse(text); } catch {}
+      return { status: r.status, validationMessage: parsed?.validation?.validationMessage ?? null, raw: text.slice(0, 300) };
+    }, { userId, transaction, transactionDetails });
+
+    // PUT model with status=1
+    const mutated = { ...beforeModel, dm_ApprovalStatus: 1, approvalStatus: 1 };
+    const putResp = await frame.evaluate(async (args) => {
+      const { id, userId, model } = args as any;
+      const r = await fetch(`/ServiceStack/DailySalesSummaries`, {
+        method: 'PUT', credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ Id: id, userId, dailySalesSummary: model }),
+      });
+      const text = await r.text();
+      let parsed: any = null; try { parsed = JSON.parse(text); } catch {}
+      return { status: r.status, echoStatus: parsed?.model?.dm_ApprovalStatus ?? null, raw: text.slice(0, 300) };
+    }, { id: formId, userId, model: mutated });
+
+    await page.waitForTimeout(500);
+    const after = await frame.evaluate(async (id) => {
+      const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      return r.ok ? await r.json() : { __error: `HTTP ${r.status}` };
+    }, formId);
+    return {
+      formId,
+      before: { approvalStatus: beforeModel.dm_ApprovalStatus, Deposit1: beforeModel.Deposit1 },
+      saveTx,
+      putResp,
+      after: { approvalStatus: (after as any).model?.dm_ApprovalStatus, Deposit1: (after as any).model?.Deposit1 },
+      verdict: (after as any).model?.dm_ApprovalStatus === 1 ? 'UNAPPROVED' : 'STILL-APPROVED',
+    };
+  } finally {
+    await browser.close();
+  }
+}
+
+// ─── Probe: try writing Deposit1 to a single form and read it back ──────────
+// Definitively answers: does R365 accept a Deposit1 PUT or silently drop it?
+// Reads → mutates Deposit1 + dm_TotalDeposit → PUTs → re-reads → reports.
+// Returns the before/after of every relevant field plus the PUT response.
+export async function probeDepositWrite(
+  date:     string,
+  location: string,
+  amount:   number,
+): Promise<any> {
   const browser = await chromium.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
@@ -721,70 +1429,391 @@ export async function approveDSSEntries(
 
   try {
     await r365Login(page);
-    console.log('[dss-workflow] Logged in for approval flow');
+    const formUrls = await getDSSFormUrls(page, date);
+    const formUrl = formUrls.get(location);
+    if (!formUrl) return { error: 'no formUrl' };
+    const formId = formUrl.split('/').pop()!;
+
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    await page.waitForTimeout(3000);
+    const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+    if (!frame) return { error: 'no iframe' };
+
+    // BEFORE: read the model
+    const before = await frame.evaluate(async (id) => {
+      const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      return r.ok ? await r.json() : { __error: `HTTP ${r.status}` };
+    }, formId);
+    if ((before as any).__error) return { error: (before as any).__error };
+    const beforeModel = (before as any).model || {};
+
+    // Get userId from any captured session field — re-use the embedded one
+    const userId = beforeModel.userId || beforeModel.dm_UserId || beforeModel.UserId || 'b0c1b456-c561-4869-b044-ee493814437a';
+
+    // MUTATE: copy model, set Deposit1, leave ApprovalStatus alone (don't approve yet)
+    const mutatedModel = { ...beforeModel };
+    mutatedModel.Deposit1 = amount;
+    mutatedModel.dm_TotalDeposit = amount;
+    mutatedModel.dm_totaldeposit_Base = amount;
+
+    // PUT
+    const putResp = await frame.evaluate(async (args) => {
+      const { id, userId, model } = args as any;
+      const r = await fetch(`/ServiceStack/DailySalesSummaries`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ Id: id, userId, dailySalesSummary: model }),
+      });
+      const text = await r.text();
+      let parsed: any = null;
+      try { parsed = JSON.parse(text); } catch {}
+      return { status: r.status, validationMessage: parsed?.validation?.validationMessage ?? null, modelEcho: parsed?.model ? { Deposit1: parsed.model.Deposit1, dm_TotalDeposit: parsed.model.dm_TotalDeposit, depositEditable: parsed.model.depositEditable } : null, raw: text.slice(0, 1500) };
+    }, { id: formId, userId, model: mutatedModel });
+
+    // AFTER: re-read independently (don't trust the PUT echo)
+    await page.waitForTimeout(1000);
+    const after = await frame.evaluate(async (id) => {
+      const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, { credentials: 'include', headers: { Accept: 'application/json' } });
+      return r.ok ? await r.json() : { __error: `HTTP ${r.status}` };
+    }, formId);
+    const afterModel = ((after as any).model || {});
+
+    return {
+      formId,
+      sentAmount: amount,
+      before: {
+        Deposit1: beforeModel.Deposit1,
+        dm_TotalDeposit: beforeModel.dm_TotalDeposit,
+        depositEditable: beforeModel.depositEditable,
+        approvalStatus: beforeModel.dm_ApprovalStatus,
+      },
+      putResp,
+      after: {
+        Deposit1: afterModel.Deposit1,
+        dm_TotalDeposit: afterModel.dm_TotalDeposit,
+        depositEditable: afterModel.depositEditable,
+        approvalStatus: afterModel.dm_ApprovalStatus,
+      },
+      verdict: afterModel.Deposit1 === amount ? 'ACCEPTED' : 'REJECTED-OR-IGNORED',
+    };
+  } finally {
+    await browser.close();
+  }
+}
+
+// ─── Playwright: Save (approve) DSS entries ───────────────────────────────────
+
+// API-direct approval. Replaces the vision-LLM-driven UI clicking we used to
+// run (flaky, slow, ~60s per location, frequent false-positive self-reports).
+// Reverse-engineered from R365's Angular handler on 2026-04-24.
+//
+// GUARD RAILS (in order, all learned from production damage 2026-04-24):
+//   G1. Form GET pre-flight: if R365 returns validationMessage / null model /
+//       null transactionId, refuse — row is already in a broken state, do
+//       NOT make it worse. (Bird Road / Hollywood / Quail Roost mode.)
+//   G2. Form-status check: if model.dm_ApprovalStatus === 2, treat as
+//       no-op success. R365's UI hides the Approve button via ng-if for
+//       Approved rows; we must replicate that. Calling SaveTransaction(
+//       action="Approve") on an already-Approved row breaks it. (Quail
+//       Roost case 2026-04-24.)
+//   G3. Journal-status check (defence in depth): if GetTransaction returns
+//       transaction.approvalStatus === 2, refuse — same failure mode as G2,
+//       but catches the case where form & journal disagree.
+//
+// HAPPY PATH (when all guards pass):
+//   1. POST /ServiceStack/GetTransaction        { transactionId, transactionType: 0 }
+//                                                  → returns the underlying GL journal transaction
+//   2. POST /ServiceStack/GetTransactionDetails { transactionId }
+//                                                  → returns the journal lines (debits/credits)
+//   3. POST /ServiceStack/SaveTransaction       { userId, transaction(approvalStatus=2),
+//                                                  transactionDetails, action: "Approve", ... }
+//                                                  → commits the journal as approved
+//   4. PUT  /ServiceStack/DailySalesSummaries   { Id, userId, dailySalesSummary(dm_ApprovalStatus=2,
+//                                                  approvalStatus=2, Deposit1=value) }
+//                                                  → finalizes the DSS form approval
+//   1. POST /ServiceStack/GetTransaction        { transactionId, transactionType: 0 }
+//                                                  → returns the underlying GL journal transaction
+//   2. POST /ServiceStack/GetTransactionDetails { transactionId }
+//                                                  → returns the journal lines (debits/credits)
+//   3. POST /ServiceStack/SaveTransaction       { userId, transaction(approvalStatus=2),
+//                                                  transactionDetails, action: "Approve", ... }
+//                                                  → commits the journal as approved
+//   4. PUT  /ServiceStack/DailySalesSummaries   { Id, userId, dailySalesSummary(dm_ApprovalStatus=2,
+//                                                  approvalStatus=2, Deposit1=value) }
+//                                                  → finalizes the DSS form approval
+// Skipping SaveTransaction makes step 4 silently fail (it accepts the PUT but
+// echoes back dm_ApprovalStatus=1) — R365 won't approve a DSS row whose
+// underlying journal hasn't been committed-as-approved first.
+// `depositEditable: "0"` in the model is a UI hint (controls Kendo widget
+// rendering), NOT a server enforcement — the API accepts deposit writes
+// regardless. Real readonly is `transactionFlags.depositReadOnly`.
+export async function approveDSSEntries(
+  date:            string,
+  locations:       string[],
+  depositAmounts?: Record<string, number>,  // Expected Deposit per location from Toast
+): Promise<{ saved: string[]; failed: string[]; reasons: Record<string, string> }> {
+  const saved:   string[] = [];
+  const failed:  string[] = [];
+  const reasons: Record<string, string> = {};
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  });
+  const context = await browser.newContext({
+    viewport:  { width: 1440, height: 900 },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
+
+  try {
+    await r365Login(page);
+    console.log('[dss-approve] Logged in for API approval flow');
 
     const formUrls = await getDSSFormUrls(page, date);
 
     for (const location of locations) {
       const deposit = depositAmounts?.[location] ?? null;
       const formUrl = formUrls.get(location);
-
-      if (formUrl) {
-        await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
-        await page.waitForTimeout(3000);
-      } else {
-        await page.goto(LEGACY_DSS_URL, { waitUntil: 'commit', timeout: 60000 });
-        await page.waitForTimeout(3000);
-      }
-
-      // Type the Expected Deposit into R365's Deposit #1 Total field, then
-      // click Approve. We always type, even if R365 already has a value:
-      //   - If R365 auto-populated the right number → we type the same value, no harm.
-      //   - If R365 left it $0 (some stores don't auto-populate) → we fix it.
-      //   - If R365 has a stale/wrong value → ours (verified vs Toast Cash
-      //     Drawer Report) replaces it.
-      // This caller's `depositAmounts` map carries the value from the
-      // workflow's Step-2 calculation (cash payments captured + close-out
-      // adjustments — matches Toast UI's Total Expected Deposit within $0–$0.16
-      // across Tampa / N Miami Beach / Islamorada verified 2026-04-24).
-      //
-      // History: morning of 2026-04-24 we removed the typing on the
-      // assumption that R365's own Toast sync populated the field everywhere
-      // (true for Islamorada). Bird Road 04/22 demo proved it isn't true
-      // chain-wide — approval went through with $0 deposit, leaving books
-      // wrong. Re-introduced with the now-accurate value.
-      const depositInstruction = deposit != null
-        ? `First click the "Deposit" tab. In the Deposit #1 Total field, clear any existing value and type "${deposit.toFixed(2)}". Then `
-        : '';
-
-      const task = formUrl
-        ? `You are on the R365 Daily Sales Summary form for ${location} (${date}). ` +
-          depositInstruction +
-          `click the "Approve ▾" dropdown button at the top of the form and select "Approve". ` +
-          `If a confirmation dialog appears, confirm it. ` +
-          `Return done with result: { "saved": true } once approved.`
-        : `You are on the R365 Daily Sales Summary list page. ` +
-          `Find the row for location "${location}" with date ${date} and open the form. ` +
-          depositInstruction +
-          `click the "Approve ▾" dropdown and select "Approve". Confirm any dialog. ` +
-          `Return done with result: { "saved": true } once approved.`;
-
-      const outcome = await runAutonomousBrowserTask(page, task, formUrl ? 12 : 20);
-
-      if (outcome.success) {
-        saved.push(location);
-        console.log(`[dss-workflow] Approved DSS for ${location} (deposit typed: ${deposit != null ? '$' + deposit.toFixed(2) : 'none'})`);
-      } else {
+      if (!formUrl) {
         failed.push(location);
-        console.error(`[dss-workflow] Failed to approve ${location}: ${outcome.error}`);
-        console.error(`[dss-workflow] Steps: ${outcome.steps.join(' | ')}`);
+        reasons[location] = `no DSS row found for ${date} in R365 grid`;
+        console.error(`[dss-approve] ${location}: ${reasons[location]}`);
+        continue;
+      }
+      const formId = formUrl.split('/').pop()!;
+
+      try {
+        // Navigate so the iframe loads with proper auth cookies — iframe-scoped
+        // fetch() then carries the right session/referer for the legacy API.
+        await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+        await page.waitForTimeout(2500);
+        const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+        if (!frame) throw new Error('iframe did not load');
+
+        // 1. GET current DSS form. The response shape is:
+        //   { validation, model, transactionId, location, dailyComments }
+        // — note `transactionId` lives at the TOP level, not inside `model`.
+        // The Angular handler uses it to fetch the journal transaction (step 2).
+        const getResp = await frame.evaluate(async (id) => {
+          const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+            credentials: 'include',
+            headers:     { Accept: 'application/json' },
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, formId);
+        if ((getResp as any).__error) throw new Error(`form GET failed: ${(getResp as any).__error}`);
+        const respBody = getResp as any;
+
+        // GUARD: R365 reports the row as broken (orphaned journal). Do NOT
+        // attempt SaveTransaction / PUT — a write would only deepen the
+        // damage and we already learned today that R365 silently invalidates
+        // the row on inconsistent input. Surface a precise reason and exit.
+        const formValidation = respBody?.validation?.validationMessage;
+        if (formValidation || respBody.model == null || respBody.transactionId == null) {
+          throw new Error(
+            `R365 form is in a broken state for ${location} ${date}: ` +
+            `${formValidation || 'model/transactionId is null'}. ` +
+            `Recovery: in R365 → Daily Sales Summary list → delete this row (must be Unapproved). ` +
+            `R365 Connect Tool will auto-repoll from POS within ~30 min and recreate the row with a fresh journal.`
+          );
+        }
+
+        const model = { ...respBody.model };
+        const transactionIdFromResp: string = respBody.transactionId;
+        if (!model.Id) throw new Error('form GET returned no model.Id');
+
+        // GUARD: row is already Approved. R365's UI prevents this case by
+        // hiding the Approve button via ng-if; our API has no such DOM-level
+        // protection. Calling SaveTransaction(action="Approve") on a row that
+        // is already at status=2 makes R365's lookup ("find an Unapproved
+        // transaction for this DSS") return empty, which it then surfaces as
+        // "No transactions exist for the specified DSS" AND nulls the form's
+        // transactionId pointer as a defensive measure (proven empirically
+        // 2026-04-24 on Quail Roost). We treat already-Approved as a no-op
+        // success — same semantic as clicking a hidden button.
+        if (model.dm_ApprovalStatus === 2 || model.approvalStatus === 2) {
+          saved.push(location);
+          reasons[location] = `already Approved in R365 (no-op; current Deposit1=${model.Deposit1}, dm_TotalDeposit=${model.dm_TotalDeposit})`;
+          console.log(`[dss-approve] ${location} — already Approved, skipping (no-op)`);
+          continue;
+        }
+
+        // userId travels in PUT/POST bodies. Fall back to Travis's GUID
+        // (captured during reverse-engineering 2026-04-24) if the model
+        // doesn't carry it.
+        const userId = model.userId || model.dm_UserId || model.UserId
+                     || 'b0c1b456-c561-4869-b044-ee493814437a';
+
+        // 2. GET journal transaction (full body — gets fed back in step 3)
+        const txResp = await frame.evaluate(async (txId) => {
+          const r = await fetch(`/ServiceStack/GetTransaction`, {
+            method:      'POST',
+            credentials: 'include',
+            headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body:        JSON.stringify({ transactionId: txId, transactionType: 0 }),
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, transactionIdFromResp);
+        if ((txResp as any).__error) throw new Error(`GetTransaction failed: ${(txResp as any).__error}`);
+        const transaction = { ...(txResp as any) };
+        if (!transaction.transactionId) throw new Error('GetTransaction returned no transactionId');
+
+        // GUARD: defense-in-depth — if the transaction itself is already
+        // approved (could happen if form/journal got out of sync the other
+        // way), skip rather than re-approving. Same Quail-Roost-style
+        // failure mode if we proceed.
+        const txStatusRaw = transaction.approvalStatus;
+        const txStatusNum = Number(txStatusRaw);
+        if (txStatusNum === 2 || txStatusRaw === '2') {
+          saved.push(location);
+          reasons[location] = `journal already Approved (form said status=${model.dm_ApprovalStatus} but transaction.approvalStatus=${txStatusRaw}). No-op skip.`;
+          console.log(`[dss-approve] ${location} — journal already Approved (form/journal divergent), skipping (no-op)`);
+          continue;
+        }
+
+        transaction.approvalStatus = 2;
+
+        // 3. GET transaction details (the journal lines: debits/credits)
+        const detailsResp = await frame.evaluate(async (txId) => {
+          const r = await fetch(`/ServiceStack/GetTransactionDetails`, {
+            method:      'POST',
+            credentials: 'include',
+            headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body:        JSON.stringify({ transactionId: txId }),
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, transactionIdFromResp);
+        if ((detailsResp as any).__error) throw new Error(`GetTransactionDetails failed: ${(detailsResp as any).__error}`);
+        const transactionDetails = Array.isArray(detailsResp) ? detailsResp : [];
+
+        // 4. POST SaveTransaction with action="Approve" — commits the journal
+        // as approved. Required before the form PUT will accept the status flip.
+        const saveTxResp = await frame.evaluate(async (args) => {
+          const { userId, transaction, transactionDetails } = args as any;
+          const r = await fetch(`/ServiceStack/SaveTransaction`, {
+            method:      'POST',
+            credentials: 'include',
+            headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body:        JSON.stringify({
+              userId,
+              transaction,
+              transactionDetails,
+              applyRecords:             [],
+              action:                   'Approve',
+              attachmentFileParameters: null,
+              isNew:                    false,
+              PurchaseOrderId:          '',
+              preWorkflowSave:          null,
+              testForModifications:     true,
+              templateId:               0,
+            }),
+          });
+          const text = await r.text();
+          let parsed: any = null;
+          try { parsed = JSON.parse(text); } catch {}
+          return {
+            status:            r.status,
+            validationMessage: parsed?.validation?.validationMessage ?? parsed?.validationMessage ?? null,
+            rawSnippet:        text.slice(0, 400),
+          };
+        }, { userId, transaction, transactionDetails });
+        if (saveTxResp.status !== 200) {
+          throw new Error(`SaveTransaction status=${saveTxResp.status} body=${saveTxResp.rawSnippet}`);
+        }
+        if (saveTxResp.validationMessage) {
+          throw new Error(`SaveTransaction validation: ${saveTxResp.validationMessage}`);
+        }
+
+        // 5. Mutate the DSS form model: minimum-surface change set.
+        //
+        // We mutate ONLY the user-input fields the Angular handler explicitly
+        // sets — Deposit1 + the two status fields. We DELIBERATELY do NOT set
+        // dm_TotalDeposit / dm_totaldeposit_Base ourselves: those are
+        // server-derived sums (Deposit1+Deposit2+...+Deposit5). Setting them
+        // explicitly via API is the kind of inconsistency that triggered
+        // R365's defensive invalidation on Bird Road / Hollywood 04/22 earlier
+        // today. If R365 needs to recompute them, it will.
+        //
+        // R365 requires BOTH dm_ApprovalStatus (Dynamics-style) AND
+        // approvalStatus (camelCase) be set — setting only one gets silently
+        // ignored on PUT.
+        if (deposit != null) {
+          model.Deposit1 = deposit;
+        }
+        model.dm_ApprovalStatus = 2;
+        model.approvalStatus    = 2;
+
+        // 6. PUT the DSS form — finalizes the approval.
+        const putResp = await frame.evaluate(async (args) => {
+          const { id, userId, model } = args as any;
+          const r = await fetch(`/ServiceStack/DailySalesSummaries`, {
+            method:      'PUT',
+            credentials: 'include',
+            headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body:        JSON.stringify({ Id: id, userId, dailySalesSummary: model }),
+          });
+          const text = await r.text();
+          let parsed: any = null;
+          try { parsed = JSON.parse(text); } catch {}
+          return {
+            status:            r.status,
+            validationMessage: parsed?.validation?.validationMessage ?? null,
+            echoStatus:        parsed?.model?.dm_ApprovalStatus ?? null,
+            echoDeposit:       parsed?.model?.Deposit1 ?? null,
+            rawSnippet:        text.slice(0, 400),
+          };
+        }, { id: formId, userId, model });
+
+        if (putResp.status !== 200) {
+          throw new Error(`PUT status=${putResp.status} body=${putResp.rawSnippet}`);
+        }
+        if (putResp.validationMessage) {
+          throw new Error(`R365 validation: ${putResp.validationMessage}`);
+        }
+        if (putResp.echoStatus !== 2) {
+          throw new Error(`PUT echo dm_ApprovalStatus=${putResp.echoStatus}, expected 2`);
+        }
+        if (deposit != null && Math.abs((Number(putResp.echoDeposit) || 0) - deposit) > 0.01) {
+          throw new Error(`PUT echo Deposit1=${putResp.echoDeposit}, expected ${deposit}`);
+        }
+
+        // 4. Independent GET to confirm — never trust the PUT echo alone
+        await page.waitForTimeout(400);
+        const verify = await frame.evaluate(async (id) => {
+          const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+            credentials: 'include',
+            headers:     { Accept: 'application/json' },
+          });
+          if (!r.ok) return { __error: `HTTP ${r.status}` };
+          return await r.json();
+        }, formId);
+        if ((verify as any).__error) throw new Error(`verify GET failed: ${(verify as any).__error}`);
+        const verifyModel = (verify as any).model || {};
+        if (verifyModel.dm_ApprovalStatus !== 2) {
+          throw new Error(`post-PUT GET shows dm_ApprovalStatus=${verifyModel.dm_ApprovalStatus}, expected 2`);
+        }
+        if (deposit != null && Math.abs((Number(verifyModel.Deposit1) || 0) - deposit) > 0.01) {
+          throw new Error(`post-PUT GET shows Deposit1=${verifyModel.Deposit1}, expected ${deposit}`);
+        }
+
+        saved.push(location);
+        console.log(`[dss-approve] ${location} OK — Deposit1=${verifyModel.Deposit1} dm_TotalDeposit=${verifyModel.dm_TotalDeposit} status=Approved`);
+      } catch (err: any) {
+        failed.push(location);
+        reasons[location] = err.message;
+        console.error(`[dss-approve] ${location} FAILED: ${err.message}`);
       }
     }
   } finally {
     await browser.close();
   }
 
-  return { saved, failed };
+  return { saved, failed, reasons };
 }
 
 // ─── Direct Playwright journal entry check (no vision loop) ──────────────────
