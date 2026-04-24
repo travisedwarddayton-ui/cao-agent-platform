@@ -982,25 +982,27 @@ export async function* runDSSWorkflow(
       let totalTax = 0;
       let fullDayCashPayments = 0;
       let nonCashPayments = 0;
-      const orderCash: Array<{ closedMs: number; amount: number }> = [];
+      // Build cash payment list, EXCLUDING voided payments. Toast UI's Cash
+      // Drawer Report excludes Status=VOIDED rows from "Cash Payments" — we
+      // must do the same. Verified 2026-04-24: Islamorada 04/23 had a $36.87
+      // voided cash payment; including it threw the deposit off by exactly
+      // that amount.
+      let totalCashPayments = 0;
       for (const o of orders) {
         if (o.voided || o.deleted) continue;
-        let orderCashAmt = 0;
         for (const c of o.checks) {
+          if ((c as any).deleted) continue;
           net     += c.amount    || 0;
           totalTax += (c as any).taxAmount || 0;
           for (const p of (c.payments || [])) {
+            if ((p as any).paymentStatus === 'VOIDED') continue;
             if ((p as any).type === 'CASH') {
-              orderCashAmt        += (p as any).amount || 0;
-              fullDayCashPayments += (p as any).amount || 0;
+              totalCashPayments    += (p as any).amount || 0;
+              fullDayCashPayments  += (p as any).amount || 0;
             } else {
               nonCashPayments += (p as any).amount || 0;
             }
           }
-        }
-        if (orderCashAmt > 0) {
-          const closedMs = o.closedDate ? new Date(o.closedDate).getTime() : 0;
-          orderCash.push({ closedMs, amount: orderCashAmt });
         }
       }
       net = Math.round(net * 100) / 100;
@@ -1010,55 +1012,22 @@ export async function* runDSSWorkflow(
       yield { type: 'check_line', location: loc, label: 'Toast Net Sales', value: `$${net.toFixed(2)}`, flag: 'info' };
       yield { type: 'check_line', location: loc, label: 'Match',           value: match ? '✓ match' : '✗ mismatch', flag: match ? 'ok' : 'warn' };
 
-      // Receipt Expected Deposit: use the first drawer session (session 1).
-      // When multiple CLOSE_OUT_OVERAGE entries exist, the first one (chronologically)
-      // marks the end of the main/AM session — which is the one actually deposited.
-      // Single-session locations: Total = Receipt, no splitting needed.
-      // Per: https://doc.toasttab.com/doc/devguide/apiCalculatingExpectedCashDeposits.html
-      const sortedEntries = [...cashEntries].sort(
-        (a, b) => new Date(a.date ?? 0).getTime() - new Date(b.date ?? 0).getTime()
-      );
-      const closeOuts = sortedEntries.filter(e => e.type === 'CLOSE_OUT_OVERAGE');
-
-      let expectedDeposit: number;
-      if (closeOuts.length >= 2) {
-        // Multi-session: use only orders/entries up to the first close-out
-        const s1BoundaryMs = new Date(closeOuts[0].date ?? 0).getTime();
-        const s1Cash = orderCash
-          .filter(o => o.closedMs > 0 && o.closedMs <= s1BoundaryMs)
-          .reduce((s, o) => s + o.amount, 0);
-        const s1EntryAdj = sortedEntries
-          .filter(e => e.type !== 'CASH_COLLECTED' && new Date(e.date ?? 0).getTime() <= s1BoundaryMs)
-          .reduce((s, e) => s + (e.amount || 0), 0);
-        expectedDeposit = Math.round((s1Cash + s1EntryAdj) * 100) / 100;
-      } else {
-        // Single session: total cash payments + all entry adjustments
-        const cashPayments = orderCash.reduce((s, o) => s + o.amount, 0);
-        const entryAdjustments = sortedEntries
-          .filter(e => e.type !== 'CASH_COLLECTED')
-          .reduce((s, e) => s + (e.amount || 0), 0);
-        expectedDeposit = Math.round((cashPayments + entryAdjustments) * 100) / 100;
-      }
+      // Expected Deposit = day-total cash + day-total entry adjustments.
+      //
+      // The bank deposit is the SUM of cash from every drawer session for
+      // the day — matches Toast UI's "Total" column on the Cash Drawer
+      // Report. We previously had a "multi-session split" that only counted
+      // the first session when ≥2 CLOSE_OUT_OVERAGE entries existed; that
+      // dropped the entire afternoon/evening at busy stores. Verified
+      // 2026-04-24 against N Miami Beach 04/22:
+      //   $1,618.59 cash + (-$118.59 adjustments) = $1,500.00 ✓
+      // (Old multi-session code returned $931 for the same day.)
+      const entryAdjustments = cashEntries
+        .filter(e => e.type !== 'CASH_COLLECTED')
+        .reduce((s, e) => s + (e.amount || 0), 0);
+      const expectedDeposit = Math.round((totalCashPayments + entryAdjustments) * 100) / 100;
       depositMap.set(loc, expectedDeposit);
-      // We do NOT surface a "Cash Sales" / "Expected Deposit" row here.
-      //
-      // Two reasons:
-      //   1. The number we can compute from /orders/v2/ordersBulk is the sum
-      //      of every CASH-tendered payment for the location ($544 for
-      //      Islamorada 04/23). Toast UI and R365 both show the *drawer-
-      //      attributed* deposit ($507 — about $37 less because some cash
-      //      moves outside an open drawer session: handheld terminals,
-      //      manager overrides, etc). The drawer-attribution data isn't
-      //      exposed through Toast's public API.
-      //   2. R365's own nightly Toast sync already pulls the correct $507
-      //      into the DSS form's Deposit field. The reconciliation flow
-      //      no longer types our number into R365 (fixed earlier today),
-      //      so this value isn't needed for the approval click path.
-      //
-      // Showing $544 next to a clean Net Sales match made Carlos doubt the
-      // tool — surfaced 2026-04-24 demo prep. The internal coherence check
-      // below still uses `expectedDeposit` for sanity-validation; we just
-      // don't render it as its own line in the streaming feed.
+      yield { type: 'check_line', location: loc, label: 'Expected Deposit', value: `$${expectedDeposit.toFixed(2)}`, flag: 'info' };
 
       // Non-cash tenders (tax-adjusted to pre-tax scale to match net sales).
       // non-cash payments from Toast include tax; net sales don't.
@@ -1071,11 +1040,8 @@ export async function* runDSSWorkflow(
       nonCashMap.set(loc, nonCashNet);
 
       // Coherence: net ≈ full-day cash deposit + non-cash (pre-tax).
-      // Use full-day cash (not session-split) because non-cash is also full-day.
-      const fullDayEntryAdj = sortedEntries
-        .filter(e => e.type !== 'CASH_COLLECTED')
-        .reduce((s, e) => s + (e.amount || 0), 0);
-      const fullDayDeposit = Math.round((fullDayCashPayments + fullDayEntryAdj) * 100) / 100;
+      // entryAdjustments is the same sum that drives Expected Deposit above.
+      const fullDayDeposit = Math.round((fullDayCashPayments + entryAdjustments) * 100) / 100;
       const coherenceDiff  = Math.abs(net - fullDayDeposit - nonCashNet);
       const coherenceTol   = Math.max(20, net * 0.08);   // 8% or $20, whichever larger
       const coherenceOk    = coherenceDiff <= coherenceTol;
