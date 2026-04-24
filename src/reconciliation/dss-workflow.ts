@@ -206,31 +206,47 @@ async function runAutonomousBrowserTask(
         model:      'claude-sonnet-4-6',
         max_tokens: 800,
         system:     BROWSER_AGENT_SYSTEM,
-        messages:   [{
-          role:    'user',
-          content: [
-            {
-              type:   'image',
-              source: { type: 'base64', media_type: 'image/jpeg', data: screenshot.toString('base64') },
-            },
-            {
-              type: 'text',
-              text: `Task: ${task}${historyText}\nWhat is the next action?`,
-            },
-          ],
-        }],
+        messages:   [
+          {
+            role:    'user',
+            content: [
+              {
+                type:   'image',
+                source: { type: 'base64', media_type: 'image/jpeg', data: screenshot.toString('base64') },
+              },
+              {
+                type: 'text',
+                text: `Task: ${task}${historyText}\nWhat is the next action?`,
+              },
+            ],
+          },
+          // Prefill forces Claude to continue in JSON mode. Without this,
+          // claude-sonnet-4-6 occasionally outputs natural-language reasoning
+          // ("Looking at the screenshot, I see...") instead of the required
+          // JSON object — observed 2026-04-24 on Bird Road approval step 2.
+          // The leading `{` is prepended to the response below before parsing.
+          { role: 'assistant', content: '{' },
+        ],
       });
-      raw = (resp.content[0] as any).text?.trim() || '{}';
+      const generated = (resp.content[0] as any).text?.trim() || '';
+      raw = '{' + generated;
     } catch (err: any) {
       return { success: false, error: `Claude API error: ${err.message}`, steps };
     }
 
     let action: BrowserAction;
     try {
+      // Defensive parse: prefer the first balanced JSON object. Greedy match
+      // (first `{` to last `}`) survives the prefill plus any trailing text.
       const jsonMatch = raw.match(/\{[\s\S]*\}/);
       action = JSON.parse(jsonMatch?.[0] || '{}') as BrowserAction;
-    } catch {
-      return { success: false, error: `Claude returned non-JSON: ${raw.slice(0, 200)}`, steps };
+    } catch (e: any) {
+      // Log the FULL response so we can diagnose. Step count tells us how far
+      // we got. Returning failure stops the flow — the route then marks the
+      // audit event as 'failed' with this error text.
+      console.error(`[browser-agent] JSON parse failure on step ${steps.length + 1}: ${e.message}`);
+      console.error(`[browser-agent] Raw response (first 500 chars): ${raw.slice(0, 500)}`);
+      return { success: false, error: `Claude returned non-JSON on step ${steps.length + 1}: ${raw.slice(0, 200)}`, steps };
     }
 
     steps.push(`${action.action}: ${action.description}`);
