@@ -930,12 +930,18 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   try {
     const result = await approveDSSEntries(targetDate, locations, depositAmounts);
 
-    // Update each event with its outcome.
+    // Update each event with its outcome. Failure reason comes from
+    // approveDSSEntries' per-location reasons map so the audit log records
+    // the actual R365 message (or our pre-flight guard's diagnosis), not a
+    // generic placeholder.
     for (const location of locations) {
       const eventId = eventByLocation[location];
       if (!eventId) continue;
       const status = result.saved.includes(location) ? 'saved' as const : 'failed' as const;
-      await completeApprovalAttempt(eventId, status, status === 'failed' ? 'vision agent did not return success — see server logs for step trace' : null)
+      const reason = status === 'failed'
+        ? (result.reasons?.[location] || 'R365 API approval failed (no reason captured)')
+        : null;
+      await completeApprovalAttempt(eventId, status, reason)
         .catch(e => console.error(`[approve audit] failed to mark ${eventId} ${status}: ${e.message}`));
     }
 
