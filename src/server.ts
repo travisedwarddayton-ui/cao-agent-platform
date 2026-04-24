@@ -821,7 +821,11 @@ app.get('/api/ops/dashboard', async (req, res) => {
       fetchedAt: new Date().toISOString(),
     };
 
-    cacheSet('ops:dashboard', result, 5 * 60 * 1000);
+    // 30s cache — balances DB load (one ranking aggregation per 30s) against
+    // the AJAX tile feeling live (numbers update within ~45s of new orders
+    // landing in the per-bakery collections via the 3-min Toast delta poller).
+    // Was 5 min; that made tiles look static for up to 5 min between updates.
+    cacheSet('ops:dashboard', result, 30 * 1000);
     const took = Date.now() - tStart;
     if (took > 2000) console.warn(`[/api/ops/dashboard] slow build: ${took}ms`);
     res.json(result);
