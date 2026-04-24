@@ -1040,13 +1040,25 @@ export async function* runDSSWorkflow(
         expectedDeposit = Math.round((cashPayments + entryAdjustments) * 100) / 100;
       }
       depositMap.set(loc, expectedDeposit);
-      // Renamed to "Cash Sales" because this number — sum of cash payments
-      // from the Orders API — is not the same as Toast UI's "Expected Deposit"
-      // on the Cash Drawer Report (which is per-drawer-shift attribution and
-      // typically lower by the value of cash payments processed outside the
-      // drawer's open session). R365's own Toast sync populates the canonical
-      // deposit number; we surface this Cash Sales figure for context only.
-      yield { type: 'check_line', location: loc, label: 'Cash Sales', value: `$${expectedDeposit.toFixed(2)}`, flag: 'info' };
+      // We do NOT surface a "Cash Sales" / "Expected Deposit" row here.
+      //
+      // Two reasons:
+      //   1. The number we can compute from /orders/v2/ordersBulk is the sum
+      //      of every CASH-tendered payment for the location ($544 for
+      //      Islamorada 04/23). Toast UI and R365 both show the *drawer-
+      //      attributed* deposit ($507 — about $37 less because some cash
+      //      moves outside an open drawer session: handheld terminals,
+      //      manager overrides, etc). The drawer-attribution data isn't
+      //      exposed through Toast's public API.
+      //   2. R365's own nightly Toast sync already pulls the correct $507
+      //      into the DSS form's Deposit field. The reconciliation flow
+      //      no longer types our number into R365 (fixed earlier today),
+      //      so this value isn't needed for the approval click path.
+      //
+      // Showing $544 next to a clean Net Sales match made Carlos doubt the
+      // tool — surfaced 2026-04-24 demo prep. The internal coherence check
+      // below still uses `expectedDeposit` for sanity-validation; we just
+      // don't render it as its own line in the streaming feed.
 
       // Non-cash tenders (tax-adjusted to pre-tax scale to match net sales).
       // non-cash payments from Toast include tax; net sales don't.
