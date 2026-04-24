@@ -1027,7 +1027,12 @@ export async function* runDSSWorkflow(
         .reduce((s, e) => s + (e.amount || 0), 0);
       const expectedDeposit = Math.round((totalCashPayments + entryAdjustments) * 100) / 100;
       depositMap.set(loc, expectedDeposit);
-      yield { type: 'check_line', location: loc, label: 'Expected Deposit', value: `$${expectedDeposit.toFixed(2)}`, flag: 'info' };
+      // Surface the deposit derivation so the reader can audit:
+      //   Cash Payments + Cash Adjustments = Expected Deposit
+      const adjFmt = entryAdjustments >= 0 ? `+$${entryAdjustments.toFixed(2)}` : `-$${Math.abs(entryAdjustments).toFixed(2)}`;
+      yield { type: 'check_line', location: loc, label: 'Cash Payments',     value: `$${totalCashPayments.toFixed(2)}`, flag: 'info' };
+      yield { type: 'check_line', location: loc, label: 'Cash Adjustments',  value: adjFmt, flag: 'info' };
+      yield { type: 'check_line', location: loc, label: 'Expected Deposit',  value: `$${expectedDeposit.toFixed(2)}`, flag: 'info' };
 
       // Non-cash tenders (tax-adjusted to pre-tax scale to match net sales).
       // non-cash payments from Toast include tax; net sales don't.
@@ -1046,11 +1051,17 @@ export async function* runDSSWorkflow(
       const coherenceTol   = Math.max(20, net * 0.08);   // 8% or $20, whichever larger
       const coherenceOk    = coherenceDiff <= coherenceTol;
       coherenceMap.set(loc, coherenceOk);
-      if (!coherenceOk) {
-        yield { type: 'check_line', location: loc, label: 'Coherence',
-          value: `Net $${net.toFixed(2)} ≠ Dep $${fullDayDeposit.toFixed(2)} + Non-cash $${nonCashNet.toFixed(2)} (diff $${coherenceDiff.toFixed(2)})`,
-          flag: 'warn' };
-      }
+      // Always emit the coherence proof — Carlos asked "show me the gap to
+      // prove $275 is right." On a clean day the line should read ✓ and the
+      // variance is small. On a problem day the variance flags exactly how
+      // much money is unaccounted for (cash tip-outs, comps, gift cards,
+      // service charges, etc.).
+      const variance = (net - fullDayDeposit - nonCashNet);
+      const varFmt = variance >= 0 ? `+$${variance.toFixed(2)}` : `-$${Math.abs(variance).toFixed(2)}`;
+      yield { type: 'check_line', location: loc, label: 'Non-cash (pre-tax)', value: `$${nonCashNet.toFixed(2)}`, flag: 'info' };
+      yield { type: 'check_line', location: loc, label: 'Coherence',
+        value: `Net $${net.toFixed(2)} = Dep $${fullDayDeposit.toFixed(2)} + Non-cash $${nonCashNet.toFixed(2)} (var ${varFmt}, tol $${coherenceTol.toFixed(0)})`,
+        flag: coherenceOk ? 'ok' : 'warn' };
 
     } catch (err: any) {
       yield { type: 'check_line', location: loc, label: 'Toast Net Sales',  value: 'API error', flag: 'warn' };
