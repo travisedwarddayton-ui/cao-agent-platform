@@ -1154,12 +1154,17 @@ export async function* runDSSWorkflow(
     const netMatch    = toastNet !== null ? toastNet === row.netSales : null;
 
     const flags: string[] = [];
-    if (netMatch === false)
-      flags.push(`Net sales mismatch: Toast $${toastNet?.toFixed(2)} vs R365 $${row.netSales.toFixed(2)}`);
+    if (netMatch === false && toastNet !== null) {
+      const diff = toastNet - row.netSales;
+      const dir  = diff > 0 ? `R365 short by $${diff.toFixed(2)}` : `R365 over by $${Math.abs(diff).toFixed(2)}`;
+      flags.push(`${dir} — likely R365 sync glitch, late order, or manual edit (Toast $${toastNet.toFixed(2)} vs R365 $${row.netSales.toFixed(2)})`);
+    }
     if (journal.balanced === false)
-      flags.push(`Journal unbalanced: Debit $${journal.debit?.toFixed(2)} ≠ Credit $${journal.credit?.toFixed(2)}`);
-    if (journal.balanced === true && coherenceOk === false && toastNet !== null && deposit !== null && nonCash !== null)
-      flags.push(`Coherence: journal balanced but Net $${toastNet.toFixed(2)} ≠ Deposit $${deposit.toFixed(2)} + Non-cash $${nonCash.toFixed(2)}`);
+      flags.push(`Journal unbalanced by $${Math.abs((journal.debit ?? 0) - (journal.credit ?? 0)).toFixed(2)} (D $${journal.debit?.toFixed(2)} vs C $${journal.credit?.toFixed(2)}) — R365 internal accounting error, do not approve`);
+    if (journal.balanced === true && coherenceOk === false && toastNet !== null && deposit !== null && nonCash !== null) {
+      const variance = Math.abs(toastNet - deposit - nonCash);
+      flags.push(`$${variance.toFixed(2)} unaccounted in Toast — likely cash tip-outs from drawer, gift-card sales, or service charges not in deposit/non-cash buckets (Net $${toastNet.toFixed(2)} ≠ Dep $${deposit.toFixed(2)} + Non-cash $${nonCash.toFixed(2)})`);
+    }
 
     let status: DSSStatus;
     if      (flags.length === 0)           status = 'clean';
