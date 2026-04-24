@@ -699,7 +699,6 @@ export async function approveDSSEntries(
     const formUrls = await getDSSFormUrls(page, date);
 
     for (const location of locations) {
-      const deposit  = depositAmounts?.[location] ?? null;
       const formUrl  = formUrls.get(location);
 
       if (formUrl) {
@@ -710,27 +709,32 @@ export async function approveDSSEntries(
         await page.waitForTimeout(3000);
       }
 
-      const depositInstruction = deposit != null
-        ? `First click the "Deposit" tab. In the Deposit #1 Total field, clear the existing value and type "${deposit.toFixed(2)}". Then `
-        : '';
-
+      // Do NOT type a deposit amount. R365 imports Toast's drawer-attributed
+      // Expected Deposit (per Cash Drawer Report) nightly via its own Toast
+      // sync, so the field already has the correct number ($507 in the
+      // Islamorada 04/23 case the team verified). Our previously-computed
+      // value summed every cash payment from the Orders API ($544.03) which
+      // is "Cash Sales", not "Drawer Deposit" — typing that into R365 was
+      // overwriting their accurate number with a wrong one. Bug fixed
+      // 2026-04-24 after demo prep audit. Approval now just clicks Approve
+      // on whatever R365 has.
       const task = formUrl
         ? `You are on the R365 Daily Sales Summary form for ${location} (${date}). ` +
-          depositInstruction +
           `Click the "Approve ▾" dropdown button at the top of the form and select "Approve". ` +
           `If a confirmation dialog appears, confirm it. ` +
+          `Do not edit any field — leave the Deposit value as R365 has it. ` +
           `Return done with result: { "saved": true } once approved.`
         : `You are on the R365 Daily Sales Summary list page. ` +
           `Find the row for location "${location}" with date ${date} and open the form. ` +
-          depositInstruction +
           `Click the "Approve ▾" dropdown and select "Approve". Confirm any dialog. ` +
+          `Do not edit any field. ` +
           `Return done with result: { "saved": true } once approved.`;
 
-      const outcome = await runAutonomousBrowserTask(page, task, formUrl ? 12 : 20);
+      const outcome = await runAutonomousBrowserTask(page, task, formUrl ? 8 : 16);
 
       if (outcome.success) {
         saved.push(location);
-        console.log(`[dss-workflow] Approved DSS for ${location} (deposit: ${deposit ?? 'not entered'})`);
+        console.log(`[dss-workflow] Approved DSS for ${location} (R365 deposit value left untouched)`);
       } else {
         failed.push(location);
         console.error(`[dss-workflow] Failed to approve ${location}: ${outcome.error}`);
@@ -1036,7 +1040,13 @@ export async function* runDSSWorkflow(
         expectedDeposit = Math.round((cashPayments + entryAdjustments) * 100) / 100;
       }
       depositMap.set(loc, expectedDeposit);
-      yield { type: 'check_line', location: loc, label: 'Expected Deposit', value: `$${expectedDeposit.toFixed(2)}`, flag: 'info' };
+      // Renamed to "Cash Sales" because this number — sum of cash payments
+      // from the Orders API — is not the same as Toast UI's "Expected Deposit"
+      // on the Cash Drawer Report (which is per-drawer-shift attribution and
+      // typically lower by the value of cash payments processed outside the
+      // drawer's open session). R365's own Toast sync populates the canonical
+      // deposit number; we surface this Cash Sales figure for context only.
+      yield { type: 'check_line', location: loc, label: 'Cash Sales', value: `$${expectedDeposit.toFixed(2)}`, flag: 'info' };
 
       // Non-cash tenders (tax-adjusted to pre-tax scale to match net sales).
       // non-cash payments from Toast include tax; net sales don't.
@@ -1066,7 +1076,7 @@ export async function* runDSSWorkflow(
 
     } catch (err: any) {
       yield { type: 'check_line', location: loc, label: 'Toast Net Sales',  value: 'API error', flag: 'warn' };
-      yield { type: 'check_line', location: loc, label: 'Expected Deposit', value: 'API error', flag: 'warn' };
+      yield { type: 'check_line', location: loc, label: 'Cash Sales', value: 'API error', flag: 'warn' };
     }
   }
 
