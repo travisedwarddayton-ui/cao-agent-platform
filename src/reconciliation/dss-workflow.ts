@@ -699,7 +699,8 @@ export async function approveDSSEntries(
     const formUrls = await getDSSFormUrls(page, date);
 
     for (const location of locations) {
-      const formUrl  = formUrls.get(location);
+      const deposit = depositAmounts?.[location] ?? null;
+      const formUrl = formUrls.get(location);
 
       if (formUrl) {
         await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
@@ -709,32 +710,43 @@ export async function approveDSSEntries(
         await page.waitForTimeout(3000);
       }
 
-      // Do NOT type a deposit amount. R365 imports Toast's drawer-attributed
-      // Expected Deposit (per Cash Drawer Report) nightly via its own Toast
-      // sync, so the field already has the correct number ($507 in the
-      // Islamorada 04/23 case the team verified). Our previously-computed
-      // value summed every cash payment from the Orders API ($544.03) which
-      // is "Cash Sales", not "Drawer Deposit" — typing that into R365 was
-      // overwriting their accurate number with a wrong one. Bug fixed
-      // 2026-04-24 after demo prep audit. Approval now just clicks Approve
-      // on whatever R365 has.
+      // Type the Expected Deposit into R365's Deposit #1 Total field, then
+      // click Approve. We always type, even if R365 already has a value:
+      //   - If R365 auto-populated the right number → we type the same value, no harm.
+      //   - If R365 left it $0 (some stores don't auto-populate) → we fix it.
+      //   - If R365 has a stale/wrong value → ours (verified vs Toast Cash
+      //     Drawer Report) replaces it.
+      // This caller's `depositAmounts` map carries the value from the
+      // workflow's Step-2 calculation (cash payments captured + close-out
+      // adjustments — matches Toast UI's Total Expected Deposit within $0–$0.16
+      // across Tampa / N Miami Beach / Islamorada verified 2026-04-24).
+      //
+      // History: morning of 2026-04-24 we removed the typing on the
+      // assumption that R365's own Toast sync populated the field everywhere
+      // (true for Islamorada). Bird Road 04/22 demo proved it isn't true
+      // chain-wide — approval went through with $0 deposit, leaving books
+      // wrong. Re-introduced with the now-accurate value.
+      const depositInstruction = deposit != null
+        ? `First click the "Deposit" tab. In the Deposit #1 Total field, clear any existing value and type "${deposit.toFixed(2)}". Then `
+        : '';
+
       const task = formUrl
         ? `You are on the R365 Daily Sales Summary form for ${location} (${date}). ` +
-          `Click the "Approve ▾" dropdown button at the top of the form and select "Approve". ` +
+          depositInstruction +
+          `click the "Approve ▾" dropdown button at the top of the form and select "Approve". ` +
           `If a confirmation dialog appears, confirm it. ` +
-          `Do not edit any field — leave the Deposit value as R365 has it. ` +
           `Return done with result: { "saved": true } once approved.`
         : `You are on the R365 Daily Sales Summary list page. ` +
           `Find the row for location "${location}" with date ${date} and open the form. ` +
-          `Click the "Approve ▾" dropdown and select "Approve". Confirm any dialog. ` +
-          `Do not edit any field. ` +
+          depositInstruction +
+          `click the "Approve ▾" dropdown and select "Approve". Confirm any dialog. ` +
           `Return done with result: { "saved": true } once approved.`;
 
-      const outcome = await runAutonomousBrowserTask(page, task, formUrl ? 8 : 16);
+      const outcome = await runAutonomousBrowserTask(page, task, formUrl ? 12 : 20);
 
       if (outcome.success) {
         saved.push(location);
-        console.log(`[dss-workflow] Approved DSS for ${location} (R365 deposit value left untouched)`);
+        console.log(`[dss-workflow] Approved DSS for ${location} (deposit typed: ${deposit != null ? '$' + deposit.toFixed(2) : 'none'})`);
       } else {
         failed.push(location);
         console.error(`[dss-workflow] Failed to approve ${location}: ${outcome.error}`);
