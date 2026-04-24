@@ -3462,14 +3462,24 @@ async function approveAndSave() {
         btn.disabled = true;
     }
 
-    const cleanLocations = _reconEntries.filter(e => e.status === 'clean').map(e => e.location);
+    const cleanEntries  = _reconEntries.filter(e => e.status === 'clean');
+    const cleanLocations = cleanEntries.map(e => e.location);
     if (cleanLocations.length === 0) return;
+    // Build per-location deposit map so the approval flow types each
+    // store's value into R365's Deposit field. Without this, bulk approve
+    // would leave the field at whatever R365 has (which is $0 for stores
+    // that R365 doesn't auto-populate) — same Bird Road 04/22 bug that
+    // happened on per-row before we re-added the typing.
+    const depositAmounts = {};
+    for (const e of cleanEntries) {
+        if (e.depositEntered != null) depositAmounts[e.location] = e.depositEntered;
+    }
 
     try {
         const resp = await fetch('/api/reconciliation/workflow/approve', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ date: _reconDate, locations: cleanLocations }),
+            body: JSON.stringify({ date: _reconDate, locations: cleanLocations, depositAmounts }),
         });
         const data = await resp.json();
 
