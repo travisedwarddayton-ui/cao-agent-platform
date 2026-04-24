@@ -7,6 +7,9 @@ RUN npm run build
 
 FROM node:20-slim
 WORKDIR /app
+# All CAO users + locations are on Eastern Time. Run the container in ET so
+# Date getters (getDate/getHours/getMonth) resolve to business-day semantics.
+ENV TZ=America/New_York
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
     libdrm2 libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 \

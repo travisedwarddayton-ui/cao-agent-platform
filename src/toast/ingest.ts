@@ -57,14 +57,35 @@ async function ensureSchema() {
   }
 }
 
-/** Convert businessDate number (20260413) to comparable integer */
-export function todayBusinessDate(): number {
-  const d = new Date();
-  return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+// All CAO locations + users operate on Eastern Time. Compute business dates
+// in ET explicitly so a UTC-configured container (Cloud Run default) doesn't
+// roll "today" forward at 8pm EDT / 7pm EST and poison the live-data path.
+const BUSINESS_TZ = 'America/New_York';
+
+function etDateParts(date: Date): { y: number; m: number; d: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: BUSINESS_TZ,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date);
+  const get = (t: string) => Number(parts.find(p => p.type === t)!.value);
+  return { y: get('year'), m: get('month'), d: get('day') };
 }
 
+/** Today's business date (YYYYMMDD integer) in America/New_York. */
+export function todayBusinessDate(): number {
+  const { y, m, d } = etDateParts(new Date());
+  return y * 10000 + m * 100 + d;
+}
+
+/** Convert a Date to its YYYYMMDD business date in America/New_York. */
 export function dateToBusinessDate(date: Date): number {
-  return date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();
+  const { y, m, d } = etDateParts(date);
+  return y * 10000 + m * 100 + d;
+}
+
+/** Today's ISO date (YYYY-MM-DD) in America/New_York. */
+export function todayIsoEt(): string {
+  return new Date().toLocaleDateString('en-CA', { timeZone: BUSINESS_TZ });
 }
 
 interface TransformedOrder {

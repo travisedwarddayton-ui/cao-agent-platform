@@ -440,7 +440,7 @@ app.post('/api/chat', async (req, res) => {
         : agent === 'sportsbook'
         ? `Today: ${todayIso}. Sportsbook LOB master. For any deposit / cashier / reconciliation question, delegate to the Sportsbook Finance agent's tools: ` +
           `summarize_winin_deposits_today and list_winin_deposits are available. Other Sportsbook data sources (compliance, marketing) are Phase 2.`
-        : `Today: ${new Date().toISOString().slice(0, 10)}. ${dataAvailability}`;
+        : `Today: ${todayIso}. ${dataAvailability}`;
 
       const enriched = `${orientCtx}\n\nUser: ${message}`;
 
