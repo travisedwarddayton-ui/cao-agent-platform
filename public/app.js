@@ -1772,9 +1772,13 @@ async function renderReportsDashboard() {
 async function backgroundWarmup() {
     // Bakery master is already rendering as the active default agent.
     // Pre-render everything else into agentThreads so tab switches are instant.
-    renderCEOBriefing().catch(() => {});
-    renderFinanceDashboard().catch(() => {});
-    renderOpsDashboard().catch(() => {});
+    // NOTE: renderFinanceDashboard / renderOpsDashboard were converted from
+    // async → sync during the AJAX-tile refactor (they now schedule their
+    // own setInterval and return undefined). Don't call .catch() on the
+    // result — wrap in try/catch instead. renderCEOBriefing is still async.
+    try { renderCEOBriefing()?.catch?.(() => {}); }       catch { /* swallow */ }
+    try { renderFinanceDashboard(); }                      catch (e) { console.warn('[warmup] finance:', e?.message); }
+    try { renderOpsDashboard(); }                          catch (e) { console.warn('[warmup] ops:', e?.message); }
 }
 
 // ── Agent ID aliases — map new IDs to legacy render functions ────────────────
