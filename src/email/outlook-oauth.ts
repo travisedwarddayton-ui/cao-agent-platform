@@ -2,7 +2,7 @@
 // Mirrors the Gmail oauth.ts pattern: tokens/<userId>/<accountId>.outlook.json
 // Uses Microsoft Identity Platform v2.0 (no MSAL dependency needed)
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -202,4 +202,9 @@ export function saveOutlookToken(userId: string, accountId: string, token: Outlo
 
 export function hasOutlookToken(userId: string, accountId: string): boolean {
   return existsSync(tokenPath(userId, accountId));
+}
+
+export function deleteOutlookToken(userId: string, accountId: string): void {
+  const path = tokenPath(userId, accountId);
+  if (existsSync(path)) unlinkSync(path);
 }

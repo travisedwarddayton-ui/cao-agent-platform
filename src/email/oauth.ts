@@ -4,7 +4,7 @@
 
 import { google } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -136,4 +136,9 @@ export function saveToken(userId: string, accountId: string, token: StoredToken)
 
 export function hasToken(userId: string, accountId: string): boolean {
   return existsSync(tokenPath(userId, accountId));
+}
+
+export function deleteToken(userId: string, accountId: string): void {
+  const path = tokenPath(userId, accountId);
+  if (existsSync(path)) unlinkSync(path);
 }
