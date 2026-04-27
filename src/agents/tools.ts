@@ -36,6 +36,19 @@ import { getInfo }                          from '../bakery/info_store.js';
 import { getR365ForLocation }               from '../bakery/r365_store.js';
 import { RESTAURANTS }                      from '../toast/client.js';
 import { getDataFreshness }                 from './freshness.js';
+import { cacheGet, cacheSet, TTL }          from '../cache.js';
+
+/** Cache wrapper for deterministic, poll-fed read tools. Underlying compute
+ *  fires only on cache miss. TTLs are aligned with poller cadence so the
+ *  agent's first parallel tool batch in a chat turn is mostly cache hits
+ *  during the same business minute / hour. */
+async function cached<T>(key: string, ttlMs: number, compute: () => Promise<T>): Promise<T> {
+  const hit = cacheGet(key);
+  if (hit !== null) return hit;
+  const result = await compute();
+  cacheSet(key, result, ttlMs);
+  return result;
+}
 
 // ─── Tool schemas ─────────────────────────────────────────────────────────────
 
@@ -413,7 +426,10 @@ export async function executeTool(
       return { results, count: results.length };
     }
 
-    case 'get_location_ranking': {
+    case 'get_location_ranking': return cached(
+      `tool:get_location_ranking:${input.startDate}:${input.endDate}`,
+      TTL.TOAST_3MIN,
+      async () => {
       let rows = await getLocationRanking(input.startDate, input.endDate);
       // Neo4j empty — fall back to live Toast API and trigger background ingest
       if (rows.length === 0) {
@@ -444,9 +460,12 @@ export async function executeTool(
         ingestAllLocations(todayBusinessDate(), true).catch(() => {});
       }
       return { ranking: rows, dateRange: { from: input.startDate, to: input.endDate }, source: rows.length > 0 ? 'live' : 'empty' };
-    }
+    });
 
-    case 'get_top_items': {
+    case 'get_top_items': return cached(
+      `tool:get_top_items:${input.startDate}:${input.endDate}:${input.limit || 15}`,
+      TTL.TOAST_3MIN,
+      async () => {
       let items = await getTopItems(input.startDate, input.endDate, input.limit || 15);
       if (items.length === 0) {
         // Fall back to live Toast API
@@ -468,9 +487,12 @@ export async function executeTool(
         items = Object.entries(allItems).sort((a, b) => b[1] - a[1]).slice(0, input.limit || 15).map(([item, totalQty]) => ({ item, totalQty }));
       }
       return { items, dateRange: { from: input.startDate, to: input.endDate } };
-    }
+    });
 
-    case 'get_revenue_trend': {
+    case 'get_revenue_trend': return cached(
+      `tool:get_revenue_trend:${input.startDate}:${input.endDate}`,
+      TTL.TOAST_3MIN,
+      async () => {
       let trend = await getRevenueTrend(input.startDate, input.endDate);
       if (trend.length === 0) {
         // Single-day fallback from live API
@@ -492,14 +514,17 @@ export async function executeTool(
         trend = [{ date: input.endDate, orders, revenue: Math.round(rev * 100) / 100 }];
       }
       return { trend, dateRange: { from: input.startDate, to: input.endDate } };
-    }
+    });
 
     case 'search_r365': {
       const results = await searchR365(input.query, input.topK || 10);
       return { results, count: results.length };
     }
 
-    case 'get_r365_window': {
+    case 'get_r365_window': return cached(
+      `tool:get_r365_window:${input.startDate}:${input.endDate}`,
+      TTL.R365_60MIN,
+      async () => {
       const { startDate, endDate } = input;
       const filtered = await getR365RowsInRange(startDate, endDate);
       // Aggregate per location
@@ -527,7 +552,7 @@ export async function executeTool(
         days:                d.days,
       })).sort((a, b) => b.netSales - a.netSales);
       return { summary, dateRange: { from: startDate, to: endDate } };
-    }
+    });
 
     case 'search_emails': {
       if (!userId) return { error: 'userId required for email search' };
@@ -535,7 +560,10 @@ export async function executeTool(
       return { results, count: results.length };
     }
 
-    case 'get_reconciliation': {
+    case 'get_reconciliation': return cached(
+      `tool:get_reconciliation:${Math.min(Number(input.days) || 7, 365)}`,
+      TTL.RECON_5MIN,
+      async () => {
       const days = Math.min(Number(input.days) || 7, 365);
       const summary = await runReconciliation(days);
       // Return a compact view so the LLM doesn't get overwhelmed by 100+ raw records
@@ -555,7 +583,7 @@ export async function executeTool(
         missing:         missing.slice(0, 10).map(r => ({ location: r.location, date: r.date, status: r.status })),
         fetchedAt:       summary.fetchedAt,
       };
-    }
+    });
 
     case 'list_winin_deposits': {
       const statuses: WininDepositStatus[] | undefined = typeof input.status === 'string' && input.status
@@ -636,7 +664,10 @@ export async function executeTool(
       };
     }
 
-    case 'list_compliance_items': {
+    case 'list_compliance_items': return cached(
+      `tool:list_compliance_items:${JSON.stringify({s:input.severity,j:input.jurisdiction,src:input.sourceId,a:input.actionableOnly,d:input.sinceDays,l:input.limit})}`,
+      TTL.COMPLIANCE_60MIN,
+      async () => {
       const sevs: ComplianceSeverity[] | undefined = typeof input.severity === 'string' && input.severity
         ? input.severity.split(',').map((s: string) => s.trim()).filter(Boolean) as ComplianceSeverity[]
         : undefined;
@@ -667,9 +698,12 @@ export async function executeTool(
           actionableForWinin: i.actionableForWinin,
         })),
       };
-    }
+    });
 
-    case 'list_compliance_deadlines': {
+    case 'list_compliance_deadlines': return cached(
+      `tool:list_compliance_deadlines:${typeof input.withinDays === 'number' ? input.withinDays : 90}:${input.includeOverdue !== false}`,
+      TTL.COMPLIANCE_60MIN,
+      async () => {
       const withinDays = typeof input.withinDays === 'number' ? input.withinDays : 90;
       const includeOverdue = input.includeOverdue !== false;
       const deadlines = await listComplianceDeadlines({ withinDays, includeOverdue });
@@ -686,15 +720,21 @@ export async function executeTool(
           itemUrl:    d.itemUrl,
         })),
       };
-    }
+    });
 
-    case 'get_compliance_digest': {
+    case 'get_compliance_digest': return cached(
+      `tool:get_compliance_digest`,
+      TTL.COMPLIANCE_60MIN,
+      async () => {
       const digest = await getLatestComplianceDigest();
       if (!digest) return { error: 'No digest available yet — the poller has not produced one. It runs hourly after server boot.' };
       return digest;
-    }
+    });
 
-    case 'list_compliance_sources': {
+    case 'list_compliance_sources': return cached(
+      `tool:list_compliance_sources`,
+      TTL.COMPLIANCE_60MIN,
+      async () => {
       const lastFetches = await complianceLastFetches();
       return {
         sources: COMPLIANCE_SOURCES.map(s => {
@@ -712,7 +752,7 @@ export async function executeTool(
           };
         }),
       };
-    }
+    });
 
     // ─── Per-bakery (BAKERY_TOOLS) ───────────────────────────────────────────
 
