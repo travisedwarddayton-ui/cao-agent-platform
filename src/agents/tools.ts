@@ -35,6 +35,7 @@ import { cashCol }                          from '../bakery/cash_store.js';
 import { getInfo }                          from '../bakery/info_store.js';
 import { getR365ForLocation }               from '../bakery/r365_store.js';
 import { RESTAURANTS }                      from '../toast/client.js';
+import { getDataFreshness }                 from './freshness.js';
 
 // ─── Tool schemas ─────────────────────────────────────────────────────────────
 
@@ -322,6 +323,17 @@ export const COMPLIANCE_TOOLS: Tool[] = [
   },
 ];
 
+export const FRESHNESS_TOOLS: Tool[] = [
+  {
+    name: 'get_data_freshness',
+    description:
+      'Live freshness probe for every data source the agent reads from: Toast POS (latest businessDate + count), R365 (latest reportDate + savedAt + days pending review + a sample of pending location/date pairs), reconciliation (last DSS approval attempt + currently-pending count + failed-in-last-24h), and email accounts (total + how many need reauth + which addresses + last successful refresh). ' +
+      'CALL THIS IN PARALLEL WITH YOUR FIRST DATA QUERIES on every new conversation, and any time the user challenges a numeric claim. Use the result to: (a) disclose data age in your answer (e.g. "R365 last imported yesterday at 11pm; 6 days unposted"), (b) skip stale paths, (c) surface broken pipes (e.g. "two email accounts need reconnect"). ' +
+      'Each section may return { error: "..." } if its backend probe failed — that means the freshness signal itself is unreliable; say so explicitly rather than treating absence as freshness.',
+    input_schema: { type: 'object' as const, properties: {}, required: [] },
+  },
+];
+
 export const EMAIL_TOOLS: Tool[] = [
   {
     name: 'search_emails',
@@ -339,26 +351,31 @@ export const EMAIL_TOOLS: Tool[] = [
 ];
 
 // Per-agent tool sets
+//
+// FRESHNESS_TOOLS is attached to every data-bearing agent so they can ground
+// every numeric answer in disclosed data age. Pure-chat agents (sportsbook-
+// marketing, property-*, fitness-*) intentionally don't get it — they have
+// no numeric claims to ground.
 export const AGENT_TOOLS: Record<string, Tool[]> = {
   // ── Bakery LOB — every bakery agent gets BAKERY_TOOLS so chat has total
   //    information awareness over the per-bakery Mongo collections (labor,
   //    cash, employees, jobs, info, r365). Existing Toast / R365 / Recon /
   //    Email tools cover graph queries + cross-LOB reads.
-  'bakery':                    [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
-  'bakery-sales':              [TOAST_TOOLS[1], TOAST_TOOLS[3], TOAST_TOOLS[0], ...BAKERY_TOOLS],
-  'bakery-menu':               [TOAST_TOOLS[2], TOAST_TOOLS[0], ...BAKERY_TOOLS],
-  'bakery-labor':              [...R365_TOOLS, ...BAKERY_TOOLS],
-  'bakery-finance':            [...R365_TOOLS, ...RECON_TOOLS, ...BAKERY_TOOLS],
+  'bakery':                    [...FRESHNESS_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
+  'bakery-sales':              [...FRESHNESS_TOOLS, TOAST_TOOLS[1], TOAST_TOOLS[3], TOAST_TOOLS[0], ...BAKERY_TOOLS],
+  'bakery-menu':               [...FRESHNESS_TOOLS, TOAST_TOOLS[2], TOAST_TOOLS[0], ...BAKERY_TOOLS],
+  'bakery-labor':              [...FRESHNESS_TOOLS, ...R365_TOOLS, ...BAKERY_TOOLS],
+  'bakery-finance':            [...FRESHNESS_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...BAKERY_TOOLS],
   'bakery-reconciliation':     [],  // dashboard-driven workflow — no LLM tools needed
 
   // ── Cross-LOB ───────────────────────────────────────────────────────────────
-  'executive':         [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
-  'assistant':         [...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
+  'executive':         [...FRESHNESS_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
+  'assistant':         [...FRESHNESS_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
 
   // ── Sportsbook LOB ──────────────────────────────────────────────────────────
-  'sportsbook':            [...WININ_TOOLS, ...COMPLIANCE_TOOLS],
-  'sportsbook-finance':    [...WININ_TOOLS],
-  'sportsbook-compliance': [...COMPLIANCE_TOOLS],
+  'sportsbook':            [...FRESHNESS_TOOLS, ...WININ_TOOLS, ...COMPLIANCE_TOOLS],
+  'sportsbook-finance':    [...FRESHNESS_TOOLS, ...WININ_TOOLS],
+  'sportsbook-compliance': [...FRESHNESS_TOOLS, ...COMPLIANCE_TOOLS],
   'sportsbook-marketing':  [],
 
   // ── Property LOB ────────────────────────────────────────────────────────────
@@ -386,6 +403,10 @@ export async function executeTool(
   userId?: string,
 ): Promise<any> {
   switch (name) {
+
+    case 'get_data_freshness': {
+      return getDataFreshness();
+    }
 
     case 'search_toast_orders': {
       const results = await searchOrders(input.query, input.topK || 20);
