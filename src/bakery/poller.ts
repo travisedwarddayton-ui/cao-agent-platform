@@ -127,6 +127,12 @@ export async function runToastDeltaOnce(): Promise<void> {
       `${cashEntries} cash entries${cashErrors ? ` (${cashErrors} stores failed cash)` : ''} · ` +
       `${schedShifts} scheduled shifts${schedErrors ? ` (${schedErrors} stores failed sched)` : ''}`;
     console.log(`[bakery-poller] toast-delta ok — ${_toastDelta.lastInfo}`);
+    // Drop cached Toast tool results so the next agent call recomputes against
+    // the freshly-landed orders instead of waiting on TTL expiry.
+    const dropped = (await import('../cache.js')).cacheInvalidate('tool:get_location_ranking:')
+                  + (await import('../cache.js')).cacheInvalidate('tool:get_top_items:')
+                  + (await import('../cache.js')).cacheInvalidate('tool:get_revenue_trend:');
+    if (dropped > 0) console.log(`[bakery-poller] invalidated ${dropped} cached Toast tool entries`);
   } catch (err: any) {
     _toastDelta.lastOk = false;
     _toastDelta.lastError = err.message ?? String(err);
@@ -218,6 +224,9 @@ export async function runR365SyncOnce(): Promise<void> {
     _r365.lastError = null;
     _r365.lastInfo = `R365 sync ok — ${result?.rows?.length ?? '?'} rows`;
     console.log(`[bakery-poller] r365 ok — ${_r365.lastInfo}`);
+    const dropped = (await import('../cache.js')).cacheInvalidate('tool:get_r365_window:')
+                  + (await import('../cache.js')).cacheInvalidate('tool:get_reconciliation:');
+    if (dropped > 0) console.log(`[bakery-poller] invalidated ${dropped} cached R365 tool entries`);
   } catch (err: any) {
     _r365.lastOk = false;
     _r365.lastError = err.message ?? String(err);

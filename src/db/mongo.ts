@@ -100,6 +100,11 @@ export interface EmailDoc {
   // Embedding stored in MongoDB for backup; Neo4j holds the indexed copy
   embedding?: number[];
 
+  // Set when the user replies via the platform — drives auto-disappear from
+  // the inbox view. Email stays in Gmail/Outlook untouched; this is dashboard-side state.
+  repliedAt?: Date;
+  repliedBy?: string;
+
   updatedAt: Date;
 }
 
@@ -283,6 +288,33 @@ export async function markAccountNeedsReauth(accountId: string, error: string): 
     { _id: accountId },
     { $set: { needsReauth: true, lastRefreshError: error.slice(0, 500), lastRefreshErrorAt: new Date() } },
   );
+}
+
+/** Mark a single email as replied — auto-hides it from the inbox view. The
+ *  email itself stays untouched in Gmail/Outlook. Idempotent. Upserts so it
+ *  works even if the email hasn't been persisted to Mongo yet (e.g. the user
+ *  replied to it directly from the cache without a fresh fetch). */
+export async function markEmailReplied(uid: string, userId: string): Promise<void> {
+  const col = await emailsCol();
+  await col.updateOne(
+    { _id: uid },
+    {
+      $set: { repliedAt: new Date(), repliedBy: userId, updatedAt: new Date() },
+      $setOnInsert: { _id: uid, userId },
+    },
+    { upsert: true },
+  );
+}
+
+/** Given a list of UIDs, return the subset the user has already replied to. */
+export async function findRepliedUids(uids: string[], userId: string): Promise<Set<string>> {
+  if (uids.length === 0) return new Set();
+  const col = await emailsCol();
+  const docs = await col.find(
+    { _id: { $in: uids }, userId, repliedAt: { $exists: true } },
+    { projection: { _id: 1 } },
+  ).toArray();
+  return new Set(docs.map(d => d._id));
 }
 
 /** Upsert a batch of triaged emails */

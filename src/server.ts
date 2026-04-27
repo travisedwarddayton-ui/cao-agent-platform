@@ -146,7 +146,7 @@ Promise.all([
     const snaps = await snapshotWarmAll();
     for (const s of snaps) {
       const remainingMs = s.ttlMs - (Date.now() - s.computedAt.getTime());
-      if (remainingMs > 0) cacheSet(s.key, s.data, remainingMs);
+      if (remainingMs > 0) cachePrime(s.key, s.data, remainingMs);  // layer-1 only — value already in Mongo
     }
     if (snaps.length > 0) console.log(`[startup] Pre-warmed ${snaps.length} snapshot(s) from MongoDB`);
   }).catch(err => {
@@ -159,19 +159,8 @@ Promise.all([
   startTokenRefresher();
 });
 
-// ─── Dual-layer TTL cache ─────────────────────────────────────────────────────
-// Layer 1: in-process Map for sub-millisecond hot reads.
-// Layer 2: MongoDB agent_snapshots collection — survives restarts and Cloud Run
-//          cold starts. Warmed from MongoDB on server startup (see startup block above).
-const _cache = new Map<string, { data: any; expires: number }>();
-function cacheGet(key: string): any | null {
-  const e = _cache.get(key);
-  return e && Date.now() < e.expires ? e.data : null;
-}
-function cacheSet(key: string, data: any, ttlMs: number): void {
-  _cache.set(key, { data, expires: Date.now() + ttlMs });
-  snapshotSet(key, data, ttlMs).catch(() => {}); // persist async — never blocks the response
-}
+// Dual-layer TTL cache lives in src/cache.ts (shared with agent tool executor).
+import { cacheGet, cacheSet, cachePrime, cacheInvalidate } from './cache.js';
 
 // Health check (public)
 app.get('/api/health', (_req, res) => {
@@ -678,7 +667,8 @@ app.get('/api/bakery/drill', async (req, res) => {
     if (!drillTodayIsLive) {
       cacheSet(cacheKey, payload, drillTtl);
     } else {
-      _cache.set(cacheKey, { data: payload, expires: Date.now() + drillTtl });
+      // Layer-1 only — "live" drill shouldn't persist to Mongo snapshot store.
+      cachePrime(cacheKey, payload, drillTtl);
     }
     res.json(payload);
   } catch (err: any) {
@@ -1954,19 +1944,19 @@ app.post('/api/email/draft-reply', async (req, res) => {
 
 // Send a reply
 app.post('/api/email/send-reply', async (req, res) => {
+  const user = req.session.user!;
+  const { accountId, uid, to, subject, threadId, messageId, replyBody, provider } = req.body as {
+    accountId: string; uid: string; to: string; subject: string;
+    threadId: string; messageId?: string; replyBody: string; provider: string;
+  };
+
+  if (!replyBody?.trim()) { res.status(400).json({ detail: 'replyBody is required' }); return; }
+
+  const accounts = await getUserAccounts(user.userId);
+  const account = accounts.find(a => a.id === accountId);
+  if (!account) { res.status(404).json({ detail: 'Account not found' }); return; }
+
   try {
-    const user = req.session.user!;
-    const { accountId, uid, to, subject, threadId, messageId, replyBody, provider } = req.body as {
-      accountId: string; uid: string; to: string; subject: string;
-      threadId: string; messageId?: string; replyBody: string; provider: string;
-    };
-
-    if (!replyBody?.trim()) { res.status(400).json({ detail: 'replyBody is required' }); return; }
-
-    const accounts = await getUserAccounts(user.userId);
-    const account = accounts.find(a => a.id === accountId);
-    if (!account) { res.status(404).json({ detail: 'Account not found' }); return; }
-
     await sendReply(user.userId, accountId, uid, provider || account.provider || 'gmail', {
       to,
       subject,
@@ -1976,11 +1966,34 @@ app.post('/api/email/send-reply', async (req, res) => {
       fromEmail: account.email,
     });
 
-    console.log(`[email] Reply sent via ${provider} for ${user.email} → ${to}`);
-    res.json({ ok: true });
+    // Mark the source email as replied so it disappears from the inbox view.
+    // Bust the user's inbox cache so the next render reflects it immediately.
+    const { markEmailReplied } = await import('./db/mongo.js');
+    await markEmailReplied(uid, user.userId);
+    invalidateCache(user.userId);
+
+    console.log(`[email] Reply sent via ${provider} for ${user.email} → ${to} (uid=${uid})`);
+    res.json({ ok: true, repliedAt: new Date().toISOString() });
   } catch (err: any) {
-    console.error('[/api/email/send-reply] Error:', err.message);
-    res.status(500).json({ detail: err.message });
+    const errMsg: string = err?.message || String(err);
+    const isAuthError = /invalid_grant|invalid_credentials|401|unauthorized|token.*expired|refresh.*failed/i.test(errMsg);
+    console.error(`[/api/email/send-reply] ${isAuthError ? 'AUTH' : 'ERROR'} for ${accountId}:`, errMsg);
+
+    if (isAuthError) {
+      // Persist the auth-failure state so the dashboard can surface "Reconnect"
+      // on this account, instead of pretending the send merely failed.
+      const { markAccountNeedsReauth } = await import('./db/mongo.js');
+      await markAccountNeedsReauth(accountId, errMsg).catch(() => {});
+      res.status(401).json({
+        error: 'reauth_required',
+        accountId,
+        accountAddress: account.email,
+        detail: 'OAuth token for this account is no longer valid. Reconnect the account from the email setup page.',
+      });
+      return;
+    }
+
+    res.status(500).json({ detail: errMsg });
   }
 });
 
@@ -2373,9 +2386,9 @@ app.post('/api/admin/backfill', async (req, res) => {
   res.json({ status: 'backfill started', days });
   backfillHistory(days)
     .then(() => {
-      _cache.delete('finance:dashboard');
-      _cache.delete('ops:dashboard');
-      _cache.delete('reports:insights');
+      cacheInvalidate('finance:dashboard');
+      cacheInvalidate('ops:dashboard');
+      cacheInvalidate('reports:insights');
       console.log(`[admin-backfill] Complete (${days} days), caches cleared`);
     })
     .catch(e => console.error('[admin-backfill] error:', e.message));
@@ -2415,9 +2428,9 @@ app.get('/api/admin/backfill-stream', async (req, res) => {
     await backfillHistory(days, send, skipDays);
     send('Backfill complete. Starting embedding pass...');
     await backfillAllOrderEmbeddings(send);
-    _cache.delete('finance:dashboard');
-    _cache.delete('ops:dashboard');
-    _cache.delete('reports:insights');
+    cacheInvalidate('finance:dashboard');
+    cacheInvalidate('ops:dashboard');
+    cacheInvalidate('reports:insights');
     send('All done. Caches cleared. Database is up to date.');
   } catch (e: any) {
     send(`ERROR: ${e.message}`);
@@ -2536,7 +2549,7 @@ app.post('/api/toast/backfill', async (req, res) => {
   res.json({ status: 'backfill started', days });
   backfillHistory(days)
     .then(() => {
-      _cache.delete('finance:dashboard'); // bust cache so next load gets fresh data
+      cacheInvalidate('finance:dashboard'); // bust cache so next load gets fresh data
       console.log(`[toast-backfill] Complete (${days} days), dashboard cache cleared`);
     })
     .catch(e => console.error('[toast-backfill] error:', e.message));

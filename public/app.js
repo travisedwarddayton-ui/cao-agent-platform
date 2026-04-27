@@ -875,12 +875,36 @@ function emailRow(e, num, actionNeeded) {
     };
     const action = actionNeeded && actionNeeded !== 'None'
         ? `<br><strong>Action:</strong> ${actionNeeded}` : '';
-    return `<div class="md-li email-row-clickable" onclick="openEmailById(${id})">
+    return `<div class="md-li email-row-clickable" data-email-uid="${e.uid}" onclick="openEmailById(${id})">
         <strong>${num}. ${e.subject}</strong>
         <br><span style="opacity:0.6">From: ${e.fromName || e.from} &nbsp;|&nbsp; ${e.accountLabel}</span>
         <br>${e.summary || ''}${action}
         <br><span style="opacity:0.4;font-size:0.78rem">&#9993; Click to open &amp; reply</span>
     </div>`;
+}
+
+/** Remove a single email row from the rendered list without re-fetching the
+ *  whole inbox (which would re-pull from Gmail/Outlook + re-run LLM triage —
+ *  way too expensive to do on every send). Backend has already marked the
+ *  email replied in Mongo + busted the inbox cache, so the next natural
+ *  refresh (page reload, tile switch, manual sync) won't bring it back. */
+function removeEmailRowByUid(uid) {
+    const rows = document.querySelectorAll(`[data-email-uid="${CSS.escape(uid)}"]`);
+    rows.forEach(row => {
+        row.style.transition = 'opacity 250ms ease-out, max-height 250ms ease-out, margin 250ms, padding 250ms';
+        row.style.opacity = '0';
+        row.style.maxHeight = '0';
+        row.style.marginTop = '0';
+        row.style.marginBottom = '0';
+        row.style.paddingTop = '0';
+        row.style.paddingBottom = '0';
+        row.style.overflow = 'hidden';
+        setTimeout(() => row.remove(), 280);
+    });
+    // Drop the in-memory entry so memory doesn't accumulate stale rows.
+    for (const id of Object.keys(_emailStore)) {
+        if (_emailStore[id]?.uid === uid) delete _emailStore[id];
+    }
 }
 
 function openEmailById(id) {
@@ -898,6 +922,13 @@ function openEmailModal(emailData) {
     document.getElementById('reply-textarea').value = emailData.suggestedReply || '';
     document.getElementById('send-status').textContent = '';
     document.getElementById('send-status').className = 'email-send-status';
+
+    // Defensive: prior modal session may have left buttons disabled (e.g. send
+    // succeeded → modal auto-closed before re-enabling). Reset on every open.
+    const sendBtnEl = document.getElementById('send-btn');
+    if (sendBtnEl) sendBtnEl.disabled = false;
+    const draftBtnEl = document.getElementById('draft-btn');
+    if (draftBtnEl) { draftBtnEl.disabled = false; draftBtnEl.textContent = '✨ Draft with AI'; }
 
     document.getElementById('email-modal-overlay').classList.add('open');
 
@@ -967,6 +998,7 @@ async function sendReply() {
     status.textContent = 'Sending…';
     status.className = 'email-send-status';
 
+    let succeeded = false;
     try {
         const resp = await fetch('/api/email/send-reply', {
             method: 'POST',
@@ -983,17 +1015,37 @@ async function sendReply() {
             }),
         });
         const data = await resp.json();
-        if (data.ok) {
+
+        if (resp.ok && data.ok) {
+            succeeded = true;
             status.textContent = 'Sent!';
             status.className = 'email-send-status success';
-            setTimeout(closeEmailModal, 1500);
+            const repliedUid = _currentEmail?.uid;
+            setTimeout(() => {
+                closeEmailModal();
+                // Local DOM removal — instant, no network call. Backend has
+                // already persisted repliedAt + busted the inbox cache, so a
+                // future full refresh won't bring this email back either.
+                if (repliedUid) removeEmailRowByUid(repliedUid);
+            }, 1500);
+        } else if (resp.status === 401 && data.error === 'reauth_required') {
+            // Account's OAuth token is dead. Surface clearly so the user can
+            // act, instead of bouncing them off a generic "Send failed".
+            const addr = data.accountAddress || _currentEmail.accountId;
+            status.innerHTML =
+                `Cannot send — <strong>${addr}</strong> needs to be reconnected. ` +
+                `Open <a href="/auth/setup" style="color:#4da6ff;text-decoration:underline">Email setup</a> to reauthorize.`;
+            status.className = 'email-send-status error';
         } else {
-            throw new Error(data.detail || 'Send failed');
+            throw new Error(data.detail || `Send failed (HTTP ${resp.status})`);
         }
     } catch (err) {
         status.textContent = `Error: ${err.message}`;
         status.className = 'email-send-status error';
-        sendBtn.disabled = false;
+    } finally {
+        // Always re-enable on failure; on success the modal auto-closes after 1.5s
+        // and openEmailModal() resets the button defensively for the next email.
+        if (!succeeded) sendBtn.disabled = false;
     }
 }
 
