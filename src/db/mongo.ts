@@ -54,10 +54,17 @@ export interface EmailAccountDoc {
   _id: string;        // accountId (derived from email)
   userId: string;
   address: string;
-  provider: string;   // 'gmail'
+  provider: string;   // 'gmail' | 'outlook'
   label: string;
   businessLine: string;
   createdAt: Date;
+
+  // Token health — surfaced via /api/email/accounts so the dashboard can show
+  // a "reconnect" badge instead of silently failing fetches.
+  needsReauth?: boolean;
+  lastRefreshAt?: Date;       // last successful fetch (= proves the token still works)
+  lastRefreshError?: string;  // human-readable last failure
+  lastRefreshErrorAt?: Date;
 }
 
 export interface EmailDoc {
@@ -255,6 +262,27 @@ export async function upsertEmailAccount(account: Omit<EmailAccountDoc, 'created
 export async function getUserAccountsMongo(userId: string): Promise<EmailAccountDoc[]> {
   const col = await accountsCol();
   return col.find({ userId }).sort({ label: 1 }).toArray();
+}
+
+/** Mark an account as healthy after a successful fetch / refresh. */
+export async function markAccountHealthy(accountId: string): Promise<void> {
+  const col = await accountsCol();
+  await col.updateOne(
+    { _id: accountId },
+    {
+      $set: { needsReauth: false, lastRefreshAt: new Date() },
+      $unset: { lastRefreshError: '', lastRefreshErrorAt: '' },
+    },
+  );
+}
+
+/** Mark an account as needing re-auth. Records the error message for the UI. */
+export async function markAccountNeedsReauth(accountId: string, error: string): Promise<void> {
+  const col = await accountsCol();
+  await col.updateOne(
+    { _id: accountId },
+    { $set: { needsReauth: true, lastRefreshError: error.slice(0, 500), lastRefreshErrorAt: new Date() } },
+  );
 }
 
 /** Upsert a batch of triaged emails */

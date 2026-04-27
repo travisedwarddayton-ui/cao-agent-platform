@@ -19,8 +19,8 @@ import { AGENT_TOOLS } from './agents/tools.js';
 import { handleEmailQuery } from './email/agent.js';
 import { getInbox, getUserAccounts, searchInbox, invalidateCache } from './email/inbox.js';
 import { emailToAccountId } from './email/accounts.js';
-import { getAuthUrl, handleCallback, hasToken } from './email/oauth.js';
-import { getMicrosoftAuthUrl, handleOutlookCallback, hasOutlookToken } from './email/outlook-oauth.js';
+import { getAuthUrl, handleCallback, hasToken, deleteToken } from './email/oauth.js';
+import { getMicrosoftAuthUrl, handleOutlookCallback, hasOutlookToken, deleteOutlookToken } from './email/outlook-oauth.js';
 import { fetchFullMessage, sendReply } from './email/send.js';
 import { initAllSchemas, AGENT_LOB_MAP } from './graph/index.js';
 import { write, query } from './graph/driver.js';
@@ -131,6 +131,7 @@ app.use(express.static(join(__dirname, '..', 'public'), {
 import { getDb, ensureIndexes, snapshotSet, snapshotWarmAll, getUserAccountsMongo } from './db/mongo.js';
 import { startPoller as startCompliancePoller, runOnce as runCompliancePollOnce, getPollerStatus as getCompliancePollerStatus } from './compliance/poller.js';
 import { startBakeryPoller, runToastDeltaOnce, runToastBackfillOnce, runR365SyncOnce, getBakeryPollerStatus } from './bakery/poller.js';
+import { startTokenRefresher, getTokenRefresherStatus, runTokenRefresherOnce } from './email/refresher.js';
 import { listItems as listComplianceItems, getItem as getComplianceItem, listUpcomingDeadlines as listComplianceDeadlines, getLatestDigest as getLatestComplianceDigest, lastFetchPerSource as complianceLastFetches } from './compliance/store.js';
 import { COMPLIANCE_SOURCES } from './compliance/sources.js';
 
@@ -155,6 +156,7 @@ Promise.all([
   // Pollers depend on schemas + indexes being in place.
   startCompliancePoller();
   startBakeryPoller();
+  startTokenRefresher();
 });
 
 // ─── Dual-layer TTL cache ─────────────────────────────────────────────────────
@@ -1610,13 +1612,16 @@ app.get('/auth/google/callback', async (req, res) => {
     const actualEmail = token.email || '';
     const accountId = emailToAccountId(actualEmail);
 
-    // Re-save token under the correct accountId
+    // Re-save token under the correct accountId, then drop the placeholder so
+    // we don't leak stale credentials of whoever last started an OAuth flow.
     const { saveToken } = await import('./email/oauth.js');
     saveToken(userId, accountId, token);
+    deleteToken(userId, tempAccountId);
 
     // Register the account in MongoDB (source of truth) + Neo4j (graph ref)
-    // Use the email as the business line so each inbox is grouped separately
-    const { upsertEmailAccount } = await import('./db/mongo.js');
+    // Use the email as the business line so each inbox is grouped separately.
+    // Clear any prior reauth-required state from a previous failed grant.
+    const { upsertEmailAccount, markAccountHealthy } = await import('./db/mongo.js');
     await upsertEmailAccount({
       _id: accountId,
       userId,
@@ -1625,6 +1630,7 @@ app.get('/auth/google/callback', async (req, res) => {
       label: actualEmail.split('@')[0],
       businessLine: actualEmail,
     });
+    await markAccountHealthy(accountId);
     await write(EMAIL_QUERIES.registerEmailAccount, {
       userId,
       accountId,
@@ -1705,11 +1711,12 @@ app.get('/auth/outlook/callback', async (req, res) => {
     const actualEmail = token.email || '';
     const accountId = emailToAccountId(actualEmail);
 
-    // Re-save under correct accountId
+    // Re-save under correct accountId, then drop the placeholder.
     const { saveOutlookToken } = await import('./email/outlook-oauth.js');
     saveOutlookToken(userId, accountId, { ...token, email: actualEmail });
+    deleteOutlookToken(userId, 'pending');
 
-    const { upsertEmailAccount } = await import('./db/mongo.js');
+    const { upsertEmailAccount, markAccountHealthy } = await import('./db/mongo.js');
     await upsertEmailAccount({
       _id: accountId,
       userId,
@@ -1718,6 +1725,7 @@ app.get('/auth/outlook/callback', async (req, res) => {
       label: token.display_name || actualEmail.split('@')[0],
       businessLine: actualEmail,
     });
+    await markAccountHealthy(accountId);
     await write(EMAIL_QUERIES.registerEmailAccount, {
       userId,
       accountId,
@@ -1823,12 +1831,19 @@ app.get('/api/email/accounts', async (req, res) => {
   try {
     const user = req.session.user!;
     const accounts = await getUserAccounts(user.userId);
-    const enriched = accounts.map(a => ({
-      ...a,
-      hasToken: a.provider === 'outlook'
+    const enriched = accounts.map(a => {
+      const tokenPresent = a.provider === 'outlook'
         ? hasOutlookToken(user.userId, a.id)
-        : hasToken(user.userId, a.id),
-    }));
+        : hasToken(user.userId, a.id);
+      // hasToken = file exists AND last fetch did not fail with auth error.
+      // The dashboard should treat needsReauth=true as "broken, click to reconnect"
+      // even when the token file is still on disk.
+      return {
+        ...a,
+        hasToken: tokenPresent && !a.needsReauth,
+        tokenFilePresent: tokenPresent,
+      };
+    });
     res.json({
       accounts: enriched,
       addAccountUrl: getAuthUrl(user.userId),
@@ -2295,6 +2310,25 @@ app.post('/api/admin/reembed', async (req, res) => {
   backfillAllOrderEmbeddings()
     .then(total => console.log(`[toast-reembed] Complete: ${total} orders embedded`))
     .catch(e => console.error('[toast-reembed] error:', e.message));
+});
+
+// Token refresher: read current status (any logged-in user) or kick off an
+// out-of-band sweep (internal secret required, since it touches every account).
+app.get('/api/admin/token-refresher/status', (_req, res) => {
+  res.json(getTokenRefresherStatus());
+});
+
+app.post('/api/admin/token-refresher/run', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  try {
+    const result = await runTokenRefresherOnce();
+    res.json({ ok: true, result });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // Backfill embeddings for Email nodes that are missing them

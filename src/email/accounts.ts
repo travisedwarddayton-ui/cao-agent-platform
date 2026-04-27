@@ -8,6 +8,12 @@ export interface EmailAccount {
   businessLine: string;
   active: boolean;
   provider?: string; // 'gmail' | 'outlook'
+
+  // Token health (mirrored from MongoDB EmailAccountDoc).
+  needsReauth?: boolean;
+  lastRefreshAt?: Date;
+  lastRefreshError?: string;
+  lastRefreshErrorAt?: Date;
 }
 
 /**

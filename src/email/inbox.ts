@@ -13,7 +13,7 @@ import type { TriagedEmail, InboxSummary } from './types.js';
 import { write, query } from '../graph/driver.js';
 import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 import { embedEmailsBatch } from '../graph/embeddings.js';
-import { getUserAccountsMongo, upsertEmails } from '../db/mongo.js';
+import { getUserAccountsMongo, upsertEmails, markAccountHealthy, markAccountNeedsReauth } from '../db/mongo.js';
 import type { EmailDoc } from '../db/mongo.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -39,6 +39,10 @@ export async function getUserAccounts(userId: string): Promise<EmailAccount[]> {
     businessLine: d.businessLine || 'General',
     active: true,
     provider: d.provider,
+    needsReauth: d.needsReauth || false,
+    lastRefreshAt: d.lastRefreshAt,
+    lastRefreshError: d.lastRefreshError,
+    lastRefreshErrorAt: d.lastRefreshErrorAt,
   }));
 }
 
@@ -117,21 +121,27 @@ export async function getInbox(
           ? fetchOutlookMessages(userId, account, perAccountLimit, opts.onlyUnread || false)
           : fetchGmailMessages(userId, account, perAccountLimit, opts.onlyUnread || false);
         return fetcher
-          .then(msgs => ({ account, msgs, authError: false }))
+          .then(msgs => ({ account, msgs, authError: false, errMsg: '' }))
           .catch(err => {
-            const authError = /invalid_grant|invalid_credentials|401|unauthorized|token.*expired|refresh.*failed/i.test(err.message);
-            console.error(`[inbox] Failed to fetch ${account.id} (authError=${authError}):`, err.message);
-            return { account, msgs: [] as GmailMessage[], authError };
+            const errMsg: string = err?.message || String(err);
+            const authError = /invalid_grant|invalid_credentials|401|unauthorized|token.*expired|refresh.*failed/i.test(errMsg);
+            console.error(`[inbox] Failed to fetch ${account.id} (authError=${authError}):`, errMsg);
+            return { account, msgs: [] as GmailMessage[], authError, errMsg };
           });
       }),
     );
 
     for (const result of results) {
       if (result.status === 'fulfilled') {
-        const { account, msgs, authError } = result.value;
+        const { account, msgs, authError, errMsg } = result.value;
 
         if (authError) {
           reauthRequired.push({ accountId: account.id, label: account.label, provider: account.provider || 'gmail' });
+          // Persist auth-failure state so /api/email/accounts can surface it.
+          markAccountNeedsReauth(account.id, errMsg).catch(() => {});
+        } else {
+          // Successful fetch proves the token is still valid (refreshed or fresh).
+          markAccountHealthy(account.id).catch(() => {});
         }
 
         byAccount[account.id] = {
