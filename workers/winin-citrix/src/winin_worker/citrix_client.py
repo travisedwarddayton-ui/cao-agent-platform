@@ -95,6 +95,7 @@ class CitrixClient:
         vision_agent:     Optional[VisionAgent] = None,
         read_only:        bool = False,
         screenshots_dir:  Optional[Path] = None,
+        store_path:       str = "/Citrix/StoreWeb",
     ) -> None:
         if not base_url: raise ValueError("base_url is required")
         if not username: raise ValueError("username is required")
@@ -108,6 +109,11 @@ class CitrixClient:
         self.read_only   = read_only
         self.vision      = vision_agent or VisionAgent()
         self.screenshots_dir = screenshots_dir
+        # Per-deployment StoreFront store path. The Citrix installer defaults
+        # to "/Citrix/StoreWeb" (this is what the test mock uses); production
+        # deployments rename the store. Winin's store is "/Citrix/PR-STWeb"
+        # (verified live 2026-04-28). Configurable per-deployment via env.
+        self.store_path  = "/" + store_path.strip("/")
         if screenshots_dir:
             Path(screenshots_dir).mkdir(parents=True, exist_ok=True)
 
@@ -151,8 +157,8 @@ class CitrixClient:
 
     def login(self) -> None:
         p = self._require_page()
-        log.info("StoreFront login at %s", self.base_url)
-        p.goto(f"{self.base_url}/Citrix/StoreWeb/", wait_until="domcontentloaded")
+        log.info("StoreFront login at %s%s", self.base_url, self.store_path)
+        p.goto(f"{self.base_url}{self.store_path}/", wait_until="domcontentloaded")
         p.fill(self.selectors.username_input, self.username)
         p.fill(self.selectors.password_input, self.password)
         try:
@@ -163,13 +169,14 @@ class CitrixClient:
                 f"StoreFront login did not navigate after submit (url={p.url}). "
                 "Check credentials or DOM selectors for this deployment."
             ) from err
-        if "StoreWeb" not in p.url:
+        # Post-login URL must still be inside the configured store.
+        if self.store_path.lstrip("/") not in p.url:
             raise CitrixLoginError(f"StoreFront login failed — post-submit url is {p.url}")
 
     def launch_iwcs(self) -> None:
         p = self._require_page()
         if "/apps" not in p.url:
-            p.goto(f"{self.base_url}/Citrix/StoreWeb/apps", wait_until="domcontentloaded")
+            p.goto(f"{self.base_url}{self.store_path}/apps", wait_until="domcontentloaded")
         log.info("launching IWCS app tile")
         try:
             with p.expect_navigation(wait_until="domcontentloaded", timeout=15_000):
@@ -199,7 +206,7 @@ class CitrixClient:
         UI, not the previous customer's data.
         """
         p = self._require_page()
-        p.goto(f"{self.base_url}/Citrix/StoreWeb/apps", wait_until="domcontentloaded")
+        p.goto(f"{self.base_url}{self.store_path}/apps", wait_until="domcontentloaded")
         try:
             with p.expect_navigation(wait_until="domcontentloaded", timeout=15_000):
                 p.click(self.selectors.iwcs_tile)
@@ -292,27 +299,232 @@ class CitrixClient:
         )
         return WalletRecord(phone=digits, customer=customer, balance=balance_f)
 
+    # JSON schema for the deposit goal — describes what the vision agent must
+    # observe after pressing the final submit button. We do NOT trust the agent
+    # to compute deltas; Python compares balance_before / balance_after itself.
+    _DEPOSIT_RESULT_SCHEMA: dict = {
+        "type": "object",
+        "properties": {
+            "submitted": {
+                "type": "boolean",
+                "description": "True only if you actually clicked the final Submit/Confirm button on the Adjust Balance form. False if the form was opened but never confirmed.",
+            },
+            "balance_after": {
+                "type": ["number", "null"],
+                "description": "Wallet balance the canvas displays AFTER the submit. Read it as a number (no $ sign). Null if you cannot read it.",
+            },
+            "confirmation_text": {
+                "type": ["string", "null"],
+                "description": "Verbatim text of any success banner the canvas shows (e.g. 'Deposit successful', 'Transaction completed'). Null if no such text appears.",
+            },
+            "error_text": {
+                "type": ["string", "null"],
+                "description": "Verbatim text of any error/red-banner the canvas shows. Null if none.",
+            },
+            "notes": {
+                "type": "string",
+                "description": "One-sentence description of what you observed.",
+            },
+        },
+        "required": ["submitted", "balance_after", "confirmation_text", "error_text", "notes"],
+        "additionalProperties": False,
+    }
+
     def deposit(
         self,
         phone:  str,
         amount: float,
         *,
-        screenshot: Optional[str] = None,
+        screenshot:         Optional[str] = None,
+        max_amount:         float = 5000.0,
     ) -> DepositOutcome:
         """Execute a deposit in IWCS for the given phone and amount.
 
-        Not implemented in the initial read-only agent rollout: driving the
-        Adjust Balance / Submit buttons is a write operation that requires
-        additional safety scaffolding (explicit confirmation, amount bounds,
-        post-submit verification). The orchestrator's execute-mode path will
-        call this once the write flow is designed and gated.
+        Pipeline (D9 safety scaffolding):
+          1. Refuse if read_only=True (kill switch #1).
+          2. Validate amount bounds: 0.01 <= amount <= max_amount.
+          3. verify_customer(phone) — confirms the customer exists and gives
+             us balance_before. This is a pure read; if the customer is not
+             found, we abort BEFORE any write.
+          4. Run the vision agent with the deposit goal — single attempt, no
+             retry. The agent clicks Adjust Balance, types the amount, clicks
+             the final Submit/Confirm, and reports back what it saw.
+          5. Compare balance_after - balance_before to amount (Python-side
+             arithmetic, vision agent never does math). Mark error if mismatch.
+
+        Returns a DepositOutcome with balance_before/after, evidence path,
+        and an error string (None on success).
         """
         if self.read_only:
             raise WriteOperationDisabled(
                 "deposit() is disabled — client was opened in read-only mode"
             )
-        raise NotImplementedError(
-            "write-mode deposit via vision agent is not implemented yet. "
-            "The agent infrastructure is ready; add a write-capable goal + "
-            "stricter result schema before enabling."
+
+        # ── (2) bounded amount guards ────────────────────────────────────────
+        if not isinstance(amount, (int, float)):
+            raise ValueError(f"amount must be numeric, got {type(amount).__name__}")
+        if amount <= 0:
+            raise ValueError(f"amount must be positive, got {amount}")
+        if amount > max_amount:
+            raise ValueError(
+                f"amount {amount} exceeds max_amount {max_amount} — "
+                f"refusing to submit without explicit override"
+            )
+        # IWCS deals in cents; reject sub-cent precision so we don't quietly
+        # round and submit the wrong value.
+        if round(amount, 2) != amount:
+            raise ValueError(f"amount {amount} has sub-cent precision — round to cents first")
+
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        if not digits:
+            raise ValueError("phone must contain digits")
+
+        log.info("deposit: phone=%s amount=%.2f (max=%.2f)", digits, amount, max_amount)
+
+        # ── (3) read balance_before via the existing read-only path ──────────
+        # verify_customer already does its own _ensure_session + _reset_iwcs.
+        before_shot = f"deposit_before_{digits}.png" if (screenshot and self.screenshots_dir) else None
+        wallet_before = self.verify_customer(digits, screenshot=before_shot)
+        if wallet_before.customer is None:
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=None, balance_after=None,
+                evidence_path=None,
+                error=f"customer not found in IWCS for phone {digits} — refusing to deposit",
+            )
+        balance_before = wallet_before.balance
+        if balance_before is None:
+            # Can't safely deposit if we can't read the starting balance — the
+            # post-write delta check would be meaningless.
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=None, balance_after=None,
+                evidence_path=None,
+                error=f"could not read balance_before for {digits} — refusing to deposit",
+            )
+
+        # ── (4) execute the vision-driven write — single attempt, no retry ───
+        # _ensure_session + _reset_iwcs again so we start the write phase from
+        # a clean canvas (the verify above left the customer record displayed,
+        # which is exactly what we want, but verify_customer also navigated to
+        # /apps in _reset_iwcs — re-run to be sure we're inside IWCS).
+        self._ensure_session()
+        self._reset_iwcs()
+
+        p = self._require_page()
+        amount_str = f"{amount:.2f}"
+        goal = (
+            f"Execute a deposit of ${amount_str} for the customer with phone "
+            f"number {digits}. The customer is '{wallet_before.customer}' with "
+            f"current balance ${balance_before:.2f}. "
+            f"Steps: "
+            f"(1) click anywhere on the wallet canvas to give it keyboard focus; "
+            f"(2) type the digits {digits} (no spaces, no dashes); "
+            f"(3) press Enter to submit the lookup and confirm the customer name "
+            f"'{wallet_before.customer}' is shown; "
+            f"(4) click the 'Adjust Balance' button (typically blue) ONCE; "
+            f"(5) in the resulting form, find the amount/value field and type {amount_str}; "
+            f"(6) click the final Submit/Confirm button on the Adjust Balance form ONCE; "
+            f"(7) wait for the canvas to update, then read the new balance and any "
+            f"confirmation or error text and call done() with what you observed. "
+            f"CRITICAL: click Adjust Balance and the final Submit button AT MOST ONCE each. "
+            f"Do NOT click them again even if you think nothing happened — wait for the "
+            f"UI to settle. Do NOT modify any field other than the amount/value field. "
+            f"Do NOT click any unrelated button (Cancel, Close, Logout, etc.)."
         )
+
+        try:
+            outcome = self.vision.run(
+                p, goal, self._DEPOSIT_RESULT_SCHEMA, read_only=False,
+            )
+        except (VisionAgentError, anthropic.APIError) as err:
+            # Write may have happened or not — we genuinely don't know. Read
+            # back the balance ourselves to find out, then surface the
+            # ambiguity to the caller.
+            after_balance = self._safe_read_balance_after(digits)
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=balance_before, balance_after=after_balance,
+                evidence_path=None,
+                error=(
+                    f"vision agent raised during deposit submit: {err!s}. "
+                    f"Post-failure balance read = {after_balance}. "
+                    f"Manual reconciliation required before any retry."
+                ),
+            )
+
+        evidence_path: Optional[Path] = None
+        if screenshot and self.screenshots_dir:
+            evidence_path = Path(self.screenshots_dir) / screenshot
+            p.screenshot(path=str(evidence_path))
+
+        r = outcome.result
+        submitted        = bool(r.get("submitted"))
+        balance_after    = r.get("balance_after")
+        confirmation     = r.get("confirmation_text")
+        error_text       = r.get("error_text")
+        notes            = r.get("notes", "")
+        balance_after_f: Optional[float] = (
+            float(balance_after) if isinstance(balance_after, (int, float)) else None
+        )
+
+        log.info(
+            "deposit: phone=%s amount=%.2f submitted=%s before=%.2f after=%s "
+            "confirmation=%r error=%r notes=%r (vision steps=%d)",
+            digits, amount, submitted, balance_before, balance_after_f,
+            confirmation, error_text, notes, outcome.steps,
+        )
+
+        # ── (5) Python-side delta check — never trust vision math ────────────
+        if not submitted:
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=balance_before, balance_after=balance_after_f,
+                evidence_path=evidence_path,
+                error=f"vision agent did not submit the form (notes: {notes!r})",
+            )
+        if error_text:
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=balance_before, balance_after=balance_after_f,
+                evidence_path=evidence_path,
+                error=f"IWCS reported an error: {error_text!r}",
+            )
+        if balance_after_f is None:
+            # Submitted, but we can't confirm the new balance. Don't claim
+            # success — surface the ambiguity for human reconciliation.
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=balance_before, balance_after=None,
+                evidence_path=evidence_path,
+                error="deposit was submitted but post-submit balance could not be read",
+            )
+        delta = round(balance_after_f - balance_before, 2)
+        if abs(delta - amount) > 0.005:
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=balance_before, balance_after=balance_after_f,
+                evidence_path=evidence_path,
+                error=(
+                    f"balance delta {delta:+.2f} does not match amount {amount:+.2f} "
+                    f"(before={balance_before:.2f}, after={balance_after_f:.2f}, "
+                    f"confirmation={confirmation!r}). Manual reconciliation required."
+                ),
+            )
+        return DepositOutcome(
+            phone=digits, amount=amount,
+            balance_before=balance_before, balance_after=balance_after_f,
+            evidence_path=evidence_path,
+            error=None,
+        )
+
+    def _safe_read_balance_after(self, phone: str) -> Optional[float]:
+        """Best-effort post-failure balance read so the operator has a starting
+        point for manual reconciliation. Never raises — returns None on any
+        error. Caller already in an error path; we don't want to compound it."""
+        try:
+            wr = self.verify_customer(phone)
+            return wr.balance
+        except Exception as err:
+            log.warning("post-failure balance read for %s failed: %s", phone, err)
+            return None

@@ -68,6 +68,74 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Winin FortiGate SSL-VPN tunnel. Sidecar — winin-worker piggybacks on
+  # this container's network namespace so all worker traffic exits through
+  # the VPN. Behind the `winin` compose profile so it doesn't start
+  # automatically with the rest of the platform; bring up explicitly:
+  #   docker compose --profile winin up -d winin-vpn
+  # Or run a one-shot posture probe:
+  #   docker compose --profile winin run --rm winin-vpn /probe.sh
+  winin-vpn:
+    profiles: ["winin"]
+    build:
+      context: ./docker/winin-vpn
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+      - /dev/ppp:/dev/ppp
+    environment:
+      - WININ_VPN_GATEWAY=${WININ_VPN_GATEWAY:-64.89.0.57:10443}
+      - WININ_VPN_USERNAME=${WININ_VPN_USERNAME:-cdevarona}
+      # Pin Winin's FortiGate cert fingerprint (device serial FGT40FTK22099JEW).
+      # Captured from the gateway during initial probe 2026-04-28. Override via
+      # the project .env if Winin rotates the cert.
+      - WININ_VPN_TRUSTED_CERT=${WININ_VPN_TRUSTED_CERT:-24addc8123b37668b21a367eea9538f77d4284f9f62b543a580d0a3700c3a5a3}
+    secrets:
+      - winin_vpn_password
+    # NO restart policy. A failing VPN connect should fail loudly and STAY
+    # failed — auto-restart against a FortiGate that may be rate-limiting
+    # us is exactly how to escalate a soft block into a hard one. Bring
+    # the tunnel up manually after diagnosing why it failed:
+    #   docker compose --profile winin up -d winin-vpn
+    restart: "no"
+    # FortiGate's session-logout handshake takes a few seconds. Give docker
+    # a longer grace period than the 10s default so SIGKILL doesn't truncate
+    # the clean logout (and leave a stale session blocking the next start).
+    stop_grace_period: 20s
+    # No `ports:` — exposing VPN traffic to the host would defeat the
+    # network-namespace isolation. Worker sees the tunnel; host doesn't.
+
+  # Worker container that piggybacks on the VPN's network namespace.
+  # `network_mode: service:winin-vpn` means: no eth0 of its own, no
+  # internet — only what the VPN tunnel reaches. If the VPN is down, the
+  # worker can't talk to anything (which is the correct safety posture).
+  winin-worker:
+    profiles: ["winin"]
+    build:
+      context: ./workers/winin-citrix
+    network_mode: "service:winin-vpn"
+    env_file:
+      - ./workers/winin-citrix/.env
+    environment:
+      # Worker reaches the CAO server through localhost on the host —
+      # but localhost inside this container is the VPN's namespace, which
+      # has no host route. Override with the host's LAN IP so the worker
+      # can POST proposals back. Set CAO_HOST_LAN_IP in the project .env.
+      - CAO_BASE_URL=http://${CAO_HOST_LAN_IP:-host.docker.internal}:3100
+    depends_on:
+      winin-vpn:
+        condition: service_healthy
+    restart: unless-stopped
+
+secrets:
+  # File-based secret. Create it once at the path below (mode 0400, owned
+  # by you) and docker mounts it read-only at /run/secrets/winin_vpn_password
+  # inside the container. Never appears in `docker inspect` output the way
+  # `environment:` values do.
+  winin_vpn_password:
+    file: ./secrets/winin_vpn_password
+
 volumes:
   neo4j_data:
   mongo_data:

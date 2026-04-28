@@ -23,10 +23,11 @@ class Config:
     cao_worker_token:   str    # value sent in X-Winin-Worker-Token header
 
     # Citrix StoreFront
-    storefront_url:     str    # e.g. https://10.101.116.41  (no trailing slash)
+    storefront_url:     str    # e.g. http://10.101.116.41  (no trailing slash)
     storefront_user:    str    # username for StoreFront login form
     storefront_pass:    str    # password for StoreFront login form
-    storefront_insecure: bool  # True to accept self-signed certs (FortiGate/StoreFront)
+    storefront_insecure: bool  # True to accept self-signed certs (StoreFront/FortiGate)
+    storefront_store_path: str # per-deployment path; default /Citrix/StoreWeb (mock); Winin uses /Citrix/PR-STWeb
 
     # Email source
     email_source:       str    # "filesystem" for now; "gmail" when that's wired up
@@ -35,6 +36,15 @@ class Config:
     # Runtime behavior
     poll_interval_seconds: float      # how often to poll for approved deposits
     citrix_headless:       bool       # headless Chromium (True in prod, False for dev)
+
+    # Execute-mode (write-side) gates — both must be true before deposit() runs:
+    #   1. The CitrixClient is constructed read_only=False (orchestrator decides
+    #      based on execute_enabled below).
+    #   2. The deposit amount is within [0.01, max_deposit_amount].
+    # Default is execute_enabled=False so the worker stays in D9 read-only
+    # posture until the operator explicitly turns writes on.
+    execute_enabled:       bool
+    max_deposit_amount:    float      # hard cap; deposit() refuses anything larger
 
     @staticmethod
     def from_env(env: Optional[dict] = None) -> "Config":
@@ -81,6 +91,15 @@ class Config:
         if poll_interval < 0.5:
             raise ConfigError("WININ_POLL_INTERVAL_SECONDS must be >= 0.5 (to avoid hammering the API)")
 
+        execute_enabled = to_bool(optional("WININ_EXECUTE_ENABLED", "false"), default=False)
+        max_dep_raw = optional("WININ_MAX_DEPOSIT_AMOUNT", "5000")
+        try:
+            max_dep = float(max_dep_raw)
+        except ValueError as err:
+            raise ConfigError(f"WININ_MAX_DEPOSIT_AMOUNT must be numeric, got {max_dep_raw!r}") from err
+        if max_dep <= 0:
+            raise ConfigError("WININ_MAX_DEPOSIT_AMOUNT must be positive")
+
         return Config(
             cao_base_url      = cao_base_url,
             cao_worker_token  = require("WININ_WORKER_TOKEN"),
@@ -88,8 +107,11 @@ class Config:
             storefront_user   = require("STOREFRONT_USERNAME"),
             storefront_pass   = require("STOREFRONT_PASSWORD"),
             storefront_insecure = to_bool(optional("STOREFRONT_INSECURE", "true"), default=True),
+            storefront_store_path = optional("STOREFRONT_STORE_PATH", "/Citrix/StoreWeb"),
             email_source      = email_source,
             email_source_path = source_path,
             poll_interval_seconds = poll_interval,
             citrix_headless   = to_bool(optional("CITRIX_HEADLESS", "true"), default=True),
+            execute_enabled    = execute_enabled,
+            max_deposit_amount = max_dep,
         )
