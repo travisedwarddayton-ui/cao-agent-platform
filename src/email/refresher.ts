@@ -38,11 +38,11 @@ let _lastResult: { ok: number; reauth: number; error: number } = { ok: 0, reauth
 async function refreshOne(acc: EmailAccountDoc): Promise<'ok' | 'reauth' | 'error'> {
   const isOutlook = acc.provider === 'outlook';
   const tokenPresent = isOutlook
-    ? hasOutlookToken(acc.userId, acc._id)
-    : hasToken(acc.userId, acc._id);
+    ? await hasOutlookToken(acc.userId, acc._id)
+    : await hasToken(acc.userId, acc._id);
 
   if (!tokenPresent) {
-    await markAccountNeedsReauth(acc._id, 'Token file missing — reconnect required');
+    await markAccountNeedsReauth(acc._id, 'Token row missing in oauth_tokens — reconnect required');
     return 'reauth';
   }
 
@@ -52,7 +52,7 @@ async function refreshOne(acc: EmailAccountDoc): Promise<'ok' | 'reauth' | 'erro
       // access_token or by performing a refresh round-trip.
       await getValidAccessToken(acc.userId, acc._id);
     } else {
-      const client = getAuthenticatedClient(acc.userId, acc._id);
+      const client = await getAuthenticatedClient(acc.userId, acc._id);
       const gmail = google.gmail({ version: 'v1', auth: client });
       // Cheapest authenticated Gmail call. Triggers googleapis refresh-on-401.
       await gmail.users.getProfile({ userId: 'me' });

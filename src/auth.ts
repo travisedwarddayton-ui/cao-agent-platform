@@ -113,7 +113,7 @@ export async function handleLoginCallback(code: string): Promise<UserSession> {
       token_type: tokens.token_type || 'Bearer',
       email: userEmail,
     };
-    saveToken(userId, accountId, storedToken);
+    await saveToken(userId, accountId, storedToken);
     console.log(`[auth] Saved Gmail token for ${accountId}`);
   } else {
     console.warn(`[auth] No refresh_token received for ${userEmail} — Gmail access may not persist`);
@@ -229,7 +229,7 @@ export async function handleMicrosoftLoginCallback(code: string): Promise<UserSe
 
   // Save Outlook token directly (code already exchanged above — don't call again)
   if (tokens.refresh_token) {
-    saveOutlookToken(userId, accountId, {
+    await saveOutlookToken(userId, accountId, {
       access_token: tokens.access_token,
       refresh_token: tokens.refresh_token,
       expires_at: Date.now() + (tokens.expires_in * 1000),

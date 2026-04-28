@@ -66,19 +66,55 @@ function toRawEmail(msg: GmailMessage) {
 }
 
 /**
+ * Progress event emitted by `getInbox()` when an `onProgress` callback is supplied.
+ * Carries enough detail for a streaming UI to show "fetching from X" /
+ * "analyzing priority" type messages without lying about what's actually happening.
+ */
+export interface InboxProgressEvent {
+  stage:
+    | 'loading-accounts'
+    | 'checking-tokens'
+    | 'fetching'
+    | 'analyzing'
+    | 'indexing'
+    | 'cached'
+    | 'done';
+  label: string;
+  // Optional per-account context for the fetch/analyze/indexing phases.
+  accountLabel?: string;
+  // Soft progress hint (0..1) — used for an optional progress bar; not exact.
+  fraction?: number;
+}
+
+export type InboxProgressFn = (event: InboxProgressEvent) => void;
+
+/**
  * Get the unified inbox for a user. Uses cache unless force=true or cache is stale.
+ *
+ * Pass `onProgress` to receive stage-level progress events — used by the
+ * `/api/email/inbox/stream` SSE endpoint so the dashboard can show live
+ * "fetching from X / analyzing priority" status instead of a bare spinner.
  */
 export async function getInbox(
   userId: string,
   userName: string,
-  opts: { force?: boolean; onlyUnread?: boolean; limit?: number } = {},
+  opts: {
+    force?: boolean;
+    onlyUnread?: boolean;
+    limit?: number;
+    onProgress?: InboxProgressFn;
+  } = {},
 ): Promise<InboxSummary> {
   const now = Date.now();
   const cached = cacheMap.get(userId);
+  const emit = opts.onProgress || (() => {});
 
   if (!opts.force && cached && now - cached.fetchedAt < CACHE_TTL_MS) {
+    emit({ stage: 'cached', label: 'Using cached inbox', fraction: 1 });
     return cached.summary;
   }
+
+  emit({ stage: 'loading-accounts', label: 'Loading your accounts…', fraction: 0.05 });
 
   // Load user's accounts from MongoDB
   const accounts = await getUserAccounts(userId);
@@ -87,20 +123,23 @@ export async function getInbox(
     console.warn(`[inbox] No accounts registered for user ${userId}`);
   }
 
+  emit({ stage: 'checking-tokens', label: 'Checking inbox connections…', fraction: 0.1 });
+
   // Filter to accounts that have OAuth tokens (Gmail or Outlook)
   // Accounts with no token are added to reauthRequired immediately
   const reauthRequired: InboxSummary['reauthRequired'] = [];
 
-  const authorizedAccounts = accounts.filter(a => {
+  const authorizedAccounts: typeof accounts = [];
+  for (const a of accounts) {
     const isOutlook = a.provider === 'outlook';
-    const authorized = isOutlook ? hasOutlookToken(userId, a.id) : hasToken(userId, a.id);
+    const authorized = isOutlook ? await hasOutlookToken(userId, a.id) : await hasToken(userId, a.id);
     if (!authorized) {
       console.log(`[inbox] Skipping ${a.label} — no OAuth token`);
       reauthRequired.push({ accountId: a.id, label: a.label, provider: a.provider || 'gmail' });
-      return false;
+      continue;
     }
-    return true;
-  });
+    authorizedAccounts.push(a);
+  }
 
   const allEmails: TriagedEmail[] = [];
   const byAccount: InboxSummary['byAccount'] = {};
@@ -111,9 +150,23 @@ export async function getInbox(
   // Fetch from authorized accounts — 3 at a time to avoid rate limits
   const CONCURRENCY = 3;
   const perAccountLimit = opts.limit || DEFAULT_EMAILS_PER_ACCOUNT;
+  const totalBatches = Math.max(1, Math.ceil(authorizedAccounts.length / CONCURRENCY));
 
   for (let i = 0; i < authorizedAccounts.length; i += CONCURRENCY) {
     const chunk = authorizedAccounts.slice(i, i + CONCURRENCY);
+    const batchIdx = Math.floor(i / CONCURRENCY);
+    // Each batch occupies ~80% of the bar (10% to 90%); the leading 10% covered
+    // accounts/tokens, the trailing 10% covers the final sort + cache write.
+    const batchStart = 0.1 + (batchIdx / totalBatches) * 0.8;
+    const batchEnd = 0.1 + ((batchIdx + 1) / totalBatches) * 0.8;
+    const chunkLabel = chunk.map(a => a.label).join(', ');
+
+    emit({
+      stage: 'fetching',
+      label: chunk.length === 1 ? `Fetching emails from ${chunkLabel}…` : `Fetching emails from ${chunkLabel}…`,
+      accountLabel: chunkLabel,
+      fraction: batchStart,
+    });
 
     const results = await Promise.allSettled(
       chunk.map(account => {
@@ -161,10 +214,22 @@ export async function getInbox(
 
         if (fresh.length > 0) {
           try {
+            emit({
+              stage: 'analyzing',
+              label: `Analyzing priority and actions for ${account.label}…`,
+              accountLabel: account.label,
+              fraction: batchStart + (batchEnd - batchStart) * 0.4,
+            });
             const rawEmails = fresh.map(toRawEmail);
             const triaged = await triageEmails(rawEmails, accountMap, userName);
             allEmails.push(...triaged);
 
+            emit({
+              stage: 'indexing',
+              label: `Indexing ${account.label} for search…`,
+              accountLabel: account.label,
+              fraction: batchStart + (batchEnd - batchStart) * 0.8,
+            });
             // Persist: MongoDB (full docs) + Neo4j (lightweight refs) + embeddings
             await persistEmails(userId, triaged);
           } catch (err: any) {
@@ -191,6 +256,7 @@ export async function getInbox(
   };
 
   cacheMap.set(userId, { summary, fetchedAt: now });
+  emit({ stage: 'done', label: 'Done', fraction: 1 });
   return summary;
 }
 

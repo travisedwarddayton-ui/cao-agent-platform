@@ -8,11 +8,11 @@ import { query } from '../graph/driver.js';
 import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 
 async function checkAccount(userId: string, accountId: string) {
-  if (!hasToken(userId, accountId)) {
+  if (!(await hasToken(userId, accountId))) {
     return { ok: false, error: 'No token — needs authorization at /auth/setup' };
   }
   try {
-    const auth = getAuthenticatedClient(userId, accountId);
+    const auth = await getAuthenticatedClient(userId, accountId);
     const gmail = google.gmail({ version: 'v1', auth });
     const profile = await gmail.users.getProfile({ userId: 'me' });
     return {

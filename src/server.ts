@@ -1306,9 +1306,9 @@ app.get('/api/winin/emails/config', async (req, res) => {
       res.json({ configured: false, connectUrlPath: '/api/winin/emails/connect-url' });
       return;
     }
-    // Confirm the OAuth token is still on disk. If the tokens file was
-    // deleted (e.g. manual wipe), we surface that as "reauth needed".
-    const tokenPresent = hasToken(src.userId, src.accountId);
+    // Confirm the OAuth token row is still in MongoDB. If the user revoked
+    // access (or we wiped the row manually), surface that as "reauth needed".
+    const tokenPresent = await hasToken(src.userId, src.accountId);
     res.json({
       configured:       true,
       tokenPresent,
@@ -1350,7 +1350,7 @@ app.post('/api/winin/emails/config', requireSessionUser, async (req, res) => {
       });
       return;
     }
-    if (!hasToken(user.userId, accountId)) {
+    if (!(await hasToken(user.userId, accountId))) {
       res.status(409).json({
         error: `account ${accountId} has no OAuth token yet — re-run the connect flow`,
       });
@@ -1395,7 +1395,7 @@ app.get('/api/winin/emails/unprocessed', async (req, res) => {
       });
       return;
     }
-    if (!hasToken(src.userId, src.accountId)) {
+    if (!(await hasToken(src.userId, src.accountId))) {
       res.status(401).json({
         error: `OAuth token missing for ${src.address} — user must reconnect via connect-url`,
       });
@@ -1503,11 +1503,11 @@ app.get('/auth/setup', async (req, res) => {
   const user = req.session.user;
   const accounts = await getUserAccounts(user.userId);
 
-  const rows = accounts.map(a => {
+  const rows = (await Promise.all(accounts.map(async a => {
     const isOutlook = a.provider === 'outlook';
     const authorized = isOutlook
-      ? hasOutlookToken(user.userId, a.id)
-      : hasToken(user.userId, a.id);
+      ? await hasOutlookToken(user.userId, a.id)
+      : await hasToken(user.userId, a.id);
     const icon = authorized ? '\u2705' : '\u274C';
     const providerBadge = isOutlook
       ? `<span style="font-size:0.7rem;background:rgba(0,120,212,0.2);color:#4da6ff;padding:2px 7px;border-radius:4px;font-weight:700">OUTLOOK</span>`
@@ -1521,7 +1521,7 @@ app.get('/auth/setup', async (req, res) => {
       <td style="padding:12px 16px;color:rgba(255,255,255,0.5);font-size:0.85rem">${a.email}</td>
       <td style="padding:12px 16px">${status}</td>
     </tr>`;
-  }).join('');
+  }))).join('');
 
   const gmailUrl = getAuthUrl(user.userId);
   const outlookUrl = getMicrosoftAuthUrl(user.userId);
@@ -1605,8 +1605,8 @@ app.get('/auth/google/callback', async (req, res) => {
     // Re-save token under the correct accountId, then drop the placeholder so
     // we don't leak stale credentials of whoever last started an OAuth flow.
     const { saveToken } = await import('./email/oauth.js');
-    saveToken(userId, accountId, token);
-    deleteToken(userId, tempAccountId);
+    await saveToken(userId, accountId, token);
+    await deleteToken(userId, tempAccountId);
 
     // Register the account in MongoDB (source of truth) + Neo4j (graph ref)
     // Use the email as the business line so each inbox is grouped separately.
@@ -1703,8 +1703,8 @@ app.get('/auth/outlook/callback', async (req, res) => {
 
     // Re-save under correct accountId, then drop the placeholder.
     const { saveOutlookToken } = await import('./email/outlook-oauth.js');
-    saveOutlookToken(userId, accountId, { ...token, email: actualEmail });
-    deleteOutlookToken(userId, 'pending');
+    await saveOutlookToken(userId, accountId, { ...token, email: actualEmail });
+    await deleteOutlookToken(userId, 'pending');
 
     const { upsertEmailAccount, markAccountHealthy } = await import('./db/mongo.js');
     await upsertEmailAccount({
@@ -1800,6 +1800,57 @@ app.get('/api/email/inbox', async (req, res) => {
   }
 });
 
+// SSE variant of /api/email/inbox — emits one `progress` event per stage
+// (loading-accounts → checking-tokens → fetching X → analyzing X → indexing X
+// → done) so the dashboard can show what's happening in real time instead of
+// a bare spinner. Final payload is delivered as a `complete` event with the
+// same JSON shape as the non-streaming endpoint.
+app.get('/api/email/inbox/stream', async (req, res) => {
+  if (!req.session.user) {
+    res.status(401).json({ error: 'not authenticated' });
+    return;
+  }
+  const user = req.session.user;
+  const force = req.query.refresh === 'true';
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const sendEvent = (event: string, payload: unknown) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    if (typeof (res as any).flush === 'function') (res as any).flush();
+  };
+
+  // Heartbeat so Cloud Run / proxies don't reap an idle connection mid-stream.
+  const heartbeat = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
+
+  try {
+    const inbox = await getInbox(user.userId, user.name, {
+      force,
+      onProgress: (evt) => sendEvent('progress', evt),
+    });
+    sendEvent('complete', {
+      fetchedAt: inbox.fetchedAt,
+      totalUnread: inbox.totalUnread,
+      byAccount: inbox.byAccount,
+      urgentCount: inbox.urgent.length,
+      highCount: inbox.high.length,
+      normalCount: inbox.normal.length,
+      urgent: inbox.urgent.map(toSummaryItem),
+      high: inbox.high.slice(0, 10).map(toSummaryItem),
+      reauthRequired: inbox.reauthRequired || [],
+    });
+  } catch (err: any) {
+    console.error('[/api/email/inbox/stream] Error:', err.message);
+    sendEvent('error', { message: err.message || String(err) });
+  } finally {
+    clearInterval(heartbeat);
+    res.end();
+  }
+});
+
 app.get('/api/email/search', async (req, res) => {
   try {
     const q = String(req.query.q || '');
@@ -1821,19 +1872,19 @@ app.get('/api/email/accounts', async (req, res) => {
   try {
     const user = req.session.user!;
     const accounts = await getUserAccounts(user.userId);
-    const enriched = accounts.map(a => {
+    const enriched = await Promise.all(accounts.map(async a => {
       const tokenPresent = a.provider === 'outlook'
-        ? hasOutlookToken(user.userId, a.id)
-        : hasToken(user.userId, a.id);
-      // hasToken = file exists AND last fetch did not fail with auth error.
+        ? await hasOutlookToken(user.userId, a.id)
+        : await hasToken(user.userId, a.id);
+      // tokenPresent = a row exists in `oauth_tokens` for this account.
       // The dashboard should treat needsReauth=true as "broken, click to reconnect"
-      // even when the token file is still on disk.
+      // even when the token row is still in Mongo (last fetch failed with auth error).
       return {
         ...a,
         hasToken: tokenPresent && !a.needsReauth,
         tokenFilePresent: tokenPresent,
       };
-    });
+    }));
     res.json({
       accounts: enriched,
       addAccountUrl: getAuthUrl(user.userId),

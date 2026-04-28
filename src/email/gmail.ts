@@ -1,5 +1,6 @@
-// Gmail API client — uses per-account OAuth2 tokens
-// Tokens are stored in tokens/<accountId>.token.json after one-time consent
+// Gmail API client — uses per-account OAuth2 tokens.
+// Tokens live in the `oauth_tokens` MongoDB collection after one-time consent
+// (see docs/oauth-tokens.md).
 
 import { google, gmail_v1 } from 'googleapis';
 import { getAuthenticatedClient } from './oauth.js';
@@ -46,7 +47,7 @@ export async function fetchGmailMessages(
   limit = 50,
   onlyUnread = false,
 ): Promise<GmailMessage[]> {
-  const auth = getAuthenticatedClient(userId, account.id);
+  const auth = await getAuthenticatedClient(userId, account.id);
   const gmail = google.gmail({ version: 'v1', auth });
 
   const q = onlyUnread ? 'is:unread in:inbox' : 'in:inbox';

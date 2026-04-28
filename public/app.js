@@ -1113,14 +1113,62 @@ async function renderCEOBriefing() {
             <div class="msg-avatar">\u2709</div>
             <div class="msg-body">
                 <span class="msg-sender">Email Agent</span>
-                <div class="typing-dots"><span></span><span></span><span></span></div>
+                <div class="email-progress">
+                    <div class="email-progress-label" id="email-progress-label">Connecting\u2026</div>
+                    <div class="email-progress-bar"><div class="email-progress-fill" id="email-progress-fill"></div></div>
+                    <div class="typing-dots"><span></span><span></span><span></span></div>
+                </div>
             </div>
         </div>`;
 
+    const updateProgress = (label, fraction) => {
+        if (!isActive()) return;
+        const labelEl = document.getElementById('email-progress-label');
+        const fillEl = document.getElementById('email-progress-fill');
+        if (labelEl && label) labelEl.textContent = label;
+        if (fillEl && typeof fraction === 'number') {
+            fillEl.style.width = Math.max(2, Math.min(100, fraction * 100)) + '%';
+        }
+    };
+
     try {
-        const resp = await fetch('/api/email/inbox?refresh=true');
-        if (!resp.ok) throw new Error('Failed to load inbox');
-        const data = await resp.json();
+        // Stream stage events from the SSE endpoint so the user sees what's
+        // actually happening (accounts \u2192 tokens \u2192 fetching X \u2192 analyzing X \u2192
+        // indexing). Falls back to the non-streaming endpoint if EventSource fails.
+        const data = await new Promise((resolve, reject) => {
+            let resolved = false;
+            let es;
+            try {
+                es = new EventSource('/api/email/inbox/stream?refresh=true');
+            } catch (e) {
+                reject(e);
+                return;
+            }
+            es.addEventListener('progress', (ev) => {
+                try {
+                    const p = JSON.parse(ev.data);
+                    updateProgress(p.label, p.fraction);
+                } catch {}
+            });
+            es.addEventListener('complete', (ev) => {
+                try {
+                    resolved = true;
+                    es.close();
+                    resolve(JSON.parse(ev.data));
+                } catch (e) { reject(e); }
+            });
+            es.addEventListener('error', () => {
+                // EventSource fires a generic 'error' on disconnect with no data.
+                if (resolved) return;
+                es.close();
+                // Fallback: one-shot fetch so the user still gets the inbox if
+                // the stream broke (e.g. a proxy ate the connection).
+                fetch('/api/email/inbox?refresh=true')
+                    .then(r => r.ok ? r.json() : Promise.reject(new Error('Failed to load inbox')))
+                    .then(resolve)
+                    .catch(reject);
+            });
+        });
 
         const high = data.urgent || [];
         const medium = data.high || [];

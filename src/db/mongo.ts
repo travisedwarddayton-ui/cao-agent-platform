@@ -39,6 +39,10 @@ export async function emailsCol(): Promise<Collection<EmailDoc>> {
   return (await getDb()).collection('emails');
 }
 
+export async function oauthTokensCol(): Promise<Collection<OAuthTokenDoc>> {
+  return (await getDb()).collection('oauth_tokens');
+}
+
 // ─── Document types ──────────────────────────────────────────────────────────
 
 export interface UserDoc {
@@ -65,6 +69,29 @@ export interface EmailAccountDoc {
   lastRefreshAt?: Date;       // last successful fetch (= proves the token still works)
   lastRefreshError?: string;  // human-readable last failure
   lastRefreshErrorAt?: Date;
+}
+
+export interface OAuthTokenDoc {
+  _id: string;             // `${userId}:${accountId}`
+  userId: string;
+  accountId: string;
+  provider: 'gmail' | 'outlook';
+
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+
+  // Google's googleapis client uses `expiry_date` (epoch ms).
+  // Microsoft Identity Platform returns `expires_in` (seconds) which we convert to
+  // `expires_at` (epoch ms) at save time. Both fields are kept in their native
+  // shape so the per-provider modules can hand the doc back without translation.
+  expiry_date?: number;
+  expires_at?: number;
+
+  email?: string;
+  display_name?: string;
+
+  updatedAt: Date;
 }
 
 export interface EmailDoc {
@@ -127,6 +154,14 @@ export async function ensureIndexes(): Promise<void> {
   // ── emailAccounts ──
   const accounts = db.collection<EmailAccountDoc>('emailAccounts');
   await accounts.createIndex({ userId: 1, label: 1 }); // covers sorted find({ userId })
+
+  // ── oauth_tokens ──
+  // _id is `${userId}:${accountId}` so primary lookups are O(1) without an index.
+  // userId index supports any future "list every token for this user" sweep
+  // (e.g. the refresher already queries emailAccounts, but a token-first sweep
+  //  would land here).
+  const oauthTokens = db.collection<OAuthTokenDoc>('oauth_tokens');
+  await oauthTokens.createIndex({ userId: 1 });
 
   // ── r365_daily_sales ──
   const r365Sales = db.collection('r365_daily_sales');
@@ -353,6 +388,52 @@ export async function searchEmailsMongo(userId: string, query: string, limit = 2
 export async function getEmailsByCommunity(userId: string, communityId: number): Promise<EmailDoc[]> {
   const col = await emailsCol();
   return col.find({ userId, communityId }).sort({ receivedAt: -1 }).toArray();
+}
+
+// ─── OAuth token storage ─────────────────────────────────────────────────────
+// Backs both Gmail (`src/email/oauth.ts`) and Outlook (`src/email/outlook-oauth.ts`).
+// Lives in MongoDB rather than the container filesystem so refresh tokens
+// survive Cloud Run instance churn — the previous on-disk scheme caused users
+// to be kicked back to "reauth required" within minutes whenever the
+// load-balancer routed them to a fresh instance.
+
+function oauthTokenId(userId: string, accountId: string): string {
+  return `${userId}:${accountId}`;
+}
+
+export async function loadOAuthTokenDoc(userId: string, accountId: string): Promise<OAuthTokenDoc | null> {
+  const col = await oauthTokensCol();
+  return col.findOne({ _id: oauthTokenId(userId, accountId) });
+}
+
+export async function saveOAuthTokenDoc(
+  userId: string,
+  accountId: string,
+  provider: 'gmail' | 'outlook',
+  fields: Partial<OAuthTokenDoc>,
+): Promise<void> {
+  const col = await oauthTokensCol();
+  await col.updateOne(
+    { _id: oauthTokenId(userId, accountId) },
+    {
+      $set: { ...fields, userId, accountId, provider, updatedAt: new Date() },
+    },
+    { upsert: true },
+  );
+}
+
+export async function hasOAuthTokenDoc(userId: string, accountId: string): Promise<boolean> {
+  const col = await oauthTokensCol();
+  const found = await col.findOne(
+    { _id: oauthTokenId(userId, accountId) },
+    { projection: { _id: 1 } },
+  );
+  return found !== null;
+}
+
+export async function deleteOAuthTokenDoc(userId: string, accountId: string): Promise<void> {
+  const col = await oauthTokensCol();
+  await col.deleteOne({ _id: oauthTokenId(userId, accountId) });
 }
 
 /** Write community results back to email docs */
