@@ -7,3 +7,5 @@ tokens/
 ._*
 scripts/azure-credentials.txt
 scripts/azure-sa-credentials.txt
+
+secrets/

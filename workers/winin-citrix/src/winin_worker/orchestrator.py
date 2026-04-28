@@ -50,12 +50,13 @@ def _new_citrix_client(
     *,
     read_only:        bool = True,
 ) -> CitrixClient:
-    """Default to read-only until the write-mode deposit flow is implemented.
+    """Default to read-only. Execute-mode callers pass read_only=False
+    (gated upstream by ``cfg.execute_enabled``).
 
     Ingest mode (verify_customer only) runs fine in read-only. Execute mode
-    will fail fast with ``WriteOperationDisabled`` — this is the correct
-    safety posture until the vision-driven deposit goal is written and
-    tested against real IWCS.
+    fails fast with ``WriteOperationDisabled`` if the kill switch
+    (``WININ_EXECUTE_ENABLED``) is still off — this preserves the D9
+    posture by default even after the deposit() implementation lands.
     """
     return CitrixClient(
         cfg.storefront_url,
@@ -65,6 +66,7 @@ def _new_citrix_client(
         insecure=cfg.storefront_insecure,
         screenshots_dir=screenshots_dir,
         read_only=read_only,
+        store_path=cfg.storefront_store_path,
     )
 
 
@@ -231,7 +233,13 @@ def run_execute_once(
         return stats
 
     own_citrix = citrix_client is None
-    client = citrix_client or _new_citrix_client(cfg, screenshots_dir=screenshots_dir)
+    # Execute-mode constructs the client read_only=False ONLY when the kill
+    # switch (cfg.execute_enabled) is on. Default deployment leaves it off,
+    # so deposit() raises WriteOperationDisabled — preserving D9 posture.
+    client = citrix_client or _new_citrix_client(
+        cfg, screenshots_dir=screenshots_dir,
+        read_only=not cfg.execute_enabled,
+    )
     if own_citrix:
         client.open()
     try:
@@ -242,7 +250,11 @@ def run_execute_once(
             pid        = prop["_id"]
             extracted  = prop.get("extracted") or {}
             phone      = extracted.get("phone")
-            amount     = extracted.get("amount")
+            # Honor approvedAmount when the human overrode the email amount
+            # (D4: the approver can change the value before clicking Approve).
+            amount = prop.get("approvedAmount")
+            if amount is None:
+                amount = extracted.get("amount")
             if not phone or not isinstance(amount, (int, float)):
                 stats.api_errors += 1
                 log.error("execute: proposal %s missing phone/amount in extracted block", pid)
@@ -251,7 +263,11 @@ def run_execute_once(
             log.info("execute: running %s (phone=%s, $%.2f)", pid, phone, float(amount))
             shot = f"exec_{pid}.png" if screenshots_dir else None
             try:
-                outcome = client.deposit(phone, float(amount), screenshot=shot)
+                outcome = client.deposit(
+                    phone, float(amount),
+                    screenshot=shot,
+                    max_amount=cfg.max_deposit_amount,
+                )
             except Exception as err:
                 stats.citrix_errors += 1
                 log.exception("execute: Citrix deposit raised for %s: %s", pid, err)
