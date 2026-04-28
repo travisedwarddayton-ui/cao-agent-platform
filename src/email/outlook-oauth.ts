@@ -1,13 +1,13 @@
-// Microsoft OAuth2 — per-user Outlook token storage and refresh
-// Mirrors the Gmail oauth.ts pattern: tokens/<userId>/<accountId>.outlook.json
-// Uses Microsoft Identity Platform v2.0 (no MSAL dependency needed)
+// Microsoft OAuth2 — per-user Outlook token storage and refresh.
+// Mirrors the Gmail oauth.ts pattern; tokens live in MongoDB (`oauth_tokens`).
+// Uses Microsoft Identity Platform v2.0 (no MSAL dependency needed).
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const TOKENS_DIR = join(__dirname, '../../tokens');
+import {
+  loadOAuthTokenDoc,
+  saveOAuthTokenDoc,
+  hasOAuthTokenDoc,
+  deleteOAuthTokenDoc,
+} from '../db/mongo.js';
 
 const MS_TENANT = 'common'; // Works for work/school + personal Microsoft accounts
 const MS_AUTH_URL = `https://login.microsoftonline.com/${MS_TENANT}/oauth2/v2.0/authorize`;
@@ -31,15 +31,6 @@ export interface OutlookToken {
   token_type: string;
   email?: string;
   display_name?: string;
-}
-
-function tokenPath(userId: string, accountId: string): string {
-  return join(TOKENS_DIR, userId, `${accountId}.outlook.json`);
-}
-
-function ensureDir(userId: string) {
-  const dir = join(TOKENS_DIR, userId);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 }
 
 function buildClient() {
@@ -117,13 +108,13 @@ export async function handleOutlookCallback(
   token.email = profile.email;
   token.display_name = profile.displayName;
 
-  saveOutlookToken(userId, accountId, token);
+  await saveOutlookToken(userId, accountId, token);
   return token;
 }
 
 /** Refresh an expired access token using the stored refresh token. */
 export async function refreshOutlookToken(userId: string, accountId: string): Promise<OutlookToken> {
-  const existing = loadOutlookToken(userId, accountId);
+  const existing = await loadOutlookToken(userId, accountId);
   if (!existing) throw new Error(`No Outlook token for ${accountId}`);
 
   const { clientId, clientSecret } = buildClient();
@@ -155,13 +146,13 @@ export async function refreshOutlookToken(userId: string, accountId: string): Pr
     refresh_token: data.refresh_token || existing.refresh_token,
   };
 
-  saveOutlookToken(userId, accountId, updated);
+  await saveOutlookToken(userId, accountId, updated);
   return updated;
 }
 
 /** Get a valid access token, refreshing if needed. */
 export async function getValidAccessToken(userId: string, accountId: string): Promise<string> {
-  const token = loadOutlookToken(userId, accountId);
+  const token = await loadOutlookToken(userId, accountId);
   if (!token) throw new Error(`No Outlook token for ${accountId}. Visit /auth/microsoft/setup`);
 
   // Refresh if expiring within 5 minutes
@@ -185,26 +176,34 @@ async function fetchUserProfile(accessToken: string): Promise<{ email: string; d
   };
 }
 
-export function loadOutlookToken(userId: string, accountId: string): OutlookToken | null {
-  const path = tokenPath(userId, accountId);
-  if (!existsSync(path)) return null;
-  try {
-    return JSON.parse(readFileSync(path, 'utf-8'));
-  } catch {
-    return null;
-  }
+export async function loadOutlookToken(userId: string, accountId: string): Promise<OutlookToken | null> {
+  const doc = await loadOAuthTokenDoc(userId, accountId);
+  if (!doc || doc.provider !== 'outlook') return null;
+  return {
+    access_token: doc.access_token,
+    refresh_token: doc.refresh_token,
+    expires_at: doc.expires_at ?? 0,
+    token_type: doc.token_type,
+    email: doc.email,
+    display_name: doc.display_name,
+  };
 }
 
-export function saveOutlookToken(userId: string, accountId: string, token: OutlookToken): void {
-  ensureDir(userId);
-  writeFileSync(tokenPath(userId, accountId), JSON.stringify(token, null, 2));
+export async function saveOutlookToken(userId: string, accountId: string, token: OutlookToken): Promise<void> {
+  await saveOAuthTokenDoc(userId, accountId, 'outlook', {
+    access_token: token.access_token,
+    refresh_token: token.refresh_token,
+    expires_at: token.expires_at,
+    token_type: token.token_type,
+    email: token.email,
+    display_name: token.display_name,
+  });
 }
 
-export function hasOutlookToken(userId: string, accountId: string): boolean {
-  return existsSync(tokenPath(userId, accountId));
+export async function hasOutlookToken(userId: string, accountId: string): Promise<boolean> {
+  return hasOAuthTokenDoc(userId, accountId);
 }
 
-export function deleteOutlookToken(userId: string, accountId: string): void {
-  const path = tokenPath(userId, accountId);
-  if (existsSync(path)) unlinkSync(path);
+export async function deleteOutlookToken(userId: string, accountId: string): Promise<void> {
+  await deleteOAuthTokenDoc(userId, accountId);
 }

@@ -1,15 +1,15 @@
-// Gmail OAuth2 — per-user, per-account token storage and refresh
-// Tokens live in tokens/<userId>/<accountId>.json (gitignored)
-// One-time browser consent flow, then fully automatic forever
+// Gmail OAuth2 — per-user, per-account token storage and refresh.
+// Tokens live in the MongoDB `oauth_tokens` collection (see src/db/mongo.ts).
+// One-time browser consent flow, then fully automatic forever.
 
 import { google } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const TOKENS_DIR = join(__dirname, '../../tokens');
+import {
+  loadOAuthTokenDoc,
+  saveOAuthTokenDoc,
+  hasOAuthTokenDoc,
+  deleteOAuthTokenDoc,
+} from '../db/mongo.js';
 
 // Gmail scopes — readonly for now, modify + send for later features
 export const GMAIL_SCOPES = [
@@ -25,17 +25,6 @@ export interface StoredToken {
   expiry_date: number;
   token_type: string;
   email?: string;
-}
-
-function tokenPath(userId: string, accountId: string): string {
-  return join(TOKENS_DIR, userId, `${accountId}.token.json`);
-}
-
-function ensureTokensDir(userId: string) {
-  const userDir = join(TOKENS_DIR, userId);
-  if (!existsSync(userDir)) {
-    mkdirSync(userDir, { recursive: true });
-  }
 }
 
 export function buildOAuthClient(): OAuth2Client {
@@ -89,15 +78,15 @@ export async function handleCallback(code: string, userId: string, accountId: st
   const userInfo = await oauth2.userinfo.get();
   stored.email = userInfo.data.email || '';
 
-  saveToken(userId, accountId, stored);
+  await saveToken(userId, accountId, stored);
   return stored;
 }
 
 /**
  * Get an authenticated OAuth2 client for an account (auto-refreshes if needed).
  */
-export function getAuthenticatedClient(userId: string, accountId: string): OAuth2Client {
-  const token = loadToken(userId, accountId);
+export async function getAuthenticatedClient(userId: string, accountId: string): Promise<OAuth2Client> {
+  const token = await loadToken(userId, accountId);
   if (!token) {
     throw new Error(`No token for account ${accountId}. Visit /auth/setup to authorize.`);
   }
@@ -110,35 +99,51 @@ export function getAuthenticatedClient(userId: string, accountId: string): OAuth
     token_type: token.token_type,
   });
 
-  // Auto-save refreshed tokens
+  // googleapis emits 'tokens' whenever it auto-refreshes the access_token.
+  // Persist the new credentials so the next instance/request reads the fresh
+  // value out of Mongo instead of trying to refresh an already-spent grant.
   client.on('tokens', (newTokens) => {
-    const updated = { ...token, ...newTokens };
-    saveToken(userId, accountId, updated as StoredToken);
+    const updated: StoredToken = {
+      access_token: newTokens.access_token || token.access_token,
+      refresh_token: newTokens.refresh_token || token.refresh_token,
+      expiry_date: newTokens.expiry_date ?? token.expiry_date,
+      token_type: newTokens.token_type || token.token_type,
+      email: token.email,
+    };
+    saveToken(userId, accountId, updated).catch(err => {
+      console.error(`[oauth] failed to persist refreshed Gmail token for ${accountId}:`, err.message);
+    });
   });
 
   return client;
 }
 
-export function loadToken(userId: string, accountId: string): StoredToken | null {
-  const path = tokenPath(userId, accountId);
-  if (!existsSync(path)) return null;
-  try {
-    return JSON.parse(readFileSync(path, 'utf-8'));
-  } catch {
-    return null;
-  }
+export async function loadToken(userId: string, accountId: string): Promise<StoredToken | null> {
+  const doc = await loadOAuthTokenDoc(userId, accountId);
+  if (!doc || doc.provider !== 'gmail') return null;
+  return {
+    access_token: doc.access_token,
+    refresh_token: doc.refresh_token,
+    expiry_date: doc.expiry_date ?? 0,
+    token_type: doc.token_type,
+    email: doc.email,
+  };
 }
 
-export function saveToken(userId: string, accountId: string, token: StoredToken): void {
-  ensureTokensDir(userId);
-  writeFileSync(tokenPath(userId, accountId), JSON.stringify(token, null, 2));
+export async function saveToken(userId: string, accountId: string, token: StoredToken): Promise<void> {
+  await saveOAuthTokenDoc(userId, accountId, 'gmail', {
+    access_token: token.access_token,
+    refresh_token: token.refresh_token,
+    expiry_date: token.expiry_date,
+    token_type: token.token_type,
+    email: token.email,
+  });
 }
 
-export function hasToken(userId: string, accountId: string): boolean {
-  return existsSync(tokenPath(userId, accountId));
+export async function hasToken(userId: string, accountId: string): Promise<boolean> {
+  return hasOAuthTokenDoc(userId, accountId);
 }
 
-export function deleteToken(userId: string, accountId: string): void {
-  const path = tokenPath(userId, accountId);
-  if (existsSync(path)) unlinkSync(path);
+export async function deleteToken(userId: string, accountId: string): Promise<void> {
+  await deleteOAuthTokenDoc(userId, accountId);
 }

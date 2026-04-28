@@ -3,10 +3,11 @@
 // `winin_deposit_source` collection at _id = "source".
 //
 // The authenticated user who sets it becomes the "ops user" on whose
-// behalf the worker reads the inbox: the Gmail OAuth tokens live under
-// tokens/<userId>/<accountId>.json and the worker's fetches use that
-// same pair. Scope is intentionally MVP — if Winin later needs separate
-// operators per LOB, this collection grows a secondary index.
+// behalf the worker reads the inbox: the Gmail OAuth tokens live in the
+// MongoDB `oauth_tokens` collection (see docs/oauth-tokens.md) and the
+// worker's fetches use that same userId/accountId pair. Scope is
+// intentionally MVP — if Winin later needs separate operators per LOB,
+// this collection grows a secondary index.
 
 import type { Collection } from 'mongodb';
 import { getDb } from '../db/mongo.js';

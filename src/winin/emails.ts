@@ -69,7 +69,7 @@ export async function markGmailMessageRead(
   messageId: string,
 ): Promise<void> {
   if (!messageId) throw new Error('messageId is required');
-  const auth  = getAuthenticatedClient(userId, accountId);
+  const auth  = await getAuthenticatedClient(userId, accountId);
   const gmail = google.gmail({ version: 'v1', auth });
   await gmail.users.messages.modify({
     userId: 'me',

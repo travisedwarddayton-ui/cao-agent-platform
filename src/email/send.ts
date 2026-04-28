@@ -42,7 +42,7 @@ async function fetchGmailMessage(
   accountId: string,
   uid: string,
 ): Promise<FullEmailMessage> {
-  const auth = getAuthenticatedClient(userId, accountId);
+  const auth = await getAuthenticatedClient(userId, accountId);
   const gmail = google.gmail({ version: 'v1', auth });
 
   const resp = await gmail.users.messages.get({
@@ -148,7 +148,7 @@ async function sendGmailReply(
     fromEmail: string;
   },
 ): Promise<void> {
-  const auth = getAuthenticatedClient(userId, accountId);
+  const auth = await getAuthenticatedClient(userId, accountId);
   const gmail = google.gmail({ version: 'v1', auth });
 
   const subject = opts.subject.startsWith('Re:') ? opts.subject : `Re: ${opts.subject}`;
