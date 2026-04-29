@@ -955,7 +955,7 @@ function openEmailModal(emailData) {
         .then(r => r.json())
         .then(msg => {
             _currentEmail = { ..._currentEmail, ...msg };
-            document.getElementById('modal-body').textContent = msg.body || '(no body)';
+            renderEmailBody(msg);
             document.getElementById('modal-from').textContent =
                 `From: ${msg.fromName || msg.from} <${msg.from}>  →  To: ${msg.to}`;
             if (msg.receivedAt) {
@@ -967,6 +967,64 @@ function openEmailModal(emailData) {
             document.getElementById('modal-body').textContent =
                 emailData.summary || '(Could not load full body)';
         });
+}
+
+// Render the email body. If the source had an HTML part, drop it into a
+// sandboxed iframe so the original formatting + images survive without giving
+// the sender's <script> any access to our dashboard's DOM. Falls back to a
+// monospace plain-text block when only text is available.
+function renderEmailBody(msg) {
+    const container = document.getElementById('modal-body');
+    container.innerHTML = '';
+
+    if (msg.bodyHtml && msg.bodyHtml.trim()) {
+        const iframe = document.createElement('iframe');
+        // allow-same-origin lets us read scrollHeight to size the frame after
+        // load. allow-popups + escape-sandbox keep links clickable in a new tab
+        // (without those, target=_blank from inside the frame is silently dropped).
+        // Critically: NO allow-scripts → sender's JS can't run.
+        iframe.setAttribute('sandbox', 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+        iframe.style.width = '100%';
+        iframe.style.border = '0';
+        iframe.style.background = '#fff';
+        iframe.style.minHeight = '200px';
+
+        // Wrap the email HTML in a minimal document. <base target="_blank"> means
+        // any link click opens in a new tab instead of replacing the iframe (which
+        // would otherwise nuke the modal and look broken).
+        iframe.srcdoc = `<!DOCTYPE html><html><head>
+<base target="_blank">
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; color: #1f1f1f; background: #fff; line-height: 1.5; padding: 14px 16px; word-wrap: break-word; overflow-wrap: break-word; }
+  img { max-width: 100%; height: auto; }
+  a { color: #1a73e8; }
+  table { max-width: 100% !important; }
+  pre, code { white-space: pre-wrap; }
+  blockquote { border-left: 3px solid rgba(0,0,0,0.15); margin: 8px 0; padding: 4px 12px; color: #555; }
+</style>
+</head><body>${msg.bodyHtml}</body></html>`;
+
+        iframe.onload = () => {
+            try {
+                const doc = iframe.contentDocument;
+                if (doc?.documentElement) {
+                    iframe.style.height = (doc.documentElement.scrollHeight + 24) + 'px';
+                }
+            } catch (e) { /* same-origin lost — leave the min-height */ }
+        };
+
+        container.appendChild(iframe);
+    } else {
+        const pre = document.createElement('pre');
+        pre.style.whiteSpace = 'pre-wrap';
+        pre.style.wordWrap = 'break-word';
+        pre.style.fontFamily = 'inherit';
+        pre.style.margin = '0';
+        pre.textContent = msg.body || '(no body)';
+        container.appendChild(pre);
+    }
 }
 
 function closeEmailModal() {
