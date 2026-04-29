@@ -391,6 +391,23 @@ body {
     background: rgba(248, 113, 113, 0.15);
     color: var(--danger);
 }
+.account-menu-item-disconnect {
+    background: transparent;
+    border: none;
+    color: rgba(255, 255, 255, 0.3);
+    cursor: pointer;
+    padding: 4px 6px;
+    margin-left: 4px;
+    font-size: 0.75rem;
+    line-height: 1;
+    border-radius: 4px;
+    flex-shrink: 0;
+    transition: all 0.15s;
+}
+.account-menu-item-disconnect:hover {
+    color: var(--danger);
+    background: rgba(248, 113, 113, 0.12);
+}
 .account-menu-add-group {
     display: flex;
     flex-direction: column;

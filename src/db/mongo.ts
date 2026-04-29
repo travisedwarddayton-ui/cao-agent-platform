@@ -132,6 +132,13 @@ export interface EmailDoc {
   repliedAt?: Date;
   repliedBy?: string;
 
+  // Set when the user closes the email dialog without replying — triages the
+  // email out of the dashboard view (the user has seen it and chosen not to
+  // act). Same dashboard-only contract as repliedAt; never touches the source
+  // mailbox.
+  dismissedAt?: Date;
+  dismissedBy?: string;
+
   updatedAt: Date;
 }
 
@@ -347,6 +354,33 @@ export async function findRepliedUids(uids: string[], userId: string): Promise<S
   const col = await emailsCol();
   const docs = await col.find(
     { _id: { $in: uids }, userId, repliedAt: { $exists: true } },
+    { projection: { _id: 1 } },
+  ).toArray();
+  return new Set(docs.map(d => d._id));
+}
+
+/** Mark a single email as dismissed — auto-hides it from the inbox view
+ *  exactly like markEmailReplied, but used when the user closes the dialog
+ *  without replying. Idempotent. Same upsert shape so it works on emails not
+ *  yet persisted to Mongo. */
+export async function markEmailDismissed(uid: string, userId: string): Promise<void> {
+  const col = await emailsCol();
+  await col.updateOne(
+    { _id: uid },
+    {
+      $set: { dismissedAt: new Date(), dismissedBy: userId, updatedAt: new Date() },
+      $setOnInsert: { _id: uid, userId },
+    },
+    { upsert: true },
+  );
+}
+
+/** Given a list of UIDs, return the subset the user has dismissed. */
+export async function findDismissedUids(uids: string[], userId: string): Promise<Set<string>> {
+  if (uids.length === 0) return new Set();
+  const col = await emailsCol();
+  const docs = await col.find(
+    { _id: { $in: uids }, userId, dismissedAt: { $exists: true } },
     { projection: { _id: 1 } },
   ).toArray();
   return new Set(docs.map(d => d._id));
