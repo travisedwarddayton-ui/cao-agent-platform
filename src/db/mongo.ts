@@ -386,6 +386,20 @@ export async function findDismissedUids(uids: string[], userId: string): Promise
   return new Set(docs.map(d => d._id));
 }
 
+/** Count emails this user has already handled (replied or dismissed) for a
+ *  given account. Used to inflate the per-account fetch window so the inbox
+ *  view refills naturally as the user triages — without it, the list shrinks
+ *  monotonically until the cache TTL expires and even then only the same
+ *  most-recent N reappear. */
+export async function countHandledByAccount(userId: string, accountId: string): Promise<number> {
+  const col = await emailsCol();
+  return col.countDocuments({
+    userId,
+    accountId,
+    $or: [{ repliedAt: { $exists: true } }, { dismissedAt: { $exists: true } }],
+  });
+}
+
 /** Undo dismissals from the last N hours for a given user. Used by the
  *  /api/admin/undismiss-recent recovery endpoint after the close-on-dismiss
  *  rollout caught users by surprise. Only flips a flag — never moves or

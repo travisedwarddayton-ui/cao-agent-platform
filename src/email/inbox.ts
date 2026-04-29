@@ -13,11 +13,12 @@ import type { TriagedEmail, InboxSummary } from './types.js';
 import { write, query } from '../graph/driver.js';
 import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 import { embedEmailsBatch } from '../graph/embeddings.js';
-import { getUserAccountsMongo, upsertEmails, markAccountHealthy, markAccountNeedsReauth, findRepliedUids, findDismissedUids } from '../db/mongo.js';
+import { getUserAccountsMongo, upsertEmails, markAccountHealthy, markAccountNeedsReauth, findRepliedUids, findDismissedUids, countHandledByAccount } from '../db/mongo.js';
 import type { EmailDoc } from '../db/mongo.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
-const DEFAULT_EMAILS_PER_ACCOUNT = 50; // default fetch per account — no hard cap
+const DEFAULT_EMAILS_PER_ACCOUNT = 50; // default visible target per account post-filter
+const MAX_PER_ACCOUNT_FETCH = 250;     // upper bound on inflated fetch — keeps Gmail/Graph cost + triage cost bounded even if a user has handled hundreds
 
 interface CacheEntry {
   summary: InboxSummary;
@@ -152,6 +153,17 @@ export async function getInbox(
   const perAccountLimit = opts.limit || DEFAULT_EMAILS_PER_ACCOUNT;
   const totalBatches = Math.max(1, Math.ceil(authorizedAccounts.length / CONCURRENCY));
 
+  // Per-account handled count (replied + dismissed) so we can over-fetch by
+  // exactly that many. Without this, every dismiss permanently shrinks the
+  // visible list until cache TTL expires — and even then the same recent N
+  // are returned, so older messages never come into view.
+  const handledByAccount: Record<string, number> = {};
+  await Promise.all(
+    authorizedAccounts.map(async a => {
+      handledByAccount[a.id] = await countHandledByAccount(userId, a.id).catch(() => 0);
+    }),
+  );
+
   for (let i = 0; i < authorizedAccounts.length; i += CONCURRENCY) {
     const chunk = authorizedAccounts.slice(i, i + CONCURRENCY);
     const batchIdx = Math.floor(i / CONCURRENCY);
@@ -170,9 +182,13 @@ export async function getInbox(
 
     const results = await Promise.allSettled(
       chunk.map(account => {
+        const inflatedLimit = Math.min(
+          MAX_PER_ACCOUNT_FETCH,
+          perAccountLimit + (handledByAccount[account.id] || 0),
+        );
         const fetcher = account.provider === 'outlook'
-          ? fetchOutlookMessages(userId, account, perAccountLimit, opts.onlyUnread || false)
-          : fetchGmailMessages(userId, account, perAccountLimit, opts.onlyUnread || false);
+          ? fetchOutlookMessages(userId, account, inflatedLimit, opts.onlyUnread || false)
+          : fetchGmailMessages(userId, account, inflatedLimit, opts.onlyUnread || false);
         return fetcher
           .then(msgs => ({ account, msgs, authError: false, errMsg: '' }))
           .catch(err => {
