@@ -2445,11 +2445,18 @@ app.post('/api/admin/undismiss-recent', async (req, res) => {
   const hoursBack = Number(req.query.hoursBack || req.body?.hoursBack || 2);
   if (!userId && !email) { res.status(400).json({ error: 'userId or email required' }); return; }
   if (!userId && email) {
-    const { accountsCol } = await import('./db/mongo.js');
-    const col = await accountsCol();
-    const acc = await col.findOne({ email });
-    if (!acc) { res.status(404).json({ error: `no account found for ${email}` }); return; }
-    userId = acc.userId;
+    const { getDb } = await import('./db/mongo.js');
+    const db = await getDb();
+    // First try users (Google login email = User._id is the userId).
+    const userDoc = await db.collection('users').findOne({ email });
+    if (userDoc) {
+      userId = userDoc._id as string;
+    } else {
+      // Fallback: connected mailbox address (a connected account, not the login).
+      const acc = await db.collection('emailAccounts').findOne({ address: email });
+      if (!acc) { res.status(404).json({ error: `no user or mailbox found for ${email}` }); return; }
+      userId = (acc as any).userId;
+    }
   }
   if (!Number.isFinite(hoursBack) || hoursBack <= 0 || hoursBack > 168) {
     res.status(400).json({ error: 'hoursBack must be a positive number ≤ 168' });
