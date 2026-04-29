@@ -925,6 +925,29 @@ function removeEmailRowByUid(uid) {
     for (const id of Object.keys(_emailStore)) {
         if (_emailStore[id]?.uid === uid) delete _emailStore[id];
     }
+    // After the row animates out, if the visible inbox is empty (and we still
+    // have unhandled emails queued server-side), re-render the briefing so
+    // backfilled rows from the over-fetch land in the UI without a manual
+    // page reload.
+    setTimeout(() => maybeRefreshInboxIfEmpty(), 320);
+}
+
+let _refreshingInbox = false;
+async function maybeRefreshInboxIfEmpty() {
+    if (currentAgent !== 'email') return;
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+    const remaining = thread.querySelectorAll('[data-email-uid]').length;
+    if (remaining > 0) return;
+    if (_refreshingInbox) return;
+    _refreshingInbox = true;
+    try {
+        agentBriefed['email'] = false;
+        agentRendering['email'] = false;
+        await renderCEOBriefing();
+    } finally {
+        _refreshingInbox = false;
+    }
 }
 
 function openEmailById(id) {
@@ -1309,9 +1332,19 @@ async function renderCEOBriefing() {
             html += `<p style="opacity:0.5">Nothing at medium priority.</p>`;
         }
 
-        // Tier 3: LOW PRIORITY (summary only)
-        html += `<div class="md-h3" style="color:#00b894">LOW PRIORITY — Informational</div>`;
-        html += `<p>${normalCount} normal emails in queue. Ask me to summarize or search for specifics.</p>`;
+        // Tier 3: LOW PRIORITY — now also rendered as clickable rows so the
+        // user can keep triaging once urgent + high are cleared. Capped server
+        // side at 30; if there are more, surface that in the heading.
+        const normalRows = data.normal || [];
+        const moreNormal = Math.max(0, normalCount - normalRows.length);
+        html += `<div class="md-h3" style="color:#00b894">LOW PRIORITY — Informational ${moreNormal > 0 ? `<span style="opacity:0.5;font-weight:400;font-size:0.85em">(showing ${normalRows.length} of ${normalCount})</span>` : ''}</div>`;
+        if (normalRows.length > 0) {
+            normalRows.forEach((e, i) => {
+                html += emailRow(e, i + 1, null);
+            });
+        } else {
+            html += `<p style="opacity:0.5">${normalCount === 0 ? 'Nothing in normal queue.' : `${normalCount} normal emails in queue.`}</p>`;
+        }
 
         // Accounts summary
         if (data.byAccount) {

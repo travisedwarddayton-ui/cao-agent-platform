@@ -1792,6 +1792,10 @@ app.get('/api/email/inbox', async (req, res) => {
       normalCount: inbox.normal.length,
       urgent: inbox.urgent.map(toSummaryItem),
       high: inbox.high.slice(0, 10).map(toSummaryItem),
+      // Normal-priority rows: previously surfaced only as a count, which left
+      // users with nothing to click once urgent + high were triaged. Now
+      // rendered as actionable rows (capped to keep the payload bounded).
+      normal: inbox.normal.slice(0, 30).map(toSummaryItem),
       reauthRequired: inbox.reauthRequired || [],
     });
   } catch (err: any) {
@@ -1840,6 +1844,7 @@ app.get('/api/email/inbox/stream', async (req, res) => {
       normalCount: inbox.normal.length,
       urgent: inbox.urgent.map(toSummaryItem),
       high: inbox.high.slice(0, 10).map(toSummaryItem),
+      normal: inbox.normal.slice(0, 30).map(toSummaryItem),
       reauthRequired: inbox.reauthRequired || [],
     });
   } catch (err: any) {
