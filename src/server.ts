@@ -2432,6 +2432,32 @@ app.post('/api/admin/reembed', async (req, res) => {
     .catch(e => console.error('[toast-reembed] error:', e.message));
 });
 
+// Recovery for the close-on-dismiss rollout: clears dismissedAt on emails
+// dismissed in the last N hours by the given user. Source mailbox untouched —
+// dashboard-side flag only. Idempotent.
+app.post('/api/admin/undismiss-recent', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const userId = String(req.query.userId || req.body?.userId || '');
+  const hoursBack = Number(req.query.hoursBack || req.body?.hoursBack || 2);
+  if (!userId) { res.status(400).json({ error: 'userId required' }); return; }
+  if (!Number.isFinite(hoursBack) || hoursBack <= 0 || hoursBack > 168) {
+    res.status(400).json({ error: 'hoursBack must be a positive number ≤ 168' });
+    return;
+  }
+  try {
+    const { undismissRecent } = await import('./db/mongo.js');
+    const restored = await undismissRecent(userId, hoursBack);
+    invalidateCache(userId);
+    console.log(`[admin/undismiss-recent] user=${userId} hours=${hoursBack} restored=${restored}`);
+    res.json({ ok: true, restored, userId, hoursBack });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Token refresher: read current status (any logged-in user) or kick off an
 // out-of-band sweep (internal secret required, since it touches every account).
 app.get('/api/admin/token-refresher/status', (_req, res) => {

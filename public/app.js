@@ -880,6 +880,8 @@ function updateEmailBadge(urgentCount) {
 // ─── Email modal ──────────────────────────────────────────────────────────────
 
 let _currentEmail = null; // email context for the open modal
+let _modalOpenedAt = 0;   // epoch ms — used to gate dismiss-on-close (quick peeks shouldn't auto-triage)
+const DISMISS_ON_CLOSE_THRESHOLD_MS = 4000;
 const _emailStore = {};   // id → email data, avoids encoding issues in onclick attrs
 let _emailStoreCounter = 0;
 
@@ -932,6 +934,7 @@ function openEmailById(id) {
 
 function openEmailModal(emailData) {
     _currentEmail = emailData;
+    _modalOpenedAt = Date.now();
 
     document.getElementById('modal-subject').textContent = emailData.subject || '(no subject)';
     document.getElementById('modal-from').textContent = `From: ${emailData.fromName || emailData.from} <${emailData.from}>`;
@@ -1029,13 +1032,16 @@ function renderEmailBody(msg) {
 
 function closeEmailModal() {
     document.getElementById('email-modal-overlay').classList.remove('open');
-    // If _currentEmail is still set when we get here, the user dismissed without
-    // sending. Treat it as triaged-and-skipped: hide it from the dashboard view
-    // (Mongo dashboard-state only — Gmail/Outlook untouched). The post-send path
-    // clears _currentEmail before calling closeEmailModal so it never double-fires.
+    // Threshold gate: only treat close-without-sending as a dismissal if the
+    // modal was open long enough to be a real read. Quick peeks (sub-4s) are
+    // common while skimming the inbox — auto-dismissing them was wiping
+    // people's inboxes. The post-send path still clears _currentEmail before
+    // calling close so it never double-fires.
     const dismissed = _currentEmail;
+    const openMs = Date.now() - _modalOpenedAt;
     _currentEmail = null;
-    if (dismissed && dismissed.uid) {
+    _modalOpenedAt = 0;
+    if (dismissed && dismissed.uid && openMs >= DISMISS_ON_CLOSE_THRESHOLD_MS) {
         removeEmailRowByUid(dismissed.uid);
         fetch('/api/email/dismiss', {
             method: 'POST',
