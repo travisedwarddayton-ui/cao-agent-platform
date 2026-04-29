@@ -1032,16 +1032,16 @@ function renderEmailBody(msg) {
 
 function closeEmailModal() {
     document.getElementById('email-modal-overlay').classList.remove('open');
-    // Threshold gate: only treat close-without-sending as a dismissal if the
-    // modal was open long enough to be a real read. Quick peeks (sub-4s) are
-    // common while skimming the inbox — auto-dismissing them was wiping
-    // people's inboxes. The post-send path still clears _currentEmail before
-    // calling close so it never double-fires.
+    // Closing the dialog without sending counts as triaged — the user has
+    // looked at the email and chosen not to act, so it disappears from the
+    // dashboard view. Source mailbox in Gmail/Outlook is untouched (only the
+    // dashboard's dismissedAt flag is set). The post-send path nulls
+    // _currentEmail before calling close so it never double-fires.
+    // Recovery for accidental dismisses: POST /api/admin/undismiss-recent.
     const dismissed = _currentEmail;
-    const openMs = Date.now() - _modalOpenedAt;
     _currentEmail = null;
     _modalOpenedAt = 0;
-    if (dismissed && dismissed.uid && openMs >= DISMISS_ON_CLOSE_THRESHOLD_MS) {
+    if (dismissed && dismissed.uid) {
         removeEmailRowByUid(dismissed.uid);
         fetch('/api/email/dismiss', {
             method: 'POST',
