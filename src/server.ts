@@ -2440,9 +2440,17 @@ app.post('/api/admin/undismiss-recent', async (req, res) => {
     res.status(403).json({ error: 'Forbidden' });
     return;
   }
-  const userId = String(req.query.userId || req.body?.userId || '');
+  let userId = String(req.query.userId || req.body?.userId || '');
+  const email = String(req.query.email || req.body?.email || '').toLowerCase();
   const hoursBack = Number(req.query.hoursBack || req.body?.hoursBack || 2);
-  if (!userId) { res.status(400).json({ error: 'userId required' }); return; }
+  if (!userId && !email) { res.status(400).json({ error: 'userId or email required' }); return; }
+  if (!userId && email) {
+    const { accountsCol } = await import('./db/mongo.js');
+    const col = await accountsCol();
+    const acc = await col.findOne({ email });
+    if (!acc) { res.status(404).json({ error: `no account found for ${email}` }); return; }
+    userId = acc.userId;
+  }
   if (!Number.isFinite(hoursBack) || hoursBack <= 0 || hoursBack > 168) {
     res.status(400).json({ error: 'hoursBack must be a positive number ≤ 168' });
     return;
