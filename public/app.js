@@ -2002,14 +2002,36 @@ async function renderReportsDashboard() {
 
 async function backgroundWarmup() {
     // Bakery master is already rendering as the active default agent.
-    // Pre-render everything else into agentThreads so tab switches are instant.
-    // NOTE: renderFinanceDashboard / renderOpsDashboard were converted from
-    // async → sync during the AJAX-tile refactor (they now schedule their
-    // own setInterval and return undefined). Don't call .catch() on the
-    // result — wrap in try/catch instead. renderCEOBriefing is still async.
+    // Pre-render the agents whose render functions are warmup-safe (they
+    // either write to agentThreads only when active, or are already wired
+    // to coexist with the visible bakery view). renderCEOBriefing is the
+    // canonical pattern — others use setInterval that bails when inactive.
     try { renderCEOBriefing()?.catch?.(() => {}); }       catch { /* swallow */ }
     try { renderFinanceDashboard(); }                      catch (e) { console.warn('[warmup] finance:', e?.message); }
     try { renderOpsDashboard(); }                          catch (e) { console.warn('[warmup] ops:', e?.message); }
+
+    // Prefetch data endpoints for the remaining agents (menu, labor,
+    // reconciliation, winin, compliance). Their render functions clobber
+    // thread.innerHTML synchronously, so we can't call them in warmup —
+    // but warming Cloud Run's per-instance JSON caches makes the AJAX call
+    // inside each render return on first-click in ~50ms instead of the
+    // 300-800ms cold path through Mongo/Neo4j/Toast/Graph. Fire-and-forget.
+    const prefetch = (url) => fetch(url, { credentials: 'same-origin' }).catch(() => {});
+    // Menu
+    prefetch('/api/menu/items');
+    // Labor (uses /api/finance/dashboard which is already prefetched above)
+    // Sportsbook finance
+    prefetch('/api/winin/deposits/summary');
+    prefetch('/api/winin/deposits?limit=200');
+    // Sportsbook compliance — 4 parallel calls in renderComplianceTile
+    prefetch('/api/compliance/digest');
+    prefetch('/api/compliance/items?sinceDays=14&limit=60');
+    prefetch('/api/compliance/deadlines?withinDays=90');
+    prefetch('/api/compliance/sources');
+    // Reconciliation queue (recon agent uses /api/ops/reconciliation)
+    prefetch('/api/ops/reconciliation?days=7');
+    // Finance insights (finance agent does this in addition to /api/finance/dashboard)
+    prefetch('/api/finance/insights');
 }
 
 // ── Agent ID aliases — map new IDs to legacy render functions ────────────────
