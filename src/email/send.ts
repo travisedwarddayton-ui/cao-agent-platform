@@ -16,7 +16,11 @@ export interface FullEmailMessage {
   fromName: string;
   to: string;
   subject: string;
+  // Plain text — used by triage prompts, draft-reply LLM context, search.
   body: string;
+  // Raw HTML when the source email had a text/html part. Empty string otherwise.
+  // Rendered in a sandboxed iframe by the dashboard so formatting/images survive.
+  bodyHtml: string;
   receivedAt: string;
   threadId: string;       // Gmail threadId or Outlook conversationId
   messageId?: string;     // RFC 2822 Message-ID header (Gmail only, for In-Reply-To)
@@ -59,7 +63,7 @@ async function fetchGmailMessage(
   const fromRaw = getHeader('From');
   const { name: fromName, email: fromEmail } = parseAddress(fromRaw);
 
-  const body = extractGmailBody(msg.payload);
+  const { text: body, html: bodyHtml } = extractGmailBody(msg.payload);
 
   return {
     uid,
@@ -70,6 +74,7 @@ async function fetchGmailMessage(
     to: getHeader('To'),
     subject: getHeader('Subject') || '(no subject)',
     body,
+    bodyHtml,
     receivedAt: new Date(Number(msg.internalDate)).toISOString(),
     threadId: msg.threadId || '',
     messageId: getHeader('Message-ID'),
@@ -94,9 +99,11 @@ async function fetchOutlookMessage(
   const fromName  = m.from?.emailAddress?.name || fromEmail;
   const to = (m.toRecipients || []).map((r: any) => r.emailAddress?.address).join(', ');
   const rawBody = m.body?.content || '';
-  const body = m.body?.contentType === 'html'
+  const isHtml = m.body?.contentType === 'html';
+  const body = isHtml
     ? rawBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
     : rawBody.trim();
+  const bodyHtml = isHtml ? rawBody : '';
 
   return {
     uid,
@@ -107,6 +114,7 @@ async function fetchOutlookMessage(
     to,
     subject: m.subject || '(no subject)',
     body,
+    bodyHtml,
     receivedAt: m.receivedDateTime,
     threadId: m.conversationId || '',
     messageId: m.internetMessageId,
@@ -203,24 +211,48 @@ function parseAddress(raw: string): { name: string; email: string } {
   return { name: raw.trim(), email: raw.trim() };
 }
 
-function extractGmailBody(payload: any): string {
-  if (!payload) return '';
+// Returns BOTH the plain-text body (used by LLM/triage/search) AND the raw HTML
+// (rendered in the dashboard's sandboxed iframe). HTML is preserved as-is so the
+// modal can show real formatting; the text is derived by stripping tags when
+// only an HTML part is available, matching what the prior behaviour produced.
+function extractGmailBody(payload: any): { text: string; html: string } {
+  const empty = { text: '', html: '' };
+  if (!payload) return empty;
+
+  // Single-part message — body sits directly on payload.
   if (payload.body?.data) {
-    return Buffer.from(payload.body.data, 'base64url').toString('utf-8')
-      .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const decoded = Buffer.from(payload.body.data, 'base64url').toString('utf-8');
+    if (payload.mimeType === 'text/html') {
+      return { text: stripHtml(decoded), html: decoded };
+    }
+    return { text: decoded, html: '' };
   }
+
+  // Multipart — prefer parts where text + html sit side by side.
   if (payload.parts) {
-    const text = payload.parts.find((p: any) => p.mimeType === 'text/plain');
-    if (text?.body?.data) return Buffer.from(text.body.data, 'base64url').toString('utf-8');
-    const html = payload.parts.find((p: any) => p.mimeType === 'text/html');
-    if (html?.body?.data) {
-      return Buffer.from(html.body.data, 'base64url').toString('utf-8')
-        .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const textPart = payload.parts.find((p: any) => p.mimeType === 'text/plain');
+    const htmlPart = payload.parts.find((p: any) => p.mimeType === 'text/html');
+    const text = textPart?.body?.data
+      ? Buffer.from(textPart.body.data, 'base64url').toString('utf-8')
+      : '';
+    const html = htmlPart?.body?.data
+      ? Buffer.from(htmlPart.body.data, 'base64url').toString('utf-8')
+      : '';
+
+    if (text || html) {
+      return { text: text || stripHtml(html), html };
     }
+
+    // Nested multipart (e.g. multipart/related wrapping multipart/alternative).
     for (const part of payload.parts) {
-      const t = extractGmailBody(part);
-      if (t) return t;
+      const inner = extractGmailBody(part);
+      if (inner.text || inner.html) return inner;
     }
   }
-  return '';
+
+  return empty;
+}
+
+function stripHtml(html: string): string {
+  return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
