@@ -2450,7 +2450,7 @@ app.post('/api/admin/undismiss-recent', async (req, res) => {
     // First try users (Google login email = User._id is the userId).
     const userDoc = await db.collection('users').findOne({ email });
     if (userDoc) {
-      userId = userDoc._id as string;
+      userId = String(userDoc._id);
     } else {
       // Fallback: connected mailbox address (a connected account, not the login).
       const acc = await db.collection('emailAccounts').findOne({ address: email });
