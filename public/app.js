@@ -247,6 +247,22 @@ async function editAccountLabel(accountId, el) {
     }
 }
 
+async function disconnectAccount(accountId, email) {
+    if (!confirm(`Disconnect ${email}?\n\nThis removes the OAuth token and stops fetching this mailbox. Messages already in your inbox will stay until the next refresh. The email account itself in Gmail/Outlook is untouched — you can reconnect anytime.`)) return;
+    try {
+        const resp = await fetch(`/api/email/accounts/${accountId}`, { method: 'DELETE' });
+        if (resp.ok) {
+            await loadAccountMenu();
+        } else {
+            const data = await resp.json().catch(() => ({}));
+            alert(`Could not disconnect: ${data.detail || resp.statusText}`);
+        }
+    } catch (err) {
+        console.error('[disconnectAccount] failed:', err);
+        alert('Network error while disconnecting.');
+    }
+}
+
 async function loadAccountMenu() {
     try {
         const resp = await fetch('/api/email/accounts');
@@ -262,6 +278,7 @@ async function loadAccountMenu() {
         } else {
             list.innerHTML = accounts.map(a => {
                 const connected = a.hasToken !== false;
+                const emailEsc = (a.email || '').replace(/'/g, "\\'");
                 return `<div class="account-menu-item ${connected ? 'account-menu-item-connected' : ''}" onclick="event.stopPropagation(); editAccountLabel('${a.id}', this)">
                     <div class="account-menu-item-icon">${connected ? '&#9993;' : '&#10060;'}</div>
                     <div class="account-menu-item-info">
@@ -270,6 +287,7 @@ async function loadAccountMenu() {
                         <div class="account-menu-item-biz">${a.businessLine || 'General'}</div>
                     </div>
                     <span class="account-menu-item-status ${connected ? 'connected' : 'disconnected'}">${connected ? 'Active' : 'No token'}</span>
+                    <button class="account-menu-item-disconnect" title="Disconnect this mailbox" onclick="event.stopPropagation(); disconnectAccount('${a.id}', '${emailEsc}')">&#10005;</button>
                 </div>`;
             }).join('');
         }
@@ -953,7 +971,20 @@ function openEmailModal(emailData) {
 
 function closeEmailModal() {
     document.getElementById('email-modal-overlay').classList.remove('open');
+    // If _currentEmail is still set when we get here, the user dismissed without
+    // sending. Treat it as triaged-and-skipped: hide it from the dashboard view
+    // (Mongo dashboard-state only — Gmail/Outlook untouched). The post-send path
+    // clears _currentEmail before calling closeEmailModal so it never double-fires.
+    const dismissed = _currentEmail;
     _currentEmail = null;
+    if (dismissed && dismissed.uid) {
+        removeEmailRowByUid(dismissed.uid);
+        fetch('/api/email/dismiss', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountId: dismissed.accountId, uid: dismissed.uid }),
+        }).catch(err => console.warn('[closeEmailModal] dismiss persist failed:', err));
+    }
 }
 
 async function draftReply() {
@@ -1021,6 +1052,9 @@ async function sendReply() {
             status.textContent = 'Sent!';
             status.className = 'email-send-status success';
             const repliedUid = _currentEmail?.uid;
+            // Clear _currentEmail BEFORE the deferred close so closeEmailModal's
+            // dismiss path doesn't double-fire on an already-replied email.
+            _currentEmail = null;
             setTimeout(() => {
                 closeEmailModal();
                 // Local DOM removal — instant, no network call. Backend has

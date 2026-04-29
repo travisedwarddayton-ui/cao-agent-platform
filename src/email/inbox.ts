@@ -13,7 +13,7 @@ import type { TriagedEmail, InboxSummary } from './types.js';
 import { write, query } from '../graph/driver.js';
 import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 import { embedEmailsBatch } from '../graph/embeddings.js';
-import { getUserAccountsMongo, upsertEmails, markAccountHealthy, markAccountNeedsReauth, findRepliedUids } from '../db/mongo.js';
+import { getUserAccountsMongo, upsertEmails, markAccountHealthy, markAccountNeedsReauth, findRepliedUids, findDismissedUids } from '../db/mongo.js';
 import type { EmailDoc } from '../db/mongo.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -197,13 +197,21 @@ export async function getInbox(
           markAccountHealthy(account.id).catch(() => {});
         }
 
-        // Hide already-replied emails from the dashboard view (Mongo-backed
-        // dashboard state; the underlying Gmail/Outlook message is untouched).
-        // Counts in byAccount also exclude replied so the badge doesn't lie.
-        const repliedSet = await findRepliedUids(msgs.map(m => m.uid), userId);
-        const fresh = repliedSet.size > 0 ? msgs.filter(m => !repliedSet.has(m.uid)) : msgs;
-        if (repliedSet.size > 0) {
-          console.log(`[inbox] ${account.id}: hid ${repliedSet.size} replied email(s) from view`);
+        // Hide already-replied or dismissed emails from the dashboard view
+        // (Mongo-backed dashboard state; the underlying Gmail/Outlook message
+        // is untouched). Counts in byAccount also exclude both so the badge
+        // doesn't lie.
+        const uidsToCheck = msgs.map(m => m.uid);
+        const [repliedSet, dismissedSet] = await Promise.all([
+          findRepliedUids(uidsToCheck, userId),
+          findDismissedUids(uidsToCheck, userId),
+        ]);
+        const handledCount = repliedSet.size + dismissedSet.size;
+        const fresh = handledCount > 0
+          ? msgs.filter(m => !repliedSet.has(m.uid) && !dismissedSet.has(m.uid))
+          : msgs;
+        if (handledCount > 0) {
+          console.log(`[inbox] ${account.id}: hid ${repliedSet.size} replied + ${dismissedSet.size} dismissed email(s) from view`);
         }
 
         byAccount[account.id] = {

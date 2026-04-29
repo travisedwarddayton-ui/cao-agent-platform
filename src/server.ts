@@ -1934,6 +1934,39 @@ app.patch('/api/email/accounts/:accountId', async (req, res) => {
   }
 });
 
+// Disconnect a single email account: deletes its OAuth token, removes the
+// account doc + Neo4j ref, and busts the inbox cache. The user's CAO session
+// stays alive — this is per-mailbox, not the same as /auth/logout.
+app.delete('/api/email/accounts/:accountId', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const { accountId } = req.params;
+
+    const accounts = await getUserAccounts(user.userId);
+    const account = accounts.find(a => a.id === accountId);
+    if (!account) { res.status(404).json({ detail: 'Account not found' }); return; }
+
+    if (account.provider === 'outlook') {
+      await deleteOutlookToken(user.userId, accountId);
+    } else {
+      await deleteToken(user.userId, accountId);
+    }
+
+    const { accountsCol } = await import('./db/mongo.js');
+    const col = await accountsCol();
+    await col.deleteOne({ _id: accountId });
+
+    await write('MATCH (ea:EmailAccount {accountId: $accountId}) DETACH DELETE ea', { accountId });
+
+    invalidateCache(user.userId);
+
+    console.log(`[email] Disconnected ${account.provider} account ${account.email} (${accountId}) for ${user.email}`);
+    res.json({ ok: true, disconnected: account.email });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message });
+  }
+});
+
 // ─── Email open / draft / send ───────────────────────────────────────────────
 
 // Fetch full message body (re-fetches from provider — body not stored in MongoDB)
@@ -2045,6 +2078,29 @@ app.post('/api/email/send-reply', async (req, res) => {
     }
 
     res.status(500).json({ detail: errMsg });
+  }
+});
+
+// Mark an email as dismissed (user closed the dialog without replying). Mirrors
+// the post-send markEmailReplied path — same auto-disappear contract, never
+// touches the source mailbox.
+app.post('/api/email/dismiss', async (req, res) => {
+  try {
+    const user = req.session.user!;
+    const { accountId, uid } = req.body as { accountId: string; uid: string };
+    if (!uid) { res.status(400).json({ detail: 'uid is required' }); return; }
+
+    const accounts = await getUserAccounts(user.userId);
+    const account = accounts.find(a => a.id === accountId);
+    if (!account) { res.status(404).json({ detail: 'Account not found' }); return; }
+
+    const { markEmailDismissed } = await import('./db/mongo.js');
+    await markEmailDismissed(uid, user.userId);
+    invalidateCache(user.userId);
+
+    res.json({ ok: true, dismissedAt: new Date().toISOString() });
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message });
   }
 });
 
