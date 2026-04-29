@@ -386,6 +386,20 @@ export async function findDismissedUids(uids: string[], userId: string): Promise
   return new Set(docs.map(d => d._id));
 }
 
+/** Undo dismissals from the last N hours for a given user. Used by the
+ *  /api/admin/undismiss-recent recovery endpoint after the close-on-dismiss
+ *  rollout caught users by surprise. Only flips a flag — never moves or
+ *  deletes anything in the source mailbox. */
+export async function undismissRecent(userId: string, hoursBack: number): Promise<number> {
+  const col = await emailsCol();
+  const cutoff = new Date(Date.now() - hoursBack * 3600 * 1000);
+  const result = await col.updateMany(
+    { userId, dismissedBy: userId, dismissedAt: { $gte: cutoff } },
+    { $unset: { dismissedAt: '', dismissedBy: '' }, $currentDate: { updatedAt: true } },
+  );
+  return result.modifiedCount;
+}
+
 /** Upsert a batch of triaged emails */
 export async function upsertEmails(emails: EmailDoc[]): Promise<number> {
   if (emails.length === 0) return 0;
