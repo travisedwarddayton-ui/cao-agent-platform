@@ -89,7 +89,7 @@ export interface WorkflowSummary {
   runAt:        string;
 }
 
-interface JournalResult {
+export interface JournalResult {
   balanced: boolean | null;
   debit:    number | null;
   credit:   number | null;
@@ -2200,7 +2200,7 @@ export async function approveDSSEntries(
 // We navigate directly to the form URL (obtained via API intercept), click the
 // tab by text, and read debit/credit either from the XHR response or the DOM.
 
-async function checkJournalEntryDirect(
+export async function checkJournalEntryDirect(
   page:    Page,
   formUrl: string,
 ): Promise<JournalResult> {

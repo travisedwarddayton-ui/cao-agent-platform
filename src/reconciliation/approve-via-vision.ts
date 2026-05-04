@@ -85,6 +85,7 @@ import {
   getPreview,
   type PreviewedLocation,
 } from './preview_store.js';
+import { isApprovable, type GateResult } from './approval-gates.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -188,6 +189,25 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
       }
 
       try {
+        // ── ACCOUNTING GATE (commit mode only) ────────────────────────────
+        // Strict accounting checks before the agent is allowed to click.
+        // Net match (Toast===R365), journal balance (D===C), coherence
+        // (Net===Deposit+NonCash), broken-form check. Any failure → skip,
+        // record the structured reason, do NOT click. The vision agent's
+        // job is to drive a UI; the gate's job is to prevent driving the
+        // UI for a row whose books don't balance.
+        if (input.mode === 'commit') {
+          const gate = await isApprovable({ page, date: input.date, location });
+          if (!gate.ok) {
+            result.failed.push(location);
+            result.reasons[location] = `gate failed (${gate.reasonCode}): ${gate.reason}`;
+            console.log(`[approve-via-vision] ${location}: GATE BLOCKED — ${gate.reasonCode}`);
+            console.log(`   diagnostics: ${JSON.stringify(gate.diagnostics)}`);
+            continue;
+          }
+          console.log(`[approve-via-vision] ${location}: accounting gate PASSED — net=$${gate.diagnostics.toastNetSales} D/C balanced coherence=$0`);
+        }
+
         await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
         await page.waitForTimeout(2_500);
         const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
