@@ -64,6 +64,25 @@
       padding: 12px; margin: 4px 0; background: #0c0f14; border-radius: 8px;
       border: 1px solid #1a1f29;
     }
+    .accounting-block { padding: 12px 18px; border-top: 1px solid #232a35; background: #11151c; }
+    .accounting-block.gate-ok    { border-top-color: #2a4a3a; }
+    .accounting-block.gate-fail  { border-top-color: #5a2422; background: #1a1416; }
+    .accounting-block.accounting-empty { background: #1a1416; color: #f0a8a0; }
+    .accounting-title { font-size: 12px; font-weight: 700; color: #cfd6e0; text-transform: uppercase; letter-spacing: 0.6px; display: flex; justify-content: space-between; align-items: center; }
+    .gate-badge { font-size: 10px; padding: 3px 8px; border-radius: 999px; letter-spacing: 0.4px; }
+    .gate-badge.gate-ok   { background: #15241d; color: #6dd49a; }
+    .gate-badge.gate-fail { background: #2a1614; color: #f0a8a0; }
+    .gate-reason { font-size: 12px; color: #f0a8a0; padding: 6px 10px; background: #1a1416; border: 1px solid #5a2422; border-radius: 4px; margin: 8px 0; line-height: 1.6; }
+    .acct-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }
+    .acct-table td { padding: 4px 10px; border-bottom: 1px solid #1a1f29; }
+    .acct-table td:first-child { color: #8794a8; width: 50%; }
+    .acct-table td:last-child  { font-family: ui-monospace, monospace; color: #cfd6e0; text-align: right; }
+    .acct-table tr.acct-emphasis td { color: #e8ecf1; font-weight: 600; }
+    .acct-table tr.acct-emphasis td:first-child { color: #cfd6e0; }
+    .acct-table td.acct-section { color: #5b6372 !important; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; padding-top: 10px; padding-bottom: 4px; border: none; text-align: left !important; }
+    .acct-null { color: #5a6677; font-style: italic; }
+    .tx-id { font-size: 10px; color: #8794a8; }
+
     .step img { width: 100%; height: auto; border-radius: 4px; border: 1px solid #2a3340; cursor: zoom-in; }
     .step img.unavailable { background: #1a1f29; aspect-ratio: 16/10; display: block; }
     .step-meta-row { display: flex; gap: 10px; align-items: center; font-size: 11px; color: #8794a8; margin-bottom: 6px; }
@@ -112,6 +131,53 @@
 
     function escapeHtml(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function fmtMoney(n) {
+      if (n === null || n === undefined) return '<span class="acct-null">—</span>';
+      return '$' + Number(n).toFixed(2);
+    }
+
+    function renderAccounting(loc) {
+      if (!loc.accounting) {
+        return `<div class="accounting-block accounting-empty">
+          <div class="accounting-title">Accounting snapshot</div>
+          <div class="accounting-body">
+            <em>Gate did not run for this location (${escapeHtml(loc.gateReason || 'unknown')}).</em>
+            Commit will refuse this row.
+          </div>
+        </div>`;
+      }
+      const a = loc.accounting;
+      const gateClass = loc.gateOk ? 'gate-ok' : 'gate-fail';
+      const gateLabel = loc.gateOk ? '✓ GATE PASSES' : `✗ GATE FAILS — ${escapeHtml(loc.gateReasonCode || '')}`;
+      return `<div class="accounting-block ${gateClass}">
+        <div class="accounting-title">
+          Accounting snapshot
+          <span class="gate-badge ${gateClass}">${gateLabel}</span>
+        </div>
+        ${loc.gateReason && !loc.gateOk ? `<div class="gate-reason">${escapeHtml(loc.gateReason)}</div>` : ''}
+        <table class="acct-table">
+          <tr><td colspan="2" class="acct-section">R365</td></tr>
+          <tr><td>Net sales</td>            <td>${fmtMoney(a.r365NetSales)}</td></tr>
+          <tr><td>Deposit</td>              <td>${fmtMoney(a.r365Deposit)}</td></tr>
+          <tr><td>Approval status</td>      <td>${escapeHtml(a.r365ApprovalStatus || '—')}</td></tr>
+          <tr><td>Transaction ID</td>       <td><code class="tx-id">${escapeHtml(a.r365TransactionId || '<null>')}</code></td></tr>
+          <tr><td>Validation message</td>   <td>${escapeHtml(a.r365ValidationMessage || '(none)')}</td></tr>
+          <tr><td>Journal D / C / Δ</td>    <td>${fmtMoney(a.journalDebit)} / ${fmtMoney(a.journalCredit)} / ${fmtMoney(a.journalVariance)}</td></tr>
+          <tr><td colspan="2" class="acct-section">Toast (POS source of truth)</td></tr>
+          <tr><td>Net sales</td>            <td>${fmtMoney(a.toastNetSales)}</td></tr>
+          <tr><td>Cash payments (full day)</td><td>${fmtMoney(a.toastFullDayCashPay)}</td></tr>
+          <tr><td>Non-cash payments</td>    <td>${fmtMoney(a.toastNonCashPayments)}</td></tr>
+          <tr><td>Tax</td>                  <td>${fmtMoney(a.toastTax)}</td></tr>
+          <tr><td>Cash entry adjustments</td><td>${fmtMoney(a.toastEntryAdjustments)}</td></tr>
+          <tr><td colspan="2" class="acct-section">Reconciliation (must equal R365)</td></tr>
+          <tr><td>Non-cash (pre-tax)</td>   <td>${fmtMoney(a.nonCashNet)}</td></tr>
+          <tr><td>Full-day deposit</td>     <td>${fmtMoney(a.fullDayDeposit)}</td></tr>
+          <tr class="acct-emphasis"><td>Net variance (R365 − Toast)</td><td>${fmtMoney(a.netVarianceR365vsToast)}</td></tr>
+          <tr class="acct-emphasis"><td>Coherence variance</td><td>${fmtMoney(a.coherenceVariance)}</td></tr>
+        </table>
+      </div>`;
     }
 
     function formatRelative(iso) {
@@ -208,6 +274,7 @@
             ${loc.durationMs}ms
             ${loc.reason ? `<span class="reason">${escapeHtml(loc.reason)}</span>` : ''}
           </div>
+          ${renderAccounting(loc)}
           <div class="step-list">
             ${loc.steps.map(s => `
               <div class="step">

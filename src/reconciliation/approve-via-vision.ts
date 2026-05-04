@@ -85,7 +85,7 @@ import {
   getPreview,
   type PreviewedLocation,
 } from './preview_store.js';
-import { isApprovable, type GateResult } from './approval-gates.js';
+import { isApprovable, diffAccounting, type GateResult, type AccountingDiagnostics } from './approval-gates.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -129,6 +129,9 @@ export interface ApproveViaVisionResult {
 const DEFAULT_PREVIEW_TTL_MINUTES = 15;
 
 export async function approveViaVision(input: ApproveViaVisionInput): Promise<ApproveViaVisionResult> {
+  // Loaded preview bundle (commit mode only) — used for the snapshot diff.
+  let previewBundleForCommit: Awaited<ReturnType<typeof getPreview>> | null = null;
+
   if (input.mode === 'commit') {
     if (!input.previewId) {
       throw new Error('commit mode requires a previewId from a recent /preview run');
@@ -148,6 +151,7 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
         throw new Error(`location ${loc} was not in preview ${input.previewId}`);
       }
     }
+    previewBundleForCommit = preview;
     // Atomic consume — fails if already consumed by a concurrent commit.
     const ok = await consumePreview(input.previewId, input.user.userId);
     if (!ok) throw new Error(`failed to consume previewId ${input.previewId} (race or expiry)`);
@@ -188,24 +192,71 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
         continue;
       }
 
+      // Holds the gate result for this location so we can persist its
+      // accounting snapshot into the PreviewBundle later.
+      let thisLocationGate: GateResult | null = null;
+
       try {
-        // ── ACCOUNTING GATE (commit mode only) ────────────────────────────
-        // Strict accounting checks before the agent is allowed to click.
-        // Net match (Toast===R365), journal balance (D===C), coherence
-        // (Net===Deposit+NonCash), broken-form check. Any failure → skip,
-        // record the structured reason, do NOT click. The vision agent's
-        // job is to drive a UI; the gate's job is to prevent driving the
-        // UI for a row whose books don't balance.
+        // ── ACCOUNTING GATE (runs in BOTH modes) ──────────────────────────
+        //
+        // Travis's standard: dry-run captures the accounting numbers as a
+        // snapshot; commit re-runs the gate FRESH and refuses unless every
+        // number matches the snapshot to the cent. Two-pass integrity check.
+        //
+        // Preview mode: never blocks the operator's review — capture the
+        // snapshot (pass or fail) and persist it so commit can compare.
+        // Operator sees the numbers in the preview UI and decides whether
+        // to investigate before authorising the commit.
+        //
+        // Commit mode: refuses unless (a) gate passes fresh AND (b) every
+        // diagnostic field matches the snapshot from preview. Drift → stale
+        // preview, must re-preview.
+        const gateResult: GateResult = await isApprovable({
+          page,
+          date:     input.date,
+          location,
+        });
+        thisLocationGate = gateResult;
+
         if (input.mode === 'commit') {
-          const gate = await isApprovable({ page, date: input.date, location });
-          if (!gate.ok) {
+          // (a) Fresh gate must pass.
+          if (!gateResult.ok) {
             result.failed.push(location);
-            result.reasons[location] = `gate failed (${gate.reasonCode}): ${gate.reason}`;
-            console.log(`[approve-via-vision] ${location}: GATE BLOCKED — ${gate.reasonCode}`);
-            console.log(`   diagnostics: ${JSON.stringify(gate.diagnostics)}`);
+            result.reasons[location] = `gate failed (${gateResult.reasonCode}): ${gateResult.reason}`;
+            console.log(`[approve-via-vision] ${location}: GATE BLOCKED — ${gateResult.reasonCode}`);
             continue;
           }
-          console.log(`[approve-via-vision] ${location}: accounting gate PASSED — net=$${gate.diagnostics.toastNetSales} D/C balanced coherence=$0`);
+
+          // (b) Snapshot match: load preview's accounting and diff.
+          const previewLoc = previewBundleForCommit?.locations.find(l => l.location === location);
+          if (!previewLoc) {
+            result.failed.push(location);
+            result.reasons[location] = `commit refused: location not in preview bundle (this should be impossible — bug)`;
+            continue;
+          }
+          if (!previewLoc.gateOk || !previewLoc.accounting) {
+            result.failed.push(location);
+            result.reasons[location] = `commit refused: preview's gate did not pass (${previewLoc.gateReasonCode}: ${previewLoc.gateReason}) — re-preview after fixing the underlying issue`;
+            continue;
+          }
+          const drift = diffAccounting(previewLoc.accounting, gateResult.diagnostics);
+          if (drift.length > 0) {
+            const driftLines = drift.map(d => `  ${String(d.field)}: preview=${JSON.stringify(d.preview)} commit=${JSON.stringify(d.commit)}`).join('\n');
+            result.failed.push(location);
+            result.reasons[location] = `commit refused: ${drift.length} field(s) drifted between preview and commit — re-preview\n${driftLines}`;
+            console.log(`[approve-via-vision] ${location}: SNAPSHOT DRIFT — ${drift.length} field(s) changed`);
+            console.log(driftLines);
+            continue;
+          }
+
+          console.log(`[approve-via-vision] ${location}: accounting gate PASSED + snapshot matches preview — net=$${gateResult.diagnostics.toastNetSales}`);
+        } else {
+          // Preview: log but never block. Operator reviews the snapshot in the UI.
+          if (!gateResult.ok) {
+            console.log(`[approve-via-vision] ${location}: preview gate would BLOCK commit — ${gateResult.reasonCode}: ${gateResult.reason}`);
+          } else {
+            console.log(`[approve-via-vision] ${location}: preview gate PASSED — net=$${gateResult.diagnostics.toastNetSales}`);
+          }
         }
 
         await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
@@ -240,6 +291,10 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
           outputTokens:    agentRun.outputTokens,
           cacheReadTokens: agentRun.cacheReadTokens,
           durationMs:      agentRun.durationMs,
+          gateOk:          thisLocationGate?.ok ?? null,
+          gateReasonCode:  thisLocationGate?.reasonCode ?? null,
+          gateReason:      thisLocationGate?.reason,
+          accounting:      thisLocationGate?.diagnostics ?? null,
         });
 
         if (input.mode === 'preview') {
@@ -296,6 +351,26 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
       } catch (locErr: any) {
         result.failed.push(location);
         result.reasons[location] = locErr?.message ?? String(locErr);
+
+        // Capture whatever gate state we got before the throw so the
+        // preview bundle still records this location's gate snapshot
+        // (even if vision steps are absent).
+        if (input.mode === 'preview') {
+          perLocationRuns.push({
+            location,
+            status:          'failed',
+            reason:          locErr?.message ?? String(locErr),
+            steps:           [],
+            inputTokens:     0,
+            outputTokens:    0,
+            cacheReadTokens: 0,
+            durationMs:      0,
+            gateOk:          thisLocationGate?.ok ?? null,
+            gateReasonCode:  thisLocationGate?.reasonCode ?? null,
+            gateReason:      thisLocationGate?.reason,
+            accounting:      thisLocationGate?.diagnostics ?? null,
+          });
+        }
       }
     }
 

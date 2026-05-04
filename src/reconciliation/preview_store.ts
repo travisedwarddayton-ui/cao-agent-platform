@@ -19,6 +19,7 @@ import type { Collection } from 'mongodb';
 import { randomUUID } from 'crypto';
 import { getDb } from '../db/mongo.js';
 import type { VisionStep, VisionApproveStatus } from './vision-approve-agent.js';
+import type { AccountingDiagnostics, GateReasonCode } from './approval-gates.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -31,6 +32,14 @@ export interface PreviewedLocation {
   outputTokens:    number;
   cacheReadTokens: number;
   durationMs:      number;
+
+  // Accounting snapshot captured at preview time. Commit runs the gate
+  // again and refuses unless every field matches this snapshot to the cent.
+  // Null only if the gate could not run at all (e.g. browser crash).
+  gateOk:          boolean | null;
+  gateReasonCode:  GateReasonCode | null;
+  gateReason?:     string;
+  accounting:      AccountingDiagnostics | null;
 }
 
 export interface PreviewBundleDoc {
