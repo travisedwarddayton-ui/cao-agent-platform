@@ -33,7 +33,10 @@ import {
   fetchDSSStatusMap,
   getDSSFormUrls,
   checkJournalEntryDirect,
+  type JournalResult,
+  type DSSGridRow,
 } from './dss-workflow.js';
+import { scrapeUntilStable } from './scrape-stability.js';
 
 // ─── Public types ───────────────────────────────────────────────────────────
 
@@ -155,14 +158,24 @@ function aggregateToast(orders: ToastOrder[], cashEntries: ToastCashEntry[]): {
 // Returns transactionId + validationMessage; either being problematic means
 // R365 itself reports the row as broken.
 
-async function probeFormState(
+/**
+ * Read form state (transactionId, validationMessage, NetSales) WITHOUT
+ * re-navigating. Assumes the page is already at the form URL — typically
+ * because checkJournalEntryDirect just navigated there. Calling this AFTER
+ * the journal check avoids racing the GetTransactionDetails XHR intercept.
+ */
+async function readFormStateInPlace(
   page:    Page,
   formUrl: string,
-): Promise<{ transactionId: string | null; validationMessage: string | null }> {
-  await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
-  await page.waitForTimeout(2_500);
+): Promise<{
+  transactionId:     string | null;
+  validationMessage: string | null;
+  r365NetSales:      number | null;
+}> {
   const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
-  if (!frame) return { transactionId: null, validationMessage: 'iframe did not load' };
+  if (!frame) {
+    return { transactionId: null, validationMessage: 'iframe did not load', r365NetSales: null };
+  }
 
   const formId = formUrl.split('/').pop()!;
   const resp = await frame.evaluate(async (id) => {
@@ -175,12 +188,28 @@ async function probeFormState(
   }, formId).catch(err => ({ __error: err?.message ?? String(err) } as const));
 
   if ((resp as any).__error) {
-    return { transactionId: null, validationMessage: (resp as any).__error };
+    return { transactionId: null, validationMessage: (resp as any).__error, r365NetSales: null };
   }
-  const body = resp as any;
+  const body              = resp as any;
   const validationMessage = body?.validation?.validationMessage ?? null;
   const transactionId     = body?.transactionId ?? null;
-  return { transactionId, validationMessage };
+
+  // R365's form body uses a few possible field names for net sales depending
+  // on form version. Probe in order of likelihood.
+  const m = body?.model ?? {};
+  const netRaw = m.NetSales ?? m.netSales
+              ?? m.dm_NetSales ?? m.dm_netSales
+              ?? m.NetSalesAmount ?? m.netSalesAmount
+              ?? null;
+  if (netRaw == null && body?.model) {
+    // Diagnostic: log all keys so we can identify the right field.
+    const numericKeys = Object.entries(m)
+      .filter(([_, v]) => typeof v === 'number' && (v as number) > 0)
+      .map(([k, v]) => `${k}=${v}`);
+    console.log(`[readFormStateInPlace] no NetSales field found. Numeric model keys: ${numericKeys.slice(0, 20).join(', ')}`);
+  }
+  const r365NetSales = netRaw != null ? cents(Number(netRaw)) : null;
+  return { transactionId, validationMessage, r365NetSales };
 }
 
 // ─── Public entry ───────────────────────────────────────────────────────────
@@ -203,22 +232,46 @@ export async function isApprovable(opts: {
     };
   }
 
-  // 1. R365 grid status (also gives us r365 net + deposit + approvalStatus)
-  const grid = await fetchDSSStatusMap(opts.page, opts.date);
-  const row  = grid.get(opts.location);
+  // 1. R365 grid status (also gives us deposit + approvalStatus).
+  //    R365's grid scraper is flaky — same query returns 0 rows or 17 rows
+  //    across runs. Read until two consecutive attempts agree on the
+  //    target row's status + deposit. If never stable, refuse.
+  const gridScrape = await scrapeUntilStable<Map<string, DSSGridRow>>(
+    () => fetchDSSStatusMap(opts.page, opts.date),
+    {
+      label: `grid:${opts.location}:${opts.date}`,
+      maxAttempts: 4,
+      delayMs:     2_000,
+      isEqual: (a, b) => {
+        const ra = a.get(opts.location);
+        const rb = b.get(opts.location);
+        if (!ra && !rb) return true;             // both missing — stable negative
+        if (!ra || !rb) return false;            // one found, one didn't — flake
+        return ra.approvalStatus === rb.approvalStatus
+            && cents(ra.totalDeposit) === cents(rb.totalDeposit);
+      },
+    },
+  );
+  if (!gridScrape.stable) {
+    return {
+      ok:          false,
+      reasonCode:  'no_dss_row',
+      reason:      `R365 grid never stabilised for ${opts.location} on ${opts.date} across ${gridScrape.attempts} attempts (likely R365 scraper flake — retry the gate)`,
+      diagnostics: diag,
+    };
+  }
+  const row = gridScrape.value.get(opts.location);
   if (!row) {
     return {
       ok:          false,
       reasonCode:  'no_dss_row',
-      reason:      `No DSS row found in R365 grid for ${opts.location} on ${opts.date}`,
+      reason:      `No DSS row found in R365 grid for ${opts.location} on ${opts.date} (verified across ${gridScrape.attempts} stable attempts — row genuinely absent)`,
       diagnostics: diag,
     };
   }
-  diag.r365NetSales       = cents(Number((row as any).totalDeposit !== undefined ? (row as any).netSales ?? 0 : 0)) || null;
-  // fetchDSSStatusMap exposes only approvalStatus/totalDeposit/overShort.
-  // We already pulled the grid; re-extract the netSales by reading the grid
-  // payload. For simplicity, we trust fetchDSSStatusMap's totalDeposit and
-  // re-read net via the form GET below.
+  // fetchDSSStatusMap surfaces approvalStatus/totalDeposit/overShort only —
+  // r365NetSales is read from the form body after the journal scrape lands
+  // the page on the form (avoids re-navigating).
   diag.r365Deposit        = cents(row.totalDeposit);
   diag.r365ApprovalStatus = row.approvalStatus;
 
@@ -232,21 +285,85 @@ export async function isApprovable(opts: {
     };
   }
 
-  // 2. R365 form GET — broken-row check + canonical r365 net (the form's
-  //    transactionId is what SaveTransaction operates on; if null, do not click).
-  const formUrls = await getDSSFormUrls(opts.page, opts.date);
-  const formUrl  = formUrls.get(opts.location);
+  // 2. R365 form URL — same flakiness profile, same retry pattern.
+  const formUrlsScrape = await scrapeUntilStable<Map<string, string>>(
+    () => getDSSFormUrls(opts.page, opts.date),
+    {
+      label: `formUrls:${opts.location}:${opts.date}`,
+      maxAttempts: 4,
+      delayMs:     2_000,
+      isEqual: (a, b) => a.get(opts.location) === b.get(opts.location),
+    },
+  );
+  if (!formUrlsScrape.stable) {
+    return {
+      ok:          false,
+      reasonCode:  'no_dss_row',
+      reason:      `R365 form-URL scraper never stabilised for ${opts.location} on ${opts.date} across ${formUrlsScrape.attempts} attempts (retry the gate)`,
+      diagnostics: diag,
+    };
+  }
+  const formUrl = formUrlsScrape.value.get(opts.location);
   if (!formUrl) {
     return {
       ok:          false,
       reasonCode:  'no_dss_row',
-      reason:      `R365 form URL not found for ${opts.location} on ${opts.date}`,
+      reason:      `R365 form URL not found for ${opts.location} on ${opts.date} (stable across ${formUrlsScrape.attempts} attempts — row genuinely absent)`,
       diagnostics: diag,
     };
   }
-  const formState = await probeFormState(opts.page, formUrl);
+
+  // 3. Journal D/C — checkJournalEntryDirect navigates AND intercepts the
+  //    GetTransactionDetails XHR. The XHR is ONE-SHOT per navigation (R365
+  //    caches journal state on subsequent loads), so the "two matching
+  //    readings" stability pattern does NOT apply here — we'd never get
+  //    a second matching read even when the first is correct.
+  //
+  //    Pattern: retry on INCOMPLETE reads only. A single complete read
+  //    (balanced=true|false, both D and C populated) is trustworthy
+  //    because R365's accounting engine computes D/C deterministically.
+  let journal: JournalResult | null = null;
+  let journalAttempts = 0;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    journalAttempts = attempt;
+    const r = await checkJournalEntryDirect(opts.page, formUrl);
+    if (r.balanced !== null && r.debit !== null && r.credit !== null) {
+      journal = r;
+      console.log(`[journal:${opts.location}:${opts.date}] success on attempt ${attempt}: D=$${r.debit} C=$${r.credit}`);
+      break;
+    }
+    console.log(`[journal:${opts.location}:${opts.date}] attempt ${attempt} incomplete; retrying`);
+    if (attempt < 4) await new Promise(rs => setTimeout(rs, 2_000));
+  }
+  if (!journal) {
+    return {
+      ok:          false,
+      reasonCode:  'journal_unbalanced',
+      reason:      `Journal totals could not be extracted across ${journalAttempts} attempts (R365 GetTransactionDetails not firing AND DOM-extract empty — likely an orphaned journal; retry the gate or investigate manually)`,
+      diagnostics: diag,
+    };
+  }
+  diag.journalDebit  = journal.debit;
+  diag.journalCredit = journal.credit;
+  if (journal.debit != null && journal.credit != null) {
+    diag.journalVariance = cents(journal.debit - journal.credit);
+  }
+  if (journal.balanced !== true || journal.debit == null || journal.credit == null) {
+    return {
+      ok:          false,
+      reasonCode:  'journal_unbalanced',
+      reason:      `Journal unbalanced: D $${journal.debit} vs C $${journal.credit} (Δ $${diag.journalVariance})`,
+      diagnostics: diag,
+    };
+  }
+
+  // 4. Form state — page is now at the form URL (checkJournalEntryDirect
+  //    navigated there). Read transactionId, validationMessage, and
+  //    R365 NetSales WITHOUT re-navigating.
+  const formState = await readFormStateInPlace(opts.page, formUrl);
   diag.r365TransactionId     = formState.transactionId;
   diag.r365ValidationMessage = formState.validationMessage;
+  diag.r365NetSales          = formState.r365NetSales;
   if (formState.transactionId == null) {
     return {
       ok:          false,
@@ -264,27 +381,7 @@ export async function isApprovable(opts: {
     };
   }
 
-  // 3. Journal D/C — must balance to the cent.
-  //    checkJournalEntryDirect navigates the form + intercepts the
-  //    GetTransactionDetails XHR; reuses the same code dss-workflow uses.
-  const journal = await checkJournalEntryDirect(opts.page, formUrl);
-  diag.journalDebit  = journal.debit;
-  diag.journalCredit = journal.credit;
-  if (journal.debit != null && journal.credit != null) {
-    diag.journalVariance = cents(journal.debit - journal.credit);
-  }
-  if (journal.balanced !== true || journal.debit == null || journal.credit == null) {
-    return {
-      ok:          false,
-      reasonCode:  'journal_unbalanced',
-      reason:      journal.error
-        ? `Journal check failed: ${journal.error}`
-        : `Journal unbalanced: D ${journal.debit} vs C ${journal.credit} (Δ ${diag.journalVariance})`,
-      diagnostics: diag,
-    };
-  }
-
-  // 4. Toast accounting — pull orders + cash entries, aggregate per the
+  // 5. Toast accounting — pull orders + cash entries, aggregate per the
   //    same rules as runDSSWorkflow.
   let orders:      ToastOrder[]      = [];
   let cashEntries: ToastCashEntry[]  = [];
@@ -318,31 +415,8 @@ export async function isApprovable(opts: {
   diag.nonCashNet     = cents(t.nonCashPayments * netToGrossRatio);
   diag.fullDayDeposit = cents(t.fullDayCashPayments + t.entryAdjustments);
 
-  // ── GATE 1: Net sales match. R365 netSales we don't have here — pull from
-  // the grid response we already used. fetchDSSStatusMap doesn't expose net,
-  // so re-derive: r365Net = deposit + non-cash (pre-tax) iff coherence holds —
-  // which is circular. Instead, read R365's form-side net via the form body
-  // we already fetched. The /ServiceStack/DailySalesSummaries/{id} response
-  // includes netSales in respBody.model. Re-fetch that field:
-  const formBodyForNet = await opts.page.frames()
-    .find(f => /DailySalesSummary/i.test(f.url()))
-    ?.evaluate(async (id) => {
-      const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
-        credentials: 'include',
-        headers:     { Accept: 'application/json' },
-      });
-      if (!r.ok) return null;
-      return await r.json();
-    }, formUrl.split('/').pop()!).catch(() => null);
-
-  const r365NetFromForm = formBodyForNet?.model?.NetSales
-    ?? formBodyForNet?.model?.netSales
-    ?? null;
-  if (r365NetFromForm != null) {
-    diag.r365NetSales         = cents(Number(r365NetFromForm));
-    diag.netVarianceR365vsToast = cents(diag.r365NetSales - t.net);
-  }
-
+  // ── GATE 1: Net sales match. r365NetSales already populated by the
+  // earlier readFormStateInPlace call.
   if (diag.r365NetSales == null) {
     return {
       ok:          false,
@@ -351,6 +425,7 @@ export async function isApprovable(opts: {
       diagnostics: diag,
     };
   }
+  diag.netVarianceR365vsToast = cents(diag.r365NetSales - t.net);
   if (diag.r365NetSales !== t.net) {
     return {
       ok:          false,
