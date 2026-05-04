@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reconciliation Preview · CAO</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;900&display=swap" rel="stylesheet">
+  <style>
+    body { background: #0c0f14; color: #e8ecf1; font-family: Nunito, sans-serif; margin: 0; padding: 0; }
+    .preview-page { max-width: 980px; margin: 0 auto; padding: 24px 20px 80px; }
+    .preview-back { color: #8794a8; text-decoration: none; font-size: 13px; }
+    .preview-back:hover { color: #cfd6e0; }
+    .preview-header { margin: 12px 0 20px; }
+    .preview-title { font-size: 22px; font-weight: 700; margin: 0; }
+    .preview-meta { color: #8794a8; font-size: 12px; margin-top: 6px; line-height: 1.6; }
+    .preview-meta code { background: #1a1f29; color: #cfd6e0; padding: 2px 6px; border-radius: 4px; font-size: 11px; }
+
+    .preview-banner {
+      background: #1a1f29; border: 1px solid #2a3340; border-radius: 8px;
+      padding: 14px 18px; margin: 16px 0 24px; font-size: 13px; line-height: 1.6;
+    }
+    .preview-banner.expired { border-color: #5a2422; background: #2a1614; color: #f0a8a0; }
+    .preview-banner.consumed { border-color: #2a4a3a; background: #15241d; color: #a0d8b8; }
+
+    .preview-actions { display: flex; gap: 10px; margin: 16px 0 28px; flex-wrap: wrap; }
+    .btn {
+      background: #2a3340; color: #e8ecf1; border: 1px solid #3a4555; border-radius: 6px;
+      padding: 9px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
+      font-family: inherit; transition: all 0.15s;
+    }
+    .btn:hover { background: #3a4555; }
+    .btn-primary { background: #2c6cd6; border-color: #2c6cd6; }
+    .btn-primary:hover { background: #3a7ce0; }
+    .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-danger { background: #6d2a2a; border-color: #6d2a2a; }
+    .btn-danger:hover { background: #8d3a3a; }
+
+    .location-card {
+      background: #161a22; border: 1px solid #232a35; border-radius: 10px;
+      margin-bottom: 18px; overflow: hidden;
+    }
+    .location-card.failed { border-color: #5a2422; }
+    .location-card.approved { border-color: #2a4a3a; }
+    .location-header {
+      display: flex; align-items: baseline; justify-content: space-between;
+      padding: 14px 18px; background: #1a1f29; border-bottom: 1px solid #232a35;
+    }
+    .location-name { font-weight: 700; font-size: 16px; }
+    .location-status { font-size: 11px; padding: 3px 10px; border-radius: 999px; font-weight: 600; letter-spacing: 0.4px; text-transform: uppercase; }
+    .status-approved        { background: #1d3a2a; color: #6dd49a; }
+    .status-already_approved { background: #1d2a3a; color: #6da0d4; }
+    .status-failed          { background: #3a1d1d; color: #d46d6d; }
+
+    .location-summary { padding: 12px 18px; font-size: 12px; color: #8794a8; line-height: 1.6; }
+    .location-summary strong { color: #cfd6e0; }
+    .location-summary .reason { display: block; margin-top: 6px; padding: 8px 10px; background: #0c0f14; border-radius: 4px; font-family: ui-monospace, monospace; color: #cfd6e0; }
+
+    .step-list { padding: 6px 12px 14px; }
+    .step {
+      display: grid; grid-template-columns: 220px 1fr; gap: 14px;
+      padding: 12px; margin: 4px 0; background: #0c0f14; border-radius: 8px;
+      border: 1px solid #1a1f29;
+    }
+    .step img { width: 100%; height: auto; border-radius: 4px; border: 1px solid #2a3340; cursor: zoom-in; }
+    .step img.unavailable { background: #1a1f29; aspect-ratio: 16/10; display: block; }
+    .step-meta-row { display: flex; gap: 10px; align-items: center; font-size: 11px; color: #8794a8; margin-bottom: 6px; }
+    .step-tag { background: #2a3340; color: #cfd6e0; padding: 2px 8px; border-radius: 4px; font-weight: 600; font-family: ui-monospace, monospace; font-size: 10px; }
+    .step-tag.click  { background: #2c4a8d; color: #a0c0f0; }
+    .step-tag.wait_ms { background: #2c5a4a; color: #a0d8b8; }
+    .step-tag.done    { background: #5a2c5a; color: #d8a0d8; }
+    .step-params { font-family: ui-monospace, monospace; font-size: 11px; color: #8794a8; }
+    .step-reasoning { font-size: 13px; color: #cfd6e0; line-height: 1.6; margin-top: 6px; }
+
+    .img-modal {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.92);
+      z-index: 100; align-items: center; justify-content: center; padding: 24px; cursor: zoom-out;
+    }
+    .img-modal img { max-width: 100%; max-height: 100%; border-radius: 4px; }
+    .img-modal.open { display: flex; }
+
+    .toast {
+      position: fixed; bottom: 24px; right: 24px; max-width: 420px;
+      padding: 14px 18px; border-radius: 8px; font-size: 13px;
+      background: #161a22; border: 1px solid #2a3340; color: #cfd6e0;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.5); z-index: 200;
+    }
+    .toast.success { border-color: #2a4a3a; background: #15241d; color: #a0d8b8; }
+    .toast.error   { border-color: #5a2422; background: #2a1614; color: #f0a8a0; }
+  </style>
+</head>
+<body>
+  <div class="preview-page" id="page">
+    <a href="/dashboard.html" class="preview-back">← Back to dashboard</a>
+    <div class="preview-header">
+      <h1 class="preview-title" id="title">Reconciliation Preview</h1>
+      <div class="preview-meta" id="meta">Loading…</div>
+    </div>
+    <div id="banner-area"></div>
+    <div id="actions-area"></div>
+    <div id="locations"></div>
+  </div>
+
+  <div class="img-modal" id="img-modal" onclick="this.classList.remove('open')">
+    <img id="img-modal-img" alt="">
+  </div>
+
+  <script>
+    const previewId = location.pathname.split('/').pop();
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function formatRelative(iso) {
+      const t = new Date(iso).getTime();
+      const diffMs = Date.now() - t;
+      if (diffMs < 60_000) return 'just now';
+      if (diffMs < 3600_000) return `${Math.floor(diffMs / 60_000)}m ago`;
+      return `${Math.floor(diffMs / 3600_000)}h ago`;
+    }
+
+    function formatTtl(ttlIso) {
+      const remaining = new Date(ttlIso).getTime() - Date.now();
+      if (remaining <= 0) return 'expired';
+      const mins = Math.floor(remaining / 60_000);
+      if (mins < 1) return `${Math.floor(remaining / 1000)}s remaining`;
+      return `${mins}m remaining`;
+    }
+
+    function showImg(uri) {
+      const modal = document.getElementById('img-modal');
+      const img   = document.getElementById('img-modal-img');
+      img.src = uri;        // server returns proxy URL like /api/reconciliation/preview/{id}/screenshot/{loc}/{step}
+      modal.classList.add('open');
+    }
+
+    function toast(msg, kind='') {
+      const el = document.createElement('div');
+      el.className = 'toast ' + kind;
+      el.textContent = msg;
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 5000);
+    }
+
+    async function loadPreview() {
+      try {
+        const res = await fetch(`/api/reconciliation/preview/${previewId}`, { credentials: 'same-origin' });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          document.getElementById('meta').textContent = body.error || `HTTP ${res.status}`;
+          return;
+        }
+        const preview = await res.json();
+        render(preview);
+      } catch (err) {
+        document.getElementById('meta').textContent = `Error: ${err.message}`;
+      }
+    }
+
+    function render(preview) {
+      document.getElementById('title').textContent = `Reconciliation Preview · ${preview.date}`;
+      const expired  = new Date(preview.ttlAt).getTime() <= Date.now();
+      const consumed = !!preview.consumed;
+
+      document.getElementById('meta').innerHTML = `
+        <div>Preview <code>${escapeHtml(previewId)}</code></div>
+        <div>Generated by ${escapeHtml(preview.generatedByName || preview.generatedByEmail || preview.generatedBy)} · ${formatRelative(preview.generatedAt)}</div>
+        <div>${preview.locations.length} location(s) · ${formatTtl(preview.ttlAt)}</div>
+      `;
+
+      const banner = document.getElementById('banner-area');
+      if (consumed) {
+        banner.innerHTML = `<div class="preview-banner consumed">This preview has already been committed (consumed at ${new Date(preview.consumedAt).toLocaleString()}). It cannot be replayed — generate a new preview to commit again.</div>`;
+      } else if (expired) {
+        banner.innerHTML = `<div class="preview-banner expired">This preview has expired (TTL: ${new Date(preview.ttlAt).toLocaleString()}). R365 UI state has likely changed since these screenshots were captured. Re-run preview before committing.</div>`;
+      } else {
+        const okLocations = preview.locations.filter(l => l.status !== 'failed').map(l => l.location);
+        banner.innerHTML = `<div class="preview-banner">Review the screenshots and reasoning below for each location. When you're satisfied, click <strong>Commit</strong> to authorize the live click in R365. The vision agent will run again against the current page state, then the row's status is verified independently from R365's grid before audit-marking <code>saved</code>.</div>`;
+      }
+
+      const actions = document.getElementById('actions-area');
+      if (consumed || expired) {
+        actions.innerHTML = '';
+      } else {
+        const okLocations = preview.locations.filter(l => l.status !== 'failed').map(l => l.location);
+        actions.innerHTML = `
+          <button class="btn btn-primary" id="commit-btn" ${okLocations.length === 0 ? 'disabled' : ''}>
+            Commit ${okLocations.length} location(s) to R365
+          </button>
+          <button class="btn" id="repreview-btn">Re-preview</button>
+        `;
+        document.getElementById('commit-btn').addEventListener('click', () => commit(preview, okLocations));
+        document.getElementById('repreview-btn').addEventListener('click', () => repreview(preview));
+      }
+
+      document.getElementById('locations').innerHTML = preview.locations.map(loc => `
+        <div class="location-card ${loc.status}">
+          <div class="location-header">
+            <span class="location-name">${escapeHtml(loc.location)}</span>
+            <span class="location-status status-${loc.status}">${loc.status}</span>
+          </div>
+          <div class="location-summary">
+            <strong>${loc.steps.length}</strong> step(s) ·
+            ${loc.inputTokens.toLocaleString()} in · ${loc.outputTokens.toLocaleString()} out tokens ·
+            ${loc.durationMs}ms
+            ${loc.reason ? `<span class="reason">${escapeHtml(loc.reason)}</span>` : ''}
+          </div>
+          <div class="step-list">
+            ${loc.steps.map(s => `
+              <div class="step">
+                <div>
+                  <img src="${escapeHtml(s.screenshotUri)}" alt="step ${s.index}" loading="lazy" onclick="showImg('${escapeHtml(s.screenshotUri)}')" onerror="this.classList.add('unavailable'); this.alt='screenshot unavailable'">
+                </div>
+                <div>
+                  <div class="step-meta-row">
+                    <span class="step-tag ${s.tool}">${s.tool}</span>
+                    <span class="step-params">${escapeHtml(JSON.stringify(s.params))}</span>
+                    <span style="margin-left:auto">step ${s.index}</span>
+                  </div>
+                  <div class="step-reasoning">${escapeHtml(s.reasoning) || '<span style="color:#5a6677">(no reasoning text)</span>'}</div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function commit(preview, locations) {
+      const btn = document.getElementById('commit-btn');
+      btn.disabled = true;
+      btn.textContent = 'Committing…';
+
+      try {
+        const res = await fetch('/api/reconciliation/workflow/commit', {
+          method:  'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            previewId,
+            date:      preview.date,
+            locations,
+          }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          toast(body.error || `Commit failed: HTTP ${res.status}`, 'error');
+          btn.disabled = false;
+          btn.textContent = `Commit ${locations.length} location(s) to R365`;
+          return;
+        }
+        const ok = (body.saved || []).length;
+        const failed = (body.failed || []).length;
+        if (failed === 0) {
+          toast(`All ${ok} location(s) committed and verified in R365.`, 'success');
+        } else {
+          toast(`Committed ${ok}; ${failed} failed (see audit log).`, 'error');
+        }
+        // Reload to show consumed state
+        setTimeout(() => loadPreview(), 1500);
+      } catch (err) {
+        toast(`Commit threw: ${err.message}`, 'error');
+        btn.disabled = false;
+        btn.textContent = `Commit ${locations.length} location(s) to R365`;
+      }
+    }
+
+    async function repreview(preview) {
+      const btn = document.getElementById('repreview-btn');
+      btn.disabled = true;
+      btn.textContent = 'Re-running preview…';
+
+      try {
+        const res = await fetch('/api/reconciliation/workflow/preview', {
+          method:  'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            date:      preview.date,
+            locations: preview.locations.map(l => l.location),
+          }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          toast(body.error || `Re-preview failed: HTTP ${res.status}`, 'error');
+          btn.disabled = false;
+          btn.textContent = 'Re-preview';
+          return;
+        }
+        location.href = body.viewUrl;
+      } catch (err) {
+        toast(`Re-preview threw: ${err.message}`, 'error');
+        btn.disabled = false;
+        btn.textContent = 'Re-preview';
+      }
+    }
+
+    loadPreview();
+  </script>
+</body>
+</html>

@@ -111,7 +111,7 @@ function isoToBusinessDate(iso: string): number {
 
 // ─── Login helper (shared between workflow and approve) ───────────────────────
 
-async function r365Login(page: Page): Promise<void> {
+export async function r365Login(page: Page): Promise<void> {
   await page.goto(R365_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForSelector('input[type="password"]', { timeout: 30000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME);
@@ -412,7 +412,7 @@ async function runAutonomousBrowserTask(
 // Instead we intercept the API response that loads the list data — it contains
 // the record GUIDs — and navigate directly to each form URL.
 
-async function getDSSFormUrls(
+export async function getDSSFormUrls(
   page:       Page,
   targetDate: string,           // YYYY-MM-DD
 ): Promise<Map<string, string>> {
@@ -734,13 +734,13 @@ async function checkAllJournalEntries(
 // R365 still shows `Unapproved`. To prevent that lie, we re-fetch the DSS
 // grid after each approval and read the row's ApprovalStatus directly. If
 // the grid disagrees with the agent, the location moves to `failed`.
-type DSSGridRow = {
+export type DSSGridRow = {
   approvalStatus: string;
   totalDeposit:   number;
   overShort:      number;
 };
 
-async function fetchDSSStatusMap(
+export async function fetchDSSStatusMap(
   page: Page,
   date: string,
 ): Promise<Map<string, DSSGridRow>> {
