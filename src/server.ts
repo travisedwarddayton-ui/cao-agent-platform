@@ -959,6 +959,220 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   }
 });
 
+// ─── Vision-driven approval — preview + commit (two-phase) ──────────────────
+//
+// Travis's design: NEVER let an automated process click Approve in R365
+// without explicit human review of what the agent intends to do. Two-phase:
+//
+//   1. POST /api/reconciliation/workflow/preview
+//      Runs the vision agent in dryRun (click() is a no-op). Captures
+//      screenshots + per-step reasoning. Persists a PreviewBundle.
+//      Returns previewId + a viewUrl pointing at the small review page.
+//
+//   2. POST /api/reconciliation/workflow/commit
+//      Requires an unconsumed, unexpired previewId. Runs the agent live
+//      (real clicks). After the agent's done(), independent grid
+//      verification confirms — only then is the audit log marked 'saved'.
+//
+// Canary today: only locations listed in RECONCILIATION_VISION_CANARY_LOCATIONS
+// (comma-separated) are eligible for commit. Everything else can preview but
+// commit is rejected. Phase D removes that gate.
+
+app.post('/api/reconciliation/workflow/preview', requireSessionUser, async (req, res) => {
+  const { date, locations } = req.body as { date?: string; locations?: string[] };
+  if (!locations || !Array.isArray(locations) || locations.length === 0) {
+    res.status(400).json({ error: 'locations array required' });
+    return;
+  }
+  const user       = req.session.user!;
+  const targetDate = date || new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+
+  try {
+    const { approveViaVision } = await import('./reconciliation/approve-via-vision.js');
+    const result = await approveViaVision({
+      mode:      'preview',
+      date:      targetDate,
+      locations,
+      user:      { userId: user.userId, name: user.name || '', email: user.email || '' },
+    });
+
+    const viewUrl = `/reconciliation/preview/${result.previewId}`;
+    res.json({
+      previewId:  result.previewId,
+      viewUrl,
+      saved:      result.saved,
+      failed:     result.failed,
+      reasons:    result.reasons,
+      summary: {
+        total:    locations.length,
+        previewedSuccessfully: result.saved.length,
+        failedDuringPreview:   result.failed.length,
+      },
+    });
+  } catch (err: any) {
+    console.error('[/api/reconciliation/workflow/preview] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/reconciliation/workflow/commit', requireSessionUser, async (req, res) => {
+  const { previewId, date, locations } = req.body as { previewId?: string; date?: string; locations?: string[] };
+  if (!previewId) { res.status(400).json({ error: 'previewId required' }); return; }
+  if (!locations || !Array.isArray(locations) || locations.length === 0) {
+    res.status(400).json({ error: 'locations array required' });
+    return;
+  }
+  const user       = req.session.user!;
+  const targetDate = date || new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+
+  // Canary gate: env var defines locations eligible for live commit.
+  const canaryEnv = (process.env.RECONCILIATION_VISION_CANARY_LOCATIONS || '').trim();
+  if (canaryEnv) {
+    const allowed = new Set(canaryEnv.split(',').map(s => s.trim()).filter(Boolean));
+    const blocked = locations.filter(l => !allowed.has(l));
+    if (blocked.length > 0) {
+      res.status(403).json({
+        error: `Locations not in the canary allowlist: ${blocked.join(', ')}. ` +
+               `Set RECONCILIATION_VISION_CANARY_LOCATIONS to include them, or remove them from this request.`,
+      });
+      return;
+    }
+  }
+
+  const { recordApprovalAttempt, completeApprovalAttempt } = await import('./reconciliation/audit_store.js');
+  const { randomUUID } = await import('crypto');
+
+  // Pre-write 'pending' audit events (one per location) BEFORE we touch R365.
+  // If the commit crashes mid-flight, the pending rows are the audit trail.
+  const source: 'bulk' | 'per-row' = locations.length === 1 ? 'per-row' : 'bulk';
+  const bulkBatchId = source === 'bulk' ? randomUUID() : null;
+  const eventByLocation: Record<string, string> = {};
+  for (const location of locations) {
+    try {
+      const eventId = await recordApprovalAttempt({
+        date:             targetDate,
+        location,
+        approvedBy:       user.userId,
+        approvedByName:   user.name  || '',
+        approvedByEmail:  user.email || '',
+        source,
+        bulkBatchId,
+        bulkBatchSize:    locations.length,
+        depositAmount:    null,
+      });
+      eventByLocation[location] = eventId;
+    } catch (auditErr: any) {
+      console.error(`[vision-commit audit] pre-write failed for ${location}: ${auditErr.message}`);
+    }
+  }
+
+  try {
+    const { approveViaVision } = await import('./reconciliation/approve-via-vision.js');
+    const result = await approveViaVision({
+      mode:      'commit',
+      date:      targetDate,
+      locations,
+      user:      { userId: user.userId, name: user.name || '', email: user.email || '' },
+      previewId,
+    });
+
+    for (const location of locations) {
+      const eventId = eventByLocation[location];
+      if (!eventId) continue;
+      const status = result.saved.includes(location) ? 'saved' as const : 'failed' as const;
+      const reason = result.reasons?.[location] ?? (status === 'failed' ? 'commit failed (no reason captured)' : null);
+      await completeApprovalAttempt(eventId, status, reason)
+        .catch(e => console.error(`[vision-commit audit] failed to mark ${eventId} ${status}: ${e.message}`));
+    }
+
+    res.json({ ...result, bulkBatchId, eventIds: eventByLocation });
+  } catch (err: any) {
+    console.error('[/api/reconciliation/workflow/commit] Error:', err.message);
+    for (const eventId of Object.values(eventByLocation)) {
+      await completeApprovalAttempt(eventId, 'failed', `vision commit crashed: ${err.message}`).catch(() => {});
+    }
+    res.status(500).json({ error: err.message, bulkBatchId, eventIds: eventByLocation });
+  }
+});
+
+app.get('/api/reconciliation/preview/:id', requireSessionUser, async (req, res) => {
+  try {
+    const { getPreview } = await import('./reconciliation/preview_store.js');
+    const preview = await getPreview(req.params.id as string);
+    if (!preview) { res.status(404).json({ error: 'preview not found or expired' }); return; }
+    // Replace raw screenshotUri with a fetchable proxy URL the browser can render.
+    const projected = {
+      ...preview,
+      locations: preview.locations.map((loc, locIdx) => ({
+        ...loc,
+        steps: loc.steps.map(s => ({
+          ...s,
+          screenshotUri: `/api/reconciliation/preview/${preview._id}/screenshot/${locIdx}/${s.index}`,
+        })),
+      })),
+    };
+    res.json(projected);
+  } catch (err: any) {
+    console.error('[/api/reconciliation/preview/:id] Error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Screenshot proxy — streams the underlying GCS or local file through with
+// session auth. Keeps the screenshot URIs out of the browser entirely.
+app.get('/api/reconciliation/preview/:id/screenshot/:loc/:step', requireSessionUser, async (req, res) => {
+  try {
+    const { getPreview } = await import('./reconciliation/preview_store.js');
+    const preview = await getPreview(req.params.id as string);
+    if (!preview) { res.status(404).json({ error: 'preview not found or expired' }); return; }
+
+    const locIdx  = Number(req.params.loc);
+    const stepIdx = Number(req.params.step);
+    const loc = preview.locations[locIdx];
+    if (!loc) { res.status(404).json({ error: 'location index out of range' }); return; }
+    const step = loc.steps.find(s => s.index === stepIdx);
+    if (!step) { res.status(404).json({ error: 'step not found' }); return; }
+
+    const uri = step.screenshotUri;
+    res.setHeader('Cache-Control', 'private, max-age=900');
+    res.setHeader('Content-Type', 'image/png');
+
+    if (uri.startsWith('file://')) {
+      const filePath = uri.replace(/^file:\/\//, '');
+      const { createReadStream } = await import('fs');
+      createReadStream(filePath).on('error', e => res.status(404).end(`local read error: ${e.message}`)).pipe(res);
+      return;
+    }
+
+    if (uri.startsWith('gs://')) {
+      // Fetch via REST + ADC token.
+      const m = uri.match(/^gs:\/\/([^/]+)\/(.+)$/);
+      if (!m) { res.status(500).end('malformed gs:// URI'); return; }
+      const [, bucket, objectKey] = m;
+      // Reuse the screenshot-sink token logic.
+      const { default: getAdc } = await import('./reconciliation/adc-token.js');
+      const token = await getAdc();
+      const gcsUrl = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(objectKey)}?alt=media`;
+      const r = await fetch(gcsUrl, { headers: { Authorization: `Bearer ${token}` } });
+      if (!r.ok) { res.status(r.status).end(await r.text().catch(() => '')); return; }
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.end(buf);
+      return;
+    }
+
+    res.status(400).end(`unsupported screenshot URI: ${uri.slice(0, 64)}`);
+  } catch (err: any) {
+    console.error('[screenshot proxy] Error:', err.message);
+    res.status(500).end(err.message);
+  }
+});
+
+// HTML view — small dedicated page rendered from /public/reconciliation-preview.html
+app.get('/reconciliation/preview/:id', (req, res) => {
+  if (!req.session.user) { res.redirect('/'); return; }
+  res.sendFile(join(__dirname, '..', 'public', 'reconciliation-preview.html'));
+});
+
 // ─── Winin deposit reconciliation (Sportsbook Finance) ──────────────────────
 // Ledger for operator-approved deposits. The Winin worker agent (Python, on a
 // dedicated VM) POSTs proposals after email+Citrix verification; Carlos reviews

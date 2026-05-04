@@ -232,6 +232,10 @@ export async function ensureIndexes(): Promise<void> {
   const { ensureDSSApprovalsIndexes } = await import('../reconciliation/audit_store.js');
   await ensureDSSApprovalsIndexes();
 
+  // ── DSS preview bundles (vision-approve preview ↔ commit handoff) ──
+  const { ensurePreviewBundlesIndexes } = await import('../reconciliation/preview_store.js');
+  await ensurePreviewBundlesIndexes();
+
   console.log('[mongo] Indexes ensured');
 }
 
