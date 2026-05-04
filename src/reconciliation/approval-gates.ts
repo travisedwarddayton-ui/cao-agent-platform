@@ -107,6 +107,63 @@ function cents(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+// ─── Snapshot diff ──────────────────────────────────────────────────────────
+//
+// Used by the commit path (approve-via-vision.ts) to verify the freshly-
+// computed accounting numbers exactly match the ones captured at preview.
+// Any drift between preview and commit means R365 or Toast state moved
+// (operator manually edited, sync re-ran, etc.) — refuse the commit and
+// require a fresh preview.
+
+export interface DiagnosticsDelta {
+  field:   keyof AccountingDiagnostics;
+  preview: unknown;
+  commit:  unknown;
+}
+
+/** Compare two snapshots field-by-field. Returns the list of fields that
+ *  differ. Empty array → snapshots match. Strings, numbers, and nulls are
+ *  compared by `===`; ordering of fields in the returned array follows the
+ *  schema definition. */
+export function diffAccounting(
+  preview: AccountingDiagnostics,
+  commit:  AccountingDiagnostics,
+): DiagnosticsDelta[] {
+  const fields: Array<keyof AccountingDiagnostics> = [
+    'r365NetSales',
+    'r365Deposit',
+    'r365ApprovalStatus',
+    'r365TransactionId',
+    'r365ValidationMessage',
+    'journalDebit',
+    'journalCredit',
+    'journalVariance',
+    'toastNetSales',
+    'toastFullDayCashPay',
+    'toastNonCashPayments',
+    'toastTax',
+    'toastEntryAdjustments',
+    'nonCashNet',
+    'fullDayDeposit',
+    'netVarianceR365vsToast',
+    'coherenceVariance',
+  ];
+
+  const out: DiagnosticsDelta[] = [];
+  for (const f of fields) {
+    const a = preview[f];
+    const b = commit[f];
+    // Numbers: compare to the cent (the gate already rounds via `cents()` so
+    // identical inputs produce identical outputs).
+    if (typeof a === 'number' && typeof b === 'number') {
+      if (cents(a) !== cents(b)) out.push({ field: f, preview: a, commit: b });
+    } else if (a !== b) {
+      out.push({ field: f, preview: a, commit: b });
+    }
+  }
+  return out;
+}
+
 // ─── Toast accounting aggregation ───────────────────────────────────────────
 //
 // Mirrors the calculation in dss-workflow.ts runDSSWorkflow (lines 2429-2499).
