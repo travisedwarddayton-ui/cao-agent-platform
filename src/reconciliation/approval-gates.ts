@@ -28,7 +28,7 @@ import {
   type ToastOrder,
   type ToastCashEntry,
 } from '../toast/client.js';
-import { dateToBusinessDate } from '../toast/ingest.js';
+import { isoToBusinessDate } from '../toast/ingest.js';
 import {
   fetchDSSStatusMap,
   getDSSFormUrls,
@@ -72,7 +72,7 @@ export interface AccountingDiagnostics {
   nonCashNet:             number | null;   // non-cash adjusted to pre-tax
   fullDayDeposit:         number | null;   // cash payments + cash entries
   netVarianceR365vsToast: number | null;
-  coherenceVariance:      number | null;   // |toastNet - fullDayDeposit - nonCashNet|
+  coherenceVariance:      number | null;   // collected − billed (signed); MUST be 0 to pass
 }
 
 export interface GateResult {
@@ -169,27 +169,88 @@ export function diffAccounting(
 // Mirrors the calculation in dss-workflow.ts runDSSWorkflow (lines 2429-2499).
 // Pure function — no I/O, no side effects.
 
+/**
+ * Toast accounting aggregation with proper handling of voids and refunds.
+ *
+ * Closed-loop identity (top-line):
+ *
+ *   sum(payment.amount + payment.tipAmount)  ===  sum(check.totalAmount)
+ *
+ *   net of voided checks (check.voided / check.deleted),
+ *   net of voided payments (payment.voidInfo),
+ *   net of refunds (payment.refundAmount).
+ *
+ * Using check.totalAmount instead of (net + tax + serviceCharges + surcharges)
+ * sidesteps the need to enumerate every revenue component — Toast already
+ * computed the total billed for us. Same on the collected side: payment.amount
+ * + payment.tipAmount is the full swipe.
+ *
+ * Anything that doesn't reduce to $0 after this is a real accounting
+ * anomaly (open tabs, data integrity issue, dispute/chargeback edge case).
+ */
 function aggregateToast(orders: ToastOrder[], cashEntries: ToastCashEntry[]): {
-  net:                  number;
-  totalTax:             number;
-  fullDayCashPayments:  number;
-  nonCashPayments:      number;
+  net:                  number;     // sum(check.amount) — items post-comp/discount, excluding voided checks
+  totalTax:             number;     // sum(check.taxAmount) on non-voided checks
+  totalAmount:          number;     // sum(check.totalAmount) — full billed, excluding voided checks
+  fullDayCashPayments:  number;     // CASH net of refunds (payment.amount only, no tip)
+  nonCashPayments:      number;     // non-CASH net of refunds (payment.amount only, no tip)
+  totalPayments:        number;     // sum(payment.amount) net of refunds, excluding voided payments
+  totalTips:            number;     // sum(payment.tipAmount) on non-voided payments
+  refundedTotal:        number;     // total refundAmount across non-voided payments
+  voidedCheckAmount:    number;     // sum of check.amount on voided/deleted checks (not in net)
+  voidedCheckCount:     number;
+  voidedPaymentCount:   number;
+  refundedPaymentCount: number;
   entryAdjustments:     number;
 } {
-  let net                 = 0;
-  let totalTax            = 0;
-  let fullDayCashPayments = 0;
-  let nonCashPayments     = 0;
+  let net                  = 0;
+  let totalTax             = 0;
+  let totalAmount          = 0;
+  let fullDayCashPayments  = 0;
+  let nonCashPayments      = 0;
+  let totalPayments        = 0;
+  let totalTips            = 0;
+  let refundedTotal        = 0;
+  let voidedCheckAmount    = 0;
+  let voidedCheckCount     = 0;
+  let voidedPaymentCount   = 0;
+  let refundedPaymentCount = 0;
 
-  for (const order of orders) {
+  for (const order of orders as any[]) {
+    if (order.voided) continue;
+
     for (const check of (order.checks ?? []) as any[]) {
-      net      += Number(check.amount    ?? 0);
-      totalTax += Number(check.taxAmount ?? 0);
+      if (check.voided || check.deleted) {
+        voidedCheckCount++;
+        voidedCheckAmount += Number(check.amount ?? 0);
+        continue;
+      }
+
+      net         += Number(check.amount      ?? 0);
+      totalTax    += Number(check.taxAmount   ?? 0);
+      totalAmount += Number(check.totalAmount ?? 0);
+
       for (const payment of (check.payments ?? []) as any[]) {
+        if (payment.voidInfo) {
+          voidedPaymentCount++;
+          continue;
+        }
+
+        const amt          = Number(payment.amount       ?? 0);
+        const tipAmt       = Number(payment.tipAmount    ?? 0);
+        const refundAmt    = Number(payment.refundAmount ?? 0);
+        const refundStatus = String(payment.refundStatus ?? 'NONE').toUpperCase();
+
+        if (refundStatus !== 'NONE' && refundAmt > 0) refundedPaymentCount++;
+
+        const netCollected = amt - refundAmt;
+
         const type = String(payment.type ?? '').toUpperCase();
-        const amt  = Number(payment.amount ?? 0);
-        if (type === 'CASH') fullDayCashPayments += amt;
-        else                 nonCashPayments     += amt;
+        if (type === 'CASH') fullDayCashPayments += netCollected;
+        else                 nonCashPayments     += netCollected;
+        totalPayments  += netCollected;
+        totalTips      += tipAmt;
+        refundedTotal  += refundAmt;
       }
     }
   }
@@ -200,11 +261,19 @@ function aggregateToast(orders: ToastOrder[], cashEntries: ToastCashEntry[]): {
   }
 
   return {
-    net:                 cents(net),
-    totalTax:            cents(totalTax),
-    fullDayCashPayments: cents(fullDayCashPayments),
-    nonCashPayments:     cents(nonCashPayments),
-    entryAdjustments:    cents(entryAdjustments),
+    net:                  cents(net),
+    totalTax:             cents(totalTax),
+    totalAmount:          cents(totalAmount),
+    fullDayCashPayments:  cents(fullDayCashPayments),
+    nonCashPayments:      cents(nonCashPayments),
+    totalPayments:        cents(totalPayments),
+    totalTips:            cents(totalTips),
+    refundedTotal:        cents(refundedTotal),
+    voidedCheckAmount:    cents(voidedCheckAmount),
+    voidedCheckCount,
+    voidedPaymentCount,
+    refundedPaymentCount,
+    entryAdjustments:     cents(entryAdjustments),
   };
 }
 
@@ -443,7 +512,7 @@ export async function isApprovable(opts: {
   let orders:      ToastOrder[]      = [];
   let cashEntries: ToastCashEntry[]  = [];
   try {
-    const businessDate = String(dateToBusinessDate(new Date(opts.date)));
+    const businessDate = String(isoToBusinessDate(opts.date));
     [orders, cashEntries] = await Promise.all([
       fetchOrders(restaurantGuid, businessDate),
       fetchCashEntries(restaurantGuid, businessDate),
@@ -464,41 +533,51 @@ export async function isApprovable(opts: {
   diag.toastTax              = t.totalTax;
   diag.toastEntryAdjustments = t.entryAdjustments;
 
-  // Non-cash payments are tax-inclusive in Toast; net sales are pre-tax.
-  // Adjust non-cash to pre-tax so the coherence identity is on a single basis.
+  // Informational: keep these in diagnostics for the operator's review,
+  // but they are NOT used as gate criteria. R365's net legitimately includes
+  // revenue categories (service charges, fees, etc.) that Toast `check.amount`
+  // doesn't, so r365Net === toastNet is apples-to-oranges.
   const netToGrossRatio = t.net > 0 && (t.net + t.totalTax) > 0
     ? t.net / (t.net + t.totalTax)
     : 1;
-  diag.nonCashNet     = cents(t.nonCashPayments * netToGrossRatio);
-  diag.fullDayDeposit = cents(t.fullDayCashPayments + t.entryAdjustments);
+  diag.nonCashNet             = cents(t.nonCashPayments * netToGrossRatio);
+  diag.fullDayDeposit         = cents(t.fullDayCashPayments + t.entryAdjustments);
+  diag.netVarianceR365vsToast = diag.r365NetSales != null ? cents(diag.r365NetSales - t.net) : null;
 
-  // ── GATE 1: Net sales match. r365NetSales already populated by the
-  // earlier readFormStateInPlace call.
-  if (diag.r365NetSales == null) {
-    return {
-      ok:          false,
-      reasonCode:  'no_dss_row',
-      reason:      'Could not read R365 NetSales from form — cannot validate net match',
-      diagnostics: diag,
-    };
-  }
-  diag.netVarianceR365vsToast = cents(diag.r365NetSales - t.net);
-  if (diag.r365NetSales !== t.net) {
-    return {
-      ok:          false,
-      reasonCode:  'net_mismatch',
-      reason:      `Net sales mismatch — R365 $${diag.r365NetSales.toFixed(2)} vs Toast $${t.net.toFixed(2)} (Δ $${diag.netVarianceR365vsToast?.toFixed(2)})`,
-      diagnostics: diag,
-    };
-  }
-
-  // ── GATE 2: Coherence — Net === Deposit + NonCashNet (strict, no tolerance)
-  diag.coherenceVariance = cents(t.net - diag.fullDayDeposit - diag.nonCashNet);
+  // ── GATE: Toast internal coherence (strict zero) ───────────────────────
+  //
+  // Closed-loop top-line identity Toast must satisfy EXACTLY:
+  //
+  //   sum(payment.amount + payment.tipAmount) net of refunds
+  //     === sum(check.totalAmount)
+  //
+  //   excluding voided checks (check.voided / check.deleted) and
+  //   voided payments (payment.voidInfo).
+  //
+  // Using check.totalAmount sidesteps having to enumerate every revenue
+  // component (subtotal, tax, service charges, payment surcharges,
+  // gift-card adjustments, …). Toast already computed it; both sides
+  // collapse to a single number that must match to the cent.
+  //
+  // No tolerance. Anything that doesn't reduce to $0 is a real anomaly
+  // (open tabs, dispute timing, sync gaps, tip-outs from drawer). The
+  // policy is: books must tie exactly, otherwise refuse and let an
+  // operator investigate.
+  const billed    = t.totalAmount;
+  const collected = cents(t.totalPayments + t.totalTips);
+  diag.coherenceVariance = cents(collected - billed);
   if (diag.coherenceVariance !== 0) {
+    const breakdown =
+      `collected $${collected.toFixed(2)} (Σ payment.amount net of refunds + Σ payment.tipAmount) ` +
+      `vs billed $${billed.toFixed(2)} (Σ check.totalAmount)`;
+    const detail =
+      ` · refunded $${t.refundedTotal.toFixed(2)} on ${t.refundedPaymentCount} pmts` +
+      ` · ${t.voidedCheckCount} voided checks ($${t.voidedCheckAmount.toFixed(2)} excluded)` +
+      ` · ${t.voidedPaymentCount} voided payments`;
     return {
       ok:          false,
       reasonCode:  'coherence_variance',
-      reason:      `Coherence: Net $${t.net.toFixed(2)} ≠ Deposit $${diag.fullDayDeposit.toFixed(2)} + Non-cash $${diag.nonCashNet.toFixed(2)} (Δ $${diag.coherenceVariance.toFixed(2)} unaccounted — likely cash tip-outs, gift cards, comps, or service charges not in either bucket)`,
+      reason:      `Toast does not self-balance to the cent: ${breakdown}. Δ $${diag.coherenceVariance.toFixed(2)} unaccounted${detail}`,
       diagnostics: diag,
     };
   }
