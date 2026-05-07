@@ -471,19 +471,30 @@ export async function getDSSFormUrls(
 
   // ── Strategy 1: page.route() intercept on GridSourceRequest ──────────────
   // Uses route interception — guaranteed to see the body before page JS does.
+  // See fetchDSSStatusMap below for the same defensive pattern: route.fulfill
+  // and route.continue both throw "Route is already handled!" if the same
+  // route is double-invoked (which happens when the same page runs many
+  // preview→commit pairs back-to-back). Tolerate already-handled routes;
+  // the captured body is what we actually need.
   let gridBodies: string[] = [];
   const gridRouteHandler = async (route: any) => {
+    let captured: string | null = null;
     try {
       const resp = await route.fetch();
       const text: string = await resp.text();
-      gridBodies.push(text);
+      captured = text;
       const uuids = [...new Set(text.match(uuidRe) || [])];
       console.log(`[r365-grid] status=${resp.status()} len=${text.length} uuids=${uuids.length} preview=${text.slice(0, 500).replace(/\s+/g, ' ')}`);
-      await route.fulfill({ response: resp });
+      try {
+        await route.fulfill({ response: resp });
+      } catch {
+        // Route already handled by a concurrent / stale invocation. Body captured.
+      }
     } catch (e: any) {
       console.log(`[r365-grid-err] ${e.message}`);
-      await route.continue();
+      try { await route.continue(); } catch { /* already handled */ }
     }
+    if (captured !== null) gridBodies.push(captured);
   };
   await page.route('**/ServiceStack/GridSourceRequest', gridRouteHandler);
 
@@ -749,15 +760,35 @@ export async function fetchDSSStatusMap(
   const usDate = `${parseInt(tmo)}/${parseInt(tdy)}/${tyr}`;
 
   const gridBodies: string[] = [];
+  // Route handler races: when the same `page` runs multiple grid scrapes
+  // back-to-back (preview→commit pairs), in-flight requests can fire AFTER
+  // unroute but with stale Route objects, double-invoking the handler. Or
+  // route.fulfill() after route.fetch() can fail if Playwright already
+  // marked the route handled. Either path used to call route.continue() in
+  // the catch unconditionally, which then ALSO throws "Route is already
+  // handled!" — crashing the whole bulk run (seen during 4/20 commit).
+  // Fix: handle the two failure modes separately and tolerate
+  // already-handled routes by absorbing the secondary error. We've already
+  // captured the response body in the success path, which is what we
+  // actually need for the grid scrape.
   const gridRouteHandler = async (route: any) => {
+    let captured: string | null = null;
     try {
       const resp = await route.fetch();
       const text: string = await resp.text();
-      gridBodies.push(text);
-      await route.fulfill({ response: resp });
+      captured = text;
+      try {
+        await route.fulfill({ response: resp });
+      } catch {
+        // Route already handled by a concurrent / stale invocation.
+        // The body is captured; nothing else to do.
+      }
     } catch {
-      await route.continue();
+      // route.fetch() itself failed (network or already-handled). Try to
+      // pass the request through, but tolerate already-handled routes.
+      try { await route.continue(); } catch { /* already handled */ }
     }
+    if (captured !== null) gridBodies.push(captured);
   };
   await page.route('**/ServiceStack/GridSourceRequest', gridRouteHandler);
 
@@ -2218,7 +2249,14 @@ export async function checkJournalEntryDirect(
       const resp = await route.fetch();
       const text: string = await resp.text();
       let body: any;
-      try { body = JSON.parse(text); } catch { await route.fulfill({ response: resp }); return; }
+      try {
+        body = JSON.parse(text);
+      } catch {
+        // Non-JSON response — pass it through unchanged. Tolerate already-
+        // handled routes (same race as fetchDSSStatusMap; see comment there).
+        try { await route.fulfill({ response: resp }); } catch { /* already handled */ }
+        return;
+      }
       const items: any[] = Array.isArray(body) ? body : (body?.value ?? body?.data ?? []);
       console.log(`[dss-workflow] GetTransactionDetails fired: items=${items.length}`);
       if (items.length > 0) {
@@ -2235,7 +2273,7 @@ export async function checkJournalEntryDirect(
           _resolveJournal();
         }
       }
-      await route.fulfill({ response: resp });
+      try { await route.fulfill({ response: resp }); } catch { /* already handled */ }
     } catch {
       await route.continue().catch(() => {});
     }

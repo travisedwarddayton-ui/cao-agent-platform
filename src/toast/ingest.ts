@@ -83,6 +83,17 @@ export function dateToBusinessDate(date: Date): number {
   return y * 10000 + m * 100 + d;
 }
 
+/** Convert an ISO calendar date (YYYY-MM-DD) to a YYYYMMDD businessDate.
+ *  Bypasses `new Date(string)` — that parses as UTC midnight which is
+ *  8pm ET the previous day, off-by-one'ing every Toast lookup. Use this
+ *  whenever you have a calendar-date string from R365, the operator,
+ *  or a CLI arg. */
+export function isoToBusinessDate(iso: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) throw new Error(`isoToBusinessDate: not YYYY-MM-DD: ${iso}`);
+  return Number(m[1]) * 10000 + Number(m[2]) * 100 + Number(m[3]);
+}
+
 /** Today's ISO date (YYYY-MM-DD) in America/New_York. */
 export function todayIsoEt(): string {
   return new Date().toLocaleDateString('en-CA', { timeZone: BUSINESS_TZ });
