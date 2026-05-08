@@ -76,7 +76,7 @@ export async function dismissBlockingModals(page: Page): Promise<string[]> {
 
   return dismissed;
 }
-import { r365Login, getDSSFormUrls, fetchDSSStatusMap } from './dss-workflow.js';
+import { r365Login, getDSSFormUrls, fetchDSSStatusMap, writeDepositInPlace } from './dss-workflow.js';
 import { runVisionApprove, type VisionApproveResult } from './vision-approve-agent.js';
 import { makeScreenshotSink } from './screenshot-sink.js';
 import {
@@ -250,6 +250,36 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
           }
 
           console.log(`[approve-via-vision] ${location}: accounting gate PASSED + snapshot matches preview — net=$${gateResult.diagnostics.toastNetSales}`);
+
+          // ── DEPOSIT WRITE ───────────────────────────────────────────────
+          // Coherence verified the books tie internally; this step funds
+          // R365's Deposit1 field with the Toast-computed cash amount BEFORE
+          // the vision agent clicks Approve. Without this, R365 records
+          // Deposit1=$0 and the row carries an over/short equal to the
+          // unrecorded cash deposit (the bookkeeper-reported bug).
+          //
+          // The write is idempotent: if the operator already pre-filled
+          // Deposit1 to the correct amount (matches Toast to the cent),
+          // writeDepositInPlace returns noop=true and we proceed unchanged.
+          // Any other failure (PUT rejected, echo mismatch, broken form)
+          // refuses the commit with deposit_write_failed.
+          const expectedDeposit = gateResult.diagnostics.fullDayDeposit ?? 0;
+          const writeResult     = await writeDepositInPlace(page, formUrl, expectedDeposit);
+          if (!writeResult.ok) {
+            result.failed.push(location);
+            result.reasons[location] = `commit refused (deposit_write_failed): ${writeResult.reason}`;
+            console.log(`[approve-via-vision] ${location}: DEPOSIT WRITE FAILED — ${writeResult.reason}`);
+            continue;
+          }
+          console.log(
+            `[approve-via-vision] ${location}: deposit ${writeResult.noop ? 'OK (no-op)' : 'WRITTEN'} — ` +
+            `Deposit1=$${writeResult.echoedDeposit?.toFixed(2)} ` +
+            `dm_TotalDeposit=$${writeResult.echoedTotalDeposit?.toFixed(2)} ` +
+            `dm_OverShort=${writeResult.echoedOverShort}` +
+            (writeResult.journalBalanced != null
+              ? `  [journal ${writeResult.journalBalanced ? '✓ balanced' : `⚠ off $${writeResult.journalDelta}`}; deposit line ${writeResult.depositLineFound ? '✓ found' : '✗ missing'}]`
+              : ''),
+          );
         } else {
           // Preview: log but never block. Operator reviews the snapshot in the UI.
           if (!gateResult.ok) {
