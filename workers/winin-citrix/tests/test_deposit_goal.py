@@ -112,3 +112,112 @@ def test_goal_handles_realistic_special_characters_in_note() -> None:
         note=note,
     )
     assert note in goal
+
+
+# ─── D-004: Adjust Balance dropdown pinning ─────────────────────────────────
+
+
+def test_goal_pins_transaction_class_dropdown() -> None:
+    """Step 4b must instruct the agent to verify Transaction class =
+    'Financial adjustment' (the value Carlos confirmed in frame 020)."""
+    for note in [None, "ATH Movil 4/22/2026 821am Dev"]:
+        goal = CitrixClient._build_deposit_goal(
+            digits="7873476976",
+            amount=130.00,
+            customer="Yamil Moreira",
+            balance_before=0.75,
+            note=note,
+        )
+        assert "Transaction class" in goal, f"missing Transaction class step (note={note!r})"
+        assert "Financial adjustment" in goal, f"missing dropdown literal (note={note!r})"
+
+
+def test_goal_pins_transaction_type_dropdown() -> None:
+    """Step 4b must instruct the agent to verify Transaction type =
+    'MFCM Top up of credit account - manual'."""
+    for note in [None, "ATH Movil 4/22/2026 821am Dev"]:
+        goal = CitrixClient._build_deposit_goal(
+            digits="7873476976",
+            amount=130.00,
+            customer="Yamil Moreira",
+            balance_before=0.75,
+            note=note,
+        )
+        assert "Transaction type" in goal
+        assert "MFCM Top up of credit account - manual" in goal
+
+
+def test_goal_includes_dropdown_step_4b() -> None:
+    goal = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note=None,
+    )
+    assert "(4b)" in goal
+
+
+def test_goal_dropdown_constants_match_class_attributes() -> None:
+    """The strings in the goal must come from the documented class
+    attributes — guards against accidental string drift between the
+    pinned constants and the goal text."""
+    assert CitrixClient.ADJUST_BALANCE_TRANSACTION_CLASS == "Financial adjustment"
+    assert CitrixClient.ADJUST_BALANCE_TRANSACTION_TYPE == \
+           "MFCM Top up of credit account - manual"
+
+
+def test_goal_refuses_when_dropdown_option_missing() -> None:
+    """Safety property: if neither dropdown contains the expected option,
+    agent must call done() with submitted=false rather than pick a
+    similar option."""
+    goal = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note=None,
+    )
+    assert "submitted=false" in goal
+    assert "do NOT pick a similar option" in goal
+
+
+def test_goal_invariant_clause_pins_dropdown_state_before_submit() -> None:
+    """The end-of-prompt invariant must restate the dropdown requirement
+    so the agent doesn't drift mid-flow."""
+    goal = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note=None,
+    )
+    assert "MUST equal \"Financial adjustment\"" in goal
+    assert "MUST equal \"MFCM Top up of credit account - manual\"" in goal
+
+
+def test_goal_allowed_fields_clause_includes_dropdowns() -> None:
+    """The 'do not modify any field other than' clause must allow the
+    two dropdowns (otherwise the agent might refuse to interact with
+    them)."""
+    goal_no_note = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note=None,
+    )
+    assert "'Transaction class' dropdown" in goal_no_note
+    assert "'Transaction type' dropdown"  in goal_no_note
+
+    goal_with_note = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note="ATH Movil 4/22/2026 821am Dev",
+    )
+    # Both branches must include both dropdowns AND the Reason field.
+    assert "'Transaction class' dropdown" in goal_with_note
+    assert "'Transaction type' dropdown"  in goal_with_note
+    assert "Reason field"                 in goal_with_note
