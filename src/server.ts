@@ -1574,12 +1574,56 @@ app.post('/api/winin/deposits/:id/executed', async (req, res) => {
     }
     const doc = await recordWininExecution(id, body);
     res.json(doc);
+
+    // ── D-006: post-execute customer confirmation reply ─────────────────
+    // Fire-and-forget. Decoupled from execute success so a failed reply
+    // does NOT roll back the posted deposit. The notify module persists
+    // a `confirmationEmail` field on the doc with sent/error state so
+    // the operator can see (and manually resend) any failures.
+    // Only fire on the success path — execution.error means the deposit
+    // didn't actually post.
+    if (doc.status === 'executed' && !doc.execution?.error && !doc.confirmationEmail?.sent) {
+      // Async import keeps the module surface lean and avoids loading
+      // googleapis when the executed endpoint is never hit.
+      void import('./winin/notify.js')
+        .then(({ sendAndRecordConfirmation }) => sendAndRecordConfirmation(doc))
+        .catch(err => console.error(`[winin-notify] dynamic import failed for ${id}:`, err?.message ?? err));
+    }
   } catch (err: any) {
     console.error(`[/api/winin/deposits/${id}/executed] Error:`, err.message);
     const code = /not found/.test(err.message) ? 404
                : /cannot record execution|required/.test(err.message) ? 409
                : 500;
     res.status(code).json({ error: err.message });
+  }
+});
+
+// POST /api/winin/deposits/:id/resend-confirmation — manual retry path
+// for an operator (or the Sportsbook Finance agent) to re-attempt the
+// post-deposit confirmation reply when an earlier attempt failed.
+// Worker token NOT accepted — this is a human action only, since the
+// operator is the right person to verify why the previous reply failed.
+app.post('/api/winin/deposits/:id/resend-confirmation', requireSessionUser, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const { getProposal } = await import('./winin/store.js');
+    const doc = await getProposal(id);
+    if (!doc) { res.status(404).json({ error: 'proposal not found' }); return; }
+    if (doc.status !== 'executed') {
+      res.status(409).json({ error: `proposal is ${doc.status}; can only resend confirmation for executed rows` });
+      return;
+    }
+    if (doc.execution?.error) {
+      res.status(409).json({ error: `proposal has execution error; refusing to send confirmation: ${doc.execution.error}` });
+      return;
+    }
+    const { sendDepositConfirmation, recordConfirmationOutcome } = await import('./winin/notify.js');
+    const outcome = await sendDepositConfirmation(doc);
+    await recordConfirmationOutcome(id, outcome);
+    res.json({ outcome });
+  } catch (err: any) {
+    console.error(`[/api/winin/deposits/${id}/resend-confirmation] Error:`, err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 

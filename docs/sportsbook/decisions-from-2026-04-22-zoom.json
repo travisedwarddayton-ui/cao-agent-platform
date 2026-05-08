@@ -89,12 +89,14 @@
     {
       "id":       "D-006",
       "title":    "Email reply confirming deposit done — sent to original sender after submit",
-      "status":   "GAP",
+      "status":   "RESOLVED",
       "category": "post-execute",
       "evidence": { "transcript_lines": [82, 86] },
-      "implementation_pointer": "Not implemented",
-      "gap":      "Customer-facing confirmation reply happens manually today.",
-      "action":   "Add a separate post-execute step keyed off the source messageId that sends a templated confirmation reply via Gmail API. Decouple from execute success — a failed reply must not roll back a successful deposit."
+      "implementation_pointer": "src/winin/notify.ts (sendDepositConfirmation + buildConfirmationBody); wired in src/server.ts /api/winin/deposits/:id/executed as fire-and-forget after status='executed'; manual retry at /api/winin/deposits/:id/resend-confirmation",
+      "resolved_at": "2026-05-08",
+      "tests": "scripts/smoke-winin-confirmation.ts (11 pure-function checks)",
+      "fault_isolation": "Failed reply persists confirmationEmail.error on the doc but does NOT roll back the posted deposit. Doc.status remains 'executed'.",
+      "template_language": "Spanish — matches inbound ATH-Móvil notification style"
     },
     {
       "id":       "D-007",
@@ -174,13 +176,13 @@
   ],
 
   "open_gaps_priority": [
-    "D-006 — No email reply after deposit",
     "D-004 — Adjust Balance dropdowns not pinned by goal",
     "D-010 — Bot Citrix gateway credential (operational, awaiting IT)"
   ],
   "resolved_gaps": [
     { "id": "D-005", "resolved_at": "2026-05-08", "commit": "a73cbdf" },
-    { "id": "D-007", "resolved_at": "2026-05-08", "commit": "(this commit)" },
-    { "id": "D-008", "resolved_at": "2026-05-08", "commit": "(this commit)" }
+    { "id": "D-006", "resolved_at": "2026-05-08", "commit": "(this commit)" },
+    { "id": "D-007", "resolved_at": "2026-05-08", "commit": "292cc0c" },
+    { "id": "D-008", "resolved_at": "2026-05-08", "commit": "292cc0c" }
   ]
 }

@@ -90,6 +90,18 @@ export interface WininDepositDoc {
   execution:  WininExecutionResult | null;
 
   evidenceScreenshots:  string[];      // verification shots from the worker
+
+  // Customer confirmation reply state (D-006). Set by src/winin/notify.ts
+  // after recordExecution transitions a row to 'executed'. Decoupled
+  // from execution itself so a failed reply never rolls back the
+  // posted deposit. Absent on rows whose ingest predates the feature
+  // — treat undefined as "not yet attempted."
+  confirmationEmail?: {
+    sent:     boolean;
+    sentAt:   Date;
+    threadId: string | null;
+    error:    string | null;
+  };
 }
 
 // Input shape for POST /api/winin/deposits — what the worker sends.
