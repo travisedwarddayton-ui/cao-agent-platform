@@ -180,3 +180,61 @@ def test_orchestrator_refuses_when_role_check_fails(
     assert doc["status"] == "failed"
     err = (doc.get("execution") or {}).get("error") or ""
     assert "operator role" in err.lower() or "role" in err.lower()
+
+
+# ─── G-4 caching: don't probe every cycle ──────────────────────────────────
+
+
+def test_role_check_caches_pass_across_cycles(
+    mock_storefront: str,
+    cao_server: tuple[str, str],
+    wipe_winin,
+    tmp_path: Path,
+) -> None:
+    """Once verify_operator_role passes, subsequent cycles must NOT
+    call it again — the role doesn't change cycle-over-cycle, and at
+    poll_interval_seconds=2 we'd otherwise burn vision tokens every
+    2 seconds for no benefit.
+
+    The cache is per-CitrixClient instance; if the supervisor
+    constructs a new client (e.g. on Citrix-error reconnect), the
+    cache is rebuilt — that's correct."""
+    cao_base_url, worker_token = cao_server
+    cfg = _build_config(cao_base_url, worker_token, mock_storefront, tmp_path,
+                        role_check_phone="7875559999")
+
+    role_ok = OperatorRoleCheckResult(
+        ok=True, adjust_balance_visible=True, manage_vouchers_visible=True,
+        notes="probe ok", error=None,
+    )
+    happy = DepositOutcome(phone="7875551234", amount=10.0,
+                            balance_before=100.0, balance_after=110.0,
+                            evidence_path=None, error=None)
+
+    # Cycle 1: seed a row, run.
+    _seed_approved("winin-cache-1")
+    # We pass an explicit citrix_client so both cycles share the same
+    # CitrixClient instance (mirrors how the supervisor reuses the
+    # warm session across cycles).
+    from winin_worker.citrix_client import CitrixClient
+    client = CitrixClient(
+        base_url="http://mock.example", username="bot", password="bot",
+        read_only=False, headless=True, store_path="/Citrix/StoreWeb",
+    )
+
+    with patch.object(CitrixClient, "open"), \
+         patch.object(CitrixClient, "close"), \
+         patch.object(CitrixClient, "login"), \
+         patch.object(CitrixClient, "launch_iwcs"), \
+         patch.object(CitrixClient, "verify_operator_role", return_value=role_ok) as mock_role, \
+         patch.object(CitrixClient, "deposit", return_value=happy):
+        run_execute_once(cfg, citrix_client=client)
+        # Cycle 2: another approved row.
+        _seed_approved("winin-cache-2")
+        run_execute_once(cfg, citrix_client=client)
+
+    # Critical: role check must have run EXACTLY ONCE despite two cycles.
+    assert mock_role.call_count == 1, (
+        f"role check should be cached across cycles on the same client; "
+        f"called {mock_role.call_count} times"
+    )

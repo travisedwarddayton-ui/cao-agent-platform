@@ -253,11 +253,23 @@ def run_execute_once(
         # Manage Vouchers visibility. Refuse to enter execute mode if
         # not — every approved row gets recorded as failed with a clear
         # message rather than discovering the misconfig row-by-row.
+        #
+        # Cache the PASS result on the client instance so we don't burn
+        # vision tokens on every poll (default 2s). Failures are NOT
+        # cached — a transient Citrix glitch shouldn't permanently lock
+        # the supervisor out of execute mode; retry on the next cycle.
         if cfg.execute_enabled and cfg.operator_role_check_phone:
-            log.info("execute: running operator-role guard against test phone %s",
-                     cfg.operator_role_check_phone)
-            role = client.verify_operator_role(cfg.operator_role_check_phone)
-            if not role.ok:
+            cache_attr = "_orchestrator_role_check_passed"
+            if getattr(client, cache_attr, False):
+                log.debug("execute: operator-role guard already passed on this client — skipping")
+                role = None
+            else:
+                log.info("execute: running operator-role guard against test phone %s",
+                         cfg.operator_role_check_phone)
+                role = client.verify_operator_role(cfg.operator_role_check_phone)
+                if role.ok:
+                    setattr(client, cache_attr, True)
+            if role is not None and not role.ok:
                 err_msg = (
                     f"operator role insufficient — adjust_balance_visible="
                     f"{role.adjust_balance_visible}, manage_vouchers_visible="
