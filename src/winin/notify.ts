@@ -1,0 +1,221 @@
+// Customer confirmation reply after a successful Winin deposit (D-006).
+//
+// Carlos's 2026-04-22 walkthrough showed that after submitting the cash
+// adjustment in IWCS, he replies to the original email confirming the
+// deposit is done (transcript lines 82-86). This module performs the
+// same step programmatically.
+//
+// Design choices:
+//   - Fire-and-forget after recordExecution returns. The worker does NOT
+//     wait. A failed send must NEVER roll back a posted deposit — the two
+//     are physically separate actions.
+//   - Idempotent at the call-site: only attempt to send when the doc
+//     does not already have `confirmationEmail.sent === true`. The
+//     caller (server.ts recordExecution handler) decides when to fire.
+//   - Templated Spanish reply matching the inbound style (ATH Móvil
+//     emails are Spanish). Includes customer name, deposit amount, and
+//     — when present — the FTDM voucher amount.
+//   - Pulls the Gmail account credentials from the same WininDepositSource
+//     singleton the inbox poller uses, so we reply from the same address
+//     that received the original.
+//
+// Login safety: NO new OAuth flow is triggered here. We reuse the
+// already-authenticated client via getAuthenticatedClient(userId,
+// accountId), which auto-refreshes via the existing token-refresh code
+// path — no risk of repeated consent prompts or rate-limit storms.
+
+import { google } from 'googleapis';
+import { getAuthenticatedClient } from '../email/oauth.js';
+import { sendReply } from '../email/send.js';
+import { getWininDepositSource } from './user_config.js';
+import { wininDepositsCol } from './store.js';
+import type { WininDepositDoc } from './store.js';
+
+export interface ConfirmationOutcome {
+  sent:       boolean;
+  sentAt:     Date;
+  threadId:   string | null;
+  error:      string | null;
+}
+
+export interface SendDepositConfirmationOpts {
+  /** Override the deposit address used in the reply body (testing). */
+  fromOverride?: string;
+}
+
+/**
+ * Send a confirmation reply for an executed Winin deposit. Resolves to
+ * an outcome object — never throws. Caller persists the result on the
+ * doc (`confirmationEmail` field) so the operator can see whether the
+ * notification went out.
+ */
+export async function sendDepositConfirmation(
+  doc:  WininDepositDoc,
+  opts: SendDepositConfirmationOpts = {},
+): Promise<ConfirmationOutcome> {
+  const sentAt = new Date();
+
+  // Guard: only send for executed rows. A defensive check — caller is
+  // already supposed to gate on this, but a misuse would result in
+  // sending a confirmation for a deposit that never landed.
+  if (doc.status !== 'executed') {
+    return { sent: false, sentAt, threadId: null, error: `doc status is ${doc.status}, not executed — confirmation suppressed` };
+  }
+  if (doc.execution?.error) {
+    return { sent: false, sentAt, threadId: null, error: `deposit execution had error, refusing to send confirmation: ${doc.execution.error}` };
+  }
+
+  const source = await getWininDepositSource();
+  if (!source) {
+    return { sent: false, sentAt, threadId: null, error: 'no Winin deposit source configured (set up the inbox first)' };
+  }
+  if (source.provider !== 'gmail') {
+    return { sent: false, sentAt, threadId: null, error: `Winin source provider is ${source.provider}; confirmation reply currently supports gmail only` };
+  }
+
+  // Resolve threadId + RFC-822 Message-ID from the original email so the
+  // reply threads correctly in the customer's inbox.
+  let threadId: string;
+  let rfcMessageId: string | undefined;
+  try {
+    const auth  = await getAuthenticatedClient(source.userId, source.accountId);
+    const gmail = google.gmail({ version: 'v1', auth });
+    const resp  = await gmail.users.messages.get({
+      userId: 'me',
+      id:     doc.emailId,
+      format: 'metadata',
+      metadataHeaders: ['Message-ID', 'From', 'Subject'],
+    });
+    threadId = resp.data.threadId ?? doc.emailId;
+    const headers = resp.data.payload?.headers ?? [];
+    const mid = headers.find(h => h.name?.toLowerCase() === 'message-id')?.value;
+    rfcMessageId = mid ?? undefined;
+  } catch (err: any) {
+    return { sent: false, sentAt, threadId: null, error: `gmail.get failed: ${err?.message ?? err}` };
+  }
+
+  // Body content
+  const replyBody = buildConfirmationBody(doc);
+
+  // Send.
+  try {
+    await sendReply(source.userId, source.accountId, doc.emailId, source.provider, {
+      to:        doc.emailFrom,
+      subject:   doc.emailSubject,
+      threadId,
+      messageId: rfcMessageId,
+      replyBody,
+      fromEmail: opts.fromOverride ?? source.address,
+    });
+    return { sent: true, sentAt, threadId, error: null };
+  } catch (err: any) {
+    return { sent: false, sentAt, threadId, error: `sendReply failed: ${err?.message ?? err}` };
+  }
+}
+
+/**
+ * Render the reply body. Pure function — exported separately so unit
+ * tests can pin its exact phrasing without sending real email.
+ *
+ * Spanish to match the inbound ATH-Móvil notification style. We use the
+ * EXECUTED amount (the value actually credited to the customer's wallet)
+ * rather than the email amount, so any approver-side override is reflected
+ * accurately in the reply.
+ */
+export function buildConfirmationBody(doc: WininDepositDoc): string {
+  const customer = doc.extracted?.customerName?.trim() || 'cliente';
+  // Prefer balance delta; fall back to approvedAmount; fall back to email amount.
+  let amount: number;
+  const before = doc.execution?.balanceBefore;
+  const after  = doc.execution?.balanceAfter;
+  if (typeof before === 'number' && typeof after === 'number') {
+    amount = Math.max(0, Math.round((after - before) * 100) / 100);
+  } else if (typeof doc.approvedAmount === 'number') {
+    amount = doc.approvedAmount;
+  } else {
+    amount = Number(doc.extracted?.amount ?? 0);
+  }
+  const amountStr = `$${amount.toFixed(2)}`;
+
+  const lines: string[] = [
+    `Hola ${customer},`,
+    ``,
+    `Tu depósito de ${amountStr} ha sido procesado exitosamente y acreditado a tu cuenta.`,
+  ];
+
+  const voucher = doc.execution?.voucherApplied;
+  if (voucher && typeof voucher.amount === 'number' && voucher.amount > 0) {
+    lines.push(
+      ``,
+      `Adicionalmente, hemos aplicado un voucher de bono por $${voucher.amount.toFixed(2)} (${voucher.code}).`,
+    );
+  }
+
+  if (doc.execution?.txId) {
+    lines.push(``, `Referencia de transacción: ${doc.execution.txId}`);
+  }
+
+  lines.push(
+    ``,
+    `Gracias por jugar con nosotros.`,
+    ``,
+    `Saludos,`,
+    `Equipo Winin Sportsbook`,
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * Persist the confirmation outcome on the doc's `confirmationEmail`
+ * field. Idempotent: subsequent successful retries overwrite an
+ * earlier failure. The doc's `status` is NOT changed — it remains
+ * 'executed'; the email is metadata, not a state transition.
+ */
+export async function recordConfirmationOutcome(
+  proposalId: string,
+  outcome:    ConfirmationOutcome,
+): Promise<void> {
+  const col = await wininDepositsCol();
+  await col.updateOne(
+    { _id: proposalId },
+    {
+      $set: {
+        confirmationEmail: {
+          sent:     outcome.sent,
+          sentAt:   outcome.sentAt,
+          threadId: outcome.threadId,
+          error:    outcome.error,
+        },
+        updatedAt: new Date(),
+      },
+    },
+  );
+}
+
+/**
+ * One-shot fire-and-forget convenience used by the recordExecution
+ * server route. Sends the confirmation, persists the outcome, and
+ * swallows any uncaught throwables — the caller (the server route)
+ * has already responded to the worker; an exception bubbling out of a
+ * detached promise would crash the Node process.
+ */
+export async function sendAndRecordConfirmation(doc: WininDepositDoc): Promise<void> {
+  try {
+    const outcome = await sendDepositConfirmation(doc);
+    await recordConfirmationOutcome(doc._id, outcome);
+    if (outcome.sent) {
+      console.log(`[winin-notify] ${doc._id} → confirmation reply sent (thread=${outcome.threadId})`);
+    } else {
+      console.warn(`[winin-notify] ${doc._id} → confirmation NOT sent: ${outcome.error}`);
+    }
+  } catch (err: any) {
+    console.error(`[winin-notify] ${doc._id} unexpected failure: ${err?.message ?? err}`);
+    try {
+      await recordConfirmationOutcome(doc._id, {
+        sent: false, sentAt: new Date(), threadId: null,
+        error: `unexpected: ${err?.message ?? err}`,
+      });
+    } catch { /* best-effort */ }
+  }
+}
