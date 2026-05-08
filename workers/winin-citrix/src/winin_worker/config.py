@@ -52,6 +52,11 @@ class Config:
     # posture until the operator explicitly turns writes on.
     execute_enabled:       bool
     max_deposit_amount:    float      # hard cap; deposit() refuses anything larger
+    # G-4: optional startup health check. When set, run_execute_once
+    # calls verify_operator_role(this phone) before processing any rows
+    # and refuses to enter execute mode if the role check fails. Leave
+    # unset to skip the check (backwards-compat).
+    operator_role_check_phone: Optional[str]
 
     @staticmethod
     def from_env(env: Optional[dict] = None) -> "Config":
@@ -138,4 +143,5 @@ class Config:
             citrix_headless   = to_bool(optional("CITRIX_HEADLESS", "true"), default=True),
             execute_enabled    = execute_enabled,
             max_deposit_amount = max_dep,
+            operator_role_check_phone = (e.get("WININ_OPERATOR_ROLE_CHECK_PHONE") or None),
         )

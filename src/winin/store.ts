@@ -382,7 +382,17 @@ export async function recordExecution(
     evidenceScreenshot:  result.evidenceScreenshot ?? null,
     error:               result.error ?? null,
   };
-  const finalStatus: WininDepositStatus = execution.error ? 'failed' : 'executed';
+  // A deposit that POSTED but had its voucher fail is NOT a failed
+  // deposit — the customer's cash landed in their wallet; only the
+  // FTDM voucher needs manual issuance. The orchestrator surfaces
+  // this case by prefixing the error with "[voucher]". Treat such
+  // rows as 'executed' so the operator's source-of-truth matches
+  // the financial reality (customer was funded). Anything else with
+  // a non-empty error is a real deposit failure.
+  const isVoucherOnlyError =
+    typeof execution.error === 'string' && execution.error.startsWith('[voucher]');
+  const finalStatus: WininDepositStatus =
+    execution.error && !isVoucherOnlyError ? 'failed' : 'executed';
 
   const updated = await col.findOneAndUpdate(
     { _id: id, status: 'approved' },
