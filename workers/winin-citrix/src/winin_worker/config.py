@@ -24,10 +24,17 @@ class Config:
 
     # Citrix StoreFront
     storefront_url:     str    # e.g. http://10.101.116.41  (no trailing slash)
-    storefront_user:    str    # username for StoreFront login form
+    storefront_user:    str    # username for StoreFront login form (= IWCS operator)
     storefront_pass:    str    # password for StoreFront login form
     storefront_insecure: bool  # True to accept self-signed certs (StoreFront/FortiGate)
     storefront_store_path: str # per-deployment path; default /Citrix/StoreWeb (mock); Winin uses /Citrix/PR-STWeb
+    # Citrix gateway credentials (G-1). When the bot's IT-provisioned
+    # gateway login lands (D-010), these are the credentials sent to the
+    # FortiGate/Citrix gateway as opposed to the StoreFront login form.
+    # If not explicitly set, default to the StoreFront pair so existing
+    # single-credential deployments keep working.
+    gateway_user:       str
+    gateway_pass:       str
 
     # Email source
     email_source:       str    # "filesystem" for now; "gmail" when that's wired up
@@ -100,14 +107,31 @@ class Config:
         if max_dep <= 0:
             raise ConfigError("WININ_MAX_DEPOSIT_AMOUNT must be positive")
 
+        sf_user = require("STOREFRONT_USERNAME")
+        sf_pass = require("STOREFRONT_PASSWORD")
+
+        # G-1: gateway credentials. Both must be set together or neither;
+        # if neither, fall back to the StoreFront pair.
+        gw_user_raw = e.get("WININ_GATEWAY_USERNAME")
+        gw_pass_raw = e.get("WININ_GATEWAY_PASSWORD")
+        if bool(gw_user_raw) ^ bool(gw_pass_raw):
+            raise ConfigError(
+                "WININ_GATEWAY_USERNAME and WININ_GATEWAY_PASSWORD must be set together "
+                "(or neither, in which case the StoreFront credentials are used for the gateway too)"
+            )
+        gw_user = gw_user_raw or sf_user
+        gw_pass = gw_pass_raw or sf_pass
+
         return Config(
             cao_base_url      = cao_base_url,
             cao_worker_token  = require("WININ_WORKER_TOKEN"),
             storefront_url    = require("STOREFRONT_URL").rstrip("/"),
-            storefront_user   = require("STOREFRONT_USERNAME"),
-            storefront_pass   = require("STOREFRONT_PASSWORD"),
+            storefront_user   = sf_user,
+            storefront_pass   = sf_pass,
             storefront_insecure = to_bool(optional("STOREFRONT_INSECURE", "true"), default=True),
             storefront_store_path = optional("STOREFRONT_STORE_PATH", "/Citrix/StoreWeb"),
+            gateway_user      = gw_user,
+            gateway_pass      = gw_pass,
             email_source      = email_source,
             email_source_path = source_path,
             poll_interval_seconds = poll_interval,

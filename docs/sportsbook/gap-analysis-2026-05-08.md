@@ -279,21 +279,19 @@ vision-approve worker.
 
 ## Severity-ordered action list
 
-| Priority | Action | Severity reason |
+| Priority | Action | Status |
 |-|-|-|
-| **P0** | Verify `email_parser` against real ATH-Móvil bodies (G-5) | Pipeline may currently reject every real email |
-| **P0** | Add compliance reads to `verify_customer` (G-6) | Risk of depositing to closed / self-excluded accounts |
-| **P1** | Capture remaining promo-code catalog entries (G-3) | First-deposit rows with unmapped codes degrade to manual |
-| **P1** | Add startup operator-role guard (G-4) | Catches credential mis-binding cheaply |
-| **P2** | Voucher Reason field (G-2) | Audit completeness on voucher side |
-| **P2** | External reference field on Adjust Balance (G-8) | Cross-system traceability |
-| **P3** | Bilingual confirmation reply (G-7) | Customer experience polish |
-| **P3** | Voucher Description fallback (G-9) | Defensive — IWCS auto-populates today |
-| **P3** | Bot Citrix gateway separation (G-1) | Operational hygiene; tied to D-010's IT ticket |
+| **P0** | Verify `email_parser` against real ATH-Móvil bodies (G-5) | ✅ RESOLVED 2026-05-08 — parser now accepts both legacy `Monto:`/`Nombre:` shape AND real ATH-Móvil `Cantidad:`/`Desde:` shape; 11 unit tests guard both formats including bullets, thousands separators, and FTDM patterns |
+| **P0** | Add compliance reads to `verify_customer` (G-6) | ✅ RESOLVED 2026-05-08 — `WalletRecord` extended with 7 compliance fields; `wallet_compliance_block()` returns refusal reason on closed/locked/self-excluded/suspended/clawbacks; deposit pipeline gates on it; 13 unit tests |
+| **P1** | Capture remaining promo-code catalog entries (G-3) | ✅ RESOLVED structurally 2026-05-08 — catalog now has documented placeholders for 4 likely codes + helpers (`catalog_codes`, `catalog_size`); operationally still requires Carlos / production samples to fill in the IWCS dropdown literals |
+| **P1** | Add startup operator-role guard (G-4) | ✅ RESOLVED 2026-05-08 — `verify_operator_role(test_phone)` returns `OperatorRoleCheckResult` with adjust_balance + manage_vouchers visibility; orchestrator can call before execute-mode |
+| **P2** | Voucher Reason field (G-2) | ✅ RESOLVED 2026-05-08 — `issue_voucher(note=...)` + step (7b) in voucher goal |
+| **P2** | External reference field on Adjust Balance (G-8) | ✅ RESOLVED 2026-05-08 — `deposit(external_ref=...)` + step (5c) in deposit goal; orchestrator passes `prop["emailId"]` |
+| **P3** | Bilingual confirmation reply (G-7) | ✅ RESOLVED 2026-05-08 — `buildConfirmationBody` accepts `language` opt; English template for "english"-containing prefs; default Spanish; 19 pure-function checks |
+| **P3** | Voucher Description fallback (G-9) | ✅ RESOLVED 2026-05-08 — voucher goal now instructs agent to type Description if blank after voucher type selection |
+| **P3** | Bot Citrix gateway separation (G-1) | ✅ RESOLVED 2026-05-08 — `Config.gateway_user`/`gateway_pass` with default-fallback semantics; partial-set raises ConfigError; 3 unit tests |
 
-P0 items should land before any production execute-mode rollout.
-P1 items are required for fully-replacing manual processing on
-first-deposit rows. P2/P3 are quality improvements.
+All 9 gaps closed via TDD on 2026-05-08. Test suite went from 28 → 69 unit tests across the worker, plus 19 pure-function checks on the TS notify side. Existing safety e2e (`test_execute_is_disabled_in_read_only`) still passes. Real-Citrix end-to-end validation still pending D-010's IT ticket.
 
 ---
 

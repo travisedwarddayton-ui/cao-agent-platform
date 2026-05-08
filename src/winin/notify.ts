@@ -94,8 +94,11 @@ export async function sendDepositConfirmation(
     return { sent: false, sentAt, threadId: null, error: `gmail.get failed: ${err?.message ?? err}` };
   }
 
-  // Body content
-  const replyBody = buildConfirmationBody(doc);
+  // Body content. G-7: pick template language from the customer banner's
+  // Language field if the worker captured it; default to Spanish otherwise.
+  const replyBody = buildConfirmationBody(doc, {
+    language: (doc.wallet as any)?.language ?? null,
+  });
 
   // Send.
   try {
@@ -117,12 +120,27 @@ export async function sendDepositConfirmation(
  * Render the reply body. Pure function — exported separately so unit
  * tests can pin its exact phrasing without sending real email.
  *
- * Spanish to match the inbound ATH-Móvil notification style. We use the
- * EXECUTED amount (the value actually credited to the customer's wallet)
- * rather than the email amount, so any approver-side override is reflected
- * accurately in the reply.
+ * Default is Spanish to match the inbound ATH-Móvil notification style.
+ * G-7: when the caller passes the customer's IWCS `Language` preference
+ * (read off the customer banner — see citrix_client._VERIFY_RESULT_SCHEMA),
+ * an English template is used for English-preferring customers; Spanish
+ * for everyone else. Unknown languages fall back to Spanish (the safer
+ * default since the inbound was Spanish).
+ *
+ * We use the EXECUTED amount (the value actually credited to the
+ * customer's wallet) rather than the email amount, so any approver-side
+ * override is reflected accurately in the reply.
  */
-export function buildConfirmationBody(doc: WininDepositDoc): string {
+export interface BuildConfirmationOpts {
+  /** Customer language preference, e.g. "USA English", "Spanish".
+   *  Case-insensitive. Unknown / unset → Spanish. */
+  language?: string | null;
+}
+
+export function buildConfirmationBody(
+  doc:  WininDepositDoc,
+  opts: BuildConfirmationOpts = {},
+): string {
   const customer = doc.extracted?.customerName?.trim() || 'cliente';
   // Prefer balance delta; fall back to approvedAmount; fall back to email amount.
   let amount: number;
@@ -137,12 +155,26 @@ export function buildConfirmationBody(doc: WininDepositDoc): string {
   }
   const amountStr = `$${amount.toFixed(2)}`;
 
+  const isEnglish = isEnglishLanguagePref(opts.language);
+  return isEnglish
+    ? buildEnglishBody(customer, amountStr, doc)
+    : buildSpanishBody(customer, amountStr, doc);
+}
+
+function isEnglishLanguagePref(language: string | null | undefined): boolean {
+  if (!language) return false;
+  const norm = language.trim().toLowerCase();
+  // Treat any "english" substring as English. "USA English", "English",
+  // "British English" all qualify. Unknown / Spanish / Klingon stay Spanish.
+  return norm.includes('english');
+}
+
+function buildSpanishBody(customer: string, amountStr: string, doc: WininDepositDoc): string {
   const lines: string[] = [
     `Hola ${customer},`,
     ``,
     `Tu depósito de ${amountStr} ha sido procesado exitosamente y acreditado a tu cuenta.`,
   ];
-
   const voucher = doc.execution?.voucherApplied;
   if (voucher && typeof voucher.amount === 'number' && voucher.amount > 0) {
     lines.push(
@@ -150,11 +182,9 @@ export function buildConfirmationBody(doc: WininDepositDoc): string {
       `Adicionalmente, hemos aplicado un voucher de bono por $${voucher.amount.toFixed(2)} (${voucher.code}).`,
     );
   }
-
   if (doc.execution?.txId) {
     lines.push(``, `Referencia de transacción: ${doc.execution.txId}`);
   }
-
   lines.push(
     ``,
     `Gracias por jugar con nosotros.`,
@@ -162,7 +192,32 @@ export function buildConfirmationBody(doc: WininDepositDoc): string {
     `Saludos,`,
     `Equipo Winin Sportsbook`,
   );
+  return lines.join('\n');
+}
 
+function buildEnglishBody(customer: string, amountStr: string, doc: WininDepositDoc): string {
+  const lines: string[] = [
+    `Hello ${customer},`,
+    ``,
+    `Your deposit of ${amountStr} has been processed successfully and credited to your account.`,
+  ];
+  const voucher = doc.execution?.voucherApplied;
+  if (voucher && typeof voucher.amount === 'number' && voucher.amount > 0) {
+    lines.push(
+      ``,
+      `Additionally, a bonus voucher of $${voucher.amount.toFixed(2)} (${voucher.code}) has been applied to your account.`,
+    );
+  }
+  if (doc.execution?.txId) {
+    lines.push(``, `Transaction reference: ${doc.execution.txId}`);
+  }
+  lines.push(
+    ``,
+    `Thank you for playing with us.`,
+    ``,
+    `Regards,`,
+    `Winin Sportsbook Team`,
+  );
   return lines.join('\n');
 }
 

@@ -273,11 +273,19 @@ def run_execute_once(
                 pid, phone, float(amount),
                 "<set>" if note_str else "<empty>",
             )
+            # G-8: External reference threads the originating Gmail message
+            # ID into the IWCS Adjust Balance form's External reference
+            # field — gives auditors a deterministic backlink from IWCS
+            # journal entries to the source email.
+            email_id = prop.get("emailId")
+            external_ref_str = email_id if isinstance(email_id, str) and email_id.strip() else None
+
             shot = f"exec_{pid}.png" if screenshots_dir else None
             try:
                 outcome = client.deposit(
                     phone, float(amount),
                     note=note_str,
+                    external_ref=external_ref_str,
                     screenshot=shot,
                     max_amount=cfg.max_deposit_amount,
                 )
@@ -339,6 +347,7 @@ def run_execute_once(
                         v_outcome = client.issue_voucher(
                             phone, spec.iwcs_voucher_type, voucher_amount,
                             description=spec.description,
+                            note=note_str,  # G-2: same audit signal as deposit Reason
                             screenshot=voucher_shot,
                         )
                     except Exception as v_err:

@@ -1,8 +1,8 @@
-// Smoke-test the Winin deposit-confirmation reply (D-006).
+// Smoke-test the Winin deposit-confirmation reply (D-006 + G-7).
 //
-// 1. Pure-function checks on buildConfirmationBody — exercise the
-//    template's branches (with voucher / without voucher / overridden
-//    amount) using fixture docs, no I/O.
+// 1. Pure-function checks on buildConfirmationBody — exercises the
+//    template's branches: with voucher / without voucher / overridden
+//    amount / blank name fallback / language preference (G-7).
 // 2. Optional live send: when invoked with a proposal id that's already
 //    in `executed` state, calls sendDepositConfirmation against the
 //    real Gmail account configured in WininDepositSource. Use only in
@@ -52,22 +52,23 @@ const FIXTURE: WininDepositDoc = {
   evidenceScreenshots: [],
 };
 
+let exitCode = 0;
 function check(label: string, ok: boolean, detail = ''): void {
   if (ok) console.log(`  ✓ ${label}`);
-  else { console.log(`  ✗ ${label} ${detail}`); process.exitCode = 1; }
+  else { console.log(`  ✗ ${label} ${detail}`); exitCode = 1; }
 }
 
 function pureTests(): void {
   console.log('Pure function tests — buildConfirmationBody:');
 
-  // 1. Standard deposit, no voucher
+  // 1. Standard deposit, no voucher (Spanish — default)
   const standard = buildConfirmationBody(FIXTURE);
   check('greets the customer by name',           /Yamil Moreira/.test(standard));
   check('mentions the deposit amount',           /\$130\.00/.test(standard));
   check('mentions the txId',                     /tx-fixture-1/.test(standard));
   check('does NOT mention voucher when absent',  !/voucher/i.test(standard));
-  check('Spanish greeting present',              /Hola/.test(standard));
-  check('Spanish closing present',               /Saludos/.test(standard));
+  check('Spanish greeting present (default)',    /Hola/.test(standard));
+  check('Spanish closing present (default)',     /Saludos/.test(standard));
 
   // 2. With FTDM voucher
   const withVoucher: WininDepositDoc = {
@@ -103,6 +104,29 @@ function pureTests(): void {
   };
   const noNameBody = buildConfirmationBody(noName);
   check('falls back to "cliente" when name blank', /Hola cliente/.test(noNameBody));
+
+  // 5. G-7 — explicit English language → English template
+  const englishBody = buildConfirmationBody(FIXTURE, { language: 'USA English' });
+  check('English template on language="USA English" (Hello/Hi greeting)',
+        /^(Hello|Hi)\b/m.test(englishBody));
+  check('English deposit verb',
+        /processed|completed|posted|credited/i.test(englishBody));
+  check('English closing',
+        /Regards|Sincerely|Thanks|Thank you/i.test(englishBody));
+  check('No Spanish greeting in English body',   !/^Hola\b/m.test(englishBody));
+
+  // 6. G-7 — Spanish explicit
+  const spanishBody = buildConfirmationBody(FIXTURE, { language: 'Spanish' });
+  check('Spanish explicit returns Spanish',      /Hola/.test(spanishBody));
+  check('Spanish explicit has Saludos',          /Saludos/.test(spanishBody));
+
+  // 7. G-7 — language case-insensitive matching
+  const englishLower = buildConfirmationBody(FIXTURE, { language: 'usa english' });
+  check('case-insensitive match for English',    /^(Hello|Hi)\b/m.test(englishLower));
+
+  // 8. G-7 — unknown language defaults to Spanish (matches inbound)
+  const unknownLang = buildConfirmationBody(FIXTURE, { language: 'Klingon' });
+  check('unknown language defaults to Spanish',  /Hola/.test(unknownLang));
 }
 
 (async () => {
@@ -112,7 +136,7 @@ function pureTests(): void {
   if (!proposalId) {
     console.log('\n(skip live send — pass a proposalId arg to test against the real Gmail account)');
     await closeMongo().catch(() => {});
-    return;
+    process.exit(exitCode);
   }
 
   console.log(`\nLive send test against proposal ${proposalId}…`);

@@ -36,6 +36,15 @@ export interface WininWalletLookup {
   customer:    string | null;     // null when IWCS returned "not found"
   balance:     number | null;     // USD; null when not found
   lookedUpAt:  Date;
+  // G-6 / G-7: customer-banner reads. All optional — older proposals
+  // (pre-G-6) do not have these. Treat undefined as "not yet captured."
+  accountStatus?:     string | null;
+  canLogOn?:          boolean | null;
+  excludedAreas?:     string | null;
+  suspension?:        string | null;
+  failedClawbacks?:   string | null;
+  verificationState?: string | null;
+  language?:          string | null;   // used by buildConfirmationBody (G-7)
 }
 
 export interface WininMatch {

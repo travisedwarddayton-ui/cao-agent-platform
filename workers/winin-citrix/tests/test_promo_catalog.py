@@ -77,3 +77,20 @@ def test_voucher_amount_handles_zero_and_negative_inputs() -> None:
     spec = WININ_PROMO_CATALOG["FTDM2026"]
     assert voucher_amount_for(0.0,    spec) == 0.00
     assert voucher_amount_for(-50.0,  spec) == -50.00  # cap is min(deposit, max)
+
+
+# ─── Catalog discoverability helpers (G-3) ─────────────────────────────────
+
+
+def test_catalog_codes_helper_returns_tuple_of_codes() -> None:
+    from winin_worker.promo_catalog import catalog_codes, catalog_size
+    codes = catalog_codes()
+    assert isinstance(codes, tuple)
+    assert "FTDM2026" in codes
+    assert catalog_size() == len(codes)
+    assert catalog_size() >= 1   # at least the seeded entry
+
+
+def test_catalog_helpers_match_dict() -> None:
+    from winin_worker.promo_catalog import catalog_codes
+    assert set(catalog_codes()) == {spec.code for spec in WININ_PROMO_CATALOG.values()}
