@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "source": {
+    "kind": "zoom-recording",
+    "date": "2026-04-22",
+    "participants": ["Travis Dayton", "Carlos de Varona"],
+    "video":      "~/Documents/Zoom/2026-04-22 15.19.31 Travis Dayton's Zoom Meeting/video1909740474.mp4",
+    "duration_seconds": 1108,
+    "audio_extract":    "/tmp/sportsbook-audio/audio.wav",
+    "transcript_text":  "/tmp/sportsbook-audio/audio.txt",
+    "transcript_srt":   "/tmp/sportsbook-audio/audio.srt",
+    "frames_dir":       "/tmp/sportsbook-frames/",
+    "frame_interval_seconds": 30
+  },
+
+  "workflow_steps": [
+    { "n":  1, "step": "Citrix Gateway via FortiClient VPN",                 "transcript_lines": [19, 28], "frames": ["003", "006"] },
+    { "n":  2, "step": "Citrix StoreFront tile picker",                       "transcript_lines": [30, 34], "frames": ["009"] },
+    { "n":  3, "step": "Citrix gateway credential (c.devarona / CoryTori5995)", "transcript_lines": [39, 40], "frames": ["015"] },
+    { "n":  4, "step": "IWCS credential (c.devarona / Natasha5995!)",         "transcript_lines": [45, 48], "frames": [] },
+    { "n":  5, "step": "Gmail accounting credential (accounting@wininpr.com / Accounting1181!!!)", "transcript_lines": [53, 60], "frames": ["015"] },
+    { "n":  6, "step": "Open unread email from ATH Móvil",                    "transcript_lines": [63, 65], "frames": ["018"] },
+    { "n":  7, "step": "Copy phone from email body",                          "transcript_lines": [65, 66], "frames": ["018"] },
+    { "n":  8, "step": "IWCS lookup by phone",                                "transcript_lines": [66, 69], "frames": ["020"] },
+    { "n":  9, "step": "Visually verify customer name",                       "transcript_lines": [67, 69], "frames": ["020"] },
+    { "n": 10, "step": "Wallet → Adjust Balance",                             "transcript_lines": [71, 71], "frames": ["020"] },
+    { "n": 11, "step": "Transaction class = Financial adjustment",            "transcript_lines": [72, 72], "frames": ["020"] },
+    { "n": 12, "step": "Transaction type = MFCM Top up of credit account - manual", "transcript_lines": [72, 72], "frames": ["020"] },
+    { "n": 13, "step": "Type amount in 'Amount to be credited'",              "transcript_lines": [73, 73], "frames": ["020"] },
+    { "n": 14, "step": "Type Reason: '{CustomerName} M/D/YYYY h:MMam Dev'",   "transcript_lines": [74, 80], "frames": ["021"] },
+    { "n": 15, "step": "Click 'Adjust account' button",                        "transcript_lines": [81, 81], "frames": ["021"] },
+    { "n": 16, "step": "Reply to original email confirming deposit done",     "transcript_lines": [82, 86], "frames": [] },
+    { "n": 17, "step": "FTDM caveat — first deposit + promo code → match up to $250", "transcript_lines": [88, 95], "frames": [] },
+    { "n": 18, "step": "Manage Promotions → Manage Vouchers → Add new → FTDM 2026 → enter same amount", "transcript_lines": [101, 110], "frames": ["024"] },
+    { "n": 19, "step": "5–6 promo codes total; bot must recognise from email message", "transcript_lines": [111, 115], "frames": [] },
+    { "n": 20, "step": "Create dedicated bot operator A.Movil with own password", "transcript_lines": [117, 212], "frames": ["030", "033", "036"] },
+    { "n": 21, "step": "Bot still needs separate Citrix gateway login (call IT)", "transcript_lines": [217, 222], "frames": [] }
+  ],
+
+  "decisions": [
+    {
+      "id":       "D-001",
+      "title":    "Citrix is the only access channel; route everything through it",
+      "status":   "OK",
+      "category": "channel",
+      "evidence": { "transcript_lines": [19, 28], "frames": ["003", "006"] },
+      "implementation_pointer": "workers/winin-citrix/src/winin_worker/citrix_client.py",
+      "notes":    "Reaffirms D1 in docs/winin.md."
+    },
+    {
+      "id":       "D-002",
+      "title":    "Three distinct credential sets: Citrix gateway, IWCS, Gmail",
+      "status":   "OK",
+      "category": "credentials",
+      "evidence": { "transcript_lines": [39, 60], "frames": ["015"] },
+      "implementation_pointer": "workers/winin-citrix/src/winin_worker/config.py + tokens/<userId>/<accountId>.token.json",
+      "notes":    "Citrix gateway and IWCS share username c.devarona today but have different passwords — keep them as separate config variables."
+    },
+    {
+      "id":       "D-003",
+      "title":    "Phone is the canonical lookup key; name is the verification",
+      "status":   "OK",
+      "category": "verification",
+      "evidence": { "transcript_lines": [65, 69] },
+      "implementation_pointer": "email_parser._PHONE_RE + citrix_client.verify_customer(phone)",
+      "notes":    "Reaffirms D4 in docs/winin.md."
+    },
+    {
+      "id":       "D-004",
+      "title":    "Adjust Balance form requires Financial adjustment + MFCM Top up - manual dropdowns",
+      "status":   "PARTIAL",
+      "category": "deposit-flow",
+      "evidence": { "transcript_lines": [71, 73], "frames": ["020"] },
+      "implementation_pointer": "workers/winin-citrix/src/winin_worker/citrix_client.py:416 (deposit goal)",
+      "gap":      "Vision-agent goal does not name the two dropdown values; relies on UI defaults. A future default change would silently book to wrong transaction class.",
+      "action":   "Extend the deposit goal to verify (or set) Transaction class = 'Financial adjustment' and Transaction type = 'MFCM Top up of credit account - manual'."
+    },
+    {
+      "id":       "D-005",
+      "title":    "Reason field must contain '{CustomerName} M/D/YYYY h:MMam Dev'",
+      "status":   "GAP",
+      "category": "deposit-flow",
+      "evidence": { "transcript_lines": [74, 80], "frames": ["021"] },
+      "implementation_pointer": "src/winin/store.ts captures approvedNote; workers/winin-citrix/src/winin_worker/citrix_client.py:416 does NOT type it",
+      "gap":      "Audit Reason field is left blank by the bot. Carlos types it manually today; example value: 'ATH Movil 4/22/2026 821am Dev'.",
+      "action":   "Thread approvedNote: store.ts → worker orchestrator → CitrixClient.deposit(phone, amount, reason) → vision-agent goal types Reason field after the amount."
+    },
+    {
+      "id":       "D-006",
+      "title":    "Email reply confirming deposit done — sent to original sender after submit",
+      "status":   "GAP",
+      "category": "post-execute",
+      "evidence": { "transcript_lines": [82, 86] },
+      "implementation_pointer": "Not implemented",
+      "gap":      "Customer-facing confirmation reply happens manually today.",
+      "action":   "Add a separate post-execute step keyed off the source messageId that sends a templated confirmation reply via Gmail API. Decouple from execute success — a failed reply must not roll back a successful deposit."
+    },
+    {
+      "id":       "D-007",
+      "title":    "First Time Deposit Match (FTDM) voucher issuance is a required follow-up step on first-deposit + promo-code emails",
+      "status":   "GAP",
+      "category": "deposit-flow",
+      "evidence": { "transcript_lines": [88, 110], "frames": ["024"] },
+      "implementation_pointer": "email_parser detects is_first_deposit + promo_code; nothing acts on them downstream",
+      "gap":      "Without this, bot-processed first-deposit rows give the customer LESS than manual processing did. Functional regression for any FTDM-eligible row.",
+      "action":   "Add CitrixClient.issue_voucher(phone, voucher_type, amount) or extend deposit() to take an optional ftdm parameter. Vision-agent goal: navigate Manage Promotions → Manage Vouchers → Add new → select FTDM voucher type → enter amount → save."
+    },
+    {
+      "id":       "D-008",
+      "title":    "Promo-code catalog is finite (~5–6 codes); each maps to a specific IWCS voucher type",
+      "status":   "GAP",
+      "category": "promo-mapping",
+      "evidence": { "transcript_lines": [111, 115] },
+      "implementation_pointer": "email_parser._PROMO_RE only matches generic pattern (WELCOME\\d+ etc.)",
+      "gap":      "No catalog of code → voucher type names. A typo / new promo would silently mis-issue.",
+      "action":   "Introduce a WININ_PROMO_CATALOG config (Mongo or env) with entries {code, voucherTypeName, maxAmount}. Refuse processing if a code is detected that is not in the catalog."
+    },
+    {
+      "id":       "D-009",
+      "title":    "Bot needs a dedicated IWCS operator account (A.Movil); shared logins kick the human out",
+      "status":   "OK",
+      "category": "credentials",
+      "evidence": { "transcript_lines": [117, 212], "frames": ["030", "033", "036"] },
+      "implementation_pointer": "workers/winin-citrix/src/winin_worker/config.py storefront_user / storefront_pass are config-driven",
+      "notes":    "Operator created in-meeting with first/last 'Auto Movil', user_domain='Terminal Operator', BTI Operator role 'ATH Movil'. Password set to agents123!. Add this isolation principle to docs/winin.md decision log."
+    },
+    {
+      "id":       "D-010",
+      "title":    "Bot also needs its own Citrix gateway login (separate from IWCS operator); pending IT provisioning",
+      "status":   "POLICY",
+      "category": "credentials",
+      "evidence": { "transcript_lines": [217, 222] },
+      "implementation_pointer": "Pending IT ticket as of 2026-04-22",
+      "action":   "Open IT request. When the gateway credential is provisioned, swap both storefront and gateway credentials atomically and document the swap."
+    },
+    {
+      "id":       "D-011",
+      "title":    "Carlos's environment is bandwidth-constrained; do not assume a fast network",
+      "status":   "POLICY",
+      "category": "performance",
+      "evidence": { "transcript_lines": [51, 52] },
+      "notes":    "Vision-agent MAX_STEPS / per-step timeouts should not be tightened on a fast-network assumption."
+    },
+    {
+      "id":       "D-012",
+      "title":    "IWCS is antiquated; UI drift across Citrix sessions is plausible long-term",
+      "status":   "POLICY",
+      "category": "design",
+      "evidence": { "transcript_lines": [43, 44] },
+      "implementation_pointer": "Vision-driven control loop already covers this (D2 in docs/winin.md)",
+      "notes":    "Carlos's framing reaffirms the no-coordinate-RPA decision."
+    },
+    {
+      "id":       "D-013",
+      "title":    "Email source: accounting@wininpr.com (Gmail), Spanish-language ATH Móvil notifications",
+      "status":   "OK",
+      "category": "email-source",
+      "evidence": { "transcript_lines": [53, 60], "frames": ["018"] },
+      "implementation_pointer": "email_parser._NAME_RE / _PHONE_RE / _AMOUNT_RE / _MSG_RE",
+      "notes":    "Body fields are Nombre:, Teléfono:, Monto:, Mensaje: — all case-insensitive in current regex."
+    },
+    {
+      "id":       "D-014",
+      "title":    "Travis status update (in-meeting): consolidated email view, recon 99%, analytics dashboard pending feedback",
+      "status":   "POLICY",
+      "category": "context",
+      "evidence": { "transcript_lines": [131, 144] },
+      "notes":    "Recorded for project-state context; not architectural."
+    }
+  ],
+
+  "open_gaps_priority": [
+    "D-005 — Reason text not pasted into IWCS",
+    "D-007 — FTDM voucher issuance not implemented (functional regression on first-deposit rows)",
+    "D-008 — Promo-code catalog missing",
+    "D-006 — No email reply after deposit",
+    "D-004 — Adjust Balance dropdowns not pinned by goal",
+    "D-010 — Bot Citrix gateway credential (operational, awaiting IT)"
+  ]
+}
