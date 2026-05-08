@@ -1087,15 +1087,29 @@ class CitrixClient:
         """Cheap detective control: confirm the configured operator can
         see Adjust Balance + Manage Vouchers on a known-good customer.
 
-        The orchestrator should call this BEFORE flipping into execute
-        mode for the first time. If the configured credentials happen
-        to bind to an account with the wrong BTI Operator role
-        (e.g. a Back-Office user), the deposit form won't render
-        the right buttons and we'd waste rows discovering it row-by-row.
+        The orchestrator calls this BEFORE flipping into execute mode
+        for the first time on a given CitrixClient instance. If the
+        configured credentials happen to bind to an account with the
+        wrong BTI Operator role (e.g. a Back-Office user), the deposit
+        form won't render the right buttons and we'd waste rows
+        discovering it row-by-row.
 
         Pure read — never enters write paths regardless of read_only.
         Returns a structured result; never raises.
+
+        **Caching:** once a check passes for a given (client, phone)
+        combination, the result is cached for the lifetime of the
+        client. The role doesn't change cycle-over-cycle; we don't
+        burn vision tokens every poll interval. A failure is NOT
+        cached — failures retry on the next call so a transient
+        Citrix glitch doesn't permanently lock the supervisor out of
+        execute mode.
         """
+        cache_key = ("verify_operator_role", test_phone)
+        cached = getattr(self, "_role_check_cache", {}).get(cache_key)
+        if cached is not None and cached.ok:
+            log.debug("verify_operator_role: cache hit for phone=%s", test_phone)
+            return cached
         digits = "".join(ch for ch in test_phone if ch.isdigit())
         if not digits:
             return OperatorRoleCheckResult(
@@ -1138,7 +1152,7 @@ class CitrixClient:
         ab = bool(r.get("adjust_balance_visible"))
         mv = bool(r.get("manage_vouchers_visible"))
         notes = r.get("notes", "") or ""
-        return OperatorRoleCheckResult(
+        result = OperatorRoleCheckResult(
             ok=ab and mv,
             adjust_balance_visible=ab,
             manage_vouchers_visible=mv,
@@ -1148,6 +1162,15 @@ class CitrixClient:
                 f"manage_vouchers_visible={mv}. Notes: {notes!r}"
             ),
         )
+        # Cache success only — a failure may be transient (Citrix flake);
+        # retrying on the next cycle is the safe behaviour.
+        if result.ok:
+            cache = getattr(self, "_role_check_cache", None)
+            if cache is None:
+                cache = {}
+                self._role_check_cache = cache  # type: ignore[attr-defined]
+            cache[cache_key] = result
+        return result
 
     def _safe_read_balance_after(self, phone: str) -> Optional[float]:
         """Best-effort post-failure balance read so the operator has a starting
