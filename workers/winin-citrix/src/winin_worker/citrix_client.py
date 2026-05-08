@@ -349,6 +349,22 @@ class CitrixClient:
         "additionalProperties": False,
     }
 
+    # ─── Adjust Balance dropdown constants (D-004) ───────────────────────
+    #
+    # The two dropdowns on IWCS's Adjust Balance form Carlos confirmed
+    # on the 2026-04-22 walkthrough (frame 020 of the recording). These
+    # are the values the bot MUST select — picking anything else would
+    # silently book the deposit to the wrong transaction class or type.
+    #
+    # Hardcoded here, not in config: these are tied to the IWCS form
+    # layout, not to a specific customer or operator. They apply to
+    # every Winin cash deposit. If IWCS ever changes the dropdown
+    # labels, the safe behaviour is for the goal to refuse — the
+    # vision agent's not-found path returns submitted=false and the
+    # operator investigates.
+    ADJUST_BALANCE_TRANSACTION_CLASS = "Financial adjustment"
+    ADJUST_BALANCE_TRANSACTION_TYPE  = "MFCM Top up of credit account - manual"
+
     @staticmethod
     def _build_deposit_goal(
         *,
@@ -368,8 +384,16 @@ class CitrixClient:
         field. When ``note`` is None or whitespace, the Reason step is
         omitted so the agent doesn't go hunting for a field that may not
         always exist on a given IWCS form variant.
+
+        D-004: the goal pins the two Adjust Balance dropdowns
+        (Transaction class = 'Financial adjustment', Transaction type =
+        'MFCM Top up of credit account - manual') in step (4b). Failing
+        to verify these would risk silently booking deposits to the
+        wrong category if IWCS's UI defaults ever change.
         """
         amount_str = f"{amount:.2f}"
+        tx_class = CitrixClient.ADJUST_BALANCE_TRANSACTION_CLASS
+        tx_type  = CitrixClient.ADJUST_BALANCE_TRANSACTION_TYPE
         if note and note.strip():
             note_clean = note.strip()
             reason_step = (
@@ -382,11 +406,17 @@ class CitrixClient:
                 f" The Reason field MUST contain \"{note_clean}\" before "
                 f"step (6) is performed."
             )
-            allowed_fields = "the amount/value field and the Reason field"
+            allowed_fields = (
+                "the 'Transaction class' dropdown, the 'Transaction type' "
+                "dropdown, the amount/value field, and the Reason field"
+            )
         else:
             reason_step = ""
             reason_invariant = ""
-            allowed_fields = "the amount/value field"
+            allowed_fields = (
+                "the 'Transaction class' dropdown, the 'Transaction type' "
+                "dropdown, and the amount/value field"
+            )
 
         return (
             f"Execute a deposit of ${amount_str} for the customer with phone "
@@ -398,6 +428,14 @@ class CitrixClient:
             f"(3) press Enter to submit the lookup and confirm the customer name "
             f"'{customer}' is shown; "
             f"(4) click the 'Adjust Balance' button (typically blue) ONCE; "
+            f"(4b) on the Adjust Balance form, verify that the 'Transaction "
+            f"class' dropdown reads exactly \"{tx_class}\" and the "
+            f"'Transaction type' dropdown reads exactly \"{tx_type}\". "
+            f"If a dropdown shows a different value, click it and pick the "
+            f"option whose label matches exactly. If neither dropdown contains "
+            f"the expected option, call done() with submitted=false and "
+            f"error_text=\"dropdown does not contain '{tx_class}' or '{tx_type}'\" "
+            f"— do NOT pick a similar option. "
             f"(5) in the resulting form, find the amount/value field and type {amount_str}; "
             f"{reason_step}"
             f"(6) click the final Submit/Confirm button on the Adjust Balance form ONCE; "
@@ -406,7 +444,9 @@ class CitrixClient:
             f"CRITICAL: click Adjust Balance and the final Submit button AT MOST ONCE each. "
             f"Do NOT click them again even if you think nothing happened — wait for the "
             f"UI to settle. Do NOT modify any field other than {allowed_fields}. "
-            f"Do NOT click any unrelated button (Cancel, Close, Logout, etc.)."
+            f"Do NOT click any unrelated button (Cancel, Close, Logout, etc.). "
+            f"The 'Transaction class' MUST equal \"{tx_class}\" and the "
+            f"'Transaction type' MUST equal \"{tx_type}\" before step (6) is performed."
             f"{reason_invariant}"
         )
 
