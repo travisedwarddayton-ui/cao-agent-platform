@@ -73,15 +73,62 @@ WININ_PROMO_CATALOG: Mapping[str, VoucherSpec] = {
         description="First Time Deposit Match",
         max_amount=250.00,
     ),
-    # Add more entries here as Winin confirms them.
-    # Example:
+
+    # ─── Pending entries (G-3) ──────────────────────────────────────────
+    #
+    # Carlos noted on 2026-04-22 that there are "five or six promo
+    # codes" — we have one confirmed (above). The codes below are the
+    # generic patterns the email parser regex still recognises
+    # (WELCOME\d+, MATCH\d+, BONUS\d+, FIRST\d+); they are NOT in the
+    # catalog yet so the orchestrator's refusal-on-unknown branch fires
+    # and the voucher is skipped (deposit still posts). To enable
+    # automated voucher issuance for one of these, uncomment the
+    # corresponding entry, replace the iwcs_voucher_type literal with
+    # the exact dropdown label that appears in IWCS Manage Vouchers,
+    # set the correct max_amount, and add a row to test_promo_catalog
+    # asserting it shows up in lookup_voucher.
+    #
     # "WELCOME50": VoucherSpec(
     #     code="WELCOME50",
-    #     iwcs_voucher_type="Welcome Bonus 50 (WB50)",
+    #     iwcs_voucher_type="<exact IWCS dropdown label>",
     #     description="Welcome Bonus",
     #     max_amount=50.00,
     # ),
+    # "MATCH100": VoucherSpec(
+    #     code="MATCH100",
+    #     iwcs_voucher_type="<exact IWCS dropdown label>",
+    #     description="Match Bonus",
+    #     max_amount=100.00,
+    # ),
+    # "BONUS25": VoucherSpec(
+    #     code="BONUS25",
+    #     iwcs_voucher_type="<exact IWCS dropdown label>",
+    #     description="Bonus",
+    #     max_amount=25.00,
+    # ),
+    # "FIRST250": VoucherSpec(
+    #     code="FIRST250",
+    #     iwcs_voucher_type="<exact IWCS dropdown label>",
+    #     description="First Deposit Bonus",
+    #     max_amount=250.00,
+    # ),
 }
+
+
+# ─── Catalog completeness check (G-3) ───────────────────────────────────────
+#
+# Helpers for diagnostics. Not used in the hot path — exported so
+# operators / tests can introspect the catalog without parsing the dict
+# directly.
+
+def catalog_codes() -> tuple[str, ...]:
+    """Tuple of all codes currently in the catalog. Useful for log
+    messages ('catalog has 1 entry: FTDM2026') and for tests."""
+    return tuple(spec.code for spec in WININ_PROMO_CATALOG.values())
+
+
+def catalog_size() -> int:
+    return len(WININ_PROMO_CATALOG)
 
 
 def lookup_voucher(promo_code: Optional[str]) -> Optional[VoucherSpec]:

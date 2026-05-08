@@ -221,3 +221,63 @@ def test_goal_allowed_fields_clause_includes_dropdowns() -> None:
     assert "'Transaction class' dropdown" in goal_with_note
     assert "'Transaction type' dropdown"  in goal_with_note
     assert "Reason field"                 in goal_with_note
+
+
+# ─── G-8: External reference field threaded through ────────────────────────
+
+
+def test_goal_includes_external_ref_when_provided() -> None:
+    """When external_ref is set (typically the Gmail message ID), the
+    agent must type it into the External reference field — gives the
+    audit trail a deterministic backlink from IWCS to the source email."""
+    ext_ref = "msg-abc123-gmail-id"
+    goal = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note="ATH Movil 4/22/2026 821am Dev",
+        external_ref=ext_ref,
+    )
+    assert ext_ref in goal
+    assert "External reference" in goal
+
+
+def test_goal_omits_external_ref_step_when_none() -> None:
+    goal = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note=None,
+        external_ref=None,
+    )
+    assert "External reference" not in goal
+
+
+def test_goal_external_ref_is_optional_kwarg() -> None:
+    """Backwards-compat: existing callers that don't pass external_ref
+    still work."""
+    goal = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note=None,
+    )
+    assert "(1)" in goal
+
+
+def test_goal_external_ref_appears_in_allowed_fields_when_set() -> None:
+    """When external_ref is set, the 'allowed fields' clause must
+    include the External reference field so the agent isn't blocked
+    from typing in it by the do-not-modify guard."""
+    goal = CitrixClient._build_deposit_goal(
+        digits="7873476976",
+        amount=130.00,
+        customer="Yamil Moreira",
+        balance_before=0.75,
+        note="ATH Movil 4/22/2026 821am Dev",
+        external_ref="gmail-id-9876",
+    )
+    assert "External reference" in goal

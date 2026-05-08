@@ -32,9 +32,74 @@ log = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class WalletRecord:
-    phone:    str                     # digits-only
-    customer: Optional[str]           # None if IWCS did not return a name
-    balance:  Optional[float]         # None if not found
+    """What we read off the IWCS customer banner.
+
+    Frame 020 of the 2026-04-22 walkthrough shows ~20 fields. We model
+    the ones that are regulatorily significant for sportsbook ops (G-6).
+    All compliance fields default to None → "unknown" → wallet_compliance_block
+    treats them as a refusal so we never silently deposit on missing reads.
+    """
+    phone:    str                       # digits-only
+    customer: Optional[str]             # None if IWCS did not return a name
+    balance:  Optional[float]           # None if not found
+    # Compliance reads (G-6). None == not yet read / unknown == refuse.
+    account_status:     Optional[str]   = None    # 'Open' / 'Closed' / 'Suspended'
+    can_log_on:         Optional[bool]  = None    # IWCS shows yes/no
+    excluded_areas:     Optional[str]   = None    # '' = no exclusions
+    suspension:         Optional[str]   = None    # '' = no suspension
+    failed_clawbacks:   Optional[str]   = None    # 'RS/PM' format, e.g. '0/0'
+    verification_state: Optional[str]   = None    # 'Done manually' etc.
+    language:           Optional[str]   = None    # customer language preference
+
+
+def wallet_compliance_block(wr: "WalletRecord") -> Optional[str]:
+    """Return a refusal reason if the customer banner shows any
+    flag that should block a deposit; None when the row is clean (G-6).
+
+    Conservative posture: missing / unparseable fields → refuse. The
+    cost of a false positive is "operator investigates"; the cost of
+    a false negative is a regulatory violation (depositing to a
+    closed / locked / self-excluded customer).
+    """
+    # account_status MUST be 'Open' (case-insensitive).
+    status = (wr.account_status or "").strip()
+    if not status:
+        return "compliance: account_status not read — refusing"
+    if status.lower() != "open":
+        return f"compliance: account_status is {status!r} (must be Open) — refusing"
+
+    # can_log_on MUST be True. None → unknown → refuse.
+    if wr.can_log_on is None:
+        return "compliance: can_log_on not read — refusing"
+    if wr.can_log_on is not True:
+        return "compliance: customer cannot log on (account is locked) — refusing"
+
+    # excluded_areas MUST be empty.
+    if wr.excluded_areas is None:
+        return "compliance: excluded_areas not read — refusing"
+    if wr.excluded_areas.strip():
+        return f"compliance: customer has excluded areas {wr.excluded_areas!r} (self-exclusion) — refusing"
+
+    # suspension MUST be empty.
+    if wr.suspension is None:
+        return "compliance: suspension not read — refusing"
+    if wr.suspension.strip():
+        return f"compliance: active suspension ({wr.suspension!r}) — refusing"
+
+    # failed_clawbacks must be parseable AND zero/zero.
+    fc = (wr.failed_clawbacks or "").strip()
+    if not fc:
+        return "compliance: failed_clawbacks not read — refusing"
+    # Accepted format: "<int>/<int>" — both must be 0.
+    import re as _re
+    m = _re.match(r"^\s*(\d+)\s*/\s*(\d+)\s*$", fc)
+    if not m:
+        return f"compliance: failed_clawbacks {fc!r} not in 'N/N' format — refusing"
+    rs, pm = int(m.group(1)), int(m.group(2))
+    if rs > 0 or pm > 0:
+        return f"compliance: customer has failed clawbacks ({fc}) — refusing"
+
+    return None
 
 
 @dataclass(frozen=True)
@@ -45,6 +110,23 @@ class DepositOutcome:
     balance_after:   Optional[float]
     evidence_path:   Optional[Path]
     error:           Optional[str]
+
+
+@dataclass(frozen=True)
+class OperatorRoleCheckResult:
+    """Outcome of CitrixClient.verify_operator_role (G-4).
+
+    The startup guard probes whether the configured bot operator can
+    actually see the Adjust Balance and Manage Vouchers entry points
+    on a known-good customer. If either is missing, the role is wrong
+    (e.g. Back-Office instead of Terminal Operator) and execute mode
+    must NOT be entered.
+    """
+    ok:                       bool
+    adjust_balance_visible:   bool
+    manage_vouchers_visible:  bool
+    notes:                    str
+    error:                    Optional[str]
 
 
 @dataclass(frozen=True)
@@ -236,6 +318,11 @@ class CitrixClient:
     # ── vision phase: IWCS canvas interactions ───────────────────────────────
 
     # JSON Schemas describing what the vision agent must return from done().
+    # G-6: extended to read compliance-significant fields off the IWCS
+    # customer banner. All compliance fields are nullable — when the agent
+    # cannot read them, the downstream `wallet_compliance_block` treats
+    # null as a refusal (conservative posture; we never silently deposit
+    # on missing reads).
     _VERIFY_RESULT_SCHEMA: dict = {
         "type": "object",
         "properties": {
@@ -246,6 +333,34 @@ class CitrixClient:
             "balance": {
                 "type": ["number", "null"],
                 "description": "Current wallet balance in USD, or null if not found"
+            },
+            "account_status": {
+                "type": ["string", "null"],
+                "description": "Value of the 'Account status:' field on the customer banner — 'Open', 'Closed', 'Suspended', etc. Null if you cannot locate the field."
+            },
+            "can_log_on": {
+                "type": ["boolean", "null"],
+                "description": "Value of the 'Can log on:' field on the customer banner — true if it reads 'yes', false if 'no', null if you cannot locate the field."
+            },
+            "excluded_areas": {
+                "type": ["string", "null"],
+                "description": "Value of the 'Excluded areas:' field — the literal text shown (empty string if blank). Null if you cannot locate the field."
+            },
+            "suspension": {
+                "type": ["string", "null"],
+                "description": "Value of the 'Suspension:' field — empty string when no suspension is shown. Null if you cannot locate the field."
+            },
+            "failed_clawbacks": {
+                "type": ["string", "null"],
+                "description": "Value of the 'Failed clawbacks (RS/PM):' field, e.g. '0/0', '1/2'. Null if you cannot locate the field."
+            },
+            "verification_state": {
+                "type": ["string", "null"],
+                "description": "Value of the 'Verification state:' field, e.g. 'Done manually'. Null if you cannot locate the field."
+            },
+            "language": {
+                "type": ["string", "null"],
+                "description": "Value of the 'Language:' field, e.g. 'USA English' or 'Spanish'. Null if you cannot locate the field."
             },
             "notes": {
                 "type": "string",
@@ -280,15 +395,28 @@ class CitrixClient:
         p = self._require_page()
         goal = (
             f"Look up phone number {digits} in the Integrated Wallet and read back "
-            f"the customer name and current balance. Steps: "
+            f"the customer name, current balance, AND the compliance fields on the "
+            f"customer banner. Steps: "
             f"(1) click anywhere on the wallet canvas to give it keyboard focus; "
             f"(2) type the digits {digits} (no spaces, no dashes); "
             f"(3) press Enter to submit the lookup; "
-            f"(4) look at the canvas and call done() with the visible customer name "
-            f"and balance. The balance is a dollar amount — return it as a number "
-            f"(e.g. 45.00, not '$45.00'). If the canvas shows '(not found)' or no "
-            f"customer is returned, call done() with customer=null and balance=null. "
-            f"Do NOT click Adjust Balance or any other write button."
+            f"(4) look at the customer-info banner that appears at the top of the "
+            f"page and call done() with the visible values for: "
+            f"  - customer (full name) "
+            f"  - balance (Trading balance, as a number; no $ sign) "
+            f"  - account_status (the 'Account status:' field — typically 'Open') "
+            f"  - can_log_on (the 'Can log on:' field — true if 'yes', false if 'no') "
+            f"  - excluded_areas (the 'Excluded areas:' field — the literal text "
+            f"    shown; empty string when blank) "
+            f"  - suspension (the 'Suspension:' field — empty string when blank) "
+            f"  - failed_clawbacks (the 'Failed clawbacks (RS/PM):' field — e.g. '0/0') "
+            f"  - verification_state (the 'Verification state:' field) "
+            f"  - language (the 'Language:' field) "
+            f"For ANY field you cannot clearly read, return null — do NOT guess. "
+            f"If the canvas shows '(not found)' or no customer is returned, call "
+            f"done() with all fields set to null. "
+            f"Do NOT click Adjust Balance or any other write button. "
+            f"Do NOT click anything other than the search input and Enter."
         )
         try:
             outcome = self.vision.run(
@@ -310,13 +438,32 @@ class CitrixClient:
         if isinstance(balance, (int, float)):
             balance_f = float(balance)
 
+        # G-6 compliance reads. Each is forwarded onto the WalletRecord
+        # untouched (None when the agent could not read it). The downstream
+        # `wallet_compliance_block` is the gate that interprets these.
+        def _str_or_none(v: object) -> Optional[str]:
+            return v if isinstance(v, str) else None
+
+        def _bool_or_none(v: object) -> Optional[bool]:
+            return v if isinstance(v, bool) else None
+
         log.info(
-            "verify_customer phone=%s → customer=%r balance=%s "
+            "verify_customer phone=%s → customer=%r balance=%s status=%r can_log_on=%s "
             "(vision steps=%d, in=%d out=%d cache_hits=%d)",
             digits, customer, balance_f,
+            r.get("account_status"), r.get("can_log_on"),
             outcome.steps, outcome.input_tokens, outcome.output_tokens, outcome.cache_hits,
         )
-        return WalletRecord(phone=digits, customer=customer, balance=balance_f)
+        return WalletRecord(
+            phone=digits, customer=customer, balance=balance_f,
+            account_status     = _str_or_none(r.get("account_status")),
+            can_log_on         = _bool_or_none(r.get("can_log_on")),
+            excluded_areas     = _str_or_none(r.get("excluded_areas")),
+            suspension         = _str_or_none(r.get("suspension")),
+            failed_clawbacks   = _str_or_none(r.get("failed_clawbacks")),
+            verification_state = _str_or_none(r.get("verification_state")),
+            language           = _str_or_none(r.get("language")),
+        )
 
     # JSON schema for the deposit goal — describes what the vision agent must
     # observe after pressing the final submit button. We do NOT trust the agent
@@ -373,6 +520,7 @@ class CitrixClient:
         customer:       str,
         balance_before: float,
         note:           Optional[str],
+        external_ref:   Optional[str] = None,
     ) -> str:
         """Render the deposit goal string the vision agent receives.
 
@@ -394,6 +542,8 @@ class CitrixClient:
         amount_str = f"{amount:.2f}"
         tx_class = CitrixClient.ADJUST_BALANCE_TRANSACTION_CLASS
         tx_type  = CitrixClient.ADJUST_BALANCE_TRANSACTION_TYPE
+
+        # G-5: Reason field
         if note and note.strip():
             note_clean = note.strip()
             reason_step = (
@@ -406,17 +556,42 @@ class CitrixClient:
                 f" The Reason field MUST contain \"{note_clean}\" before "
                 f"step (6) is performed."
             )
-            allowed_fields = (
-                "the 'Transaction class' dropdown, the 'Transaction type' "
-                "dropdown, the amount/value field, and the Reason field"
-            )
         else:
             reason_step = ""
             reason_invariant = ""
-            allowed_fields = (
-                "the 'Transaction class' dropdown, the 'Transaction type' "
-                "dropdown, and the amount/value field"
+
+        # G-8: External reference field. Cross-system traceability — the
+        # caller usually passes the originating Gmail messageId so an
+        # IWCS auditor can backlink directly to the source email.
+        if external_ref and str(external_ref).strip():
+            ext_clean = str(external_ref).strip()
+            ext_ref_step = (
+                f"(5c) find the field labelled 'External reference' on the "
+                f"Adjust Balance form and type this exact string into it: "
+                f"\"{ext_clean}\". This is the cross-system audit reference. "
             )
+        else:
+            ext_clean = ""
+            ext_ref_step = ""
+
+        # Allowed-fields clause assembled from whichever optional fields
+        # were enabled so the do-not-modify guard doesn't block them.
+        allowed_parts = [
+            "the 'Transaction class' dropdown",
+            "the 'Transaction type' dropdown",
+            "the amount/value field",
+        ]
+        if reason_step:
+            allowed_parts.append("the Reason field")
+        if ext_ref_step:
+            allowed_parts.append("the 'External reference' field")
+        # Oxford-comma + 'and' join.
+        if len(allowed_parts) == 1:
+            allowed_fields = allowed_parts[0]
+        elif len(allowed_parts) == 2:
+            allowed_fields = " and ".join(allowed_parts)
+        else:
+            allowed_fields = ", ".join(allowed_parts[:-1]) + ", and " + allowed_parts[-1]
 
         return (
             f"Execute a deposit of ${amount_str} for the customer with phone "
@@ -438,6 +613,7 @@ class CitrixClient:
             f"— do NOT pick a similar option. "
             f"(5) in the resulting form, find the amount/value field and type {amount_str}; "
             f"{reason_step}"
+            f"{ext_ref_step}"
             f"(6) click the final Submit/Confirm button on the Adjust Balance form ONCE; "
             f"(7) wait for the canvas to update, then read the new balance and any "
             f"confirmation or error text and call done() with what you observed. "
@@ -456,6 +632,7 @@ class CitrixClient:
         amount: float,
         *,
         note:               Optional[str] = None,
+        external_ref:       Optional[str] = None,
         screenshot:         Optional[str] = None,
         max_amount:         float = 5000.0,
     ) -> DepositOutcome:
@@ -513,6 +690,22 @@ class CitrixClient:
                 evidence_path=None,
                 error=f"customer not found in IWCS for phone {digits} — refusing to deposit",
             )
+
+        # ── (3b) compliance gate (G-6) ──────────────────────────────────────
+        # Customer banner may indicate the account is closed, locked,
+        # self-excluded, suspended, or has failed clawbacks. Depositing in
+        # any of those states is a regulatory issue. Conservative posture:
+        # missing reads (None) → refuse.
+        compliance_reason = wallet_compliance_block(wallet_before)
+        if compliance_reason is not None:
+            log.warning("deposit refused on compliance: %s (phone=%s)", compliance_reason, digits)
+            return DepositOutcome(
+                phone=digits, amount=amount,
+                balance_before=wallet_before.balance, balance_after=None,
+                evidence_path=None,
+                error=compliance_reason,
+            )
+
         balance_before = wallet_before.balance
         if balance_before is None:
             # Can't safely deposit if we can't read the starting balance — the
@@ -539,6 +732,7 @@ class CitrixClient:
             customer=wallet_before.customer,
             balance_before=balance_before,
             note=note,
+            external_ref=external_ref,
         )
 
         try:
@@ -669,6 +863,7 @@ class CitrixClient:
         voucher_type:      str,
         description:       str,
         amount:            float,
+        note:              Optional[str] = None,
     ) -> str:
         """Render the issue-voucher goal string for the vision agent.
 
@@ -677,10 +872,36 @@ class CitrixClient:
         (transcript lines 101–110): the customer is already in context
         from the prior verify/deposit, so the agent navigates to the
         Manage Vouchers tab, hits Add new, picks the dropdown literal,
-        types the amount, and saves. Description is type-driven; expiry
-        is left blank (IWCS auto-expires per voucher type).
+        types the amount, and saves.
+
+        G-2: when ``note`` is non-empty, also instructs the agent to type
+        the note into the voucher Reason textarea (frame 024 shows it as
+        a separate field from Description).
+
+        G-9: Description fallback — if IWCS doesn't auto-populate the
+        Description field on this voucher type, the agent types it from
+        the spec rather than leaving it blank.
         """
         amount_str = f"{amount:.2f}"
+
+        # G-2: voucher Reason
+        if note and note.strip():
+            note_clean = note.strip()
+            reason_step = (
+                f"(7b) find the 'Reason' textarea on the voucher form and type "
+                f"this exact string into it: \"{note_clean}\". This is the "
+                f"audit-trail signal — do NOT skip. "
+            )
+            allowed_after = (
+                "Voucher type, Original amount, Description (only if blank), "
+                "and Reason"
+            )
+        else:
+            reason_step = ""
+            allowed_after = (
+                "Voucher type, Original amount, and Description (only if blank)"
+            )
+
         return (
             f"Issue a First-Time-Deposit-Match voucher of ${amount_str} for "
             f"the customer with phone number {digits}, '{customer}'. "
@@ -700,18 +921,21 @@ class CitrixClient:
             f"'{voucher_type}' not in dropdown\" — do NOT pick a similar one; "
             f"(5) find the 'Original amount' field and type {amount_str} "
             f"(no $ sign, no commas); "
-            f"(6) the 'Description' field should auto-populate to "
-            f"\"{description}\" — leave it as IWCS sets it; "
+            f"(6) check the 'Description' field. If IWCS auto-populated it "
+            f"to \"{description}\" or similar, leave it. If the Description "
+            f"field is blank after selecting the voucher type, type "
+            f"\"{description}\" into it; "
             f"(7) leave 'Expiry date' blank (IWCS expires the voucher "
             f"automatically per voucher type); "
+            f"{reason_step}"
             f"(8) click the 'Save' button on the voucher form ONCE; "
             f"(9) wait for the canvas to update, then read any "
             f"confirmation or error text and call done() with what you "
             f"observed. "
             f"CRITICAL: click 'Add new' and 'Save' AT MOST ONCE each. "
             f"Do NOT click them again even if you think nothing happened. "
-            f"Do NOT modify any field other than Voucher type and Original "
-            f"amount. Do NOT click any unrelated button (Cancel, Clear, "
+            f"Do NOT modify any field other than {allowed_after}. "
+            f"Do NOT click any unrelated button (Cancel, Clear, "
             f"Logout, Search). The customer in context MUST remain "
             f"'{customer}' from start to finish."
         )
@@ -723,6 +947,7 @@ class CitrixClient:
         amount:          float,
         *,
         description:     str            = "",
+        note:            Optional[str]  = None,
         screenshot:      Optional[str]  = None,
     ) -> VoucherOutcome:
         """Issue a voucher of the given type and amount for the customer.
@@ -777,6 +1002,7 @@ class CitrixClient:
             voucher_type=voucher_type,
             description=description,
             amount=amount,
+            note=note,
         )
 
         try:
@@ -833,6 +1059,94 @@ class CitrixClient:
             phone=digits, voucher_type=voucher_type, amount=amount,
             submitted=True, confirmation_text=confirmation,
             error=None, evidence_path=evidence_path,
+        )
+
+    # ─── Operator-role startup guard (G-4) ─────────────────────────────────
+
+    _OPERATOR_ROLE_CHECK_SCHEMA: dict = {
+        "type": "object",
+        "properties": {
+            "adjust_balance_visible": {
+                "type": "boolean",
+                "description": "True iff the 'Adjust Balance' button is visible on the customer's wallet page.",
+            },
+            "manage_vouchers_visible": {
+                "type": "boolean",
+                "description": "True iff a 'Manage Vouchers' link / tab / menu item is visible (Wallet menu, top-nav, or Manage Promotions).",
+            },
+            "notes": {
+                "type": "string",
+                "description": "One-sentence description of what you observed.",
+            },
+        },
+        "required": ["adjust_balance_visible", "manage_vouchers_visible", "notes"],
+        "additionalProperties": False,
+    }
+
+    def verify_operator_role(self, test_phone: str) -> OperatorRoleCheckResult:
+        """Cheap detective control: confirm the configured operator can
+        see Adjust Balance + Manage Vouchers on a known-good customer.
+
+        The orchestrator should call this BEFORE flipping into execute
+        mode for the first time. If the configured credentials happen
+        to bind to an account with the wrong BTI Operator role
+        (e.g. a Back-Office user), the deposit form won't render
+        the right buttons and we'd waste rows discovering it row-by-row.
+
+        Pure read — never enters write paths regardless of read_only.
+        Returns a structured result; never raises.
+        """
+        digits = "".join(ch for ch in test_phone if ch.isdigit())
+        if not digits:
+            return OperatorRoleCheckResult(
+                ok=False, adjust_balance_visible=False, manage_vouchers_visible=False,
+                notes="", error="test_phone has no digits",
+            )
+
+        try:
+            self._ensure_session()
+            self._reset_iwcs()
+            p = self._require_page()
+            goal = (
+                f"This is a startup health check — DO NOT click any write "
+                f"buttons. Look up phone number {digits} in the Integrated "
+                f"Wallet. Steps: "
+                f"(1) click anywhere on the wallet canvas to give it focus; "
+                f"(2) type the digits {digits} (no spaces, no dashes); "
+                f"(3) press Enter to submit the lookup; "
+                f"(4) inspect the resulting customer page and call done() "
+                f"with two boolean observations: "
+                f"  - adjust_balance_visible: is the 'Adjust Balance' "
+                f"    button visible on the page? "
+                f"  - manage_vouchers_visible: is a 'Manage Vouchers' "
+                f"    entry point visible (a link, tab, or menu item — "
+                f"    typically under Wallet or Manage Promotions)? "
+                f"Also include a one-sentence notes string. "
+                f"Do NOT click Adjust Balance, Add new, Save, or any "
+                f"write button. This is read-only."
+            )
+            outcome = self.vision.run(
+                p, goal, self._OPERATOR_ROLE_CHECK_SCHEMA, read_only=True,
+            )
+        except (VisionAgentError, anthropic.APIError) as err:
+            return OperatorRoleCheckResult(
+                ok=False, adjust_balance_visible=False, manage_vouchers_visible=False,
+                notes="", error=f"role check failed: {err!s}",
+            )
+
+        r = outcome.result
+        ab = bool(r.get("adjust_balance_visible"))
+        mv = bool(r.get("manage_vouchers_visible"))
+        notes = r.get("notes", "") or ""
+        return OperatorRoleCheckResult(
+            ok=ab and mv,
+            adjust_balance_visible=ab,
+            manage_vouchers_visible=mv,
+            notes=notes,
+            error=None if (ab and mv) else (
+                f"insufficient operator role — adjust_balance_visible={ab}, "
+                f"manage_vouchers_visible={mv}. Notes: {notes!r}"
+            ),
         )
 
     def _safe_read_balance_after(self, phone: str) -> Optional[float]:

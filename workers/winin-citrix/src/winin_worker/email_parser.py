@@ -37,12 +37,52 @@ class ExtractedDeposit:
         }
 
 
-_NAME_RE   = re.compile(r"Nombre:\s*(.+)", re.IGNORECASE)
-_PHONE_RE  = re.compile(r"Tel[eé]fono:\s*([\d\-\s\.\(\)]+)", re.IGNORECASE)
-_AMOUNT_RE = re.compile(r"Monto:\s*\$?\s*([\d,]+(?:\.\d{1,2})?)", re.IGNORECASE)
+# ─── Field-extraction regex (G-5) ────────────────────────────────────────────
+#
+# Two body shapes have been seen in practice:
+#
+#   1. Legacy / expected — labels: Nombre, Teléfono, Monto, Mensaje
+#   2. Real ATH-Móvil    — labels: Cantidad (not Monto), Desde
+#                          (not Nombre); phone is embedded in the
+#                          Desde line as "<Name>-(<phone>) te pagó $X"
+#
+# Both must parse, defensively. The amount and label lines often
+# carry a leading "✓" bullet glyph in real emails — the labels are
+# matched without anchoring to line-start so the bullet is harmless.
+#
+# When BOTH a Nombre/Teléfono label AND a Desde line are present, the
+# explicit labels win — they were placed there by whoever templated
+# the email and are more authoritative than the embedded summary.
+
+_NAME_LABEL_RE   = re.compile(r"Nombre:\s*(.+)", re.IGNORECASE)
+_PHONE_LABEL_RE  = re.compile(r"Tel[eé]fono:\s*([\d\-\s\.\(\)]+)", re.IGNORECASE)
+
+# ATH-Móvil "Desde:" line — the canonical real-format shape.
+# Captures: 1=name, 2=area-code digits, 3=remainder of phone digits.
+# Phones in PR are "(XXX) XXX-XXXX" so the parens hold only the area
+# code; the rest follows after a space. We anchor the tail on "te pag"
+# (the trailing "te pagó $X.XX" wording) so the phone block stops
+# cleanly without eating the amount.
+_DESDE_RE = re.compile(
+    r"Desde:\s*([^\n\-]+?)-\((\d+)\)\s*([\d\-\s]+?)\s+te\s+pag",
+    re.IGNORECASE,
+)
+
+_AMOUNT_RE = re.compile(
+    r"(?:Monto|Cantidad):\s*\$?\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+
 _MSG_RE    = re.compile(r"Mensaje:\s*(.+)", re.IGNORECASE | re.DOTALL)
-_FIRST_RE  = re.compile(r"\b(PRIMER|PRIMERA|FIRST[\-_ ]?DEPOSIT|FIRST\s+DEP(?:OSIT)?)\b", re.IGNORECASE)
-_PROMO_RE  = re.compile(r"\b(WELCOME\d+|MATCH\d+|BONUS\d+|FIRST\d+)\b", re.IGNORECASE)
+_FIRST_RE  = re.compile(
+    r"\b(PRIMER\s+DEPOSITO|PRIMERA\s+DEPOSITO|PRIMER|PRIMERA|"
+    r"FIRST[\-_ ]?DEPOSIT|FIRST\s+DEP(?:OSIT)?)\b",
+    re.IGNORECASE,
+)
+_PROMO_RE  = re.compile(
+    r"\b(FTDM\d+|WELCOME\d+|MATCH\d+|BONUS\d+|FIRST\d+)\b",
+    re.IGNORECASE,
+)
 
 
 def parse(email: dict) -> ExtractedDeposit:
@@ -63,17 +103,42 @@ def parse(email: dict) -> ExtractedDeposit:
     if not isinstance(body, str) or not body.strip():
         raise EmailParseError(f"email.body must be a non-empty string (email id={email_id})")
 
-    name_m = _NAME_RE.search(body)
-    if not name_m:
-        raise EmailParseError(f"could not extract customer name from email {email_id}")
-    name = name_m.group(1).strip()
-    if not name:
-        raise EmailParseError(f"customer name is blank in email {email_id}")
+    # Name + phone: prefer explicit Nombre/Teléfono labels (legacy/expected
+    # shape). Fall back to the ATH-Móvil "Desde:" line which embeds both
+    # name and phone as "<Name>-(<phone>) te pagó $X.XX" (G-5).
+    name: str | None = None
+    phone_digits: str | None = None
 
-    phone_m = _PHONE_RE.search(body)
-    if not phone_m:
+    name_label_m = _NAME_LABEL_RE.search(body)
+    if name_label_m:
+        # The Nombre: label captures up to end-of-line; strip embedded
+        # phone fragments that may appear on the same line.
+        candidate = name_label_m.group(1).strip()
+        # If "Nombre" line accidentally captured something with a "-(" phone
+        # suffix, lop it off — keep just the human-readable name.
+        candidate = re.split(r"-\(", candidate, maxsplit=1)[0].strip()
+        if candidate:
+            name = candidate
+
+    phone_label_m = _PHONE_LABEL_RE.search(body)
+    if phone_label_m:
+        phone_digits = re.sub(r"\D", "", phone_label_m.group(1))
+
+    if not name or not phone_digits:
+        # Real ATH-Móvil shape: parse the Desde line.
+        desde_m = _DESDE_RE.search(body)
+        if desde_m:
+            if not name:
+                name = desde_m.group(1).strip()
+            if not phone_digits:
+                # Group 2 = area code digits inside parens; group 3 = trailing
+                # digits/hyphens/spaces. Combine and digits-only.
+                phone_digits = re.sub(r"\D", "", desde_m.group(2) + desde_m.group(3))
+
+    if not name:
+        raise EmailParseError(f"could not extract customer name from email {email_id}")
+    if not phone_digits:
         raise EmailParseError(f"could not extract phone number from email {email_id}")
-    phone_digits = re.sub(r"\D", "", phone_m.group(1))
     if not (7 <= len(phone_digits) <= 15):
         raise EmailParseError(
             f"phone number in email {email_id} has {len(phone_digits)} digits, must be 7-15"
