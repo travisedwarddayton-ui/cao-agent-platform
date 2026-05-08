@@ -330,11 +330,73 @@ class CitrixClient:
         "additionalProperties": False,
     }
 
+    @staticmethod
+    def _build_deposit_goal(
+        *,
+        digits:         str,
+        amount:         float,
+        customer:       str,
+        balance_before: float,
+        note:           Optional[str],
+    ) -> str:
+        """Render the deposit goal string the vision agent receives.
+
+        Pure function — no I/O, no state. Extracted so the goal text can be
+        unit-tested without spinning up a real Citrix session.
+
+        D-005: when ``note`` is non-empty, the goal includes step (5b)
+        instructing the agent to type the note verbatim into the Reason
+        field. When ``note`` is None or whitespace, the Reason step is
+        omitted so the agent doesn't go hunting for a field that may not
+        always exist on a given IWCS form variant.
+        """
+        amount_str = f"{amount:.2f}"
+        if note and note.strip():
+            note_clean = note.strip()
+            reason_step = (
+                f"(5b) find the field labelled 'Reason' on the Adjust Balance "
+                f"form and type this exact string into it: \"{note_clean}\". "
+                f"Do NOT modify any other text in that field. "
+                f"Do NOT skip this step — it is the audit-trail signal. "
+            )
+            reason_invariant = (
+                f" The Reason field MUST contain \"{note_clean}\" before "
+                f"step (6) is performed."
+            )
+            allowed_fields = "the amount/value field and the Reason field"
+        else:
+            reason_step = ""
+            reason_invariant = ""
+            allowed_fields = "the amount/value field"
+
+        return (
+            f"Execute a deposit of ${amount_str} for the customer with phone "
+            f"number {digits}. The customer is '{customer}' with "
+            f"current balance ${balance_before:.2f}. "
+            f"Steps: "
+            f"(1) click anywhere on the wallet canvas to give it keyboard focus; "
+            f"(2) type the digits {digits} (no spaces, no dashes); "
+            f"(3) press Enter to submit the lookup and confirm the customer name "
+            f"'{customer}' is shown; "
+            f"(4) click the 'Adjust Balance' button (typically blue) ONCE; "
+            f"(5) in the resulting form, find the amount/value field and type {amount_str}; "
+            f"{reason_step}"
+            f"(6) click the final Submit/Confirm button on the Adjust Balance form ONCE; "
+            f"(7) wait for the canvas to update, then read the new balance and any "
+            f"confirmation or error text and call done() with what you observed. "
+            f"CRITICAL: click Adjust Balance and the final Submit button AT MOST ONCE each. "
+            f"Do NOT click them again even if you think nothing happened — wait for the "
+            f"UI to settle. Do NOT modify any field other than {allowed_fields}. "
+            f"Do NOT click any unrelated button (Cancel, Close, Logout, etc.)."
+            f"{reason_invariant}"
+        )
+
     def deposit(
         self,
         phone:  str,
         amount: float,
         *,
+        note:               Optional[str] = None,
         screenshot:         Optional[str] = None,
         max_amount:         float = 5000.0,
     ) -> DepositOutcome:
@@ -412,25 +474,12 @@ class CitrixClient:
         self._reset_iwcs()
 
         p = self._require_page()
-        amount_str = f"{amount:.2f}"
-        goal = (
-            f"Execute a deposit of ${amount_str} for the customer with phone "
-            f"number {digits}. The customer is '{wallet_before.customer}' with "
-            f"current balance ${balance_before:.2f}. "
-            f"Steps: "
-            f"(1) click anywhere on the wallet canvas to give it keyboard focus; "
-            f"(2) type the digits {digits} (no spaces, no dashes); "
-            f"(3) press Enter to submit the lookup and confirm the customer name "
-            f"'{wallet_before.customer}' is shown; "
-            f"(4) click the 'Adjust Balance' button (typically blue) ONCE; "
-            f"(5) in the resulting form, find the amount/value field and type {amount_str}; "
-            f"(6) click the final Submit/Confirm button on the Adjust Balance form ONCE; "
-            f"(7) wait for the canvas to update, then read the new balance and any "
-            f"confirmation or error text and call done() with what you observed. "
-            f"CRITICAL: click Adjust Balance and the final Submit button AT MOST ONCE each. "
-            f"Do NOT click them again even if you think nothing happened — wait for the "
-            f"UI to settle. Do NOT modify any field other than the amount/value field. "
-            f"Do NOT click any unrelated button (Cancel, Close, Logout, etc.)."
+        goal = self._build_deposit_goal(
+            digits=digits,
+            amount=amount,
+            customer=wallet_before.customer,
+            balance_before=balance_before,
+            note=note,
         )
 
         try:

@@ -260,11 +260,23 @@ def run_execute_once(
                 log.error("execute: proposal %s missing phone/amount in extracted block", pid)
                 continue
 
-            log.info("execute: running %s (phone=%s, $%.2f)", pid, phone, float(amount))
+            # approvedNote is the free-text Reason string Carlos confirmed at
+            # approval time (D-005). It MUST flow through to IWCS — it is the
+            # only audit free-text the system records. Empty/None is allowed
+            # (the agent skips the Reason step in that case).
+            approved_note = prop.get("approvedNote")
+            note_str = approved_note if isinstance(approved_note, str) and approved_note.strip() else None
+
+            log.info(
+                "execute: running %s (phone=%s, $%.2f, note=%s)",
+                pid, phone, float(amount),
+                "<set>" if note_str else "<empty>",
+            )
             shot = f"exec_{pid}.png" if screenshots_dir else None
             try:
                 outcome = client.deposit(
                     phone, float(amount),
+                    note=note_str,
                     screenshot=shot,
                     max_amount=cfg.max_deposit_amount,
                 )
