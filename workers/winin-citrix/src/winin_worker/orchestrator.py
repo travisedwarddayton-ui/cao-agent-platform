@@ -25,6 +25,7 @@ from typing import Optional
 from .cao_client      import CAOClient, CAOApiError
 from .citrix_client   import CitrixClient, WalletRecord
 from .config          import Config
+from .promo_catalog   import lookup_voucher, voucher_amount_for
 from .email_parser    import parse as parse_email, EmailParseError, ExtractedDeposit
 from .email_sources   import EmailSource, EmailSourceError, FilesystemEmailSource, HttpEmailSource
 
@@ -299,17 +300,97 @@ def run_execute_once(
                     log.error("execute: also failed to record failure for %s: %s", pid, api_err)
                 continue
 
-            # voucherApplied stays null because the Citrix client does not yet drive
-            # the Manage Promotions → Add Voucher flow; that step will be added when
-            # the first-deposit match UX is exercised end-to-end. The ledger accepts
-            # null here and the server's schema matches.
+            # ── FTDM voucher issuance (D-007 + D-008) ──────────────────────
+            # Triggered when the email was flagged as a first deposit AND
+            # carries a promo code that maps to a known IWCS voucher type.
+            # Failure here does NOT roll back a successful deposit — they
+            # are physically separate IWCS actions, and the operator's
+            # manual workflow likewise treats them as two steps. Voucher
+            # outcome is surfaced through the ledger so the operator can
+            # spot any rows where the deposit landed but the voucher needs
+            # manual issuance.
+            voucher_applied: Optional[dict] = None
+            voucher_error:   Optional[str]  = None
+            voucher_evidence: Optional[str] = None
+
+            if outcome.error is None:
+                is_first   = bool(extracted.get("isFirstDeposit"))
+                promo_code = extracted.get("promoCode")
+                spec       = lookup_voucher(promo_code) if is_first else None
+
+                if is_first and promo_code and spec is None:
+                    # D-008 safety property: refuse-on-unknown. The deposit
+                    # still posts; the voucher is left for manual issuance.
+                    voucher_error = (
+                        f"first-deposit row had promo code {promo_code!r} but "
+                        f"it is not in WININ_PROMO_CATALOG — voucher skipped. "
+                        f"Issue manually in IWCS Manage Vouchers."
+                    )
+                    log.warning("execute: %s — %s", pid, voucher_error)
+
+                elif is_first and spec is not None:
+                    voucher_amount = voucher_amount_for(float(amount), spec)
+                    voucher_shot   = f"voucher_{pid}.png" if screenshots_dir else None
+                    log.info(
+                        "execute: %s issuing FTDM voucher type=%r amount=%.2f (cap=%.2f)",
+                        pid, spec.iwcs_voucher_type, voucher_amount, spec.max_amount,
+                    )
+                    try:
+                        v_outcome = client.issue_voucher(
+                            phone, spec.iwcs_voucher_type, voucher_amount,
+                            description=spec.description,
+                            screenshot=voucher_shot,
+                        )
+                    except Exception as v_err:
+                        voucher_error = (
+                            f"voucher issuance raised: {v_err!s} — deposit posted "
+                            f"successfully; issue voucher manually in IWCS."
+                        )
+                        log.exception("execute: %s voucher raise: %s", pid, v_err)
+                    else:
+                        voucher_evidence = (
+                            str(v_outcome.evidence_path) if v_outcome.evidence_path else None
+                        )
+                        if v_outcome.error:
+                            voucher_error = (
+                                f"voucher issuance failed: {v_outcome.error} — "
+                                f"deposit posted successfully; issue voucher "
+                                f"manually in IWCS."
+                            )
+                            log.warning("execute: %s — %s", pid, voucher_error)
+                        else:
+                            voucher_applied = {
+                                "code":   spec.code,
+                                "amount": v_outcome.amount,
+                            }
+                            log.info(
+                                "execute: %s voucher OK code=%s amount=%.2f",
+                                pid, spec.code, v_outcome.amount,
+                            )
+
+            # Combine deposit + voucher errors into a single error string for
+            # the ledger. Deposit success with voucher failure is recorded as
+            # `executed` (deposit posted) with the voucher problem in error.
+            combined_error = outcome.error
+            if voucher_error and not combined_error:
+                # Deposit OK, voucher needs attention. Use a clear prefix
+                # so the operator can distinguish at a glance.
+                combined_error = f"[voucher] {voucher_error}"
+
+            # If the deposit produced an evidence path use it; otherwise the
+            # voucher screenshot still has audit value if we have one.
+            evidence = (
+                str(outcome.evidence_path) if outcome.evidence_path
+                else voucher_evidence
+            )
+
             result = {
                 "txId":                _tx_id(pid),
                 "balanceBefore":       outcome.balance_before,
                 "balanceAfter":        outcome.balance_after,
-                "voucherApplied":      None,
-                "evidenceScreenshot":  str(outcome.evidence_path) if outcome.evidence_path else None,
-                "error":               outcome.error,
+                "voucherApplied":      voucher_applied,
+                "evidenceScreenshot":  evidence,
+                "error":               combined_error,
             }
             try:
                 cao.record_execution(pid, result)

@@ -78,12 +78,13 @@
     {
       "id":       "D-005",
       "title":    "Reason field must contain '{CustomerName} M/D/YYYY h:MMam Dev'",
-      "status":   "GAP",
+      "status":   "RESOLVED",
       "category": "deposit-flow",
       "evidence": { "transcript_lines": [74, 80], "frames": ["021"] },
-      "implementation_pointer": "src/winin/store.ts captures approvedNote; workers/winin-citrix/src/winin_worker/citrix_client.py:416 does NOT type it",
-      "gap":      "Audit Reason field is left blank by the bot. Carlos types it manually today; example value: 'ATH Movil 4/22/2026 821am Dev'.",
-      "action":   "Thread approvedNote: store.ts → worker orchestrator → CitrixClient.deposit(phone, amount, reason) → vision-agent goal types Reason field after the amount."
+      "implementation_pointer": "workers/winin-citrix/src/winin_worker/citrix_client.py CitrixClient.deposit(note=...) + _build_deposit_goal; orchestrator passes prop['approvedNote']",
+      "resolved_at": "2026-05-08",
+      "resolved_commit": "a73cbdf",
+      "tests": "tests/test_deposit_goal.py (6 tests)"
     },
     {
       "id":       "D-006",
@@ -98,22 +99,25 @@
     {
       "id":       "D-007",
       "title":    "First Time Deposit Match (FTDM) voucher issuance is a required follow-up step on first-deposit + promo-code emails",
-      "status":   "GAP",
+      "status":   "RESOLVED",
       "category": "deposit-flow",
       "evidence": { "transcript_lines": [88, 110], "frames": ["024"] },
-      "implementation_pointer": "email_parser detects is_first_deposit + promo_code; nothing acts on them downstream",
-      "gap":      "Without this, bot-processed first-deposit rows give the customer LESS than manual processing did. Functional regression for any FTDM-eligible row.",
-      "action":   "Add CitrixClient.issue_voucher(phone, voucher_type, amount) or extend deposit() to take an optional ftdm parameter. Vision-agent goal: navigate Manage Promotions → Manage Vouchers → Add new → select FTDM voucher type → enter amount → save."
+      "implementation_pointer": "workers/winin-citrix/src/winin_worker/citrix_client.py CitrixClient.issue_voucher() + _build_voucher_goal; orchestrator calls after successful deposit when is_first_deposit and promo code in catalog",
+      "resolved_at": "2026-05-08",
+      "tests": "tests/test_voucher_goal.py (7 tests)",
+      "fault_isolation": "Voucher failure does NOT roll back deposit. Ledger error prefixed [voucher] so operator can spot rows that need manual voucher issuance."
     },
     {
       "id":       "D-008",
       "title":    "Promo-code catalog is finite (~5–6 codes); each maps to a specific IWCS voucher type",
-      "status":   "GAP",
+      "status":   "RESOLVED",
       "category": "promo-mapping",
       "evidence": { "transcript_lines": [111, 115] },
-      "implementation_pointer": "email_parser._PROMO_RE only matches generic pattern (WELCOME\\d+ etc.)",
-      "gap":      "No catalog of code → voucher type names. A typo / new promo would silently mis-issue.",
-      "action":   "Introduce a WININ_PROMO_CATALOG config (Mongo or env) with entries {code, voucherTypeName, maxAmount}. Refuse processing if a code is detected that is not in the catalog."
+      "implementation_pointer": "workers/winin-citrix/src/winin_worker/promo_catalog.py — WININ_PROMO_CATALOG, lookup_voucher, voucher_amount_for. Case-insensitive; refuse-on-unknown is the safety property.",
+      "resolved_at": "2026-05-08",
+      "tests": "tests/test_promo_catalog.py (8 tests)",
+      "seeded_entries": ["FTDM2026"],
+      "open_followup": "Confirm the actual email-side promo codes Winin emits in production; FTDM2026 is a placeholder until verified."
     },
     {
       "id":       "D-009",
@@ -170,11 +174,13 @@
   ],
 
   "open_gaps_priority": [
-    "D-005 — Reason text not pasted into IWCS",
-    "D-007 — FTDM voucher issuance not implemented (functional regression on first-deposit rows)",
-    "D-008 — Promo-code catalog missing",
     "D-006 — No email reply after deposit",
     "D-004 — Adjust Balance dropdowns not pinned by goal",
     "D-010 — Bot Citrix gateway credential (operational, awaiting IT)"
+  ],
+  "resolved_gaps": [
+    { "id": "D-005", "resolved_at": "2026-05-08", "commit": "a73cbdf" },
+    { "id": "D-007", "resolved_at": "2026-05-08", "commit": "(this commit)" },
+    { "id": "D-008", "resolved_at": "2026-05-08", "commit": "(this commit)" }
   ]
 }
