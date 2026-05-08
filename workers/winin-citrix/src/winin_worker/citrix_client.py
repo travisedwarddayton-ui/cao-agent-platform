@@ -47,6 +47,25 @@ class DepositOutcome:
     error:           Optional[str]
 
 
+@dataclass(frozen=True)
+class VoucherOutcome:
+    """Result of a single Manage Vouchers → Add new flow (D-007).
+
+    Decoupled from DepositOutcome on purpose: the voucher action runs
+    AFTER the deposit posts, in a separate IWCS form, and a voucher
+    failure must NOT roll back a successful deposit. The orchestrator
+    surfaces both outcomes to the ledger so the audit trail captures
+    "deposit ok, voucher pending manual issuance" cleanly.
+    """
+    phone:              str
+    voucher_type:       str       # the dropdown literal we picked
+    amount:             float
+    submitted:          bool
+    confirmation_text:  Optional[str]
+    error:              Optional[str]
+    evidence_path:      Optional[Path]
+
+
 # ─── DOM selectors for the deterministic parts (login, app launch) ──────────
 
 @dataclass(frozen=True)
@@ -565,6 +584,215 @@ class CitrixClient:
             balance_before=balance_before, balance_after=balance_after_f,
             evidence_path=evidence_path,
             error=None,
+        )
+
+    # ─── FTDM voucher issuance (D-007) ─────────────────────────────────────
+    #
+    # Separate from deposit() on purpose: the voucher form is a different
+    # IWCS surface (Manage Promotions → Manage Vouchers, frame 024 of the
+    # 2026-04-22 walkthrough) and must not be coupled to deposit success
+    # — a voucher failure should NOT roll back a posted deposit.
+    #
+    # Login lifecycle: reuses the warm Citrix session via _ensure_session()
+    # / _reset_iwcs() exactly like deposit() does. No new login attempts,
+    # no retry loops.
+
+    _VOUCHER_RESULT_SCHEMA: dict = {
+        "type": "object",
+        "properties": {
+            "submitted": {
+                "type": "boolean",
+                "description": "True only if you actually clicked the final Save button on the Add Voucher form. False if the form was opened but never confirmed.",
+            },
+            "confirmation_text": {
+                "type": ["string", "null"],
+                "description": "Verbatim text of any success banner the canvas shows (e.g. 'Voucher created'). Null if no such text appears.",
+            },
+            "error_text": {
+                "type": ["string", "null"],
+                "description": "Verbatim text of any error/red-banner the canvas shows. Null if none.",
+            },
+            "notes": {
+                "type": "string",
+                "description": "One-sentence description of what you observed.",
+            },
+        },
+        "required": ["submitted", "confirmation_text", "error_text", "notes"],
+        "additionalProperties": False,
+    }
+
+    @staticmethod
+    def _build_voucher_goal(
+        *,
+        digits:            str,
+        customer:          str,
+        voucher_type:      str,
+        description:       str,
+        amount:            float,
+    ) -> str:
+        """Render the issue-voucher goal string for the vision agent.
+
+        Pure function — unit-testable without spinning up Citrix. The
+        prompt mirrors Carlos's 6-step manual flow on Manage Vouchers
+        (transcript lines 101–110): the customer is already in context
+        from the prior verify/deposit, so the agent navigates to the
+        Manage Vouchers tab, hits Add new, picks the dropdown literal,
+        types the amount, and saves. Description is type-driven; expiry
+        is left blank (IWCS auto-expires per voucher type).
+        """
+        amount_str = f"{amount:.2f}"
+        return (
+            f"Issue a First-Time-Deposit-Match voucher of ${amount_str} for "
+            f"the customer with phone number {digits}, '{customer}'. "
+            f"Steps: "
+            f"(1) navigate from the customer's wallet view to "
+            f"'Manage Promotions' → 'Manage Vouchers' (use the top-nav links "
+            f"or the Wallet menu — do NOT log out, do NOT change customer); "
+            f"(2) confirm the page header reads 'Manage vouchers' AND the "
+            f"customer name shown is still '{customer}'; if either is wrong, "
+            f"call done() with submitted=false and error_text describing what "
+            f"you see; "
+            f"(3) click the 'Add new' button ONCE; "
+            f"(4) in the resulting form, find the 'Voucher type' dropdown "
+            f"and select the option whose label is exactly: "
+            f"\"{voucher_type}\". If that exact option is not in the dropdown, "
+            f"call done() with submitted=false and error_text=\"voucher type "
+            f"'{voucher_type}' not in dropdown\" — do NOT pick a similar one; "
+            f"(5) find the 'Original amount' field and type {amount_str} "
+            f"(no $ sign, no commas); "
+            f"(6) the 'Description' field should auto-populate to "
+            f"\"{description}\" — leave it as IWCS sets it; "
+            f"(7) leave 'Expiry date' blank (IWCS expires the voucher "
+            f"automatically per voucher type); "
+            f"(8) click the 'Save' button on the voucher form ONCE; "
+            f"(9) wait for the canvas to update, then read any "
+            f"confirmation or error text and call done() with what you "
+            f"observed. "
+            f"CRITICAL: click 'Add new' and 'Save' AT MOST ONCE each. "
+            f"Do NOT click them again even if you think nothing happened. "
+            f"Do NOT modify any field other than Voucher type and Original "
+            f"amount. Do NOT click any unrelated button (Cancel, Clear, "
+            f"Logout, Search). The customer in context MUST remain "
+            f"'{customer}' from start to finish."
+        )
+
+    def issue_voucher(
+        self,
+        phone:           str,
+        voucher_type:    str,
+        amount:          float,
+        *,
+        description:     str            = "",
+        screenshot:      Optional[str]  = None,
+    ) -> VoucherOutcome:
+        """Issue a voucher of the given type and amount for the customer.
+
+        Pre-condition: the customer must already be loaded in IWCS context
+        from a prior verify_customer / deposit. This method does NOT
+        re-look-up the customer — that would introduce extra Citrix
+        round-trips and (worse) re-trigger the lookup form which can
+        clear deposit state on some IWCS variants.
+
+        Returns a VoucherOutcome whose ``error`` is non-null on any
+        problem. Never raises out of the vision agent — wraps it like
+        deposit() does so the orchestrator can record the outcome on
+        the ledger and continue.
+        """
+        if self.read_only:
+            raise WriteOperationDisabled(
+                "issue_voucher() is disabled — client was opened in read-only mode"
+            )
+
+        if not isinstance(amount, (int, float)) or amount <= 0:
+            raise ValueError(f"voucher amount must be positive number, got {amount!r}")
+        if round(amount, 2) != amount:
+            raise ValueError(
+                f"voucher amount {amount} has sub-cent precision — round to cents first"
+            )
+        if not voucher_type or not voucher_type.strip():
+            raise ValueError("voucher_type is required (the IWCS dropdown literal)")
+
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        if not digits:
+            raise ValueError("phone must contain digits")
+
+        log.info(
+            "issue_voucher: phone=%s type=%r amount=%.2f",
+            digits, voucher_type, amount,
+        )
+
+        # Reuse the warm session — no fresh login.
+        self._ensure_session()
+        # NOTE: deliberately NOT calling self._reset_iwcs() here. Voucher
+        # issuance assumes the customer is already in context from the
+        # immediately-preceding deposit. _reset_iwcs would navigate back
+        # to /apps and force a re-launch, which (a) costs a Citrix round
+        # trip and (b) drops the customer context that the goal text
+        # explicitly relies on.
+
+        p = self._require_page()
+        goal = self._build_voucher_goal(
+            digits=digits,
+            customer="(already in context)",  # see goal text — agent verifies
+            voucher_type=voucher_type,
+            description=description,
+            amount=amount,
+        )
+
+        try:
+            outcome = self.vision.run(
+                p, goal, self._VOUCHER_RESULT_SCHEMA, read_only=False,
+            )
+        except (VisionAgentError, anthropic.APIError) as err:
+            return VoucherOutcome(
+                phone=digits,
+                voucher_type=voucher_type,
+                amount=amount,
+                submitted=False,
+                confirmation_text=None,
+                error=(
+                    f"vision agent raised during voucher issue: {err!s}. "
+                    f"Manual reconciliation required — verify in IWCS Manage "
+                    f"Vouchers whether the voucher was created."
+                ),
+                evidence_path=None,
+            )
+
+        evidence_path: Optional[Path] = None
+        if screenshot and self.screenshots_dir:
+            evidence_path = Path(self.screenshots_dir) / screenshot
+            p.screenshot(path=str(evidence_path))
+
+        r = outcome.result
+        submitted        = bool(r.get("submitted"))
+        confirmation     = r.get("confirmation_text")
+        error_text       = r.get("error_text")
+        notes            = r.get("notes", "")
+
+        if not submitted:
+            return VoucherOutcome(
+                phone=digits, voucher_type=voucher_type, amount=amount,
+                submitted=False, confirmation_text=confirmation,
+                error=(error_text or notes or "voucher form not submitted"),
+                evidence_path=evidence_path,
+            )
+
+        if error_text:
+            return VoucherOutcome(
+                phone=digits, voucher_type=voucher_type, amount=amount,
+                submitted=True, confirmation_text=confirmation,
+                error=f"IWCS reported: {error_text}",
+                evidence_path=evidence_path,
+            )
+
+        log.info(
+            "issue_voucher OK: phone=%s type=%r amount=%.2f confirmation=%r",
+            digits, voucher_type, amount, confirmation,
+        )
+        return VoucherOutcome(
+            phone=digits, voucher_type=voucher_type, amount=amount,
+            submitted=True, confirmation_text=confirmation,
+            error=None, evidence_path=evidence_path,
         )
 
     def _safe_read_balance_after(self, phone: str) -> Optional[float]:
