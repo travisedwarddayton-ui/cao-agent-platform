@@ -176,3 +176,139 @@ export async function runAgentWithTools(
 
   return 'Tool call limit reached. Please try a more specific question.';
 }
+
+// ─── Streaming variant ──────────────────────────────────────────────────────
+//
+// Same agent loop, same integrity rules, but each LLM call uses
+// anthropic.messages.stream() and the caller receives events as they happen
+// via the onEvent callback. /api/chat/stream forwards these straight to the
+// browser as SSE so the user sees text appearing in real time instead of
+// waiting for the full multi-turn answer.
+//
+// Returns the final accumulated assistant text so the caller can persist it
+// to conversation history — same shape as runAgentWithTools.
+
+export type StreamEvent =
+  | { type: 'text_delta'; delta: string }
+  | { type: 'tool_start'; name: string; input: unknown }
+  | { type: 'tool_end';   name: string; error?: string }
+  | { type: 'correction'; reason: string };
+
+export async function runAgentWithToolsStream(
+  agentConfig: AgentConfig,
+  userMessage: string,
+  history: Array<{ role: string; content: string }> = [],
+  userId: string | undefined,
+  onEvent: (event: StreamEvent) => void,
+): Promise<string> {
+  const tools          = AGENT_TOOLS[agentConfig.name] || [];
+  const toolsAvailable = tools.length > 0;
+
+  const messages: Anthropic.MessageParam[] = [
+    ...history.map(h => ({
+      role:    h.role as 'user' | 'assistant',
+      content: h.content,
+    })),
+    { role: 'user', content: userMessage },
+  ];
+
+  const systemPrompt = toolsAvailable
+    ? `${TOOL_GROUNDING_RULES}\n\n${agentConfig.systemPrompt}`
+    : agentConfig.systemPrompt;
+
+  let turns            = 0;
+  let toolsCalledCount = 0;
+  let correctedOnce    = false;
+  let accumulatedText  = '';
+
+  while (turns < MAX_TOOL_TURNS) {
+    const stream = anthropic.messages.stream({
+      model:       agentConfig.model || 'claude-sonnet-4-6',
+      max_tokens:  4096,
+      temperature: (agentConfig as any).temperature ?? DEFAULT_TEMPERATURE,
+      system:      systemPrompt,
+      tools:       toolsAvailable ? tools : undefined,
+      messages,
+    });
+
+    let phaseText = '';
+    stream.on('text', (delta: string) => {
+      phaseText       += delta;
+      accumulatedText += delta;
+      onEvent({ type: 'text_delta', delta });
+    });
+
+    const finalMessage = await stream.finalMessage();
+
+    if (finalMessage.stop_reason === 'tool_use') {
+      messages.push({ role: 'assistant', content: finalMessage.content });
+
+      const toolUseBlocks = finalMessage.content.filter(
+        b => b.type === 'tool_use',
+      ) as Anthropic.ToolUseBlock[];
+      toolsCalledCount += toolUseBlocks.length;
+
+      const toolResults = await Promise.all(
+        toolUseBlocks.map(async block => {
+          onEvent({ type: 'tool_start', name: block.name, input: block.input });
+          console.log(`[tool-use:stream] ${agentConfig.name} → ${block.name}`, block.input);
+          try {
+            const result = await executeTool(block.name, block.input as Record<string, any>, userId);
+            console.log(`[tool-use:stream] ${block.name} → ${JSON.stringify(result).slice(0, 120)}...`);
+            onEvent({ type: 'tool_end', name: block.name });
+            return {
+              type:        'tool_result' as const,
+              tool_use_id: block.id,
+              content:     JSON.stringify(result),
+            };
+          } catch (err: any) {
+            console.error(`[tool-use:stream] ${block.name} error:`, err.message);
+            onEvent({ type: 'tool_end', name: block.name, error: err.message });
+            return {
+              type:        'tool_result' as const,
+              tool_use_id: block.id,
+              content:     JSON.stringify({ error: err.message }),
+            };
+          }
+        }),
+      );
+
+      messages.push({ role: 'user', content: toolResults });
+      turns++;
+      continue;
+    }
+
+    if (finalMessage.stop_reason === 'end_turn') {
+      // Tool-grounding enforcement: same rule as the non-streaming path. The
+      // first-pass text was already streamed to the browser; emitting a
+      // `correction` event tells the UI to discard it before the re-answer
+      // streams in. accumulatedText is reset so the caller persists only
+      // the corrected response in conversation history.
+      if (
+        !correctedOnce &&
+        toolsAvailable &&
+        toolsCalledCount === 0 &&
+        hasUngroundedNumericClaim(phaseText)
+      ) {
+        console.warn(
+          `[loop:stream] ${agentConfig.name} produced numeric claims without tool grounding — injecting correction. ` +
+          `excerpt="${phaseText.slice(0, 160).replace(/\s+/g, ' ')}"`,
+        );
+        onEvent({ type: 'correction', reason: 'numeric claims without tool grounding' });
+        messages.push({ role: 'assistant', content: finalMessage.content });
+        messages.push({ role: 'user', content: CORRECTION_MESSAGE });
+        accumulatedText = '';
+        correctedOnce   = true;
+        turns++;
+        continue;
+      }
+
+      return accumulatedText;
+    }
+
+    // Other stop reasons (max_tokens, stop_sequence, …): return what we have.
+    return accumulatedText;
+  }
+
+  return 'Tool call limit reached. Please try a more specific question.';
+}

@@ -1,5 +1,60 @@
 // Agent Platform — Command Center Chat Logic
 
+// ─── Streaming chat helper ──────────────────────────────────────────────────
+// Reads an SSE stream from /api/chat/stream and dispatches events to
+// callbacks. Each SSE frame is `data: <JSON>\n\n`. The server emits:
+//   { type: 'meta',       conversation_id, agent }
+//   { type: 'text_delta', delta }
+//   { type: 'tool_start', name, input }
+//   { type: 'tool_end',   name, error? }
+//   { type: 'correction', reason }
+//   { type: 'done' }
+//   { type: 'error',      message }
+//
+// EventSource only supports GET, so we use fetch + body.getReader() for POST.
+async function streamChat(body, handlers) {
+    const resp = await fetch('/api/chat/stream', {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify(body),
+    });
+    if (!resp.ok || !resp.body) {
+        const text = await resp.text().catch(() => '');
+        throw new Error(`stream failed: HTTP ${resp.status} ${text.slice(0, 200)}`);
+    }
+
+    const reader  = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalText = '';
+
+    while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        // SSE frames are separated by \n\n
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() || '';
+        for (const frame of frames) {
+            if (!frame.startsWith('data: ')) continue;
+            let event;
+            try { event = JSON.parse(frame.slice(6)); } catch { continue; }
+            switch (event.type) {
+                case 'meta':       handlers.onMeta?.(event); break;
+                case 'text_delta': finalText += event.delta; handlers.onText?.(event.delta, finalText); break;
+                case 'tool_start': handlers.onToolStart?.(event); break;
+                case 'tool_end':   handlers.onToolEnd?.(event);   break;
+                case 'correction': finalText = ''; handlers.onCorrection?.(event); break;
+                case 'done':       handlers.onDone?.(finalText);  break;
+                case 'error':      handlers.onError?.(new Error(event.message)); break;
+            }
+        }
+    }
+    return finalText;
+}
+
+
 const AGENTS = {
     // ── Bakery & Cafe LOB ──────────────────────────────────────────────────────
     bakery: {
@@ -427,52 +482,84 @@ async function requestBriefing(agentId, prompt) {
     if (isActive()) appendTyping();
 
     try {
-        let data;
         if (agent.useEmailApi) {
             const resp = await fetch('/api/email/chat', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ message: prompt, history: [] }),
             });
-            data = await resp.json();
+            const data = await resp.json();
             if (resp.ok) {
                 emailConversationHistory.push({ role: 'user', content: prompt });
                 emailConversationHistory.push({ role: 'assistant', content: data.response });
                 updateEmailBadge(data.urgentCount);
             }
+            if (isActive()) removeTyping();
+            const text = data.response || data.detail || 'Could not load briefing.';
+            if (isActive()) {
+                appendMessage('agent', text);
+                setTimeout(() => reRenderCharts(agentId), 80);
+            } else {
+                agentThreads[agentId] = (agentThreads[agentId] || '') + `
+                    <div class="msg msg-agent">
+                        <div class="msg-avatar">${agent.icon}</div>
+                        <div class="msg-body msg-body-md">
+                            <span class="msg-sender">${agent.name} Agent</span>
+                            ${formatMarkdown(text)}
+                        </div>
+                    </div>`;
+            }
         } else {
-            const resp = await fetch('/api/chat', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    message: prompt,
-                    agent: agentId,
-                    conversation_id: conversations[agentId] || null,
-                    user: userName,
-                }),
-            });
-            data = await resp.json();
-            if (resp.ok) conversations[agentId] = data.conversation_id;
-        }
+            // Streaming briefing. Bubble created on first delta if the user
+            // is still on this tab; otherwise we consume the stream silently
+            // and cache the final result for when they return.
+            let bubble = null;
 
-        if (isActive()) removeTyping();
-        const text = data.response || data.detail || 'Could not load briefing.';
-        if (isActive()) {
-            appendMessage('agent', text);
-            // Re-render any chart blocks injected by the agent response
-            setTimeout(() => reRenderCharts(agentId), 80);
-        } else {
-            // User switched away — cache silently so it's ready when they return
-            const icon = agent.icon;
-            const name = agent.name;
-            agentThreads[agentId] = (agentThreads[agentId] || '') + `
-                <div class="msg msg-agent">
-                    <div class="msg-avatar">${icon}</div>
-                    <div class="msg-body msg-body-md">
-                        <span class="msg-sender">${name} Agent</span>
-                        ${formatMarkdown(text)}
-                    </div>
-                </div>`;
+            await streamChat(
+                {
+                    message:         prompt,
+                    agent:           agentId,
+                    conversation_id: conversations[agentId] || null,
+                    user:            userName,
+                },
+                {
+                    onMeta: (e) => { conversations[agentId] = e.conversation_id; },
+                    onText: (_delta, accumulated) => {
+                        if (isActive() && !bubble) {
+                            removeTyping();
+                            bubble = createStreamingBubble(agent);
+                        }
+                        if (bubble) renderStreamingBubble(bubble, accumulated);
+                    },
+                    onCorrection: () => {
+                        if (bubble) renderStreamingBubble(bubble, '');
+                    },
+                    onDone: (finalText) => {
+                        const text = finalText || 'Could not load briefing.';
+                        if (isActive()) {
+                            if (!bubble) { removeTyping(); appendMessage('agent', text); }
+                            else renderStreamingBubble(bubble, text);
+                            setTimeout(() => reRenderCharts(agentId), 80);
+                        } else {
+                            // User switched away — cache for their return.
+                            agentThreads[agentId] = (agentThreads[agentId] || '') + `
+                                <div class="msg msg-agent">
+                                    <div class="msg-avatar">${agent.icon}</div>
+                                    <div class="msg-body msg-body-md">
+                                        <span class="msg-sender">${agent.name} Agent</span>
+                                        ${formatMarkdown(text)}
+                                    </div>
+                                </div>`;
+                        }
+                    },
+                    onError: (err) => {
+                        if (isActive()) {
+                            if (!bubble) { removeTyping(); appendMessage('agent', `Error: ${err.message}`); }
+                            else renderStreamingBubble(bubble, `Error: ${err.message}`);
+                        }
+                    },
+                },
+            );
         }
     } catch (err) {
         console.error('[briefing] Error:', err);
@@ -810,7 +897,8 @@ async function sendMessage(e) {
         let data;
 
         if (agent.useEmailApi) {
-            // Email agent uses its own endpoint with rolling history
+            // Email agent uses its own endpoint with rolling history (no
+            // streaming yet — separate worker pipeline).
             emailConversationHistory.push({ role: 'user', content: msg });
             const resp = await fetch('/api/email/chat', {
                 method: 'POST',
@@ -825,26 +913,57 @@ async function sendMessage(e) {
                 emailConversationHistory.push({ role: 'assistant', content: data.response });
                 updateEmailBadge(data.urgentCount);
             }
+            removeTyping();
+            if (data.response) {
+                appendMessage('agent', data.response);
+            } else {
+                appendMessage('agent', `Error: ${data.detail || 'Something went wrong.'}`);
+            }
         } else {
-            const resp = await fetch('/api/chat', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    message: msg,
-                    agent: currentAgent,
-                    conversation_id: conversations[currentAgent] || null,
-                    user: userName,
-                }),
-            });
-            data = await resp.json();
-            if (resp.ok) conversations[currentAgent] = data.conversation_id;
-        }
+            // Streaming path. The agent message bubble is created on the
+            // first text_delta so the typing indicator stays visible until
+            // we have something to render.
+            const agentMeta = AGENTS[currentAgent];
+            let bubble = null;
+            const startedAgent = currentAgent;
 
-        removeTyping();
-        if (data.response) {
-            appendMessage('agent', data.response);
-        } else {
-            appendMessage('agent', `Error: ${data.detail || 'Something went wrong.'}`);
+            await streamChat(
+                {
+                    message:         msg,
+                    agent:           currentAgent,
+                    conversation_id: conversations[currentAgent] || null,
+                    user:            userName,
+                },
+                {
+                    onMeta: (e) => { conversations[currentAgent] = e.conversation_id; },
+                    onText: (_delta, accumulated) => {
+                        if (!bubble) {
+                            removeTyping();
+                            bubble = createStreamingBubble(agentMeta);
+                        }
+                        renderStreamingBubble(bubble, accumulated);
+                    },
+                    onCorrection: () => {
+                        // Server retracted the false-start text; clear the bubble
+                        // so the corrected re-answer streams in clean.
+                        if (bubble) renderStreamingBubble(bubble, '');
+                    },
+                    onDone: (finalText) => {
+                        if (!bubble) {
+                            removeTyping();
+                            appendMessage('agent', finalText || '(no response)');
+                        } else {
+                            // Final markdown re-render + chart materialization.
+                            renderStreamingBubble(bubble, finalText);
+                            setTimeout(() => reRenderCharts(startedAgent), 80);
+                        }
+                    },
+                    onError: (err) => {
+                        if (!bubble) { removeTyping(); appendMessage('agent', `Error: ${err.message}`); }
+                        else renderStreamingBubble(bubble, `Error: ${err.message}`);
+                    },
+                },
+            );
         }
     } catch (err) {
         removeTyping();
@@ -853,6 +972,34 @@ async function sendMessage(e) {
         sendBtn.disabled = false;
         input.focus();
     }
+}
+
+// ─── Streaming bubble helpers ───────────────────────────────────────────────
+// createStreamingBubble inserts an empty agent message and returns the
+// .msg-body element so subsequent renders can replace its inner HTML
+// without disturbing other DOM. renderStreamingBubble re-runs markdown
+// on the accumulated text — same pipeline as the non-streaming path,
+// just called repeatedly.
+
+function createStreamingBubble(agent) {
+    const thread = document.getElementById('chat-thread');
+    const wrapper = document.createElement('div');
+    wrapper.className = 'msg msg-agent';
+    wrapper.innerHTML = `
+        <div class="msg-avatar">${agent.icon}</div>
+        <div class="msg-body msg-body-md">
+            <span class="msg-sender">${agent.name} Agent</span>
+            <div class="msg-stream-content"></div>
+        </div>`;
+    thread.appendChild(wrapper);
+    thread.scrollTop = thread.scrollHeight;
+    return wrapper.querySelector('.msg-stream-content');
+}
+
+function renderStreamingBubble(el, text) {
+    el.innerHTML = formatMarkdown(text);
+    const thread = document.getElementById('chat-thread');
+    thread.scrollTop = thread.scrollHeight;
 }
 
 function triggerSync() {

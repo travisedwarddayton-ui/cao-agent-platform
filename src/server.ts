@@ -13,7 +13,7 @@ dotenv.config({ override: true }); // override shell env — .env values take pr
 
 import { handleChat, handleTeamTask } from './orchestrator.js';
 import type { ChatRequest } from './orchestrator.js';
-import { runAgentWithTools } from './agents/loop.js';
+import { runAgentWithTools, runAgentWithToolsStream, type StreamEvent } from './agents/loop.js';
 import { ALL_AGENTS } from './agents/index.js';
 import { AGENT_TOOLS } from './agents/tools.js';
 import { handleEmailQuery } from './email/agent.js';
@@ -345,6 +345,85 @@ app.get('/dashboard.html', (req, res, next) => {
 // Keyed by userId:agent:conversationId
 const toolConversations = new Map<string, Array<{ role: string; content: string }>>();
 
+/**
+ * Build the per-agent orientation context that's prepended to every user
+ * message. Tells the LLM today's date, what data is available, and what
+ * tool-call shape to lead with. Shared between /api/chat and
+ * /api/chat/stream so both paths produce identical agent behaviour.
+ */
+function buildOrientationContext(agent: string): string {
+  const today    = todayBusinessDate();
+  const d1       = dateToBusinessDate(new Date(Date.now() - 1  * 24 * 60 * 60 * 1000));
+  const d7       = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
+  const d28      = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
+  const todayIso = toastDateToIso(today);
+  const d7iso    = toastDateToIso(d7);
+  const dataAvailability =
+    `R365 data spans May 2020 to today (26,000+ daily records across all 15 locations — labor, net sales, paidout, over/short). ` +
+    `Toast POS data in Neo4j covers approximately 1 year of history (up to 365 days back). ` +
+    `get_r365_window and get_reconciliation accept any YYYY-MM-DD date range with no cap. ` +
+    `get_location_ranking, get_revenue_trend, and get_top_items accept any YYYYMMDD range within Toast history. ` +
+    `Always use explicit date ranges in tool calls — never assume a short window is the limit.`;
+
+  switch (agent) {
+    case 'bakery-sales':
+      return `Today: ${today} (YYYYMMDD). Last 7 days for reference: ${d7}–${today}. ${dataAvailability} ` +
+        `Start by calling get_location_ranking (last 7 days) and get_revenue_trend in parallel. ` +
+        `Lead with total chain revenue, then location ranking. Flag any location > 15% below peers or prior period. ` +
+        `Include a location ranking bar chart and a revenue trend line chart.`;
+    case 'bakery-menu':
+      return `Today: ${today} (YYYYMMDD). Yesterday: ${d1}. Last 7 days: ${d7}–${today}. Last 28 days: ${d28}–${today}. ${dataAvailability} ` +
+        `Your FIRST message must be a full menu analytics briefing covering three periods in parallel. ` +
+        `Call get_top_items THREE times simultaneously: (1) today: startDate=${today} endDate=${today} limit=15, ` +
+        `(2) this week: startDate=${d7} endDate=${today} limit=15, ` +
+        `(3) this month: startDate=${d28} endDate=${today} limit=20. ` +
+        `Structure your response as: ` +
+        `**Today** — top items sold, any standout or missing items. ` +
+        `**This Week** — top 10 table (item / qty / revenue / mix%). Include a bar chart of top 10 items by revenue. ` +
+        `**This Month** — full top 20, category mix doughnut chart, concentration risk (what % of revenue comes from top 5). ` +
+        `**Key Insights** — 2-3 bullets on what the data reveals (bestsellers, slow movers, daypart patterns, category imbalance). ` +
+        `**One Suggestion** — one specific, actionable menu recommendation based on the data (e.g. push an underperforming item, retire a slow mover, add a high-margin variant). ` +
+        `Use only data from the tool calls — no invented numbers.`;
+    case 'bakery-labor':
+      return `Today: ${todayIso} (YYYY-MM-DD). Last 7 days for R365: ${d7iso}–${todayIso}. ${dataAvailability} ` +
+        `Start by calling get_r365_window with startDate="${d7iso}" endDate="${todayIso}". ` +
+        `Lead with labor % ranked by location. Flag any > 35% as WARNING, > 40% as CRITICAL. ` +
+        `Include a bar chart of labor % by location with a reference line at 35%.`;
+    case 'bakery-finance':
+      return `Today: ${todayIso} (YYYY-MM-DD for R365 tools; Toast tools use YYYYMMDD e.g. ${today}). ` +
+        `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. ${dataAvailability} ` +
+        `Start by calling get_r365_window (startDate="${d7iso}" endDate="${todayIso}") and get_reconciliation in parallel. ` +
+        `Lead with reconciliation match rate and any cash anomalies. Generate charts where helpful.`;
+    case 'bakery':
+      return `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
+        `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. Last 28 days Toast: ${d28}–${today}. ${dataAvailability} ` +
+        `You are the Bakery LOB master. Pull from all departments in parallel: call get_location_ranking (${d7}–${today}), ` +
+        `get_r365_window (startDate="${d7iso}" endDate="${todayIso}"), ` +
+        `get_reconciliation (days=7), and search_emails for any urgent operational issues simultaneously. ` +
+        `Lead with the single most critical finding, then synthesize across Finance + Operations + Email. ` +
+        `Always include 2–3 charts.`;
+    case 'executive':
+      return `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
+        `Last 28 days — R365: use ISO dates | Toast: ${d28}–${today}. ${dataAvailability} ` +
+        `You are the Executive Operations agent — cross-LOB, strategic view. ` +
+        `Pull the broadest data available: use get_r365_window (startDate/endDate as YYYY-MM-DD) for full chain overview, ` +
+        `get_location_ranking for ranking, search_emails for any cross-LOB issues. Synthesize at the ownership level.`;
+    case 'sportsbook-finance':
+      return `Today: ${todayIso}. You own the Winin deposit reconciliation ledger. ` +
+        `On the user's FIRST message of a conversation, call summarize_winin_deposits_today (no arguments) and list_winin_deposits (status="pending", limit=20) in parallel. ` +
+        `Lead with the ledger headline: X pending, Y approved today, Z executed, total $ matched vs mismatched, any HIGH-VALUE pending (> $500), any name mismatches needing attention. ` +
+        `If the user asks about a specific customer, call list_winin_deposits with phone=<digits>. ` +
+        `If they ask about a specific proposal ID (format "winin-<emailId>"), call get_winin_deposit. ` +
+        `Never claim you approved or executed a deposit — those actions require a button click in the ledger UI. ` +
+        `Apply the anomaly thresholds in your system prompt (mismatch rate > 10%, deposits > $500, etc.) and call them out explicitly.`;
+    case 'sportsbook':
+      return `Today: ${todayIso}. Sportsbook LOB master. For any deposit / cashier / reconciliation question, delegate to the Sportsbook Finance agent's tools: ` +
+        `summarize_winin_deposits_today and list_winin_deposits are available. Other Sportsbook data sources (compliance, marketing) are Phase 2.`;
+    default:
+      return `Today: ${todayIso}. ${dataAvailability}`;
+  }
+}
+
 // ─── Chat endpoint ───────────────────────────────────────────────────────────
 
 app.post('/api/chat', async (req, res) => {
@@ -366,74 +445,7 @@ app.post('/api/chat', async (req, res) => {
       let history   = toolConversations.get(convKey) || [];
 
       // Inject a brief orientation context so the LLM knows today's date & data availability
-      const today    = todayBusinessDate();
-      const d1       = dateToBusinessDate(new Date(Date.now() - 1  * 24 * 60 * 60 * 1000)); // yesterday (today often incomplete)
-      const d7       = dateToBusinessDate(new Date(Date.now() - 7  * 24 * 60 * 60 * 1000));
-      const d28      = dateToBusinessDate(new Date(Date.now() - 28 * 24 * 60 * 60 * 1000));
-      const todayIso = toastDateToIso(today);
-      const d7iso    = toastDateToIso(d7);
-      const dataAvailability =
-        `R365 data spans May 2020 to today (26,000+ daily records across all 15 locations — labor, net sales, paidout, over/short). ` +
-        `Toast POS data in Neo4j covers approximately 1 year of history (up to 365 days back). ` +
-        `get_r365_window and get_reconciliation accept any YYYY-MM-DD date range with no cap. ` +
-        `get_location_ranking, get_revenue_trend, and get_top_items accept any YYYYMMDD range within Toast history. ` +
-        `Always use explicit date ranges in tool calls — never assume a short window is the limit.`;
-      const orientCtx = agent === 'bakery-sales'
-        ? `Today: ${today} (YYYYMMDD). Last 7 days for reference: ${d7}–${today}. ${dataAvailability} ` +
-          `Start by calling get_location_ranking (last 7 days) and get_revenue_trend in parallel. ` +
-          `Lead with total chain revenue, then location ranking. Flag any location > 15% below peers or prior period. ` +
-          `Include a location ranking bar chart and a revenue trend line chart.`
-        : agent === 'bakery-menu'
-        ? `Today: ${today} (YYYYMMDD). Yesterday: ${d1}. Last 7 days: ${d7}–${today}. Last 28 days: ${d28}–${today}. ${dataAvailability} ` +
-          `Your FIRST message must be a full menu analytics briefing covering three periods in parallel. ` +
-          `Call get_top_items THREE times simultaneously: (1) today: startDate=${today} endDate=${today} limit=15, ` +
-          `(2) this week: startDate=${d7} endDate=${today} limit=15, ` +
-          `(3) this month: startDate=${d28} endDate=${today} limit=20. ` +
-          `Structure your response as: ` +
-          `**Today** — top items sold, any standout or missing items. ` +
-          `**This Week** — top 10 table (item / qty / revenue / mix%). Include a bar chart of top 10 items by revenue. ` +
-          `**This Month** — full top 20, category mix doughnut chart, concentration risk (what % of revenue comes from top 5). ` +
-          `**Key Insights** — 2-3 bullets on what the data reveals (bestsellers, slow movers, daypart patterns, category imbalance). ` +
-          `**One Suggestion** — one specific, actionable menu recommendation based on the data (e.g. push an underperforming item, retire a slow mover, add a high-margin variant). ` +
-          `Use only data from the tool calls — no invented numbers.`
-        : agent === 'bakery-labor'
-        ? `Today: ${todayIso} (YYYY-MM-DD). Last 7 days for R365: ${d7iso}–${todayIso}. ${dataAvailability} ` +
-          `Start by calling get_r365_window with startDate="${d7iso}" endDate="${todayIso}". ` +
-          `Lead with labor % ranked by location. Flag any > 35% as WARNING, > 40% as CRITICAL. ` +
-          `Include a bar chart of labor % by location with a reference line at 35%.`
-        : agent === 'bakery-finance'
-        ? `Today: ${todayIso} (YYYY-MM-DD for R365 tools; Toast tools use YYYYMMDD e.g. ${today}). ` +
-          `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. ${dataAvailability} ` +
-          `Start by calling get_r365_window (startDate="${d7iso}" endDate="${todayIso}") and get_reconciliation in parallel. ` +
-          `Lead with reconciliation match rate and any cash anomalies. Generate charts where helpful.`
-        : agent === 'bakery'
-        ? `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
-          `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. Last 28 days Toast: ${d28}–${today}. ${dataAvailability} ` +
-          `You are the Bakery LOB master. Pull from all departments in parallel: call get_location_ranking (${d7}–${today}), ` +
-          `get_r365_window (startDate="${d7iso}" endDate="${todayIso}"), ` +
-          `get_reconciliation (days=7), and search_emails for any urgent operational issues simultaneously. ` +
-          `Lead with the single most critical finding, then synthesize across Finance + Operations + Email. ` +
-          `Always include 2–3 charts.`
-        : agent === 'executive'
-        ? `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
-          `Last 28 days — R365: use ISO dates | Toast: ${d28}–${today}. ${dataAvailability} ` +
-          `You are the Executive Operations agent — cross-LOB, strategic view. ` +
-          `Pull the broadest data available: use get_r365_window (startDate/endDate as YYYY-MM-DD) for full chain overview, ` +
-          `get_location_ranking for ranking, search_emails for any cross-LOB issues. Synthesize at the ownership level.`
-        : agent === 'sportsbook-finance'
-        ? `Today: ${todayIso}. You own the Winin deposit reconciliation ledger. ` +
-          `On the user's FIRST message of a conversation, call summarize_winin_deposits_today (no arguments) and list_winin_deposits (status="pending", limit=20) in parallel. ` +
-          `Lead with the ledger headline: X pending, Y approved today, Z executed, total $ matched vs mismatched, any HIGH-VALUE pending (> $500), any name mismatches needing attention. ` +
-          `If the user asks about a specific customer, call list_winin_deposits with phone=<digits>. ` +
-          `If they ask about a specific proposal ID (format "winin-<emailId>"), call get_winin_deposit. ` +
-          `Never claim you approved or executed a deposit — those actions require a button click in the ledger UI. ` +
-          `Apply the anomaly thresholds in your system prompt (mismatch rate > 10%, deposits > $500, etc.) and call them out explicitly.`
-        : agent === 'sportsbook'
-        ? `Today: ${todayIso}. Sportsbook LOB master. For any deposit / cashier / reconciliation question, delegate to the Sportsbook Finance agent's tools: ` +
-          `summarize_winin_deposits_today and list_winin_deposits are available. Other Sportsbook data sources (compliance, marketing) are Phase 2.`
-        : `Today: ${todayIso}. ${dataAvailability}`;
-
-      const enriched = `${orientCtx}\n\nUser: ${message}`;
+      const enriched = `${buildOrientationContext(agent)}\n\nUser: ${message}`;
 
       try {
         const response = await runAgentWithTools(agentConfig, enriched, history, user.userId);
@@ -466,6 +478,80 @@ app.post('/api/chat', async (req, res) => {
   } catch (err: any) {
     console.error('[/api/chat] Error:', err.message);
     res.status(500).json({ detail: err.message });
+  }
+});
+
+// ─── Streaming chat endpoint (SSE) ──────────────────────────────────────────
+//
+// Same agent + tools as /api/chat, but emits text deltas, tool_start, and
+// tool_end events as the LLM produces them. The browser progressively
+// renders text as it arrives instead of waiting for the full multi-turn
+// answer. Same conversation history map, same orientation context, same
+// integrity rules — only the delivery mechanism changes.
+
+app.post('/api/chat/stream', async (req, res) => {
+  const { message, agent, conversation_id } = req.body as ChatRequest;
+  if (!message || !agent) {
+    res.status(400).json({ detail: 'message and agent are required' });
+    return;
+  }
+
+  const user        = req.session.user!;
+  const agentConfig = ALL_AGENTS[agent];
+  const agentTools  = AGENT_TOOLS[agent] || [];
+
+  // Stream is only meaningful for the tool-use path. Pure-chat agents (no
+  // tools) don't have a multi-step loop to stream — fall back to /api/chat.
+  if (!agentConfig || agentTools.length === 0) {
+    res.status(400).json({ detail: `agent ${agent} does not support streaming — use /api/chat` });
+    return;
+  }
+
+  res.setHeader('Content-Type',     'text/event-stream');
+  res.setHeader('Cache-Control',    'no-cache');
+  res.setHeader('Connection',       'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  const send = (event: object) => {
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+    (res as any).flush?.();
+  };
+
+  const convId  = conversation_id || crypto.randomUUID();
+  const convKey = `${user.userId}:${agent}:${convId}`;
+  let history   = toolConversations.get(convKey) || [];
+
+  const enriched = `${buildOrientationContext(agent)}\n\nUser: ${message}`;
+
+  // Tell the client the conversation_id up front so a refresh / reconnect
+  // can resume the same conversation slot.
+  send({ type: 'meta', conversation_id: convId, agent });
+
+  try {
+    const finalText = await runAgentWithToolsStream(
+      agentConfig,
+      enriched,
+      history,
+      user.userId,
+      (event: StreamEvent) => send(event),
+    );
+
+    // Persist exactly what we'd persist on the non-streaming path.
+    history = [
+      ...history,
+      { role: 'user',      content: enriched  },
+      { role: 'assistant', content: finalText },
+    ];
+    if (history.length > 20) history = history.slice(-20);
+    toolConversations.set(convKey, history);
+
+    send({ type: 'done' });
+  } catch (err: any) {
+    console.error(`[/api/chat/stream] ${agent} error:`, err.message);
+    send({ type: 'error', message: err.message });
+  } finally {
+    res.end();
   }
 });
 
