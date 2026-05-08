@@ -1741,6 +1741,193 @@ export async function probeDepositWrite(
 //   - So we bypass qe() and go straight to PUT. Same endpoint R365 uses,
 //     just no SaveTransaction (which is journal-level; deposit is form-level).
 //
+// ─── Reusable: write Deposit1 to a single form on an already-logged-in page ──
+//
+// Same write logic as saveDSSDeposits' inner loop, but takes an existing Page
+// — no browser launch, no login, no grid scrape. Used by approveViaVision to
+// fund the form's Deposit1 field BEFORE the vision agent clicks Approve, so
+// R365 doesn't lock in an unrecorded-cash-deposit shortage. Written as a
+// shared primitive so saveDSSDeposits' bulk path and the per-row commit path
+// take exactly the same accounting actions.
+//
+// Behaviour:
+//   • If form is broken (validationMessage, null model, null transactionId) → reject
+//   • If current Deposit1 + dm_TotalDeposit already match `deposit` to the cent → no-op success
+//   • Otherwise: PUT the model with Deposit1, dm_TotalDeposit, dm_totaldeposit_Base = deposit,
+//     verify with a fresh GET, return ok + the values R365 echoed back
+//
+// Returns ok=false with reason on any failure mode; never throws.
+
+export interface DepositWriteResult {
+  ok:                boolean;
+  reason:            string;
+  writtenDeposit:    number;
+  echoedDeposit:     number | null;
+  echoedTotalDeposit: number | null;
+  echoedOverShort:   number | null;
+  noop:              boolean;            // true when Deposit1 already correct
+  journalBalanced:   boolean | null;
+  journalDelta:      number | null;
+  depositLineFound:  boolean | null;
+}
+
+export async function writeDepositInPlace(
+  page:    Page,
+  formUrl: string,
+  deposit: number,
+): Promise<DepositWriteResult> {
+  const empty: DepositWriteResult = {
+    ok: false, reason: '', writtenDeposit: deposit,
+    echoedDeposit: null, echoedTotalDeposit: null, echoedOverShort: null,
+    noop: false, journalBalanced: null, journalDelta: null, depositLineFound: null,
+  };
+
+  await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+  await page.waitForTimeout(2_500);
+  const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+  if (!frame) return { ...empty, reason: 'iframe did not load' };
+
+  const formId = formUrl.split('/').pop()!;
+
+  // 1. GET form
+  const getResp = await frame.evaluate(async (id) => {
+    const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+      credentials: 'include',
+      headers:     { Accept: 'application/json' },
+    });
+    if (!r.ok) return { __error: `HTTP ${r.status}` };
+    return await r.json();
+  }, formId).catch(err => ({ __error: err?.message ?? String(err) }));
+  if ((getResp as any).__error) return { ...empty, reason: `form GET failed: ${(getResp as any).__error}` };
+
+  const respBody = getResp as any;
+  const formValidation = respBody?.validation?.validationMessage;
+  if (formValidation || respBody.model == null || respBody.transactionId == null) {
+    return { ...empty, reason: `R365 form is broken: ${formValidation || 'model/transactionId is null'}` };
+  }
+
+  const model = { ...respBody.model };
+  if (!model.Id) return { ...empty, reason: 'form GET returned no model.Id' };
+
+  const currentDeposit      = Number(model.Deposit1) || 0;
+  const currentTotalDeposit = Number(model.dm_TotalDeposit) || 0;
+  if (Math.abs(currentDeposit - deposit) < 0.01 && Math.abs(currentTotalDeposit - deposit) < 0.01) {
+    return {
+      ...empty,
+      ok:                  true,
+      noop:                true,
+      reason:              `Deposit1 already $${currentDeposit.toFixed(2)} (no change needed)`,
+      echoedDeposit:       currentDeposit,
+      echoedTotalDeposit:  currentTotalDeposit,
+      echoedOverShort:     Number(model.dm_OverShort) || 0,
+    };
+  }
+
+  // 2. Mutate model — same fields saveDSSDeposits writes (proven safe via
+  // probeDepositWrite on Bird Road 2026-04-24). dm_OverShort is intentionally
+  // left alone — R365 auto-recalculates it from dm_TotalDeposit.
+  const userId = model.userId || model.dm_UserId || model.UserId
+               || 'b0c1b456-c561-4869-b044-ee493814437a';
+  model.Deposit1             = deposit;
+  model.dm_TotalDeposit      = deposit;
+  model.dm_totaldeposit_Base = deposit;
+
+  // 3. PUT
+  const putResp = await frame.evaluate(async (args) => {
+    const { id, userId, model } = args as any;
+    const r = await fetch(`/ServiceStack/DailySalesSummaries`, {
+      method:      'PUT',
+      credentials: 'include',
+      headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body:        JSON.stringify({ Id: id, userId, dailySalesSummary: model }),
+    });
+    const text = await r.text();
+    let parsed: any = null;
+    try { parsed = JSON.parse(text); } catch {}
+    return {
+      status:            r.status,
+      validationMessage: parsed?.validation?.validationMessage ?? null,
+      echoDeposit:       parsed?.model?.Deposit1 ?? null,
+      echoTotalDeposit:  parsed?.model?.dm_TotalDeposit ?? null,
+      echoOverShort:     parsed?.model?.dm_OverShort ?? null,
+      rawSnippet:        text.slice(0, 400),
+    };
+  }, { id: formId, userId, model });
+
+  if (putResp.status !== 200) return { ...empty, reason: `PUT status=${putResp.status} body=${putResp.rawSnippet}` };
+  if (putResp.validationMessage) return { ...empty, reason: `R365 validation: ${putResp.validationMessage}` };
+  if (Math.abs((Number(putResp.echoDeposit) || 0) - deposit) > 0.01) {
+    return { ...empty, reason: `PUT echo Deposit1=${putResp.echoDeposit}, expected ${deposit}` };
+  }
+
+  // 4. Verify with a fresh GET — both Deposit1 and dm_TotalDeposit must
+  // reflect the write. The grid/report layer reads dm_TotalDeposit, so if
+  // only Deposit1 sticks the books appear right on the form but wrong on
+  // every report.
+  await page.waitForTimeout(400);
+  const verify = await frame.evaluate(async (id) => {
+    const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+      credentials: 'include',
+      headers:     { Accept: 'application/json' },
+    });
+    if (!r.ok) return { __error: `HTTP ${r.status}` };
+    return await r.json();
+  }, formId).catch(err => ({ __error: err?.message ?? String(err) }));
+  if ((verify as any).__error) return { ...empty, reason: `verify GET failed: ${(verify as any).__error}` };
+  const verifyModel = (verify as any).model || {};
+  if (Math.abs((Number(verifyModel.Deposit1) || 0) - deposit) > 0.01) {
+    return { ...empty, reason: `post-PUT GET shows Deposit1=${verifyModel.Deposit1}, expected ${deposit}` };
+  }
+  if (Math.abs((Number(verifyModel.dm_TotalDeposit) || 0) - deposit) > 0.01) {
+    return { ...empty, reason: `post-PUT GET shows dm_TotalDeposit=${verifyModel.dm_TotalDeposit}, expected ${deposit}` };
+  }
+
+  // 5. Optional journal coherence sanity (non-fatal — surfaces in result)
+  let journalBalanced: boolean | null = null;
+  let journalDelta:    number | null = null;
+  let depositLineFound: boolean | null = null;
+  try {
+    const txId = respBody.transactionId;
+    const journalRaw = await frame.evaluate(async (id) => {
+      const r = await fetch(`/ServiceStack/GetTransactionDetails`, {
+        method:      'POST',
+        credentials: 'include',
+        headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body:        JSON.stringify({ transactionId: id }),
+      });
+      if (!r.ok) return { __error: `HTTP ${r.status}` };
+      return await r.json();
+    }, txId);
+    if (!(journalRaw as any).__error) {
+      const lines: any[] = Array.isArray(journalRaw) ? journalRaw : [];
+      const totalDebit  = lines.reduce((s, l) => s + (Number(l.debit)  || 0), 0);
+      const totalCredit = lines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
+      journalDelta = Math.round((totalDebit - totalCredit) * 100) / 100;
+      journalBalanced = Math.abs(journalDelta) < 0.01;
+      depositLineFound = lines.some(l => {
+        const name    = String(l.name    || '').toLowerCase();
+        const comment = String(l.comment || '').toLowerCase();
+        const debit   = Number(l.debit) || 0;
+        return (name.includes('deposit 1') || comment.includes('deposit 1'))
+            && Math.abs(debit - deposit) < 0.50;
+      });
+    }
+  } catch { /* journal probe is informational */ }
+
+  return {
+    ok:                 true,
+    reason:             `Deposit1=$${deposit.toFixed(2)} written and verified (was $${currentDeposit.toFixed(2)})`,
+    writtenDeposit:     deposit,
+    echoedDeposit:      Number(verifyModel.Deposit1)       || 0,
+    echoedTotalDeposit: Number(verifyModel.dm_TotalDeposit) || 0,
+    echoedOverShort:    Number(verifyModel.dm_OverShort)   || 0,
+    noop:               false,
+    journalBalanced,
+    journalDelta,
+    depositLineFound,
+  };
+}
+
 // Returns saved/failed/reasons in the same shape as approveDSSEntries so it
 // plugs into the same audit-log pipeline.
 export async function saveDSSDeposits(

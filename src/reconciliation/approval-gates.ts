@@ -48,7 +48,8 @@ export type GateReasonCode =
   | 'broken_form'
   | 'no_dss_row'
   | 'no_toast_data'
-  | 'unmapped_location';
+  | 'unmapped_location'
+  | 'deposit_write_failed';
 
 export interface AccountingDiagnostics {
   // R365 side
