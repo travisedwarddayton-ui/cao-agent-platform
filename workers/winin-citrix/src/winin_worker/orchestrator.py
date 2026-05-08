@@ -247,6 +247,42 @@ def run_execute_once(
         client.login()
         client.launch_iwcs()
 
+        # ── G-4: operator-role startup guard ────────────────────────────
+        # When configured, probe a known-good customer to confirm the
+        # bot's IWCS operator account actually has Adjust Balance +
+        # Manage Vouchers visibility. Refuse to enter execute mode if
+        # not — every approved row gets recorded as failed with a clear
+        # message rather than discovering the misconfig row-by-row.
+        if cfg.execute_enabled and cfg.operator_role_check_phone:
+            log.info("execute: running operator-role guard against test phone %s",
+                     cfg.operator_role_check_phone)
+            role = client.verify_operator_role(cfg.operator_role_check_phone)
+            if not role.ok:
+                err_msg = (
+                    f"operator role insufficient — adjust_balance_visible="
+                    f"{role.adjust_balance_visible}, manage_vouchers_visible="
+                    f"{role.manage_vouchers_visible}. {role.error or role.notes}"
+                )
+                log.error("execute: %s — refusing all %d approved rows",
+                          err_msg, len(approved))
+                for prop in approved:
+                    pid = prop["_id"]
+                    try:
+                        cao.record_execution(pid, {
+                            "txId":               _tx_id(pid),
+                            "balanceBefore":      None,
+                            "balanceAfter":       None,
+                            "voucherApplied":     None,
+                            "evidenceScreenshot": None,
+                            "error":              err_msg,
+                        })
+                        stats.executed_failed += 1
+                    except CAOApiError as api_err:
+                        stats.api_errors += 1
+                        log.error("execute: also failed to record role-check failure for %s: %s",
+                                  pid, api_err)
+                return stats
+
         for prop in approved:
             pid        = prop["_id"]
             extracted  = prop.get("extracted") or {}
