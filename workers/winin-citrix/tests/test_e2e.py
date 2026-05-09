@@ -122,6 +122,28 @@ def test_vision_driven_ingest(
         "vision agent should have read $45 from the canvas"
     assert d1["match"]["overall"] == "match"
 
+    # D-005: every proposal must carry the canonical Reason on the
+    # extracted block. The format is "<source> M/D/YYYY h<MM><am|pm>
+    # <nickname>" with the operator nickname defaulting to "Dev"
+    # when WININ_OPERATOR_NICKNAME is unset (this test does not set it).
+    # Source is "ATH Movil" — the only branch the parser supports today.
+    for pid, doc in by_id.items():
+        ex = doc["extracted"]
+        assert ex.get("source") == "ATH Movil", (
+            f"{pid}: expected source='ATH Movil', got {ex.get('source')!r}"
+        )
+        dr = ex.get("defaultReason")
+        assert isinstance(dr, str) and dr, (
+            f"{pid}: defaultReason must be a non-empty string; got {dr!r}"
+        )
+        assert dr.startswith("ATH Movil "), (
+            f"{pid}: defaultReason must start with the source label; got {dr!r}"
+        )
+        assert dr.endswith(" Dev"), (
+            f"{pid}: defaultReason must end with the operator nickname 'Dev' "
+            f"(WININ_OPERATOR_NICKNAME default); got {dr!r}"
+        )
+
     # em-0002: first-deposit with promo, known customer, zero balance
     d2 = by_id["winin-em-0002"]
     assert d2["extracted"]["isFirstDeposit"] is True
