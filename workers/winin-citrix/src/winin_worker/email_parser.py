@@ -24,6 +24,12 @@ class ExtractedDeposit:
     promo_code:       Optional[str]
     is_first_deposit: bool
     raw_message:      str           # the free-text portion of the email
+    # Deposit source label, lifted into the canonical IWCS Reason string
+    # (D-005) — e.g. "ATH Movil 4/22/2026 821am Dev". Both legacy and real
+    # ATH-Móvil shapes resolve to "ATH Movil" today; future Cash App
+    # parser branch (G-5 follow-up) will set this to "Cash App". Carries
+    # a default so existing callers / fixtures don't have to set it.
+    source:           str = "ATH Movil"
 
     def to_cao_payload(self) -> dict:
         """Shape expected by POST /api/winin/deposits extracted field."""
@@ -34,6 +40,7 @@ class ExtractedDeposit:
             "promoCode":       self.promo_code,
             "isFirstDeposit":  self.is_first_deposit,
             "rawMessage":      self.raw_message,
+            "source":          self.source,
         }
 
 
