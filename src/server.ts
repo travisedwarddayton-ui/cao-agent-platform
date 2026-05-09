@@ -34,11 +34,15 @@ import { searchR365 } from './r365/embeddings.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, toastDateToIso } from './r365/scraper.js';
 import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
-import { runDSSWorkflow, approveDSSEntries } from './reconciliation/dss-workflow.js';
+import { runDSSWorkflow } from './reconciliation/dss-workflow.js';
 import {
   checkLocationStrictZero,
   type StrictZeroResult,
 } from './reconciliation/strict_zero_check.js';
+import { chromium } from 'playwright';
+import { r365Login, getDSSFormUrls } from './reconciliation/dss-workflow.js';
+import { runDSSCommitGraph } from './reconciliation/dss-commit-graph.js';
+import { makeScreenshotSink } from './reconciliation/screenshot-sink.js';
 import {
   submitProposal as submitWininProposal,
   approveProposal as approveWininProposal,
@@ -1105,35 +1109,33 @@ app.get('/api/reconciliation/workflow/stream', async (req, res) => {
   }
 });
 
-// Approve & reconcile — runs the full DSS approval flow in R365.
+// Approve & reconcile — runs the full DSS approval flow in R365 via the
+// LangGraph commit path (vision-types deposit, vision-clicks Approve,
+// verifies post-state, auto-unapproves on any strict-zero violation).
+//
+// Why LangGraph and not the old approveDSSEntries backend-PUT:
+//   The 2026-05-09 commit-path refactor (see dss-commit-graph.ts header)
+//   replaced the backend-PUT path because it did NOT trigger R365's
+//   Kendo dirty-check, which is what creates the journal Deposit 1 line.
+//   On a row where the line didn't pre-exist, backend-PUT approval
+//   produced a phantom shortage. R365 also defends against this by
+//   responding with "No transactions exist for the specified DSS"
+//   (proven on Miramar 2026-05-08). The vision-typing path is the only
+//   way to approve cleanly.
 //
 // Two-stage gate:
-//   1. STRICT-ZERO PRE-CHECK (fast, no Playwright): re-validates each row
-//      against the production cash formula using the same data the
-//      candidates list uses. Refuses on any of:
-//         · location not mapped to Toast
-//         · no R365 row / row already Approved
-//         · no Toast data for the day
-//         · Toast net ≠ R365 net (to the cent)
-//         · totalDeposit blank
-//         · expected deposit ≠ actual deposit (to the cent)
-//         · recordedOS ≠ 0
-//      Locations that fail the gate skip Playwright entirely — their audit
-//      event is closed 'failed' with the gate's reason.
+//   1. FAST STRICT-ZERO PRE-CHECK (no Playwright): live Toast API call
+//      using the dashboard's same calc. Refuses obvious cases without
+//      burning a browser session. See strict_zero_check.ts.
+//   2. LANGGRAPH COMMIT (one Playwright session for all passing rows):
+//      runGate (isApprovable) → recordAudit → navigate → typeDeposit
+//      (vision) → visionApprove (vision) → verifyGrid → autoUnapprove
+//      on any post-state violation. The graph writes its own audit
+//      event per location.
 //
-//   2. FULL APPROVAL (approveDSSEntries): for locations that passed,
-//      Playwright logs in to R365 and runs GET form → GetTransaction →
-//      SaveTransaction(action="Approve") → PUT form (approvalStatus=2) →
-//      independent verify GET. The deposit value used is the GATE-COMPUTED
-//      expectedDeposit (Toast cashSales + signed entry adjustments), NOT
-//      the caller-supplied depositAmounts — that way the books always
-//      land on the production formula's exact value.
-//
-// Chain-of-custody: every approval attempt — bulk or per-row — writes an
-// event to `dss_approval_events` BEFORE Playwright runs (status='pending'),
-// then updates the same event after with status='saved' or 'failed'. Repeat
-// approvals for the same (date, location) create separate event documents
-// with attemptNumber=2,3,…  See src/reconciliation/audit_store.ts.
+// Chain-of-custody: gate-failed rows write a 'pending' event, then
+// 'failed' with the gate reason — Playwright never spins up. Passing
+// rows have their audit handled inside the graph.
 app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req, res) => {
   const { date, locations } = req.body as { date?: string; locations?: string[]; depositAmounts?: Record<string, number> };
   if (!locations || !Array.isArray(locations) || locations.length === 0) {
@@ -1148,9 +1150,6 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   const { recordApprovalAttempt, completeApprovalAttempt } = await import('./reconciliation/audit_store.js');
 
   // ── Stage 1: strict-zero pre-check (live Toast API per location) ──────────
-  // Same data path as the dashboard's runDSSWorkflow — payment-level cash
-  // from non-voided checks, plus signed cash-entry adjustments. One Toast
-  // round-trip per location; we run them in parallel.
   let gateResults: Record<string, StrictZeroResult> = {};
   try {
     const r365Rows = await getR365RowsInRange(targetDate, targetDate);
@@ -1169,14 +1168,12 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   }
 
   const passing = locations.filter(l => gateResults[l].ok);
-  const failed  = locations.filter(l => !gateResults[l].ok);
+  const refusedAtPreGate = locations.filter(l => !gateResults[l].ok);
 
-  // ── Pre-write one 'pending' audit event per location ──────────────────────
-  // We use the gate-computed expectedDeposit as the audit's depositAmount so
-  // the audit row records what we *intended* to write, regardless of whether
-  // the caller supplied a hint.
-  const eventByLocation: Record<string, string> = {};
-  for (const location of locations) {
+  // ── Audit for gate-refused rows: pre-write pending then close 'failed' ──
+  // We don't use the LangGraph audit for these — graph never runs.
+  const preGateEvents: Record<string, string> = {};
+  for (const location of refusedAtPreGate) {
     try {
       const eventId = await recordApprovalAttempt({
         date:             targetDate,
@@ -1189,71 +1186,114 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
         bulkBatchSize:    locations.length,
         depositAmount:    gateResults[location].expectedDeposit ?? null,
       });
-      eventByLocation[location] = eventId;
+      preGateEvents[location] = eventId;
+      await completeApprovalAttempt(eventId, 'failed', `pre-gate refused: ${gateResults[location].reason}`)
+        .catch(e => console.error(`[approve audit] failed to mark ${eventId} failed: ${e.message}`));
     } catch (auditErr: any) {
-      console.error(`[approve audit] failed to pre-write event for ${location}: ${auditErr.message}`);
+      console.error(`[approve audit] pre-gate audit write failed for ${location}: ${auditErr.message}`);
     }
   }
 
-  // ── Close out the gate-failed locations now, before Playwright launches ──
-  for (const location of failed) {
-    const eventId = eventByLocation[location];
-    if (!eventId) continue;
-    await completeApprovalAttempt(eventId, 'failed', `gate refused: ${gateResults[location].reason}`)
-      .catch(e => console.error(`[approve audit] failed to mark ${eventId} failed: ${e.message}`));
-  }
-
-  // ── Stage 2: full approval for passing rows ───────────────────────────────
-  // If nothing passed, return early without spinning up Playwright at all.
+  // If nothing passed pre-gate, return early without spinning Playwright.
   if (passing.length === 0) {
     const reasons: Record<string, string> = {};
-    for (const l of locations) reasons[l] = gateResults[l].reason;
+    for (const l of locations) reasons[l] = `pre-gate refused: ${gateResults[l].reason}`;
     res.json({
       saved:       [] as string[],
       failed:      locations,
       reasons,
       gate:        gateResults,
       bulkBatchId,
-      eventIds:    eventByLocation,
+      eventIds:    preGateEvents,
     });
     return;
   }
 
-  // Build the per-location depositAmounts map from the gate-computed expected
-  // value so R365's Deposit1 lands on exactly the production-formula number.
-  const depositAmounts: Record<string, number> = {};
-  for (const l of passing) depositAmounts[l] = gateResults[l].expectedDeposit!;
+  // ── Stage 2: LangGraph commit per passing location ────────────────────────
+  // One Playwright session for all locations — login once, reuse the page.
+  const sink = makeScreenshotSink();
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  });
+  const context = await browser.newContext({
+    viewport:  { width: 1440, height: 900 },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
+
+  const saved:    string[] = [];
+  const failed:   string[] = [...refusedAtPreGate];
+  const reasons:  Record<string, string> = {};
+  for (const l of refusedAtPreGate) reasons[l] = `pre-gate refused: ${gateResults[l].reason}`;
 
   try {
-    const result = await approveDSSEntries(targetDate, passing, depositAmounts);
+    await r365Login(page);
+    console.log(`[approve] logged in for date=${targetDate}`);
 
-    // Merge gate-failed locations into the result so the response covers the
-    // full requested set — same shape callers already understand.
-    for (const loc of failed) {
-      result.failed.push(loc);
-      result.reasons[loc] = `gate refused: ${gateResults[loc].reason}`;
-    }
+    const formUrls = await getDSSFormUrls(page, targetDate);
 
     for (const location of passing) {
-      const eventId = eventByLocation[location];
-      if (!eventId) continue;
-      const status = result.saved.includes(location) ? 'saved' as const : 'failed' as const;
-      const reason = result.reasons?.[location] || (status === 'failed' ? 'approve failed (no reason captured)' : null);
-      await completeApprovalAttempt(eventId, status, reason)
-        .catch(e => console.error(`[approve audit] failed to mark ${eventId} ${status}: ${e.message}`));
+      const formUrl = formUrls.get(location);
+      if (!formUrl) {
+        failed.push(location);
+        reasons[location] = `no DSS row found for ${targetDate} in R365 grid`;
+        // Audit this case manually (graph never starts without formUrl).
+        try {
+          const eventId = await recordApprovalAttempt({
+            date: targetDate, location,
+            approvedBy: user.userId, approvedByName: user.name || '', approvedByEmail: user.email || '',
+            source, bulkBatchId, bulkBatchSize: locations.length,
+            depositAmount: gateResults[location].expectedDeposit ?? null,
+          });
+          await completeApprovalAttempt(eventId, 'failed', reasons[location]);
+        } catch {}
+        continue;
+      }
+
+      try {
+        const graphResult = await runDSSCommitGraph({
+          date:                targetDate,
+          location,
+          formUrl,
+          user:                { userId: user.userId, name: user.name || '', email: user.email || '' },
+          page,
+          sink,
+          previewedAccounting: null,            // single-click flow — no preview snapshot to diff against
+          source,
+          bulkBatchId,
+          bulkBatchSize:       locations.length,
+        });
+
+        if (graphResult.outcome === 'saved') {
+          saved.push(location);
+          reasons[location] = graphResult.reason;
+          console.log(`[approve] ${location}: ✓ ${graphResult.reason}`);
+        } else {
+          failed.push(location);
+          reasons[location] = `commit refused (${graphResult.reasonCode}): ${graphResult.reason}`;
+          console.log(`[approve] ${location}: ✗ ${graphResult.reasonCode} — ${graphResult.reason.slice(0, 200)}`);
+        }
+      } catch (locErr: any) {
+        failed.push(location);
+        reasons[location] = `commit threw: ${locErr?.message ?? locErr}`;
+        console.error(`[approve] ${location}: threw — ${locErr?.message ?? locErr}`);
+      }
     }
 
-    res.json({ ...result, gate: gateResults, bulkBatchId, eventIds: eventByLocation });
+    res.json({ saved, failed, reasons, gate: gateResults, bulkBatchId });
   } catch (err: any) {
     console.error('[/api/reconciliation/workflow/approve] Error:', err.message);
-    // Mark only the *passing* events as failed — gate-failed events are
-    // already closed.
+    // Whatever didn't get processed counts as failed.
     for (const location of passing) {
-      const eventId = eventByLocation[location];
-      if (!eventId) continue;
-      await completeApprovalAttempt(eventId, 'failed', `playwright crashed: ${err.message}`).catch(() => {});
+      if (!saved.includes(location) && !failed.includes(location)) {
+        failed.push(location);
+        reasons[location] = `playwright session crashed: ${err.message}`;
+      }
     }
-    res.status(500).json({ error: err.message, gate: gateResults, bulkBatchId, eventIds: eventByLocation });
+    res.status(500).json({ error: err.message, saved, failed, reasons, gate: gateResults, bulkBatchId });
+  } finally {
+    await browser.close().catch(() => {});
   }
 });
 
