@@ -4232,27 +4232,59 @@ function buildReconResultsHtml(summary) {
         const depositAmt = e.depositEntered != null ? e.depositEntered : 0;
         const locSafe    = e.location.replace(/'/g, "\\'");
 
-        // Disable Approve when the underlying R365 row is in a broken state
-        // the platform's gate would refuse anyway. Specifically:
-        //   · journal totals not loadable (e.journalBalanced == null) →
-        //     R365's defensive invalidation is in effect (Miramar 2026-05-08
-        //     pattern); recovery is to delete the row in R365 + wait for
-        //     Connect Tool repoll.
-        //   · netSales mismatch — sources disagree; rule A3 says investigate,
-        //     don't auto-approve.
-        const journalBroken = e.journalBalanced == null;
-        const netMismatched = e.netSalesMatch === false;
-        const approveDisabled = journalBroken || netMismatched;
-        const disabledReason = journalBroken
-            ? 'R365 cannot load this row\'s journal totals — the row is in a broken state (likely after a failed prior approval). Delete it in R365\'s Daily Sales Summary list and wait ~30 min for Connect Tool to repoll from POS.'
-            : netMismatched
-            ? `Toast and R365 disagree on net sales — strict-zero refuses to approve until the source disagreement is resolved.`
-            : null;
+        // Disable Approve when the underlying R365 row is in a state the
+        // strict-zero gate or the LangGraph's verifyGrid will refuse anyway.
+        // Surfacing it pre-click saves a 60s round-trip through Playwright +
+        // vision agents on rows that structurally cannot post:
+        //
+        //   · journal totals not loadable (journalBalanced == null) →
+        //     R365's defensive invalidation; manual recovery (delete + Connect
+        //     Tool repoll). [Miramar 2026-05-08 pattern]
+        //   · journal D ≠ C (journalBalanced === false) — R365 internal
+        //     accounting error; cannot post.
+        //   · netSales mismatch — Toast vs R365 disagree (rule A3).
+        //   · |overShort| > $0.01 — manager's drawer count doesn't tie.
+        //     Per the LangGraph commit graph header, this is a strict-zero
+        //     violation enforced by verifyGrid + autoUnapprove post-typing.
+        //     Catching it pre-click skips the unapprove dance entirely.
+        //     [Bird Road 2026-05-07 pattern: cash equation ties but drawer
+        //     was −$20.03 short.]
+        const journalBroken    = e.journalBalanced == null;
+        const journalUnbal     = e.journalBalanced === false;
+        const netMismatched    = e.netSalesMatch === false;
+        const overShortNonzero = Math.abs(e.overShort || 0) >= 0.01;
+        const approveDisabled  = journalBroken || journalUnbal || netMismatched || overShortNonzero;
+
+        let disabledLabel = null;
+        let disabledReason = null;
+        if (journalBroken) {
+            disabledLabel  = 'Broken — recover in R365';
+            disabledReason = 'R365 cannot load this row\'s journal totals — the row is in a broken state (likely after a failed prior approval). Delete it in R365\'s Daily Sales Summary list and wait ~30 min for Connect Tool to repoll from POS.';
+        } else if (journalUnbal) {
+            disabledLabel  = 'Journal D ≠ C';
+            disabledReason = `R365 journal entry is internally unbalanced (D=${fmtCur(e.debitTotal)} ≠ C=${fmtCur(e.creditTotal)}). This is an R365 internal accounting error — fix in R365 before approving.`;
+        } else if (netMismatched) {
+            disabledLabel  = 'Net mismatch';
+            disabledReason = `Toast (${fmtCur(e.toastNetSales)}) and R365 (${fmtCur(e.r365NetSales)}) disagree on net sales — strict-zero refuses until the source disagreement is resolved.`;
+        } else if (overShortNonzero) {
+            const sign = e.overShort < 0 ? '−' : '+';
+            disabledLabel  = `Drawer ${sign}${fmtCur(Math.abs(e.overShort))} — investigate at store`;
+            disabledReason = `Manager's drawer count is ${fmtCur(e.overShort)} off-zero. The cash equation may tie at the deposit level, but per the strict-zero rule, a non-zero overShort means store-level cash didn't tie. Investigate at the store (likely an unrecorded PAY_OUT, miscount, or actual shortage). Approving via the platform would auto-unapprove on verifyGrid anyway.`;
+        }
+
+        // Show overShort inline so it's visible even on rows that ARE
+        // approvable (overShort=0). Same column as the journal cell.
+        const overShortCell = overShortNonzero
+            ? `<div style="font-size:0.72rem;color:#ff6b6b;margin-top:2px">⚠ overShort: ${e.overShort < 0 ? '−' : '+'}${fmtCur(Math.abs(e.overShort))}</div>`
+            : (e.overShort === 0
+                ? `<div style="font-size:0.7rem;color:#00b894;opacity:0.7;margin-top:2px">overShort: $0.00 ✓</div>`
+                : '');
+
         const approveButton = approveDisabled
             ? `<button disabled
                 title="${disabledReason}"
                 style="background:rgba(255,107,107,0.15);color:#ff6b6b;border:1px solid rgba(255,107,107,0.3);border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:not-allowed;white-space:nowrap;opacity:0.7">
-                ${journalBroken ? 'Broken — recover in R365' : 'Net mismatch'}
+                ${disabledLabel}
               </button>`
             : `<button onclick="approveLocation('${locSafe}', '${date}', ${depositAmt}, this)"
                 title="Runs the strict-zero gate, then fully reconciles the row in R365 (vision-types deposit, vision-clicks Approve, verifies post-state). Refuses if the books don't tie to the cent."
@@ -4267,7 +4299,7 @@ function buildReconResultsHtml(summary) {
                         <td style="padding:8px;text-align:right">${fmtCur(e.toastNetSales)}</td>
                         <td style="padding:8px;text-align:center">${matchIcon}</td>
                         <td style="padding:8px;text-align:right">${fmtCur(e.depositEntered)}</td>
-                        <td style="padding:8px;text-align:left;white-space:nowrap">${journalCell} ${coherenceCell}</td>
+                        <td style="padding:8px;text-align:left;white-space:nowrap">${journalCell} ${coherenceCell}${overShortCell}</td>
                         <td style="padding:8px;text-align:right">${approveButton}</td>
                     </tr>`;
 
