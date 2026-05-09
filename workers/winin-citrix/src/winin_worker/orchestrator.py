@@ -25,6 +25,7 @@ from typing import Optional
 
 from .cao_client      import CAOClient, CAOApiError
 from .citrix_client   import CitrixClient, WalletRecord
+from .coherence       import check_amount_coherence
 from .config          import Config
 from .promo_catalog   import lookup_voucher, voucher_amount_for
 from .email_parser    import parse as parse_email, EmailParseError, ExtractedDeposit
@@ -384,6 +385,41 @@ def run_execute_once(
                     stats.api_errors += 1
                     log.error("execute: also failed to record failure for %s: %s", pid, api_err)
                 continue
+
+            # ── Strict-zero coherence gate ──────────────────────────────────
+            # The IWCS-internal delta check inside deposit() compares the
+            # balance change against the amount we asked for (which is
+            # approvedAmount, possibly an operator override). The
+            # coherence gate is stricter: it compares the balance change
+            # against extracted.amount — the email's stated value, the
+            # customer's intent. Strict-zero applies here per
+            # `feedback_cao_strict_zero_accounting`. Any non-zero
+            # divergence flips the row to 'failed' even when deposit()
+            # claimed success — the deposit posted, but the audit trail
+            # records that books did not close and reconciliation is
+            # required.
+            if (
+                outcome.error is None
+                and outcome.balance_before is not None
+                and outcome.balance_after is not None
+            ):
+                email_amount = extracted.get("amount")
+                if isinstance(email_amount, (int, float)):
+                    moved = round(outcome.balance_after - outcome.balance_before, 2)
+                    coherence = check_amount_coherence(
+                        email_amount     = float(email_amount),
+                        deposited_amount = moved,
+                    )
+                    if not coherence.ok:
+                        log.warning(
+                            "execute: %s coherence failed (delta=%+.2f) — %s",
+                            pid, coherence.delta, coherence.reason,
+                        )
+                        # Re-build the outcome with the coherence reason
+                        # as the error. DepositOutcome is frozen, so use
+                        # dataclasses.replace.
+                        from dataclasses import replace as _replace
+                        outcome = _replace(outcome, error=coherence.reason)
 
             # ── FTDM voucher issuance (D-007 + D-008) ──────────────────────
             # Triggered when the email was flagged as a first deposit AND
