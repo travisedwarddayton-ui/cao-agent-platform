@@ -4232,6 +4232,34 @@ function buildReconResultsHtml(summary) {
         const depositAmt = e.depositEntered != null ? e.depositEntered : 0;
         const locSafe    = e.location.replace(/'/g, "\\'");
 
+        // Disable Approve when the underlying R365 row is in a broken state
+        // the platform's gate would refuse anyway. Specifically:
+        //   · journal totals not loadable (e.journalBalanced == null) →
+        //     R365's defensive invalidation is in effect (Miramar 2026-05-08
+        //     pattern); recovery is to delete the row in R365 + wait for
+        //     Connect Tool repoll.
+        //   · netSales mismatch — sources disagree; rule A3 says investigate,
+        //     don't auto-approve.
+        const journalBroken = e.journalBalanced == null;
+        const netMismatched = e.netSalesMatch === false;
+        const approveDisabled = journalBroken || netMismatched;
+        const disabledReason = journalBroken
+            ? 'R365 cannot load this row\'s journal totals — the row is in a broken state (likely after a failed prior approval). Delete it in R365\'s Daily Sales Summary list and wait ~30 min for Connect Tool to repoll from POS.'
+            : netMismatched
+            ? `Toast and R365 disagree on net sales — strict-zero refuses to approve until the source disagreement is resolved.`
+            : null;
+        const approveButton = approveDisabled
+            ? `<button disabled
+                title="${disabledReason}"
+                style="background:rgba(255,107,107,0.15);color:#ff6b6b;border:1px solid rgba(255,107,107,0.3);border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:not-allowed;white-space:nowrap;opacity:0.7">
+                ${journalBroken ? 'Broken — recover in R365' : 'Net mismatch'}
+              </button>`
+            : `<button onclick="approveLocation('${locSafe}', '${date}', ${depositAmt}, this)"
+                title="Runs the strict-zero gate, then fully reconciles the row in R365 (vision-types deposit, vision-clicks Approve, verifies post-state). Refuses if the books don't tie to the cent."
+                style="background:#00b894;color:#0c0f14;border:none;border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:pointer;white-space:nowrap">
+                Approve
+              </button>`;
+
         html += `
                     <tr style="border-bottom:1px solid rgba(255,255,255,0.05)" id="recon-row-${e.location.replace(/\s+/g,'-')}">
                         <td style="padding:8px;font-weight:700">${e.location}</td>
@@ -4240,13 +4268,7 @@ function buildReconResultsHtml(summary) {
                         <td style="padding:8px;text-align:center">${matchIcon}</td>
                         <td style="padding:8px;text-align:right">${fmtCur(e.depositEntered)}</td>
                         <td style="padding:8px;text-align:left;white-space:nowrap">${journalCell} ${coherenceCell}</td>
-                        <td style="padding:8px;text-align:right">
-                            <button onclick="approveLocation('${locSafe}', '${date}', ${depositAmt}, this)"
-                                title="Runs the strict-zero gate, then fully reconciles the row in R365 (deposit posted + approval status flipped). Refuses if the books don't tie to the cent."
-                                style="background:#00b894;color:#0c0f14;border:none;border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:pointer;white-space:nowrap">
-                                Approve
-                            </button>
-                        </td>
+                        <td style="padding:8px;text-align:right">${approveButton}</td>
                     </tr>`;
 
         if (e.flags && e.flags.length > 0) {
