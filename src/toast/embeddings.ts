@@ -219,13 +219,99 @@ export async function backfillAllOrderEmbeddings(
 }
 
 /**
- * Semantic search across all orders.
- * Examples: "busy Saturday mornings in Islamorada", "large group dine-in orders"
+ * Semantic search across all Toast orders with optional structured filters.
+ *
+ * Hybrid retrieval (matches the searchR365 pattern): a wide vector pool is
+ * post-filtered by date range / location, then capped at topK. Default topK
+ * is 100 so chain-wide charts and ranking views can be answered from a
+ * single retrieval without the agent fanning out across locations.
+ *
+ * `dateFrom` / `dateTo` are YYYYMMDD integers (matches Toast businessDate).
+ * `location` is the exact canonical location name.
+ *
+ * Examples: "busy Saturday mornings", { dateFrom: 20260501, location: 'Islamorada' }
+ *           "large group dine-in orders" (no filters → pure vector)
  */
+export interface SearchOrdersOptions {
+  topK?:     number;       // default 100, max 500
+  dateFrom?: number;       // YYYYMMDD inclusive
+  dateTo?:   number;       // YYYYMMDD inclusive
+  location?: string;       // exact canonical location name
+}
+
 export async function searchOrders(
   queryText: string,
-  topK = 20
+  opts: SearchOrdersOptions | number = {},
 ): Promise<Array<{ guid: string; location: string; date: number; revenue: number; items: string[]; score: number }>> {
+  // Backwards-compat: callers that passed bare topK still work.
+  const o: SearchOrdersOptions = typeof opts === 'number' ? { topK: opts } : opts;
+  const topK = Math.max(1, Math.min(o.topK ?? 100, 500));
+
+  // ── Retrieval mode dispatch — same shape as searchR365 ────────────────
+  //
+  // location set:    skip vector. Single-store filters make vector-then-
+  //                  WHERE starve (e.g. Islamorada has 1.3% of chain
+  //                  orders — top-20k chain-wide vector for "high tip
+  //                  dine-in" returns 0 Islamorada rows). Users want
+  //                  recent rows in-scope, not similarity outliers.
+  // date-range only: hybrid (vector + post-WHERE).
+  // no filters:      pure vector.
+  //
+  // The "score" field is held to 1.0 in the structured branch so the
+  // caller doesn't branch on whether ranking is meaningful.
+
+  if (o.location) {
+    return query(`
+      MATCH (o:ToastOrder)
+      WHERE o.locationName = $location
+        AND NOT o.voided
+        AND ($dateFrom IS NULL OR o.businessDate >= $dateFrom)
+        AND ($dateTo   IS NULL OR o.businessDate <= $dateTo)
+      RETURN o.guid           AS guid,
+             o.locationName   AS location,
+             o.businessDate   AS date,
+             o.totalAmount    AS revenue,
+             o.topItems       AS items,
+             o.source         AS source,
+             o.diningOption   AS diningOption,
+             1.0              AS score
+      ORDER BY o.businessDate DESC
+      LIMIT $topK
+    `, {
+      topK:     neo4j.int(topK),
+      location: o.location,
+      dateFrom: o.dateFrom != null ? neo4j.int(o.dateFrom) : null,
+      dateTo:   o.dateTo   != null ? neo4j.int(o.dateTo)   : null,
+    });
+  }
+
+  // Vector path (with optional date filter).
+  const hasDateFilter = !!(o.dateFrom || o.dateTo);
+  const poolSize = hasDateFilter
+    ? 20_000  // ~4% of the ~488k Toast corpus; ample for any date scope
+    : Math.min(Math.max(topK * 5, 500), 5_000);
+
   const queryVector = await generateQueryEmbedding(queryText);
-  return query(TOAST_QUERIES.semanticSearchOrders, { topK: neo4j.int(topK), queryVector });
+  return query(`
+    CALL db.index.vector.queryNodes('toast_order_embedding', $poolSize, $queryVector)
+    YIELD node AS o, score
+    WHERE ($dateFrom IS NULL OR o.businessDate >= $dateFrom)
+      AND ($dateTo   IS NULL OR o.businessDate <= $dateTo)
+    RETURN o.guid           AS guid,
+           o.locationName   AS location,
+           o.businessDate   AS date,
+           o.totalAmount    AS revenue,
+           o.topItems       AS items,
+           o.source         AS source,
+           o.diningOption   AS diningOption,
+           score
+    ORDER BY score DESC
+    LIMIT $topK
+  `, {
+    poolSize: neo4j.int(poolSize),
+    topK:     neo4j.int(topK),
+    queryVector,
+    dateFrom: o.dateFrom != null ? neo4j.int(o.dateFrom) : null,
+    dateTo:   o.dateTo   != null ? neo4j.int(o.dateTo)   : null,
+  });
 }
