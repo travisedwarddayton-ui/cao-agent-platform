@@ -90,8 +90,10 @@ export interface CommitGraphInput {
   user:               { userId: string; name: string; email: string };
   page:               Page;
   sink:               ScreenshotSink;
-  /** Snapshot from the preview bundle. Commit refuses on any field drift. */
-  previewedAccounting: AccountingDiagnostics;
+  /** Snapshot from the preview bundle. Commit refuses on any field drift.
+   *  Pass `null` for the single-click approve flow (no separate preview);
+   *  the graph will skip drift detection in that case. */
+  previewedAccounting: AccountingDiagnostics | null;
   /** UI path that triggered the commit. Recorded in the audit log. */
   source:             DSSApprovalSource;
   bulkBatchId?:       string | null;
@@ -145,7 +147,7 @@ const CommitState = Annotation.Root({
   location:            Annotation<string>(),
   formUrl:             Annotation<string>(),
   user:                Annotation<CommitGraphInput['user']>(),
-  previewedAccounting: Annotation<AccountingDiagnostics>(),
+  previewedAccounting: Annotation<AccountingDiagnostics | null>(),
   source:              Annotation<DSSApprovalSource>(),
   bulkBatchId:         Annotation<string | null>(),
   bulkBatchSize:       Annotation<number>(),
@@ -201,14 +203,20 @@ async function diffAgainstPreview(s: State): Promise<Partial<State>> {
       reason:     'internal: diffAgainstPreview ran without a gateResult',
     };
   }
-  const drift = diffAccounting(s.previewedAccounting, s.gateResult.diagnostics);
-  if (drift.length > 0) {
-    const lines = drift.map(d => `  ${String(d.field)}: preview=${JSON.stringify(d.preview)} commit=${JSON.stringify(d.commit)}`).join('\n');
-    return {
-      outcome:    'failed',
-      reasonCode: 'snapshot_drift',
-      reason:     `commit refused: ${drift.length} field(s) drifted between preview and commit — re-preview\n${lines}`,
-    };
+  // Single-click approve flow (no separate /preview call) passes
+  // previewedAccounting=null. Skip drift detection — there's nothing to
+  // drift from. The runGate node above already produced a fresh
+  // AccountingDiagnostics; that's our source of truth.
+  if (s.previewedAccounting != null) {
+    const drift = diffAccounting(s.previewedAccounting, s.gateResult.diagnostics);
+    if (drift.length > 0) {
+      const lines = drift.map(d => `  ${String(d.field)}: preview=${JSON.stringify(d.preview)} commit=${JSON.stringify(d.commit)}`).join('\n');
+      return {
+        outcome:    'failed',
+        reasonCode: 'snapshot_drift',
+        reason:     `commit refused: ${drift.length} field(s) drifted between preview and commit — re-preview\n${lines}`,
+      };
+    }
   }
   return {
     expectedDeposit: s.gateResult.diagnostics.fullDayDeposit ?? 0,
