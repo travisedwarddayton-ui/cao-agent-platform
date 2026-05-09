@@ -3,13 +3,14 @@
 // ─── Streaming chat helper ──────────────────────────────────────────────────
 // Reads an SSE stream from /api/chat/stream and dispatches events to
 // callbacks. Each SSE frame is `data: <JSON>\n\n`. The server emits:
-//   { type: 'meta',       conversation_id, agent }
-//   { type: 'text_delta', delta }
-//   { type: 'tool_start', name, input }
-//   { type: 'tool_end',   name, error? }
-//   { type: 'correction', reason }
+//   { type: 'meta',           conversation_id, agent }
+//   { type: 'thinking_delta', delta }                ← adaptive-thinking reasoning
+//   { type: 'text_delta',     delta }                ← assistant prose
+//   { type: 'tool_start',     name, input }
+//   { type: 'tool_end',       name, error?, rowCount?, durationMs? }
+//   { type: 'correction',     reason }
 //   { type: 'done' }
-//   { type: 'error',      message }
+//   { type: 'error',          message }
 //
 // EventSource only supports GET, so we use fetch + body.getReader() for POST.
 async function streamChat(body, handlers) {
@@ -41,13 +42,14 @@ async function streamChat(body, handlers) {
             let event;
             try { event = JSON.parse(frame.slice(6)); } catch { continue; }
             switch (event.type) {
-                case 'meta':       handlers.onMeta?.(event); break;
-                case 'text_delta': finalText += event.delta; handlers.onText?.(event.delta, finalText); break;
-                case 'tool_start': handlers.onToolStart?.(event); break;
-                case 'tool_end':   handlers.onToolEnd?.(event);   break;
-                case 'correction': finalText = ''; handlers.onCorrection?.(event); break;
-                case 'done':       handlers.onDone?.(finalText);  break;
-                case 'error':      handlers.onError?.(new Error(event.message)); break;
+                case 'meta':           handlers.onMeta?.(event); break;
+                case 'thinking_delta': handlers.onThinking?.(event.delta); break;
+                case 'text_delta':     finalText += event.delta; handlers.onText?.(event.delta, finalText); break;
+                case 'tool_start':     handlers.onToolStart?.(event); break;
+                case 'tool_end':       handlers.onToolEnd?.(event);   break;
+                case 'correction':     finalText = ''; handlers.onCorrection?.(event); break;
+                case 'done':           handlers.onDone?.(finalText);  break;
+                case 'error':          handlers.onError?.(new Error(event.message)); break;
             }
         }
     }
@@ -515,6 +517,17 @@ async function requestBriefing(agentId, prompt) {
             // and cache the final result for when they return.
             let bubble = null;
 
+            // Same lazy-bubble pattern as the chat path: create on first
+            // signal (thinking / tool / text) so the chain-of-thought is
+            // visible before the prose starts.
+            const ensureBubble = () => {
+                if (isActive() && !bubble) {
+                    removeTyping();
+                    bubble = createStreamingBubble(agent);
+                }
+                return bubble;
+            };
+
             await streamChat(
                 {
                     message:         prompt,
@@ -524,12 +537,23 @@ async function requestBriefing(agentId, prompt) {
                 },
                 {
                     onMeta: (e) => { conversations[agentId] = e.conversation_id; },
+                    onThinking: (delta) => {
+                        const b = ensureBubble();
+                        if (b) streamThinkingDelta(b, delta);
+                    },
+                    onToolStart: (e) => {
+                        const b = ensureBubble();
+                        if (b) startToolPill(b, e);
+                    },
+                    onToolEnd: (e) => {
+                        if (bubble) endToolPill(bubble, e);
+                    },
                     onText: (_delta, accumulated) => {
-                        if (isActive() && !bubble) {
-                            removeTyping();
-                            bubble = createStreamingBubble(agent);
+                        const b = ensureBubble();
+                        if (b) {
+                            finalizeThinking(b);
+                            renderStreamingBubble(b, accumulated);
                         }
-                        if (bubble) renderStreamingBubble(bubble, accumulated);
                     },
                     onCorrection: () => {
                         if (bubble) renderStreamingBubble(bubble, '');
@@ -927,6 +951,19 @@ async function sendMessage(e) {
             let bubble = null;
             const startedAgent = currentAgent;
 
+            // Lazily create the bubble on the FIRST signal — thinking,
+            // tool-call, or text — whichever arrives first. That way the
+            // user sees the chain-of-thought (thoughts + tool pills)
+            // before the answer text starts streaming, instead of dead
+            // silence under the typing indicator.
+            const ensureBubble = () => {
+                if (!bubble) {
+                    removeTyping();
+                    bubble = createStreamingBubble(agentMeta);
+                }
+                return bubble;
+            };
+
             await streamChat(
                 {
                     message:         msg,
@@ -936,11 +973,21 @@ async function sendMessage(e) {
                 },
                 {
                     onMeta: (e) => { conversations[currentAgent] = e.conversation_id; },
+                    onThinking: (delta) => {
+                        streamThinkingDelta(ensureBubble(), delta);
+                    },
+                    onToolStart: (e) => {
+                        startToolPill(ensureBubble(), e);
+                    },
+                    onToolEnd: (e) => {
+                        if (bubble) endToolPill(bubble, e);
+                    },
                     onText: (_delta, accumulated) => {
-                        if (!bubble) {
-                            removeTyping();
-                            bubble = createStreamingBubble(agentMeta);
-                        }
+                        ensureBubble();
+                        // Once prose starts the user no longer needs the
+                        // thoughts panel expanded — collapse it to a chip
+                        // they can re-open. Tool trail stays inline.
+                        finalizeThinking(bubble);
                         renderStreamingBubble(bubble, accumulated);
                     },
                     onCorrection: () => {
@@ -985,21 +1032,126 @@ function createStreamingBubble(agent) {
     const thread = document.getElementById('chat-thread');
     const wrapper = document.createElement('div');
     wrapper.className = 'msg msg-agent';
+    // Three stacked sections inside the body:
+    //   .msg-thoughts — collapsible "Thinking…" panel for adaptive-thinking deltas
+    //   .msg-tool-trail — inline pills, one per tool call, showing live status
+    //   .msg-stream-content — the actual assistant prose (markdown-rendered)
+    // All three populate live as SSE events arrive; .msg-tool-trail and
+    // .msg-thoughts stay visible after the answer lands so the user has a
+    // record of how the agent worked.
     wrapper.innerHTML = `
         <div class="msg-avatar">${agent.icon}</div>
         <div class="msg-body msg-body-md">
             <span class="msg-sender">${agent.name} Agent</span>
+            <details class="msg-thoughts" hidden>
+                <summary>💭 <span class="msg-thoughts-label">Thinking…</span></summary>
+                <div class="msg-thoughts-body"></div>
+            </details>
+            <div class="msg-tool-trail"></div>
             <div class="msg-stream-content"></div>
         </div>`;
     thread.appendChild(wrapper);
     thread.scrollTop = thread.scrollHeight;
-    return wrapper.querySelector('.msg-stream-content');
+    const stream = wrapper.querySelector('.msg-stream-content');
+    // Stash sibling refs on the stream element so handlers can find them
+    // without needing a separate parent reference.
+    stream._toolTrail   = wrapper.querySelector('.msg-tool-trail');
+    stream._thoughts    = wrapper.querySelector('.msg-thoughts');
+    stream._thoughtsBody = wrapper.querySelector('.msg-thoughts-body');
+    stream._thoughtsLabel = wrapper.querySelector('.msg-thoughts-label');
+    stream._toolPills   = new Map();   // tool-call-instance → pill element
+    return stream;
 }
 
 function renderStreamingBubble(el, text) {
     el.innerHTML = formatMarkdown(text);
     const thread = document.getElementById('chat-thread');
     thread.scrollTop = thread.scrollHeight;
+}
+
+// ─── Chain-of-thought UI helpers ────────────────────────────────────────────
+// Called from the streamChat handlers as events arrive. Designed to be
+// agent-agnostic — every chat agent's bubble gets the same treatment.
+
+function streamThinkingDelta(streamEl, delta) {
+    if (!streamEl?._thoughts) return;
+    const t = streamEl._thoughts;
+    if (t.hidden) {
+        t.hidden = false;
+        t.open   = true;            // start expanded; user can collapse
+    }
+    streamEl._thoughtsBody.textContent += delta;
+    const thread = document.getElementById('chat-thread');
+    thread.scrollTop = thread.scrollHeight;
+}
+
+function finalizeThinking(streamEl) {
+    if (!streamEl?._thoughts || streamEl._thoughts.hidden) return;
+    streamEl._thoughts.open = false; // collapse once the answer starts arriving
+    if (streamEl._thoughtsLabel) streamEl._thoughtsLabel.textContent = 'Thoughts';
+}
+
+function startToolPill(streamEl, event) {
+    if (!streamEl?._toolTrail) return;
+    const pill = document.createElement('div');
+    pill.className = 'tool-pill tool-pill-running';
+    // Compact one-line summary of the call: tool name + first 1-2 args.
+    const argsPreview = formatToolInputPreview(event.input);
+    pill.innerHTML = `
+        <span class="tool-pill-spinner">⟳</span>
+        <span class="tool-pill-name">${escapeHtml(event.name)}</span>
+        ${argsPreview ? `<span class="tool-pill-args">· ${escapeHtml(argsPreview)}</span>` : ''}
+    `;
+    streamEl._toolTrail.appendChild(pill);
+    // Key by tool-name + index so concurrent calls each get their own pill.
+    // Multiple parallel calls of the same tool are rare but possible (the
+    // agent does run tool batches in Promise.all).
+    const key = `${event.name}#${streamEl._toolPills.size}`;
+    streamEl._toolPills.set(key, pill);
+    streamEl._lastPillByName = streamEl._lastPillByName || {};
+    streamEl._lastPillByName[event.name] = pill;
+}
+
+function endToolPill(streamEl, event) {
+    if (!streamEl?._toolTrail) return;
+    const pill = streamEl._lastPillByName?.[event.name];
+    if (!pill) return;
+    pill.classList.remove('tool-pill-running');
+    pill.classList.add(event.error ? 'tool-pill-error' : 'tool-pill-done');
+    const spinner = pill.querySelector('.tool-pill-spinner');
+    if (spinner) spinner.textContent = event.error ? '✗' : '✓';
+    if (!event.error) {
+        const stat = document.createElement('span');
+        stat.className = 'tool-pill-stat';
+        const parts = [];
+        if (event.rowCount   != null) parts.push(`${event.rowCount} rows`);
+        if (event.durationMs != null) parts.push(`${event.durationMs} ms`);
+        if (parts.length) {
+            stat.textContent = ` · ${parts.join(' · ')}`;
+            pill.appendChild(stat);
+        }
+    } else {
+        const err = document.createElement('span');
+        err.className = 'tool-pill-stat tool-pill-error-text';
+        err.textContent = ` · ${event.error.slice(0, 60)}`;
+        pill.appendChild(err);
+    }
+}
+
+// Compact 1-line summary of the tool input. For RAG calls this is "search
+// 'over short' · 2026-05-01..2026-05-08 · Quail Roost · top 200" etc.
+function formatToolInputPreview(input) {
+    if (!input || typeof input !== 'object') return '';
+    const parts = [];
+    if (input.query)    parts.push(`"${String(input.query).slice(0, 38)}"`);
+    if (input.location) parts.push(input.location);
+    if (input.dateFrom && input.dateTo) parts.push(`${input.dateFrom}..${input.dateTo}`);
+    else if (input.dateFrom)            parts.push(`from ${input.dateFrom}`);
+    else if (input.startDate && input.endDate) parts.push(`${input.startDate}..${input.endDate}`);
+    if (input.topK)     parts.push(`top ${input.topK}`);
+    if (input.days)     parts.push(`${input.days}d`);
+    if (input.limit && !input.topK) parts.push(`limit ${input.limit}`);
+    return parts.join(' · ');
 }
 
 function triggerSync() {

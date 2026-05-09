@@ -979,6 +979,93 @@ body {
 .msg-body-md > :first-child { margin-top: 0; }
 .msg-body-md > .msg-sender { margin-bottom: 0.3rem; display: block; }
 
+/* ─── Chain-of-thought UI: thoughts panel + tool-call timeline ─────────────
+   These render INSIDE the agent's chat bubble while the agent works:
+   - .msg-thoughts: a collapsible <details> showing the model's adaptive-
+     thinking stream as it generates. Expanded by default while reasoning,
+     auto-collapsed once prose starts.
+   - .msg-tool-trail: an inline strip of pills, one per tool call. Pills
+     transition running → done/error and stick around so the user has a
+     record of what the agent did. */
+
+.msg-thoughts {
+    margin-bottom: 0.4rem;
+    font-size: 0.82rem;
+    color: rgba(255, 255, 255, 0.65);
+}
+.msg-thoughts > summary {
+    cursor: pointer;
+    list-style: none;
+    padding: 0.25rem 0.5rem;
+    background: rgba(255, 255, 255, 0.04);
+    border-radius: 4px;
+    user-select: none;
+}
+.msg-thoughts > summary::-webkit-details-marker { display: none; }
+.msg-thoughts[open] > summary { background: rgba(255, 255, 255, 0.06); }
+.msg-thoughts-body {
+    margin-top: 0.4rem;
+    padding: 0.5rem 0.7rem;
+    background: rgba(255, 255, 255, 0.03);
+    border-left: 2px solid rgba(74, 144, 217, 0.5);
+    border-radius: 2px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 0.78rem;
+    line-height: 1.45;
+    color: rgba(255, 255, 255, 0.7);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 18rem;
+    overflow-y: auto;
+}
+
+.msg-tool-trail {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-bottom: 0.5rem;
+}
+.msg-tool-trail:empty { display: none; }
+.tool-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.18rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    background: rgba(74, 144, 217, 0.12);
+    border: 1px solid rgba(74, 144, 217, 0.25);
+    color: rgba(255, 255, 255, 0.85);
+    line-height: 1.3;
+}
+.tool-pill-running {
+    background: rgba(240, 165, 0, 0.12);
+    border-color: rgba(240, 165, 0, 0.35);
+}
+.tool-pill-running .tool-pill-spinner {
+    display: inline-block;
+    animation: tool-pill-spin 1.1s linear infinite;
+}
+.tool-pill-done {
+    background: rgba(0, 184, 148, 0.12);
+    border-color: rgba(0, 184, 148, 0.35);
+}
+.tool-pill-error {
+    background: rgba(255, 107, 107, 0.12);
+    border-color: rgba(255, 107, 107, 0.4);
+}
+.tool-pill-name { font-weight: 600; }
+.tool-pill-args, .tool-pill-stat {
+    color: rgba(255, 255, 255, 0.55);
+    font-weight: 400;
+}
+.tool-pill-error-text { color: rgba(255, 107, 107, 0.85); }
+@keyframes tool-pill-spin {
+    from { transform: rotate(0deg); }
+    to   { transform: rotate(360deg); }
+}
+
 /* Compose */
 .chat-compose {
     display: flex;

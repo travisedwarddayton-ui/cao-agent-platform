@@ -170,6 +170,28 @@ function modelSamplingParams(
   return { temperature };
 }
 
+// Adaptive thinking — supported on Opus 4.6+ and Sonnet 4.6 (all visible
+// chat agents run on claude-sonnet-4-6). When enabled the model emits
+// `thinking` content blocks that stream via the SDK's `.on('thinking', …)`
+// event so the UI can show its reasoning live. We send these as
+// `thinking_delta` SSE events to the browser. budget_tokens is deprecated
+// on these models — adaptive replaces it.
+function supportsAdaptiveThinking(model: string | undefined): boolean {
+  if (!model) return false;
+  return model.startsWith('claude-sonnet-4-6')
+      || model.startsWith('claude-opus-4-6')
+      || model.startsWith('claude-opus-4-7');
+}
+
+function modelThinkingParams(
+  model: string | undefined,
+): { thinking?: { type: 'adaptive'; display?: 'omitted' | 'summarized' } } {
+  if (!supportsAdaptiveThinking(model)) return {};
+  // Opus 4.7 omits thinking content by default; Sonnet 4.6 returns it.
+  // We always want it visible so we can stream it to the user.
+  return { thinking: { type: 'adaptive', display: 'summarized' } as any };
+}
+
 function logCacheUsage(
   agentName: string | undefined,
   turn: number,
@@ -317,10 +339,11 @@ export async function runAgentWithTools(
 // to conversation history — same shape as runAgentWithTools.
 
 export type StreamEvent =
-  | { type: 'text_delta'; delta: string }
-  | { type: 'tool_start'; name: string; input: unknown }
-  | { type: 'tool_end';   name: string; error?: string }
-  | { type: 'correction'; reason: string };
+  | { type: 'text_delta';     delta: string }
+  | { type: 'thinking_delta'; delta: string }
+  | { type: 'tool_start';     name: string; input: unknown }
+  | { type: 'tool_end';       name: string; error?: string; rowCount?: number; durationMs?: number }
+  | { type: 'correction';     reason: string };
 
 export async function runAgentWithToolsStream(
   agentConfig: AgentConfig,
@@ -355,6 +378,7 @@ export async function runAgentWithToolsStream(
       model,
       max_tokens:  4096,
       ...modelSamplingParams(model, (agentConfig as any).temperature ?? DEFAULT_TEMPERATURE),
+      ...modelThinkingParams(model),
       system:      systemAsCachedBlocks(systemPrompt),
       tools:       toolsAvailable ? tools : undefined,
       messages:    withMessagesCacheBreakpoint(messages),
@@ -365,6 +389,15 @@ export async function runAgentWithToolsStream(
       phaseText       += delta;
       accumulatedText += delta;
       onEvent({ type: 'text_delta', delta });
+    });
+    // Adaptive thinking: when the model decides it needs to reason, the SDK
+    // emits .on('thinking', delta, snapshot) ahead of any text/tool output.
+    // We forward the delta straight to the SSE channel so the UI can render
+    // it in a "thoughts" panel as it streams. Each new turn restarts the
+    // thinking stream — we mark the boundary with `thinking_done` when the
+    // turn's text or tool call begins.
+    stream.on('thinking', (delta: string) => {
+      onEvent({ type: 'thinking_delta', delta });
     });
 
     const finalMessage = await stream.finalMessage();
@@ -380,20 +413,37 @@ export async function runAgentWithToolsStream(
 
       const toolResults = await Promise.all(
         toolUseBlocks.map(async block => {
+          const t0 = Date.now();
           onEvent({ type: 'tool_start', name: block.name, input: block.input });
           console.log(`[tool-use:stream] ${agentConfig.name} → ${block.name}`, block.input);
           try {
             const result = await executeTool(block.name, block.input as Record<string, any>, userId);
-            console.log(`[tool-use:stream] ${block.name} → ${JSON.stringify(result).slice(0, 120)}...`);
-            onEvent({ type: 'tool_end', name: block.name });
+            const durationMs = Date.now() - t0;
+            console.log(`[tool-use:stream] ${block.name} → ${JSON.stringify(result).slice(0, 120)}... (${durationMs}ms)`);
+            // Heuristic row count for the UI pill — works for any of our
+            // RAG / aggregate tools that return { results: [...] } /
+            // { records: [...] } / arrays / { count: N }. Falls back to
+            // undefined silently when the shape isn't recognised.
+            const rowCount =
+              Array.isArray(result)                          ? result.length
+              : Array.isArray((result as any)?.results)      ? (result as any).results.length
+              : Array.isArray((result as any)?.records)      ? (result as any).records.length
+              : Array.isArray((result as any)?.summary)      ? (result as any).summary.length
+              : Array.isArray((result as any)?.ranking)      ? (result as any).ranking.length
+              : Array.isArray((result as any)?.items)        ? (result as any).items.length
+              : Array.isArray((result as any)?.trend)        ? (result as any).trend.length
+              : typeof (result as any)?.count === 'number'   ? (result as any).count
+              : undefined;
+            onEvent({ type: 'tool_end', name: block.name, rowCount, durationMs });
             return {
               type:        'tool_result' as const,
               tool_use_id: block.id,
               content:     JSON.stringify(result),
             };
           } catch (err: any) {
+            const durationMs = Date.now() - t0;
             console.error(`[tool-use:stream] ${block.name} error:`, err.message);
-            onEvent({ type: 'tool_end', name: block.name, error: err.message });
+            onEvent({ type: 'tool_end', name: block.name, error: err.message, durationMs });
             return {
               type:        'tool_result' as const,
               tool_use_id: block.id,
