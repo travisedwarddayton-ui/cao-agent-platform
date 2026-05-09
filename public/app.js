@@ -43,6 +43,7 @@ async function streamChat(body, handlers) {
             try { event = JSON.parse(frame.slice(6)); } catch { continue; }
             switch (event.type) {
                 case 'meta':           handlers.onMeta?.(event); break;
+                case 'turn_start':     handlers.onTurnStart?.(event); break;
                 case 'thinking_delta': handlers.onThinking?.(event.delta); break;
                 case 'text_delta':     finalText += event.delta; handlers.onText?.(event.delta, finalText); break;
                 case 'tool_start':     handlers.onToolStart?.(event); break;
@@ -537,6 +538,10 @@ async function requestBriefing(agentId, prompt) {
                 },
                 {
                     onMeta: (e) => { conversations[agentId] = e.conversation_id; },
+                    onTurnStart: (e) => {
+                        const b = ensureBubble();
+                        if (b) markStreamConnected(b, e);
+                    },
                     onThinking: (delta) => {
                         const b = ensureBubble();
                         if (b) streamThinkingDelta(b, delta);
@@ -973,6 +978,15 @@ async function sendMessage(e) {
                 },
                 {
                     onMeta: (e) => { conversations[currentAgent] = e.conversation_id; },
+                    onTurnStart: (e) => {
+                        // Emitted immediately when the LLM stream is opened —
+                        // before any thinking/text/tool delta. Eagerly create
+                        // the bubble so the user sees a "live" placeholder
+                        // (model name, status pill) within ~50ms instead of
+                        // staring at typing dots while the model warms up.
+                        const b = ensureBubble();
+                        markStreamConnected(b, e);
+                    },
                     onThinking: (delta) => {
                         streamThinkingDelta(ensureBubble(), delta);
                     },
@@ -1072,6 +1086,24 @@ function renderStreamingBubble(el, text) {
 // ─── Chain-of-thought UI helpers ────────────────────────────────────────────
 // Called from the streamChat handlers as events arrive. Designed to be
 // agent-agnostic — every chat agent's bubble gets the same treatment.
+
+// Fires once when the SSE stream's first turn_start event arrives. Puts
+// a tiny status line at the top of the bubble ("● live · sonnet-4-6")
+// so the user knows the request is connected even before the model
+// starts emitting reasoning. Replaces the typing dots immediately.
+function markStreamConnected(streamEl, event) {
+    if (!streamEl) return;
+    const wrapper = streamEl.parentElement;
+    if (!wrapper) return;
+    let status = wrapper.querySelector('.msg-stream-status');
+    if (!status) {
+        status = document.createElement('div');
+        status.className = 'msg-stream-status';
+        wrapper.insertBefore(status, wrapper.querySelector('.msg-thoughts'));
+    }
+    const modelShort = (event.model || '').replace('claude-', '').replace(/-(\d+)-(\d+)$/, ' $1.$2');
+    status.innerHTML = `<span class="msg-stream-dot">●</span> live · ${escapeHtml(modelShort || 'agent')}`;
+}
 
 function streamThinkingDelta(streamEl, delta) {
     if (!streamEl?._thoughts) return;

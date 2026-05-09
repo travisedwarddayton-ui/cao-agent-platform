@@ -988,6 +988,29 @@ body {
      transition running → done/error and stick around so the user has a
      record of what the agent did. */
 
+.msg-stream-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    margin-bottom: 0.4rem;
+    padding: 0.15rem 0.5rem;
+    background: rgba(0, 184, 148, 0.10);
+    border: 1px solid rgba(0, 184, 148, 0.25);
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    color: rgba(255, 255, 255, 0.7);
+    width: fit-content;
+}
+.msg-stream-dot {
+    color: #00b894;
+    animation: stream-status-pulse 1.4s ease-in-out infinite;
+}
+@keyframes stream-status-pulse {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: 0.35; }
+}
+
 .msg-thoughts {
     margin-bottom: 0.4rem;
     font-size: 0.82rem;
