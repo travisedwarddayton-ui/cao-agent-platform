@@ -36,8 +36,7 @@ import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
 import { runDSSWorkflow, approveDSSEntries } from './reconciliation/dss-workflow.js';
 import {
-  loadStrictZeroInputs,
-  strictZeroCheck,
+  checkLocationStrictZero,
   type StrictZeroResult,
 } from './reconciliation/strict_zero_check.js';
 import {
@@ -1148,19 +1147,21 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
 
   const { recordApprovalAttempt, completeApprovalAttempt } = await import('./reconciliation/audit_store.js');
 
-  // ── Stage 1: strict-zero pre-check (data already at rest) ─────────────────
+  // ── Stage 1: strict-zero pre-check (live Toast API per location) ──────────
+  // Same data path as the dashboard's runDSSWorkflow — payment-level cash
+  // from non-voided checks, plus signed cash-entry adjustments. One Toast
+  // round-trip per location; we run them in parallel.
   let gateResults: Record<string, StrictZeroResult> = {};
   try {
-    const [inputs, r365Rows] = await Promise.all([
-      loadStrictZeroInputs(targetDate, targetDate),
-      getR365RowsInRange(targetDate, targetDate),
-    ]);
+    const r365Rows = await getR365RowsInRange(targetDate, targetDate);
     const r365ByLoc = new Map(r365Rows.filter(r => r.date === targetDate).map(r => [r.location, r]));
-    for (const location of locations) {
+    const checked = await Promise.all(locations.map(async location => {
       const r = r365ByLoc.get(location);
-      gateResults[location] = strictZeroCheck(location, targetDate, inputs,
-        r ? { netSales: r.netSales, totalDeposit: r.totalDeposit ?? 0, overShort: r.overShort ?? 0, status: r.status } : null);
-    }
+      const result = await checkLocationStrictZero(location, targetDate,
+        r ? { netSales: r.netSales, totalDeposit: r.totalDeposit ?? 0, status: r.status } : null);
+      return [location, result] as const;
+    }));
+    for (const [location, result] of checked) gateResults[location] = result;
   } catch (gateErr: any) {
     console.error(`[approve gate] strict-zero pre-check crashed: ${gateErr.message}`);
     res.status(500).json({ error: `strict-zero pre-check failed: ${gateErr.message}` });

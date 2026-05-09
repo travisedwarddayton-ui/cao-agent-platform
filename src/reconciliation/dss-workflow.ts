@@ -2467,21 +2467,24 @@ export async function approveDSSEntries(
           throw new Error(`SaveTransaction validation: ${saveTxResp.validationMessage}`);
         }
 
-        // 5. Mutate the DSS form model: minimum-surface change set.
+        // 5. Mutate the DSS form model.
         //
-        // We mutate ONLY the user-input fields the Angular handler explicitly
-        // sets — Deposit1 + the two status fields. We DELIBERATELY do NOT set
-        // dm_TotalDeposit / dm_totaldeposit_Base ourselves: those are
-        // server-derived sums (Deposit1+Deposit2+...+Deposit5). Setting them
-        // explicitly via API is the kind of inconsistency that triggered
-        // R365's defensive invalidation on Bird Road / Hollywood 04/22 earlier
-        // today. If R365 needs to recompute them, it will.
+        // CORRECTION 2026-05-09: also set dm_TotalDeposit + _Base mirror when
+        // a deposit is provided. The earlier "DELIBERATELY do NOT" comment
+        // was wrong — saveDSSDeposits' independent verification on Islamorada
+        // 2026-04-24 proved R365 does NOT auto-recompute dm_TotalDeposit from
+        // Deposit1, and skipping these two fields leaves the grid showing
+        // totalDeposit=0 even after the row is Approved. The 04/22 invalidation
+        // was about setting STATUS fields without SaveTransaction first; the
+        // deposit fields themselves are safe to set.
         //
         // R365 requires BOTH dm_ApprovalStatus (Dynamics-style) AND
         // approvalStatus (camelCase) be set — setting only one gets silently
         // ignored on PUT.
         if (deposit != null) {
-          model.Deposit1 = deposit;
+          model.Deposit1             = deposit;
+          model.dm_TotalDeposit      = deposit;
+          model.dm_totaldeposit_Base = deposit;
         }
         model.dm_ApprovalStatus = 2;
         model.approvalStatus    = 2;
@@ -2538,8 +2541,14 @@ export async function approveDSSEntries(
         if (deposit != null && Math.abs((Number(verifyModel.Deposit1) || 0) - deposit) > 0.01) {
           throw new Error(`post-PUT GET shows Deposit1=${verifyModel.Deposit1}, expected ${deposit}`);
         }
+        // dm_TotalDeposit is what the grid + reports read — if it didn't land,
+        // the row is "approved" but the books would show $0 in the grid.
+        if (deposit != null && Math.abs((Number(verifyModel.dm_TotalDeposit) || 0) - deposit) > 0.01) {
+          throw new Error(`post-PUT GET shows dm_TotalDeposit=${verifyModel.dm_TotalDeposit}, expected ${deposit} (grid/report layer would be wrong)`);
+        }
 
         saved.push(location);
+        reasons[location] = `Approved — Deposit1=$${(Number(verifyModel.Deposit1) || 0).toFixed(2)}, dm_TotalDeposit=$${(Number(verifyModel.dm_TotalDeposit) || 0).toFixed(2)}, status=Approved`;
         console.log(`[dss-approve] ${location} OK — Deposit1=${verifyModel.Deposit1} dm_TotalDeposit=${verifyModel.dm_TotalDeposit} status=Approved`);
       } catch (err: any) {
         failed.push(location);
