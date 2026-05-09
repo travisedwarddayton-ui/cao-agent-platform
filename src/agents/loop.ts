@@ -61,6 +61,131 @@ const CORRECTION_MESSAGE =
   'Re-answer using the appropriate tools to query the actual data. ' +
   'If no tool can produce the figure, say so explicitly and DO NOT invent a value.';
 
+// ─── Prompt caching ─────────────────────────────────────────────────────────
+//
+// Two cache_control breakpoints per request:
+//   1. End of the system block — caches `tools` + `system` together (render
+//      order is tools → system → messages, so a system breakpoint covers both
+//      prefixes).
+//   2. End of the last message block — caches the entire conversation history
+//      up to that block.
+//
+// Subsequent turns within the loop, and subsequent user messages within a
+// 5-minute window, reuse those prefixes as cache READS (≈10% of base input
+// price) and only pay full price for the tail beyond the last breakpoint.
+// Without this, every turn re-pays full input price for the (long) tool-
+// grounding rules + agent system prompt + tool definitions — the dominant
+// time-to-first-token cost on chat agents.
+//
+// Model minimum cacheable prefixes (silent — short prefixes simply do not
+// cache; no error is raised):
+//
+//   * claude-sonnet-4-6  → 2048 tokens
+//   * claude-opus-4-7    → 4096 tokens
+//   * claude-haiku-4-5   → 4096 tokens
+//
+// Tool-using agents comfortably exceed both — TOOL_GROUNDING_RULES alone is
+// ≈600 tokens, plus the agent prompt and tool schemas. Pure-chat agents
+// (no tools) on Opus 4.7 with short system prompts may not cache; verify
+// via the [cache] log line emitted after each call.
+//
+// Default 5-minute ephemeral TTL — fits chat cadence. Writers pay a 1.25×
+// premium; readers pay 0.1×. Break-even is two requests in the window.
+
+function systemAsCachedBlocks(
+  systemPrompt: string | undefined,
+): Anthropic.TextBlockParam[] | undefined {
+  // No system prompt → omit the field entirely (same as the prior shape).
+  // An empty-string prompt is technically possible too — also omit so we
+  // never send a 0-token text block (which would cache nothing anyway).
+  if (!systemPrompt) return undefined;
+  return [
+    {
+      type: 'text',
+      text: systemPrompt,
+      cache_control: { type: 'ephemeral' },
+    },
+  ];
+}
+
+function withMessagesCacheBreakpoint(
+  messages: Anthropic.MessageParam[],
+): Anthropic.MessageParam[] {
+  if (messages.length === 0) return messages;
+  const last = messages[messages.length - 1];
+
+  // String content → wrap as a single text block with cache_control.
+  if (typeof last.content === 'string') {
+    return [
+      ...messages.slice(0, -1),
+      {
+        role: last.role,
+        content: [
+          {
+            type: 'text',
+            text: last.content,
+            cache_control: { type: 'ephemeral' },
+          },
+        ],
+      },
+    ];
+  }
+
+  // Array content → attach cache_control to the last block. text / tool_use
+  // / tool_result / image / document all accept it. We don't narrow here
+  // because the SDK union types are wide; the spread preserves the discriminant.
+  if (Array.isArray(last.content) && last.content.length > 0) {
+    const tail = last.content[last.content.length - 1] as any;
+    return [
+      ...messages.slice(0, -1),
+      {
+        role: last.role,
+        content: [
+          ...last.content.slice(0, -1),
+          { ...tail, cache_control: { type: 'ephemeral' } },
+        ],
+      },
+    ];
+  }
+
+  return messages;
+}
+
+// ─── Model-specific param shaping ──────────────────────────────────────────
+//
+// Opus 4.7 removed `temperature`, `top_p`, and `top_k` — sending any of them
+// returns 400. Adaptive thinking is the only on-mode (we are not using
+// thinking here, so omitting the field is fine). Strip the sampling params
+// for Opus 4.7 only; every other 4.x / 3.x model continues to accept them.
+
+function isOpus47(model: string | undefined): boolean {
+  return (model || '').startsWith('claude-opus-4-7');
+}
+
+function modelSamplingParams(
+  model: string | undefined,
+  temperature: number,
+): { temperature?: number } {
+  if (isOpus47(model)) return {};
+  return { temperature };
+}
+
+function logCacheUsage(
+  agentName: string | undefined,
+  turn: number,
+  usage: Anthropic.Usage | undefined,
+): void {
+  if (!usage) return;
+  const read  = usage.cache_read_input_tokens     ?? 0;
+  const write = usage.cache_creation_input_tokens ?? 0;
+  // Only emit when the cache actually moved — avoids log noise on cold
+  // starts where neither field is populated.
+  if (read === 0 && write === 0) return;
+  console.log(
+    `[cache] ${agentName ?? '<unnamed>'} turn=${turn} read=${read} write=${write} fresh=${usage.input_tokens}`,
+  );
+}
+
 /**
  * Run an agent with real tool-use.
  * Returns the final text response after all tool calls are resolved.
@@ -94,17 +219,20 @@ export async function runAgentWithTools(
   let correctedOnce = false;
 
   while (turns < MAX_TOOL_TURNS) {
+    const model = agentConfig.model || 'claude-sonnet-4-6';
     const response = await anthropic.messages.create({
-      model:       agentConfig.model || 'claude-sonnet-4-6',
+      model,
       max_tokens:  4096,
       // Pass the configured temperature through. Previously dropped, so every
       // agent silently ran at the API default of 1.0 — maximum variance, which
-      // is the worst possible setting for factual numeric questions.
-      temperature: (agentConfig as any).temperature ?? DEFAULT_TEMPERATURE,
-      system:      systemPrompt,
+      // is the worst possible setting for factual numeric questions. Stripped
+      // automatically for Opus 4.7 (which 400s on temperature/top_p/top_k).
+      ...modelSamplingParams(model, (agentConfig as any).temperature ?? DEFAULT_TEMPERATURE),
+      system:      systemAsCachedBlocks(systemPrompt),
       tools:       toolsAvailable ? tools : undefined,
-      messages,
+      messages:    withMessagesCacheBreakpoint(messages),
     });
+    logCacheUsage(agentConfig.name, turns, response.usage);
 
     // Extract text blocks for the final response
     const textBlocks = response.content.filter(b => b.type === 'text');
@@ -222,13 +350,14 @@ export async function runAgentWithToolsStream(
   let accumulatedText  = '';
 
   while (turns < MAX_TOOL_TURNS) {
+    const model = agentConfig.model || 'claude-sonnet-4-6';
     const stream = anthropic.messages.stream({
-      model:       agentConfig.model || 'claude-sonnet-4-6',
+      model,
       max_tokens:  4096,
-      temperature: (agentConfig as any).temperature ?? DEFAULT_TEMPERATURE,
-      system:      systemPrompt,
+      ...modelSamplingParams(model, (agentConfig as any).temperature ?? DEFAULT_TEMPERATURE),
+      system:      systemAsCachedBlocks(systemPrompt),
       tools:       toolsAvailable ? tools : undefined,
-      messages,
+      messages:    withMessagesCacheBreakpoint(messages),
     });
 
     let phaseText = '';
@@ -239,6 +368,7 @@ export async function runAgentWithToolsStream(
     });
 
     const finalMessage = await stream.finalMessage();
+    logCacheUsage(agentConfig.name, turns, finalMessage.usage);
 
     if (finalMessage.stop_reason === 'tool_use') {
       messages.push({ role: 'assistant', content: finalMessage.content });
