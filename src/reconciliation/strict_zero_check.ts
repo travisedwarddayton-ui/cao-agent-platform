@@ -38,8 +38,10 @@ const cents = (n: number) => Math.round(n * 100);
 export interface StrictZeroResult {
   ok:                boolean;
   /** The deposit value the gate computes from Toast cashPayments + entry
-   *  adjustments. Use this (not the manager-typed totalDeposit) when calling
-   *  approveDSSEntries so R365's Deposit1 lands on the production formula. */
+   *  adjustments. The canonical approval path (runDSSCommitGraph) reads
+   *  this via isApprovable's diagnostics and the vision agent types it
+   *  into R365's Deposit1 field, triggering Kendo's dirty-check so the
+   *  journal Deposit 1 line is created. */
   expectedDeposit:   number | null;
   toastNet:          number | null;
   toastCashPayments: number | null;
