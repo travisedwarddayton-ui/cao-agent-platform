@@ -187,9 +187,16 @@ function modelThinkingParams(
   model: string | undefined,
 ): { thinking?: { type: 'adaptive'; display?: 'omitted' | 'summarized' } } {
   if (!supportsAdaptiveThinking(model)) return {};
-  // Opus 4.7 omits thinking content by default; Sonnet 4.6 returns it.
-  // We always want it visible so we can stream it to the user.
-  return { thinking: { type: 'adaptive', display: 'summarized' } as any };
+  // The `display` field is Opus-4.7-specific. On 4.7 the default is
+  // "omitted" (thinking blocks stream but their text is empty), so we
+  // must opt in with "summarized" to actually see the reasoning. On
+  // Sonnet 4.6 / Opus 4.6 the field isn't accepted — sending it 400s.
+  // Plain `{ type: 'adaptive' }` works for all three; thinking text
+  // streams by default on the older two.
+  if (isOpus47(model)) {
+    return { thinking: { type: 'adaptive', display: 'summarized' } as any };
+  }
+  return { thinking: { type: 'adaptive' } };
 }
 
 function logCacheUsage(
@@ -339,6 +346,7 @@ export async function runAgentWithTools(
 // to conversation history — same shape as runAgentWithTools.
 
 export type StreamEvent =
+  | { type: 'turn_start';     turn: number; model: string }
   | { type: 'text_delta';     delta: string }
   | { type: 'thinking_delta'; delta: string }
   | { type: 'tool_start';     name: string; input: unknown }
@@ -374,6 +382,13 @@ export async function runAgentWithToolsStream(
 
   while (turns < MAX_TOOL_TURNS) {
     const model = agentConfig.model || 'claude-sonnet-4-6';
+    // Emit a turn_start event immediately so the UI has something to render
+    // before the first thinking/text/tool delta arrives. With adaptive
+    // thinking enabled the model can hold the stream silent for a second
+    // or two while reasoning kicks in; without this the user sees only
+    // the typing-dots indicator and assumes the request is hung.
+    onEvent({ type: 'turn_start', turn: turns, model });
+    console.log(`[loop:stream] ${agentConfig.name} turn=${turns} model=${model} — opening Anthropic stream`);
     const stream = anthropic.messages.stream({
       model,
       max_tokens:  4096,
