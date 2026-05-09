@@ -4242,9 +4242,9 @@ function buildReconResultsHtml(summary) {
                         <td style="padding:8px;text-align:left;white-space:nowrap">${journalCell} ${coherenceCell}</td>
                         <td style="padding:8px;text-align:right">
                             <button onclick="approveLocation('${locSafe}', '${date}', ${depositAmt}, this)"
-                                title="Saves the deposit value into R365 (no status flip). Operator clicks Approve in R365 UI."
+                                title="Runs the strict-zero gate, then fully reconciles the row in R365 (deposit posted + approval status flipped). Refuses if the books don't tie to the cent."
                                 style="background:#00b894;color:#0c0f14;border:none;border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:pointer;white-space:nowrap">
-                                Save Deposit
+                                Approve
                             </button>
                         </td>
                     </tr>`;
