@@ -46,6 +46,7 @@ async function streamChat(body, handlers) {
                 case 'turn_start':     handlers.onTurnStart?.(event); break;
                 case 'thinking_delta': handlers.onThinking?.(event.delta); break;
                 case 'text_delta':     finalText += event.delta; handlers.onText?.(event.delta, finalText); break;
+                case 'tool_planning':  handlers.onToolPlanning?.(event); break;
                 case 'tool_start':     handlers.onToolStart?.(event); break;
                 case 'tool_end':       handlers.onToolEnd?.(event);   break;
                 case 'correction':     finalText = ''; handlers.onCorrection?.(event); break;
@@ -101,7 +102,12 @@ const AGENTS = {
         hint: 'Bakery · Unified inbox — triaged, prioritized, searchable',
         greeting: null,
         autoBrief: "Proactively brief me. Show: 1) Total unread count and urgent count. 2) My top 5 highest priority emails with sender, subject, and what action I need to take — ranked by urgency. 3) Any emails requiring a response today. 4) Key stats: emails by category, attachment count. Be direct — lead with what matters most, not a greeting.",
-        useEmailApi: true,
+        // useEmailApi flipped off 2026-05-09: email is now a standard chat
+        // agent on the streaming tool-use loop, with full RAG (search_emails)
+        // + triaged inbox tools (get_inbox / get_account_emails /
+        // list_email_accounts) — same chain-of-thought + parallel tool fan-in
+        // as Sales / Labor / Finance.
+        useEmailApi: false,
     },
     'bakery-reconciliation': {
         name: 'Reconciliation',
@@ -468,9 +474,26 @@ function switchAgent(btn) {
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
-        requestBriefing(agentId, agent.autoBrief);
+        // Try to restore prior conversation first; only fall back to autoBrief
+        // when there's nothing to restore. The persisted thread IS the briefing
+        // when the user has talked to this agent before.
+        restoreConversation(agentId).then(restored => {
+            if (!restored && currentAgent === agentId) {
+                requestBriefing(agentId, agent.autoBrief);
+            }
+        });
     } else {
         thread.innerHTML = '';
+        // Pure-chat agents with no autoBrief — restore in place.
+        restoreConversation(agentId);
+    }
+
+    // For dashboard agents the dashboard render owns the top of the thread;
+    // we still want the past chat to show below it. hasSaved already covers
+    // re-entry from the in-memory cache, so only fire when we haven't either
+    // restored above or pulled from cache.
+    if (!hasSaved && liveAgents.has(agentId)) {
+        restoreConversation(agentId);
     }
 
     thread.scrollTop = thread.scrollHeight;
@@ -537,7 +560,11 @@ async function requestBriefing(agentId, prompt) {
                     user:            userName,
                 },
                 {
-                    onMeta: (e) => { conversations[agentId] = e.conversation_id; },
+                    onMeta: (e) => {
+                        conversations[agentId] = e.conversation_id;
+                        const b = ensureBubble();
+                        if (b) markStreamConnected(b, { model: e.model || 'connecting…' });
+                    },
                     onTurnStart: (e) => {
                         const b = ensureBubble();
                         if (b) markStreamConnected(b, e);
@@ -545,6 +572,10 @@ async function requestBriefing(agentId, prompt) {
                     onThinking: (delta) => {
                         const b = ensureBubble();
                         if (b) streamThinkingDelta(b, delta);
+                    },
+                    onToolPlanning: (e) => {
+                        const b = ensureBubble();
+                        if (b) planToolPill(b, e);
                     },
                     onToolStart: (e) => {
                         const b = ensureBubble();
@@ -977,18 +1008,31 @@ async function sendMessage(e) {
                     user:            userName,
                 },
                 {
-                    onMeta: (e) => { conversations[currentAgent] = e.conversation_id; },
+                    onMeta: (e) => {
+                        conversations[currentAgent] = e.conversation_id;
+                        // Create the bubble on meta — that's the first SSE
+                        // byte and arrives before any Neo4j writes block
+                        // the response. Without this the user stares at
+                        // typing dots while ensureConversation /
+                        // loadHistoryWindow run on a contended Neo4j.
+                        const b = ensureBubble();
+                        if (b) markStreamConnected(b, { model: e.model || 'connecting…' });
+                    },
                     onTurnStart: (e) => {
-                        // Emitted immediately when the LLM stream is opened —
-                        // before any thinking/text/tool delta. Eagerly create
-                        // the bubble so the user sees a "live" placeholder
-                        // (model name, status pill) within ~50ms instead of
-                        // staring at typing dots while the model warms up.
+                        // Anthropic stream opened — refine the status pill
+                        // with the real model id (might match the meta hint).
                         const b = ensureBubble();
                         markStreamConnected(b, e);
                     },
                     onThinking: (delta) => {
                         streamThinkingDelta(ensureBubble(), delta);
+                    },
+                    onToolPlanning: (e) => {
+                        // Pill appears the moment the model decides to call a
+                        // tool — *before* it finishes streaming the tool's
+                        // JSON args. Critical UX on Haiku where there are no
+                        // thinking deltas to fill the silence.
+                        planToolPill(ensureBubble(), e);
                     },
                     onToolStart: (e) => {
                         startToolPill(ensureBubble(), e);
@@ -1083,6 +1127,143 @@ function renderStreamingBubble(el, text) {
     thread.scrollTop = thread.scrollHeight;
 }
 
+// ─── Conversation restore ───────────────────────────────────────────────────
+//
+// When the user switches to an agent we fetch their most recent conversation
+// for that agent from Neo4j and rebuild the thread DOM — text bubbles +
+// collapsed thoughts + collapsed tool pills — so a click-off / click-on
+// round-trip never loses context. The conversation_id is pinned so any
+// follow-up message continues the same thread instead of starting fresh.
+//
+// Returns true if a conversation was restored, false if there was nothing
+// to restore. The caller can use that to decide whether to fire autoBrief.
+
+async function restoreConversation(agentId) {
+    if (currentAgent !== agentId) return false;
+    let data;
+    try {
+        const resp = await fetch(`/api/conversations/${encodeURIComponent(agentId)}/latest`);
+        if (!resp.ok) return false;
+        data = await resp.json();
+    } catch {
+        return false;
+    }
+    if (!data?.conversation || !Array.isArray(data.turns) || data.turns.length === 0) return false;
+    if (currentAgent !== agentId) return false; // user switched away during fetch
+
+    conversations[agentId] = data.conversation.id;
+
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return false;
+
+    const agent = AGENTS[agentId];
+
+    // If the dashboard already painted cards at the top of the thread, mark
+    // the boundary so restored chat below feels intentional, not piled on.
+    const hasContent = thread.innerHTML.trim().length > 0;
+    if (hasContent) {
+        const sep = document.createElement('div');
+        sep.className = 'conversation-restore-sep';
+        const when = formatRestoreTime(data.conversation.lastTurnAt);
+        sep.innerHTML = `<span>— continued from ${escapeHtml(when)} —</span>`;
+        thread.appendChild(sep);
+    }
+
+    for (const turn of data.turns) {
+        if (turn.role === 'user') {
+            appendMessage('user', turn.text);
+        } else {
+            appendRestoredAgentTurn(agent, turn);
+        }
+    }
+    thread.scrollTop = thread.scrollHeight;
+    // Cache the painted thread so a subsequent switch-back is instant
+    // (and we don't re-fetch the conversation from Neo4j on every tab flip).
+    agentThreads[agentId] = thread.innerHTML;
+    return true;
+}
+
+// Render one persisted assistant turn — text + collapsed thoughts + done
+// tool pills. Mirrors the live createStreamingBubble shape so the restored
+// view is visually identical to the just-streamed one.
+function appendRestoredAgentTurn(agent, turn) {
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'msg msg-agent msg-restored';
+
+    let thoughtsHtml = '';
+    if (turn.thinking && turn.thinking.trim().length > 0) {
+        thoughtsHtml = `
+            <details class="msg-thoughts">
+                <summary>💭 <span class="msg-thoughts-label">Thoughts</span></summary>
+                <div class="msg-thoughts-body">${escapeHtml(turn.thinking)}</div>
+            </details>`;
+    }
+
+    let toolPillsHtml = '';
+    if (Array.isArray(turn.toolCalls) && turn.toolCalls.length > 0) {
+        const pills = turn.toolCalls.map(tc => {
+            const isError = !!tc.error;
+            const cls    = isError ? 'tool-pill-error' : 'tool-pill-done';
+            const icon   = isError ? '✗' : '✓';
+            const stats  = [];
+            const rows   = pillRowCount(tc.result);
+            if (rows != null)            stats.push(`${rows} rows`);
+            if (tc.durationMs != null)   stats.push(`${tc.durationMs} ms`);
+            const argsPrev = formatToolInputPreview(tc.input);
+            return `<div class="tool-pill ${cls}">
+                        <span class="tool-pill-spinner">${icon}</span>
+                        <span class="tool-pill-name">${escapeHtml(tc.name)}</span>
+                        ${argsPrev ? `<span class="tool-pill-args">· ${escapeHtml(argsPrev)}</span>` : ''}
+                        ${stats.length ? `<span class="tool-pill-stat"> · ${escapeHtml(stats.join(' · '))}</span>` : ''}
+                        ${isError ? `<span class="tool-pill-stat tool-pill-error-text"> · ${escapeHtml(String(tc.error).slice(0, 80))}</span>` : ''}
+                    </div>`;
+        }).join('');
+        toolPillsHtml = `<div class="msg-tool-trail">${pills}</div>`;
+    }
+
+    wrapper.innerHTML = `
+        <div class="msg-avatar">${agent?.icon || '🤖'}</div>
+        <div class="msg-body msg-body-md">
+            <span class="msg-sender">${agent?.name || 'Agent'} Agent</span>
+            ${thoughtsHtml}
+            ${toolPillsHtml}
+            <div class="msg-stream-content">${formatMarkdown(turn.text || '')}</div>
+        </div>`;
+    thread.appendChild(wrapper);
+}
+
+// Best-effort row count from a persisted tool result — same heuristic the
+// live tool_end pill uses, applied to the cached result blob.
+function pillRowCount(result) {
+    if (!result) return null;
+    if (Array.isArray(result))                       return result.length;
+    if (Array.isArray(result?.results))              return result.results.length;
+    if (Array.isArray(result?.records))              return result.records.length;
+    if (Array.isArray(result?.summary))              return result.summary.length;
+    if (Array.isArray(result?.ranking))              return result.ranking.length;
+    if (Array.isArray(result?.items))                return result.items.length;
+    if (Array.isArray(result?.trend))                return result.trend.length;
+    if (typeof result?.count === 'number')           return result.count;
+    return null;
+}
+
+function formatRestoreTime(iso) {
+    if (!iso) return 'earlier';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return 'earlier';
+    const diffMs = Date.now() - d.getTime();
+    const mins   = Math.round(diffMs / 60000);
+    if (mins < 2)         return 'just now';
+    if (mins < 60)        return `${mins} minutes ago`;
+    const hrs = Math.round(mins / 60);
+    if (hrs < 24)         return `${hrs} hour${hrs === 1 ? '' : 's'} ago`;
+    const days = Math.round(hrs / 24);
+    if (days < 7)         return `${days} day${days === 1 ? '' : 's'} ago`;
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
 // ─── Chain-of-thought UI helpers ────────────────────────────────────────────
 // Called from the streamChat handlers as events arrive. Designed to be
 // agent-agnostic — every chat agent's bubble gets the same treatment.
@@ -1123,30 +1304,70 @@ function finalizeThinking(streamEl) {
     if (streamEl._thoughtsLabel) streamEl._thoughtsLabel.textContent = 'Thoughts';
 }
 
-function startToolPill(streamEl, event) {
+// ─── Tool-pill state machine ─────────────────────────────────────────────────
+// Pills go through three phases driven by SSE events:
+//
+//   tool_planning  →  pill appears the moment the model decides to call X,
+//                     spinner + "preparing X". Fires within ~200ms of
+//                     stream open — the fix for "blinking bubble silence"
+//                     on Haiku (no thinking deltas to fill the gap while
+//                     the model assembles tool JSON).
+//   tool_start     →  full input arrived, execution started. Pill flips to
+//                     "running X" and surfaces the args preview.
+//   tool_end       →  execution complete. Pill flips to ✓ done / ✗ error
+//                     with row count + duration.
+//
+// Pills are keyed by `(name, index)` so concurrent same-name calls (the
+// agent runs tool batches in Promise.all) each get their own pill.
+
+function pillKey(event) {
+    const idx = typeof event?.index === 'number' ? event.index : '?';
+    return `${event.name}#${idx}`;
+}
+
+function planToolPill(streamEl, event) {
     if (!streamEl?._toolTrail) return;
     const pill = document.createElement('div');
-    pill.className = 'tool-pill tool-pill-running';
-    // Compact one-line summary of the call: tool name + first 1-2 args.
+    pill.className = 'tool-pill tool-pill-planning';
+    pill.innerHTML = `
+        <span class="tool-pill-spinner">⟳</span>
+        <span class="tool-pill-name">${escapeHtml(event.name)}</span>
+        <span class="tool-pill-args">· preparing…</span>
+    `;
+    streamEl._toolTrail.appendChild(pill);
+    streamEl._toolPills.set(pillKey(event), pill);
+}
+
+function startToolPill(streamEl, event) {
+    if (!streamEl?._toolTrail) return;
+    // Reuse the planning pill if it exists — we want one pill per call,
+    // not two. If no planning event arrived (older server, fallback path),
+    // create the pill fresh.
+    const key = pillKey(event);
+    let pill = streamEl._toolPills.get(key);
+    if (!pill) {
+        pill = document.createElement('div');
+        pill.className = 'tool-pill';
+        streamEl._toolTrail.appendChild(pill);
+        streamEl._toolPills.set(key, pill);
+    }
+    pill.classList.remove('tool-pill-planning');
+    pill.classList.add('tool-pill-running');
     const argsPreview = formatToolInputPreview(event.input);
     pill.innerHTML = `
         <span class="tool-pill-spinner">⟳</span>
         <span class="tool-pill-name">${escapeHtml(event.name)}</span>
         ${argsPreview ? `<span class="tool-pill-args">· ${escapeHtml(argsPreview)}</span>` : ''}
     `;
-    streamEl._toolTrail.appendChild(pill);
-    // Key by tool-name + index so concurrent calls each get their own pill.
-    // Multiple parallel calls of the same tool are rare but possible (the
-    // agent does run tool batches in Promise.all).
-    const key = `${event.name}#${streamEl._toolPills.size}`;
-    streamEl._toolPills.set(key, pill);
     streamEl._lastPillByName = streamEl._lastPillByName || {};
     streamEl._lastPillByName[event.name] = pill;
 }
 
 function endToolPill(streamEl, event) {
     if (!streamEl?._toolTrail) return;
-    const pill = streamEl._lastPillByName?.[event.name];
+    // Prefer the indexed pill (matches the planning + start pair); fall
+    // back to last-by-name if the index didn't round-trip for some reason.
+    const pill = streamEl._toolPills.get(pillKey(event)) || streamEl._lastPillByName?.[event.name];
     if (!pill) return;
     pill.classList.remove('tool-pill-running');
     pill.classList.add(event.error ? 'tool-pill-error' : 'tool-pill-done');
@@ -4043,19 +4264,22 @@ function buildReconResultsHtml(summary) {
 }
 
 async function approveLocation(location, date, depositAmount, btn) {
-    if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; btn.style.opacity = '0.6'; }
+    // Note: depositAmount is no longer sent — the server uses the gate-computed
+    // production-formula deposit (Toast cashSales + signed entry adjustments).
+    // We only pass {date, locations} now. Passing depositAmounts is ignored.
+    if (btn) { btn.disabled = true; btn.textContent = 'Approving...'; btn.style.opacity = '0.6'; }
     try {
         const resp = await fetch('/api/reconciliation/workflow/approve', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ date, locations: [location], depositAmounts: { [location]: depositAmount } }),
+            body: JSON.stringify({ date, locations: [location] }),
         });
         const data = await resp.json();
         const reason = data.reasons?.[location] || '';
         if (resp.ok && data.saved && data.saved.includes(location)) {
             if (btn) {
-                btn.textContent = '✓ Saved — Approve in R365';
-                btn.title = reason || 'Deposit saved. Click Approve in R365 to finish.';
+                btn.textContent = '✓ Approved';
+                btn.title = reason || 'Row approved in R365 (status flipped, deposit posted).';
                 btn.style.background = 'rgba(0,184,148,0.15)';
                 btn.style.color = '#00b894';
                 btn.style.border = '1px solid rgba(0,184,148,0.3)';
@@ -4063,8 +4287,8 @@ async function approveLocation(location, date, depositAmount, btn) {
             }
         } else {
             if (btn) {
-                btn.textContent = 'Failed';
-                btn.title = reason || 'Save failed. See audit log for details.';
+                btn.textContent = 'Refused';
+                btn.title = reason || 'Approval refused. See audit log for details.';
                 btn.style.background = 'rgba(255,107,107,0.15)';
                 btn.style.color = '#ff6b6b';
                 btn.disabled = false;
@@ -4080,28 +4304,23 @@ async function approveLocation(location, date, depositAmount, btn) {
 async function approveAndSave() {
     const btn = document.getElementById('recon-approve-btn');
     if (btn) {
-        btn.textContent = 'Saving...';
+        btn.textContent = 'Approving...';
         btn.disabled = true;
     }
 
     const cleanEntries  = _reconEntries.filter(e => e.status === 'clean');
     const cleanLocations = cleanEntries.map(e => e.location);
     if (cleanLocations.length === 0) return;
-    // Build per-location deposit map so the approval flow types each
-    // store's value into R365's Deposit field. Without this, bulk approve
-    // would leave the field at whatever R365 has (which is $0 for stores
-    // that R365 doesn't auto-populate) — same Bird Road 04/22 bug that
-    // happened on per-row before we re-added the typing.
-    const depositAmounts = {};
-    for (const e of cleanEntries) {
-        if (e.depositEntered != null) depositAmounts[e.location] = e.depositEntered;
-    }
 
+    // depositAmounts is no longer sent — server applies the production cash
+    // formula (Toast cashSales + signed entry adjustments) per location and
+    // refuses anything that doesn't tie to the cent. Strict-zero gate runs
+    // server-side regardless of what the UI thinks is "clean".
     try {
         const resp = await fetch('/api/reconciliation/workflow/approve', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ date: _reconDate, locations: cleanLocations, depositAmounts }),
+            body: JSON.stringify({ date: _reconDate, locations: cleanLocations }),
         });
         const data = await resp.json();
 
@@ -4109,7 +4328,7 @@ async function approveAndSave() {
             const saved  = data.saved?.length  || 0;
             const failed = data.failed?.length || 0;
             if (btn) {
-                btn.textContent = `${saved} saved${failed > 0 ? `, ${failed} failed` : ''}`;
+                btn.textContent = `${saved} approved${failed > 0 ? `, ${failed} refused` : ''}`;
                 btn.style.background = failed > 0 ? '#f0a500' : '#00b894';
                 btn.disabled = false;
             }
