@@ -16,6 +16,22 @@
 //       row is internally broken; clicking Approve on such a row would
 //       deepen the damage (this is what broke 3 stores on 04/22).
 //
+// ── Alignment with src/agents/data_rules.ts (DATA_RULEBOOK) ─────────────
+// This gate is the production implementation of the rulebook's principles:
+//   • Rule A1 (machine > human-entered): Toast is "POS source of truth";
+//     R365 is the downstream GL. When they disagree on net sales, Toast wins.
+//   • Rule A3 (disagreement IS the finding): a `net_mismatch` reasonCode
+//     surfaces the gap rather than averaging or picking a side.
+//   • Rule B1 (decompose by tender): the coherence check is explicitly
+//     `Cash Deposit + Non-Cash Tenders === Net` — never `total === Net`.
+//   • Rule C1 (proven corpus only): `pass` is the proven-row label;
+//     `coherence_variance` / `journal_unbalanced` are the unproven labels
+//     and the gate REFUSES rather than pushing imperfect rows through.
+//   • Travis's strict-zero rule (feedback_cao_strict_zero_accounting.md):
+//     books either close or refuse — no tolerance bands. The rulebook
+//     defers to this for the approval gate specifically; thresholds in
+//     Rule D apply only to *diagnostic* answers, not commit-time gates.
+//
 // Source-of-truth alignment with `runDSSWorkflow` (dss-workflow.ts:2429-2499)
 // is intentional. If the existing workflow's calculation needs to be extended
 // (e.g., to include cash tip-outs in the coherence math), update both.
@@ -280,7 +296,8 @@ function aggregateToast(orders: ToastOrder[], cashEntries: ToastCashEntry[]): {
 
 // ─── R365 form-state probe ──────────────────────────────────────────────────
 //
-// Lifts the G1 guard pattern from saveDSSDeposits. Reads the DSS form via
+// Lifts the G1 broken-form guard pattern (form is broken when validation
+// is non-empty or transactionId is null). Reads the DSS form via
 // R365's internal /ServiceStack/DailySalesSummaries/{id} JSON endpoint.
 // Returns transactionId + validationMessage; either being problematic means
 // R365 itself reports the row as broken.
