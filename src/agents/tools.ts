@@ -55,12 +55,15 @@ async function cached<T>(key: string, ttlMs: number, compute: () => Promise<T>):
 export const TOAST_TOOLS: Tool[] = [
   {
     name: 'search_toast_orders',
-    description: 'Semantic search across Toast POS orders using natural language. Use for pattern queries like "busy Saturday mornings in Islamorada", "high-tip dine-in orders", "slow Mondays at Kendall", "large group orders", "online orders with discounts".',
+    description: 'PRIMARY tool for Toast questions. Hybrid RAG: semantic search across Toast POS orders + optional structured filters (date range, location). One round-trip retrieval — no per-bakery scatter. Use for almost every Toast question: chain-wide ranking, location performance, revenue trends, dayparts, item performance, "busy Saturday mornings", "high-tip dine-in", "slow Mondays at Kendall". Returns each matching order: location, businessDate (YYYYMMDD), revenue, items[]. Pass dateFrom/dateTo to scope; default topK=100 is enough for chain-wide charts over a week.',
     input_schema: {
       type: 'object' as const,
       properties: {
-        query: { type: 'string', description: 'Natural language search query describing the orders you want to find' },
-        topK:  { type: 'number', description: 'Number of results to return (default 20, max 50)' },
+        query:    { type: 'string', description: 'Natural language description of what you want to retrieve' },
+        topK:     { type: 'number', description: 'Max rows to return. Default 100, max 500. Bump this for chain-wide multi-week charts.' },
+        dateFrom: { type: 'number', description: 'Optional inclusive lower bound, YYYYMMDD integer (e.g. 20260501). Use this to scope time windows.' },
+        dateTo:   { type: 'number', description: 'Optional inclusive upper bound, YYYYMMDD integer (e.g. 20260508).' },
+        location: { type: 'string', description: 'Optional exact canonical location name (e.g. "Islamorada", "Bird Road").' },
       },
       required: ['query'],
     },
@@ -107,12 +110,15 @@ export const TOAST_TOOLS: Tool[] = [
 export const R365_TOOLS: Tool[] = [
   {
     name: 'search_r365',
-    description: 'Semantic search across R365 daily sales summaries using natural language. Use for queries like "locations with high labor costs", "worst labor percentage days", "best guest count weekends", "Islamorada revenue dips", "approved vs in-progress days".',
+    description: 'PRIMARY tool for R365 / Finance / Labor questions. Hybrid RAG: semantic search across R365 daily summaries + optional structured filters (date range, location). One round-trip retrieval — no per-bakery scatter. Use for almost every R365 question: cash reconciliation, P&L, paidout analysis, over/short, labor cost %, guest count, "approved vs in-progress days", chain-wide rollups, single-location deep-dives. Returns each matching day: location, date (YYYY-MM-DD), netSales, laborCost, laborPct, guestCount, paidoutTotal, overShort. Pass dateFrom/dateTo to scope; default topK=100 covers a 1-week chain-wide chart.',
     input_schema: {
       type: 'object' as const,
       properties: {
-        query: { type: 'string', description: 'Natural language search query' },
-        topK:  { type: 'number', description: 'Number of results to return (default 10)' },
+        query:    { type: 'string', description: 'Natural language description of what you want to retrieve' },
+        topK:     { type: 'number', description: 'Max rows to return. Default 100, max 500. 119 covers 17 locations × 7 days; bump for multi-week.' },
+        dateFrom: { type: 'string', description: 'Optional inclusive lower bound, ISO YYYY-MM-DD (e.g. "2026-05-01").' },
+        dateTo:   { type: 'string', description: 'Optional inclusive upper bound, ISO YYYY-MM-DD (e.g. "2026-05-08").' },
+        location: { type: 'string', description: 'Optional exact canonical location name (e.g. "Islamorada", "Bird Road").' },
       },
       required: ['query'],
     },
@@ -422,7 +428,12 @@ export async function executeTool(
     }
 
     case 'search_toast_orders': {
-      const results = await searchOrders(input.query, input.topK || 20);
+      const results = await searchOrders(input.query, {
+        topK:     input.topK,
+        dateFrom: input.dateFrom != null ? Number(input.dateFrom) : undefined,
+        dateTo:   input.dateTo   != null ? Number(input.dateTo)   : undefined,
+        location: typeof input.location === 'string' ? input.location : undefined,
+      });
       return { results, count: results.length };
     }
 
@@ -517,7 +528,12 @@ export async function executeTool(
     });
 
     case 'search_r365': {
-      const results = await searchR365(input.query, input.topK || 10);
+      const results = await searchR365(input.query, {
+        topK:     input.topK,
+        dateFrom: typeof input.dateFrom === 'string' ? input.dateFrom : undefined,
+        dateTo:   typeof input.dateTo   === 'string' ? input.dateTo   : undefined,
+        location: typeof input.location === 'string' ? input.location : undefined,
+      });
       return { results, count: results.length };
     }
 

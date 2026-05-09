@@ -2,6 +2,7 @@
 // Each daily row per location gets a 512-dim embedding so agents can do
 // semantic search: "worst labor weeks", "high-guest weekends", "Islamorada dips"
 
+import neo4j from 'neo4j-driver';
 import { write, query } from '../graph/driver.js';
 import { generateEmbeddingsBatch, generateQueryEmbedding } from '../graph/embeddings.js';
 import type { R365DailySalesRow } from './types.js';
@@ -132,18 +133,95 @@ export interface R365SearchResult {
 }
 
 /**
- * Semantic search across R365 daily summaries.
- * Examples: "locations with high labor costs last month",
- *           "worst guest count Sundays", "Islamorada revenue dips"
+ * Semantic search across R365 daily summaries with optional structured filters.
+ *
+ * Hybrid retrieval: the vector index pulls a wide pool of semantic matches,
+ * then Cypher post-filters by date range / location and limits to topK.
+ * Default topK is 100 — comfortably covers a chain-wide chart over a 1-week
+ * window (17 locations × 7 days = 119 cells). Vector pool over-fetches
+ * (max(topK*5, 500), capped at 2_000) so the post-filter doesn't starve
+ * when a narrow date filter is applied.
+ *
+ * Filters are optional. Pass them when the question scopes a window
+ * ("last 7 days", "May", "Islamorada") so the LLM gets only in-scope rows;
+ * without them this behaves like the original pure-vector search.
+ *
+ * Examples: "locations with high labor costs", { dateFrom: '2026-05-01' }
+ *           "Islamorada revenue dips", { location: 'Islamorada' }
  */
+export interface SearchR365Options {
+  topK?:     number;       // default 100, max 500
+  dateFrom?: string;       // ISO YYYY-MM-DD inclusive
+  dateTo?:   string;       // ISO YYYY-MM-DD inclusive
+  location?: string;       // exact canonical location name
+}
+
 export async function searchR365(
   queryText: string,
-  topK = 10,
+  opts: SearchR365Options | number = {},
 ): Promise<R365SearchResult[]> {
+  // Backwards-compat: callers that passed a bare topK number still work.
+  const o: SearchR365Options = typeof opts === 'number' ? { topK: opts } : opts;
+  const topK = Math.max(1, Math.min(o.topK ?? 100, 500));
+
+  // ── Retrieval mode dispatch ────────────────────────────────────────────
+  //
+  // The right semantics depend on which filters are present:
+  //
+  //   location set:         skip vector entirely. Restrictive filters make
+  //                         vector-then-WHERE starve (e.g. Islamorada is
+  //                         1% of the chain — top-N chain-wide vector
+  //                         ranks may include 0 of its rows). Users
+  //                         filtering to one store want recent rows
+  //                         in-scope, not similarity-ranked outliers.
+  //                         Order by date DESC within the filter.
+  //
+  //   date-range only:      hybrid. Vector ranks within the date scope.
+  //                         Pool over-fetches so post-WHERE has population.
+  //
+  //   no filters:           pure vector (the original behaviour). Useful
+  //                         for chain-wide pattern discovery.
+  //
+  // All three return the same shape so the caller doesn't branch.
+
+  if (o.location) {
+    return query<R365SearchResult>(`
+      MATCH (n:R365DaySummary)
+      WHERE n.location = $location
+        AND ($dateFrom IS NULL OR n.date >= $dateFrom)
+        AND ($dateTo   IS NULL OR n.date <= $dateTo)
+      RETURN n.location       AS location,
+             n.date           AS date,
+             n.netSales       AS netSales,
+             n.laborCost      AS laborCost,
+             n.laborPct       AS laborPct,
+             n.guestCount     AS guestCount,
+             n.paidoutTotal   AS paidoutTotal,
+             n.overShort      AS overShort,
+             n.locationNumber AS locationNumber,
+             1.0              AS score
+      ORDER BY n.date DESC
+      LIMIT $topK
+    `, {
+      topK:     neo4j.int(topK),
+      location: o.location,
+      dateFrom: o.dateFrom ?? null,
+      dateTo:   o.dateTo   ?? null,
+    });
+  }
+
+  // Vector path (with optional date filter).
+  const hasDateFilter = !!(o.dateFrom || o.dateTo);
+  const poolSize = hasDateFilter
+    ? 5_000  // ~20% of the ~25k r365 corpus; ample for typical date scopes
+    : Math.min(Math.max(topK * 5, 500), 2_000);
+
   const queryVector = await generateQueryEmbedding(queryText);
   return query<R365SearchResult>(`
-    CALL db.index.vector.queryNodes('r365_embedding', $topK, $queryVector)
+    CALL db.index.vector.queryNodes('r365_embedding', $poolSize, $queryVector)
     YIELD node AS n, score
+    WHERE ($dateFrom IS NULL OR n.date >= $dateFrom)
+      AND ($dateTo   IS NULL OR n.date <= $dateTo)
     RETURN n.location       AS location,
            n.date           AS date,
            n.netSales       AS netSales,
@@ -155,5 +233,12 @@ export async function searchR365(
            n.locationNumber AS locationNumber,
            score
     ORDER BY score DESC
-  `, { topK, queryVector });
+    LIMIT $topK
+  `, {
+    poolSize: neo4j.int(poolSize),
+    topK:     neo4j.int(topK),
+    queryVector,
+    dateFrom: o.dateFrom ?? null,
+    dateTo:   o.dateTo   ?? null,
+  });
 }
