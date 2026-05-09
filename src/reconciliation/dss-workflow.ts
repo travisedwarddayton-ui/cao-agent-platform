@@ -1928,6 +1928,147 @@ export async function writeDepositInPlace(
   };
 }
 
+// ─── Modal dismissal ───────────────────────────────────────────────────────
+//
+// R365 occasionally surfaces promotional modals (e.g. "Accounting 101")
+// that overlay the DSS form and block all interaction. These are NOT part
+// of any approve / type / save workflow — they're just UX noise. Dismissing
+// them deterministically lets the vision agent's screenshots show the
+// actual form rather than the popup.
+//
+// Strategy: try a small ordered list of safe selectors with short timeouts,
+// treat every failure as non-fatal. If nothing matches, proceed.
+const MODAL_DISMISS_PATTERNS: Array<{ description: string; selector: string }> = [
+  { description: 'modal X button (aria-label="Close")',     selector: '[role="dialog"] button[aria-label*="close" i]' },
+  { description: 'modal X button (aria-label="Dismiss")',   selector: '[role="dialog"] button[aria-label*="dismiss" i]' },
+  { description: 'data-testid close',                       selector: '[role="dialog"] [data-testid*="close" i]' },
+  { description: 'Bootstrap modal .close',                  selector: '.modal.show button.close, .modal.in button.close' },
+  { description: 'Remind me later button',                  selector: 'button:has-text("Remind me later")' },
+  { description: 'Skip button',                             selector: 'button:has-text("Skip")' },
+  { description: 'Got it button',                           selector: 'button:has-text("Got it")' },
+  { description: 'Maybe later button',                      selector: 'button:has-text("Maybe later")' },
+  { description: 'Dismiss button',                          selector: 'button:has-text("Dismiss")' },
+];
+
+export async function dismissBlockingModals(page: Page): Promise<string[]> {
+  const dismissed: string[] = [];
+  for (const { description, selector } of MODAL_DISMISS_PATTERNS) {
+    try {
+      const locator = page.locator(selector).first();
+      const visible = await locator.isVisible({ timeout: 500 }).catch(() => false);
+      if (!visible) continue;
+      await locator.click({ timeout: 2_000, force: false });
+      dismissed.push(description);
+      await page.waitForTimeout(400);
+    } catch {
+      // Selector not found OR click intercepted — try the next pattern.
+    }
+  }
+  try {
+    const stillOpen = await page.locator('[role="dialog"]').first().isVisible({ timeout: 200 }).catch(() => false);
+    if (stillOpen) {
+      await page.keyboard.press('Escape');
+      dismissed.push('Escape key fallback');
+      await page.waitForTimeout(400);
+    }
+  } catch { /* ignore */ }
+  return dismissed;
+}
+
+// ─── Read-only journal probe ───────────────────────────────────────────────
+//
+// Pure read: hits R365's GetTransactionDetails for the form's transaction
+// and reports whether a "Deposit 1" journal line item exists with a debit
+// matching the expected amount. Used by the LangGraph commit path to
+// verify, AFTER the vision-typing step, that the typing actually caused
+// R365 to materialise the journal line — the missing step in the 05-08
+// regression. No mutation; safe to call at any point.
+export interface JournalDepositLineProbe {
+  ok:               boolean;
+  reason?:          string;
+  journalBalanced:  boolean | null;
+  journalDelta:     number | null;
+  depositLineFound: boolean | null;
+  /** When the line is present, its debit amount; null otherwise. */
+  depositLineDebit: number | null;
+  /** Echo of the form-layer Deposit1 (informational; the journal line is the source of truth). */
+  formDeposit1:     number | null;
+}
+
+export async function probeJournalForDepositLine(
+  page:             Page,
+  formUrl:          string,
+  expectedDeposit:  number,
+): Promise<JournalDepositLineProbe> {
+  const empty: JournalDepositLineProbe = {
+    ok: false, journalBalanced: null, journalDelta: null,
+    depositLineFound: null, depositLineDebit: null, formDeposit1: null,
+  };
+
+  await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+  await page.waitForTimeout(2_500);
+  const frame = page.frames().find(f => /DailySalesSummary/i.test(f.url()));
+  if (!frame) return { ...empty, reason: 'iframe did not load' };
+
+  const formId = formUrl.split('/').pop()!;
+
+  const formGet = await frame.evaluate(async (id) => {
+    const r = await fetch(`/ServiceStack/DailySalesSummaries/${id}`, {
+      credentials: 'include', headers: { Accept: 'application/json' },
+    });
+    if (!r.ok) return { __error: `HTTP ${r.status}` };
+    return await r.json();
+  }, formId).catch(err => ({ __error: err?.message ?? String(err) }));
+  if ((formGet as any).__error) return { ...empty, reason: `form GET failed: ${(formGet as any).__error}` };
+
+  const body  = formGet as any;
+  const txId  = body?.transactionId;
+  const model = body?.model || {};
+  if (!txId) return { ...empty, reason: 'form GET returned no transactionId' };
+
+  const formDeposit1 = Number(model.Deposit1) || 0;
+
+  const journalRaw = await frame.evaluate(async (id) => {
+    const r = await fetch(`/ServiceStack/GetTransactionDetails`, {
+      method:      'POST',
+      credentials: 'include',
+      headers:     { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body:        JSON.stringify({ transactionId: id }),
+    });
+    if (!r.ok) return { __error: `HTTP ${r.status}` };
+    return await r.json();
+  }, txId);
+  if ((journalRaw as any).__error) {
+    return { ...empty, formDeposit1, reason: `GetTransactionDetails failed: ${(journalRaw as any).__error}` };
+  }
+
+  const lines: any[] = Array.isArray(journalRaw) ? journalRaw : [];
+  const totalDebit  = lines.reduce((s, l) => s + (Number(l.debit)  || 0), 0);
+  const totalCredit = lines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
+  const journalDelta    = Math.round((totalDebit - totalCredit) * 100) / 100;
+  const journalBalanced = Math.abs(journalDelta) < 0.01;
+
+  const depositLine = lines.find(l => {
+    const name    = String(l.name    || '').toLowerCase();
+    const comment = String(l.comment || '').toLowerCase();
+    return name.includes('deposit 1') || comment.includes('deposit 1');
+  });
+
+  const depositLineDebit = depositLine ? (Number(depositLine.debit) || 0) : null;
+  const depositLineFound = !!depositLine
+    && depositLineDebit != null
+    && Math.abs(depositLineDebit - expectedDeposit) < 0.50;
+
+  return {
+    ok:               true,
+    journalBalanced,
+    journalDelta,
+    depositLineFound,
+    depositLineDebit,
+    formDeposit1,
+  };
+}
+
 // Returns saved/failed/reasons in the same shape as approveDSSEntries so it
 // plugs into the same audit-log pipeline.
 export async function saveDSSDeposits(

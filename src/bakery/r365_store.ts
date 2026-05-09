@@ -121,17 +121,28 @@ export async function upsertR365Rows(rows: any[]): Promise<{
 
 // ─── Reads ───────────────────────────────────────────────────────────────────
 
-/** Fan-in across all 15 per-bakery collections for a date range (ISO YYYY-MM-DD). */
+/** Fan-in across all 17 per-bakery collections for a date range (ISO YYYY-MM-DD).
+ *
+ *  Uses Promise.all so all 17 reads issue concurrently against Mongo —
+ *  bottleneck was found 2026-05-09 when Travis reported slow Finance agent
+ *  responses. Profiling showed `get_r365_window 7d` taking ~1.5 s on
+ *  Madrid→us-east4 RTT (~97 ms × 17 locations sequential). Mongo had plenty
+ *  of headroom (31/409 connections used, no slow ops); the latency was
+ *  entirely from serial awaits in this loop. With Promise.all this collapses
+ *  to one round-trip-time of latency since all 17 connections in the driver
+ *  pool can fire in parallel. */
 export async function getR365InRange(startDate: string, endDate: string): Promise<R365DayDoc[]> {
   const db = await getDb();
-  const all: R365DayDoc[] = [];
-  for (const b of eachBakeryLocation()) {
-    const rows = await db.collection<R365DayDoc>(r365CollectionName(b.name))
-      .find({ date: { $gte: startDate, $lte: endDate } })
-      .sort({ date: -1 })
-      .toArray();
-    all.push(...rows);
-  }
+  const filter = { date: { $gte: startDate, $lte: endDate } };
+  const perLocation = await Promise.all(
+    eachBakeryLocation().map(b =>
+      db.collection<R365DayDoc>(r365CollectionName(b.name))
+        .find(filter)
+        .sort({ date: -1 })
+        .toArray(),
+    ),
+  );
+  const all = perLocation.flat();
   // Sort by date desc to mirror the legacy global query ordering.
   all.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
   return all;

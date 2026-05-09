@@ -20,6 +20,7 @@ import Anthropic from '@anthropic-ai/sdk';
 // ─── Public types ───────────────────────────────────────────────────────────
 
 export type VisionApproveStatus = 'approved' | 'already_approved' | 'failed';
+export type VisionTypeStatus    = 'typed' | 'already_correct' | 'failed';
 
 export interface VisionApproveResult {
   status:           VisionApproveStatus;
@@ -33,11 +34,21 @@ export interface VisionApproveResult {
 
 export interface VisionStep {
   index:           number;
-  tool:            'click' | 'wait_ms' | 'done';
+  tool:            'click' | 'wait_ms' | 'type' | 'done';
   params:          Record<string, unknown>;
   reasoning:       string;
   screenshotUri:   string;
   executedAt:      string;
+}
+
+export interface VisionTypeResult {
+  status:           VisionTypeStatus;
+  reason?:          string;
+  steps:            VisionStep[];
+  inputTokens:      number;
+  outputTokens:     number;
+  cacheReadTokens:  number;
+  durationMs:       number;
 }
 
 export interface ScreenshotSink {
@@ -65,7 +76,7 @@ const POST_CLICK_SETTLE_MS = 600;
 
 // Hardened system prompt. Encodes the lessons from attempt #1 (calling
 // done() after the dropdown trigger click instead of after the menu item).
-const SYSTEM_PROMPT = `You are a control agent for the R365 Daily Sales Summary "Approve" UI.
+const SYSTEM_PROMPT_APPROVE = `You are a control agent for the R365 Daily Sales Summary "Approve" UI.
 
 OBJECTIVE: Click the Approve menu, then click the "Approve" menu item, then visually confirm the page status changed to "Approved" before calling done().
 
@@ -88,43 +99,85 @@ CRITICAL RULES — read every one before acting:
 
 7. Always include a one-sentence text observation BEFORE your tool call describing what you see in the screenshot. This becomes part of the audit log.`;
 
-const TOOLS: Anthropic.Tool[] = [
-  {
-    name: 'click',
-    description: 'Click at viewport coordinates (0-indexed from top-left).',
-    input_schema: {
-      type: 'object',
-      properties: {
-        x: { type: 'number', description: 'horizontal pixel from left' },
-        y: { type: 'number', description: 'vertical pixel from top' },
-      },
-      required: ['x', 'y'],
+// Shared building blocks for the per-task tool sets below. The Approve agent
+// gets {click, wait_ms, done(approve)}; the Type-Deposit agent gets
+// {click, wait_ms, type, done(type)}. Each agent's `done` enum is task-
+// specific so the audit log can't mix the two outcomes up.
+
+const TOOL_CLICK: Anthropic.Tool = {
+  name: 'click',
+  description: 'Click at viewport coordinates (0-indexed from top-left).',
+  input_schema: {
+    type: 'object',
+    properties: {
+      x: { type: 'number', description: 'horizontal pixel from left' },
+      y: { type: 'number', description: 'vertical pixel from top' },
     },
+    required: ['x', 'y'],
   },
-  {
-    name: 'wait_ms',
-    description: 'Pause for UI updates. Values above 2000 are clamped.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        ms: { type: 'number', description: 'milliseconds to wait, clamped to [0, 2000]' },
-      },
-      required: ['ms'],
+};
+
+const TOOL_WAIT_MS: Anthropic.Tool = {
+  name: 'wait_ms',
+  description: 'Pause for UI updates. Values above 2000 are clamped.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      ms: { type: 'number', description: 'milliseconds to wait, clamped to [0, 2000]' },
     },
+    required: ['ms'],
   },
-  {
-    name: 'done',
-    description: 'Finish with a structured outcome. Only call after you have visually verified the page state.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        status: { type: 'string', enum: ['approved', 'already_approved', 'failed'] },
-        reason: { type: 'string', description: 'one-sentence explanation; required when status="failed"' },
-      },
-      required: ['status'],
+};
+
+// Replaces the contents of an input field at (x, y) with `value`. Triple-
+// clicks to select all (the cross-browser way to select an input's existing
+// content) and types the new value, dispatching real keyboard events so
+// Kendo / Angular dirty-checks fire and downstream model mutations
+// (including the journal Deposit 1 line item) are triggered as if a human
+// typed. This is the lever the 04-24 plan used and that the 05-08 backend-
+// PUT regression silently bypassed.
+const TOOL_TYPE: Anthropic.Tool = {
+  name: 'type',
+  description: 'Replace the contents of an input field at (x, y) with `value`. The field is triple-clicked to select all existing text, then the new value is typed (real keyboard events). Use this for the Deposit #1 Total field.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      x:     { type: 'number', description: 'horizontal pixel of the input field' },
+      y:     { type: 'number', description: 'vertical pixel of the input field' },
+      value: { type: 'string', description: 'text to type; must be ≤ 32 characters' },
     },
+    required: ['x', 'y', 'value'],
   },
-];
+};
+
+const TOOL_DONE_APPROVE: Anthropic.Tool = {
+  name: 'done',
+  description: 'Finish with a structured outcome. Only call after you have visually verified the page state.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['approved', 'already_approved', 'failed'] },
+      reason: { type: 'string', description: 'one-sentence explanation; required when status="failed"' },
+    },
+    required: ['status'],
+  },
+};
+
+const TOOL_DONE_TYPE: Anthropic.Tool = {
+  name: 'done',
+  description: 'Finish with a structured outcome. Only call after you have visually verified that the Deposit #1 Total field shows the requested value.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['typed', 'already_correct', 'failed'] },
+      reason: { type: 'string', description: 'one-sentence explanation; required when status="failed"' },
+    },
+    required: ['status'],
+  },
+};
+
+const APPROVE_TOOLS: Anthropic.Tool[] = [TOOL_CLICK, TOOL_WAIT_MS, TOOL_DONE_APPROVE];
+const TYPE_TOOLS:    Anthropic.Tool[] = [TOOL_CLICK, TOOL_WAIT_MS, TOOL_TYPE, TOOL_DONE_TYPE];
 
 // ─── Singleton client (lazy) ────────────────────────────────────────────────
 
@@ -142,70 +195,183 @@ function defaultAnthropic(): Anthropic {
 // ─── Main entry ─────────────────────────────────────────────────────────────
 
 export async function runVisionApprove(opts: VisionApproveOptions): Promise<VisionApproveResult> {
-  const anthropic   = opts.anthropic ?? defaultAnthropic();
-  const maxSteps    = opts.maxSteps ?? DEFAULT_MAX_STEPS;
-  const model       = opts.model    ?? DEFAULT_MODEL;
-  const startedAt   = Date.now();
+  const valid = new Set<string>(['approved', 'already_approved', 'failed']);
+  const out = await runVisionLoop({
+    page:         opts.page,
+    context:      opts.context,
+    sink:         opts.sink,
+    dryRun:       opts.dryRun,
+    maxSteps:     opts.maxSteps ?? DEFAULT_MAX_STEPS,
+    model:        opts.model    ?? DEFAULT_MODEL,
+    anthropic:    opts.anthropic ?? defaultAnthropic(),
+    systemPrompt: SYSTEM_PROMPT_APPROVE,
+    tools:        APPROVE_TOOLS,
+    validDoneStatuses: valid,
+    fallbackStatus:    'failed',
+    screenshotTag:     'approve',
+  });
+  return {
+    status:          out.status as VisionApproveStatus,
+    reason:          out.reason,
+    steps:           out.steps,
+    inputTokens:     out.inputTokens,
+    outputTokens:    out.outputTokens,
+    cacheReadTokens: out.cacheReadTokens,
+    durationMs:      out.durationMs,
+  };
+}
 
-  const steps:   VisionStep[]                    = [];
-  const messages: Anthropic.MessageParam[]       = [];
+// ─── New: vision-driven Deposit #1 typing ──────────────────────────────────
+//
+// Restores the 2026-04-24 plan (e3f5568) that the 2026-05-08 backend-PUT
+// fix (0ae680c) silently replaced. The agent visually finds the Deposit
+// tab, clicks into the Deposit #1 Total field, types the verified value,
+// and confirms the field shows the new amount. Real keyboard events fire
+// Kendo / Angular dirty-checks, which is what creates the journal
+// Deposit 1 line item — the missing step that produced the phantom
+// shortage on Bird Road 2026-05-07.
+
+export interface VisionTypeDepositOptions extends VisionApproveOptions {
+  /** Amount to type into Deposit #1 Total. Formatted as `$X.XX` for the prompt. */
+  expectedDeposit: number;
+}
+
+export async function runVisionTypeDeposit(opts: VisionTypeDepositOptions): Promise<VisionTypeResult> {
+  const expected = opts.expectedDeposit;
+  const valueStr = expected.toFixed(2);
+  const systemPrompt = `You are a control agent for the R365 Daily Sales Summary form. Your goal is to TYPE the verified deposit value into the Deposit #1 Total field — nothing else. The Approve action is performed by a separate agent in a later step.
+
+OBJECTIVE: Click the "Deposit" tab if it isn't already active, locate the "Deposit #1 Total" input, and type "${valueStr}" into it (replacing whatever is currently there). Then visually confirm the input shows ${valueStr} before calling done(status="typed").
+
+CRITICAL RULES:
+
+1. Always click the "Deposit" tab FIRST if you don't see the Deposit #1 Total field. The form opens on a different tab by default.
+
+2. To replace the value: call type({x, y, value="${valueStr}"}) where (x, y) is the centre of the Deposit #1 Total input field. The tool triple-clicks to select all existing content, then types the new value — like a human pressing Cmd+A then typing.
+
+3. Before calling done(status="typed"), visually confirm the field now shows "${valueStr}" (or "$${valueStr}", with or without dollar sign — Kendo formatting varies).
+
+4. If the field already shows ${valueStr} (within $0.01) before you do anything, call done(status="already_correct") — no need to retype.
+
+5. If the field is read-only, missing, the tab can't be reached, or the form shows an error/broken state, call done(status="failed", reason="<one sentence>"). Do NOT click Approve. Do NOT type into a different field.
+
+6. You have a hard step cap. After your second-to-last step, prefer calling done() over more screenshots.
+
+7. Tool reference:
+   - click(x, y): clicks at viewport coordinates.
+   - type(x, y, value): replaces the input at (x, y) with the given value. Max length is 32 chars.
+   - wait_ms(ms): pauses for UI updates. Maximum 2000ms.
+   - done({status, reason?}): finishes. status is "typed" | "already_correct" | "failed".
+
+8. Always include a one-sentence text observation BEFORE your tool call describing what you see. This becomes part of the audit log.`;
+
+  const valid = new Set<string>(['typed', 'already_correct', 'failed']);
+  const out = await runVisionLoop({
+    page:         opts.page,
+    context:      opts.context,
+    sink:         opts.sink,
+    dryRun:       opts.dryRun,
+    maxSteps:     opts.maxSteps ?? DEFAULT_MAX_STEPS,
+    model:        opts.model    ?? DEFAULT_MODEL,
+    anthropic:    opts.anthropic ?? defaultAnthropic(),
+    systemPrompt,
+    tools:        TYPE_TOOLS,
+    validDoneStatuses: valid,
+    fallbackStatus:    'failed',
+    screenshotTag:     'type-deposit',
+  });
+  return {
+    status:          out.status as VisionTypeStatus,
+    reason:          out.reason,
+    steps:           out.steps,
+    inputTokens:     out.inputTokens,
+    outputTokens:    out.outputTokens,
+    cacheReadTokens: out.cacheReadTokens,
+    durationMs:      out.durationMs,
+  };
+}
+
+// ─── Internal: shared multi-step loop ──────────────────────────────────────
+//
+// The screenshot → call Claude → dispatch tool → repeat loop is identical
+// for both agent entrypoints — only the prompt, tool set, and `done`
+// status enum differ. Centralising it keeps the audit-trail shape uniform
+// (each step recorded BEFORE execution, dryRun handling consistent) and
+// avoids the kind of silent drift that this whole refactor is fixing.
+
+interface VisionLoopOptions {
+  page:        Page;
+  context:     { date: string; location: string };
+  sink:        ScreenshotSink;
+  dryRun:      boolean;
+  maxSteps:    number;
+  model:       string;
+  anthropic:   Anthropic;
+  systemPrompt: string;
+  tools:       Anthropic.Tool[];
+  validDoneStatuses: Set<string>;
+  fallbackStatus:    string;        // used when done() returns an unrecognised status
+  screenshotTag:     string;        // disambiguates filenames between concurrent runs on the same page
+}
+
+interface VisionLoopResult {
+  status:          string;
+  reason?:         string;
+  steps:           VisionStep[];
+  inputTokens:     number;
+  outputTokens:    number;
+  cacheReadTokens: number;
+  durationMs:      number;
+}
+
+async function runVisionLoop(opts: VisionLoopOptions): Promise<VisionLoopResult> {
+  const startedAt   = Date.now();
+  const steps:      VisionStep[]              = [];
+  const messages:   Anthropic.MessageParam[]  = [];
   let totalInput  = 0;
   let totalOutput = 0;
   let totalCache  = 0;
 
-  for (let stepIndex = 1; stepIndex <= maxSteps; stepIndex++) {
-    // 1. Take screenshot of CURRENT state — captures result of any previous action.
-    const shot   = await opts.page.screenshot({ type: 'png', fullPage: false });
-    const fname  = `${opts.context.date}-${opts.context.location.replace(/\s+/g, '_')}-step${stepIndex}.png`;
-    const uri    = await opts.sink.save(fname, shot);
+  for (let stepIndex = 1; stepIndex <= opts.maxSteps; stepIndex++) {
+    const shot  = await opts.page.screenshot({ type: 'png', fullPage: false });
+    const fname = `${opts.context.date}-${opts.context.location.replace(/\s+/g, '_')}-${opts.screenshotTag}-step${stepIndex}.png`;
+    const uri   = await opts.sink.save(fname, shot);
 
-    // 2. Append the screenshot to the conversation.
     messages.push({
       role: 'user',
       content: [
         { type: 'image', source: { type: 'base64', media_type: 'image/png', data: shot.toString('base64') } },
-        { type: 'text',  text: `Step ${stepIndex} of ${maxSteps}. Decide the next action.` },
+        { type: 'text',  text: `Step ${stepIndex} of ${opts.maxSteps}. Decide the next action.` },
       ],
     });
 
-    // 3. Ask Claude.
     let resp: Anthropic.Message;
     try {
-      resp = await anthropic.messages.create({
-        model,
+      resp = await opts.anthropic.messages.create({
+        model:      opts.model,
         max_tokens: 512,
-        tools: TOOLS,
+        tools:      opts.tools,
         system: [
-          { type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: opts.systemPrompt, cache_control: { type: 'ephemeral' } },
         ],
         messages,
       });
     } catch (err: any) {
-      return finalize({
-        status: 'failed',
-        reason: `Anthropic API error on step ${stepIndex}: ${err.message ?? err}`,
-        steps, totalInput, totalOutput, totalCache, startedAt,
-      });
+      return loopFinalize(opts.fallbackStatus, `Anthropic API error on step ${stepIndex}: ${err.message ?? err}`, steps, totalInput, totalOutput, totalCache, startedAt);
     }
 
     totalInput  += resp.usage.input_tokens;
     totalOutput += resp.usage.output_tokens;
     totalCache  += (resp.usage as any).cache_read_input_tokens ?? 0;
 
-    // 4. Parse response.
-    const textBlock     = resp.content.find((b): b is Anthropic.TextBlock      => b.type === 'text');
-    const toolUseBlock  = resp.content.find((b): b is Anthropic.ToolUseBlock   => b.type === 'tool_use');
-    const reasoning     = textBlock?.text?.trim() ?? '';
+    const textBlock    = resp.content.find((b): b is Anthropic.TextBlock    => b.type === 'text');
+    const toolUseBlock = resp.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
+    const reasoning    = textBlock?.text?.trim() ?? '';
 
     if (!toolUseBlock) {
-      return finalize({
-        status: 'failed',
-        reason: `Step ${stepIndex}: model returned no tool_use block. Text: ${reasoning.slice(0, 200) || '(empty)'}`,
-        steps, totalInput, totalOutput, totalCache, startedAt,
-      });
+      return loopFinalize(opts.fallbackStatus, `Step ${stepIndex}: model returned no tool_use block. Text: ${reasoning.slice(0, 200) || '(empty)'}`, steps, totalInput, totalOutput, totalCache, startedAt);
     }
 
-    // 5. Record the step (BEFORE executing — so if execution throws, the trail is intact).
     const step: VisionStep = {
       index:         stepIndex,
       tool:          toolUseBlock.name as VisionStep['tool'],
@@ -215,21 +381,12 @@ export async function runVisionApprove(opts: VisionApproveOptions): Promise<Visi
       executedAt:    new Date().toISOString(),
     };
     steps.push(step);
-
-    // 6. Append assistant message so multi-turn context is intact.
     messages.push({ role: 'assistant', content: resp.content });
 
-    // 7. Execute the tool.
     if (toolUseBlock.name === 'done') {
-      const input = toolUseBlock.input as { status?: string; reason?: string };
-      const status = (input.status === 'approved' || input.status === 'already_approved' || input.status === 'failed')
-        ? input.status as VisionApproveStatus
-        : 'failed';
-      return finalize({
-        status,
-        reason: input.reason,
-        steps, totalInput, totalOutput, totalCache, startedAt,
-      });
+      const input  = toolUseBlock.input as { status?: string; reason?: string };
+      const status = (input.status && opts.validDoneStatuses.has(input.status)) ? input.status : opts.fallbackStatus;
+      return loopFinalize(status, input.reason, steps, totalInput, totalOutput, totalCache, startedAt);
     }
 
     if (toolUseBlock.name === 'click') {
@@ -257,6 +414,40 @@ export async function runVisionApprove(opts: VisionApproveOptions): Promise<Visi
       continue;
     }
 
+    if (toolUseBlock.name === 'type') {
+      const input = toolUseBlock.input as { x?: number; y?: number; value?: string };
+      const x   = Number(input.x);
+      const y   = Number(input.y);
+      const val = String(input.value ?? '');
+      let toolResultText: string;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        toolResultText = `error: invalid coordinates x=${input.x} y=${input.y}`;
+      } else if (val.length === 0 || val.length > 32) {
+        toolResultText = `error: value length ${val.length} not in [1, 32]`;
+      } else if (opts.dryRun) {
+        toolResultText = `dryRun=true; would have typed "${val}" at (${x}, ${y}). UI not advanced.`;
+      } else {
+        try {
+          // Triple-click to select the whole input — works on text inputs
+          // across browsers; it's the keyboard-event-emitting equivalent
+          // of Kendo's "select all". Then `keyboard.type` dispatches real
+          // key events so dirty-checks fire.
+          await opts.page.mouse.click(x, y, { clickCount: 3 });
+          await opts.page.waitForTimeout(150);
+          await opts.page.keyboard.type(val);
+          await opts.page.waitForTimeout(POST_CLICK_SETTLE_MS);
+          toolResultText = `typed "${val}" at (${x}, ${y}); UI settled ${POST_CLICK_SETTLE_MS}ms`;
+        } catch (err: any) {
+          toolResultText = `type(${x}, ${y}, "${val}") threw: ${err.message ?? err}`;
+        }
+      }
+      messages.push({
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: toolResultText }],
+      });
+      continue;
+    }
+
     if (toolUseBlock.name === 'wait_ms') {
       const input = toolUseBlock.input as { ms?: number };
       const ms = Math.max(0, Math.min(MAX_WAIT_MS, Number(input.ms) || 0));
@@ -268,38 +459,28 @@ export async function runVisionApprove(opts: VisionApproveOptions): Promise<Visi
       continue;
     }
 
-    // Unknown tool — coerce to failed.
-    return finalize({
-      status: 'failed',
-      reason: `unknown tool: ${toolUseBlock.name}`,
-      steps, totalInput, totalOutput, totalCache, startedAt,
-    });
+    return loopFinalize(opts.fallbackStatus, `unknown tool: ${toolUseBlock.name}`, steps, totalInput, totalOutput, totalCache, startedAt);
   }
 
-  // Step cap reached without done().
-  return finalize({
-    status: 'failed',
-    reason: `step cap (${maxSteps}) reached without done()`,
-    steps, totalInput, totalOutput, totalCache, startedAt,
-  });
+  return loopFinalize(opts.fallbackStatus, `step cap (${opts.maxSteps}) reached without done()`, steps, totalInput, totalOutput, totalCache, startedAt);
 }
 
-function finalize(p: {
-  status: VisionApproveStatus;
-  reason?: string;
-  steps: VisionStep[];
-  totalInput: number;
-  totalOutput: number;
-  totalCache: number;
-  startedAt: number;
-}): VisionApproveResult {
+function loopFinalize(
+  status:        string,
+  reason:        string | undefined,
+  steps:         VisionStep[],
+  totalInput:    number,
+  totalOutput:   number,
+  totalCache:    number,
+  startedAt:     number,
+): VisionLoopResult {
   return {
-    status:          p.status,
-    reason:          p.reason,
-    steps:           p.steps,
-    inputTokens:     p.totalInput,
-    outputTokens:    p.totalOutput,
-    cacheReadTokens: p.totalCache,
-    durationMs:      Date.now() - p.startedAt,
+    status,
+    reason,
+    steps,
+    inputTokens:     totalInput,
+    outputTokens:    totalOutput,
+    cacheReadTokens: totalCache,
+    durationMs:      Date.now() - startedAt,
   };
 }
