@@ -53,18 +53,21 @@ async function main() {
   assert.equal(r.status, 400, `expected 400, got ${r.status} body=${JSON.stringify(r.body)}`);
   log(`  ✓ 400 on invalid body: ${r.body.error}`);
 
-  log('3. POST /api/winin/deposits happy path → 201');
+  log('3. POST /api/winin/deposits happy path → 201 (autonomous auto-approve)');
   r = await req('POST', '/api/winin/deposits', {
     emailId: 'http-smoke-0001', emailFrom: 'deposits@winpr', emailSubject: 'Deposit request',
     receivedAt: now,
-    extracted: { customerName: 'Smoke Tester', phone: '5555555555', amount: 42.5, promoCode: null, isFirstDeposit: false, rawMessage: 'http smoke' },
+    extracted: { customerName: 'Smoke Tester', phone: '5555555555', amount: 42.5, promoCode: null, isFirstDeposit: false, rawMessage: 'http smoke', source: 'ATH Movil', defaultReason: 'ATH Movil 5/9/2026 1230pm Dev' },
     wallet:    { phone: '5555555555', customer: 'Smoke Tester', balance: 10 },
   }, workerHeaders);
   assert.equal(r.status, 201, `expected 201, got ${r.status} body=${JSON.stringify(r.body)}`);
   assert.equal(r.body._id, PROPOSAL_ID);
-  assert.equal(r.body.status, 'pending');
+  assert.equal(r.body.status, 'approved', 'matched row auto-approves at submit time');
+  assert.equal(r.body.approvedBy, 'auto', 'audit trail identifies bot decision');
+  assert.equal(r.body.approvedAmount, 42.5);
+  assert.equal(r.body.approvedNote, 'ATH Movil 5/9/2026 1230pm Dev');
   assert.equal(r.body.match.overall, 'match');
-  log(`  ✓ proposal created: ${r.body._id} status=pending match=match`);
+  log(`  ✓ proposal created: ${r.body._id} status=approved approvedBy=auto match=match`);
 
   log('4. GET /api/winin/deposits WITHOUT any auth → 401');
   r = await req('GET', '/api/winin/deposits');
@@ -76,22 +79,20 @@ async function main() {
   assert.equal(r.status, 200, `expected 200, got ${r.status}`);
   log('  ✓ worker token unlocks GET so the execute-mode poller can run');
 
-  log('5b. POST /approve WITH only worker token → 403 (must be human session)');
+  log('5b. POST /approve WITH only worker token → 403 (manual-override path remains human-only)');
+  // The /approve route still requires a session user — autonomous mode uses
+  // approvedBy='auto' set inside submitProposal, NOT this route. The route
+  // remains for manual-override cases (e.g. a future operator UI re-approving
+  // a previously-rejected row); it correctly refuses worker-only auth.
   r = await req('POST', `/api/winin/deposits/${PROPOSAL_ID}/approve`, {}, workerHeaders);
   assert.equal(r.status, 403, `expected 403, got ${r.status}`);
   log(`  ✓ approve refuses worker-only auth: ${r.body.detail}`);
 
   log('6. POST /api/winin/deposits/:id/executed happy path → 200');
-  // Must be approved first — shortcut via direct Mongo update is NOT allowed
-  // by the route itself; we go through the store API here to test the route layer.
-  // Manual approve via Mongo — this script is intentionally NOT exposing a
-  // worker-approve route (approvals must come from real users).
+  // Row is already 'approved' from autonomous-mode submit. The worker calls
+  // /executed directly with the deposit outcome — no manual approval step.
   const { getDb, closeMongo } = await import('../src/db/mongo.js');
   const db = await getDb();
-  await db.collection('winin_deposits').updateOne(
-    { _id: PROPOSAL_ID } as any,
-    { $set: { status: 'approved', approvedAt: new Date(), approvedBy: 'smoke-test', updatedAt: new Date() } },
-  );
 
   r = await req('POST', `/api/winin/deposits/${PROPOSAL_ID}/executed`, {
     txId: 'tx-http-smoke', balanceBefore: 10, balanceAfter: 52.5,

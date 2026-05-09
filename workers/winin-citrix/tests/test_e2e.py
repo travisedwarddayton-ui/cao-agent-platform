@@ -99,18 +99,56 @@ def test_vision_driven_ingest(
         f"(citrix_errors={stats.citrix_errors}, api_errors={stats.api_errors})"
     )
 
-    # Fetch the posted proposals and assert the vision agent extracted the
-    # right fields. These values are all displayed on the mock's canvas
-    # as drawn text — the agent has to read them.
-    resp = requests.get(
-        f"{cao_base_url}/api/winin/deposits",
-        params={"status": "pending", "limit": 10},
-        headers={"X-Winin-Worker-Token": worker_token},
-        timeout=10,
+    # Fetch the posted proposals across all statuses — autonomous mode
+    # disposes them at submit time, so em-0001/em-0002 land as 'approved'
+    # and em-0003 (phone not found) lands as 'rejected'. None remain
+    # 'pending'. Query by status to assert this dispatch.
+    def _fetch(status: str | None = None) -> dict[str, dict]:
+        params = {"limit": 50}
+        if status:
+            params["status"] = status
+        resp = requests.get(
+            f"{cao_base_url}/api/winin/deposits",
+            params=params,
+            headers={"X-Winin-Worker-Token": worker_token},
+            timeout=10,
+        )
+        assert resp.status_code == 200, resp.text
+        return {d["_id"]: d for d in resp.json()["deposits"]}
+
+    pending  = _fetch("pending")
+    approved = _fetch("approved")
+    rejected = _fetch("rejected")
+    assert set(pending.keys())  == set(),  "no rows linger in pending under autonomous mode"
+    assert set(approved.keys()) == {"winin-em-0001", "winin-em-0002"}, (
+        f"expected em-0001 and em-0002 auto-approved; got {sorted(approved)}"
     )
-    assert resp.status_code == 200, resp.text
-    by_id = {d["_id"]: d for d in resp.json()["deposits"]}
+    assert set(rejected.keys()) == {"winin-em-0003"}, (
+        f"expected em-0003 auto-rejected (phone not found); got {sorted(rejected)}"
+    )
+
+    # Assertions below operate on the union of approved + rejected.
+    by_id = {**approved, **rejected}
     assert set(by_id.keys()) == {"winin-em-0001", "winin-em-0002", "winin-em-0003"}
+
+    # ─── Autonomous-mode disposition: audit fields on each row ──────────────
+    # Match → approvedBy='auto', approvedAmount=email amount, approvedNote=
+    # canonical Reason (D-005). Mismatch → rejectedBy='auto' with reason.
+    for pid in ("winin-em-0001", "winin-em-0002"):
+        d = approved[pid]
+        assert d["status"]         == "approved", f"{pid}: expected status=approved"
+        assert d["approvedBy"]     == "auto",     f"{pid}: approvedBy must be 'auto' (no human in loop)"
+        assert d["approvedAmount"] == d["extracted"]["amount"], (
+            f"{pid}: approvedAmount must mirror extracted.amount — no override path in autonomous mode"
+        )
+        assert d["approvedNote"]   == d["extracted"]["defaultReason"], (
+            f"{pid}: approvedNote must equal extracted.defaultReason verbatim"
+        )
+
+    d3_rej = rejected["winin-em-0003"]
+    assert d3_rej["status"]      == "rejected"
+    assert d3_rej["rejectedBy"]  == "auto"
+    assert d3_rej["rejectionReason"], "rejectionReason must be populated for chat-agent inspection"
 
     # em-0001: known customer
     d1 = by_id["winin-em-0001"]
