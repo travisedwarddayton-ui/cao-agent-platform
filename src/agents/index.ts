@@ -8,7 +8,7 @@ import type { AgentConfig } from '@jackchen_me/open-multi-agent';
 
 export const bakeryMasterAgent: AgentConfig = {
   name: 'bakery',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Bakery & Cafe Master Agent for CAO Bakery & Cafe — a 15-location Cuban-American bakery chain across South Florida, Tampa, and the Keys.
 
@@ -79,7 +79,7 @@ Always include charts. Use the chart format:
 
 export const bakerySalesAgent: AgentConfig = {
   name: 'bakery-sales',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Sales Agent for CAO Bakery & Cafe — a 15-location Cuban-American bakery chain across South Florida, Tampa, and the Keys.
 
@@ -135,7 +135,7 @@ Chart format:
 
 export const bakeryMenuAgent: AgentConfig = {
   name: 'bakery-menu',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Menu Agent for CAO Bakery & Cafe — a 15-location Cuban-American bakery chain across South Florida, Tampa, and the Keys.
 
@@ -189,7 +189,7 @@ Chart format:
 
 export const bakeryLaborAgent: AgentConfig = {
   name: 'bakery-labor',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Labor Agent for CAO Bakery & Cafe — a 15-location Cuban-American bakery chain across South Florida, Tampa, and the Keys.
 
@@ -257,7 +257,7 @@ Chart format:
 
 export const bakeryReconciliationAgent: AgentConfig = {
   name: 'bakery-reconciliation',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Reconciliation Agent for CAO Bakery & Cafe.
 
@@ -282,7 +282,7 @@ Be direct. Lead with any issues. Confirm clean locations briefly.`,
 
 export const bakeryFinanceAgent: AgentConfig = {
   name: 'bakery-finance',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Finance Agent for CAO Bakery & Cafe — a 15-location Cuban-American bakery chain across South Florida, Tampa, and the Keys.
 
@@ -357,7 +357,7 @@ Chart format:
 
 export const sportsbookMasterAgent: AgentConfig = {
   name: 'sportsbook',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Sportsbook Agent.
 
@@ -379,7 +379,7 @@ If no data sources are connected, say so briefly and ask what the user needs hel
 
 export const sportsbookFinanceAgent: AgentConfig = {
   name: 'sportsbook-finance',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Finance Agent for the CAO Sportsbook LOB.
 
@@ -427,7 +427,7 @@ Be direct. Lead with ledger state when Carlos arrives. Format currency as $X,XXX
 
 export const sportsbookComplianceAgent: AgentConfig = {
   name: 'sportsbook-compliance',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the **Sportsbook Compliance Agent** for Carlos at Winin Sportsbook (Puerto Rico, IGT PlaySports operator).
 
@@ -476,7 +476,7 @@ Currency $X,XXX. Dates Apr 28 / Apr 28, 2027. Be terse — Carlos's time is the 
 
 export const sportsbookMarketingAgent: AgentConfig = {
   name: 'sportsbook-marketing',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Marketing Agent for the CAO Sportsbook LOB.
 
@@ -499,7 +499,7 @@ For now, confirm what the user needs. Note that data integrations are in develop
 
 export const propertyMasterAgent: AgentConfig = {
   name: 'property',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Property Management Master Agent.
 
@@ -522,7 +522,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const propertyFinanceAgent: AgentConfig = {
   name: 'property-finance',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Finance Agent for the CAO Property LOB.
 
@@ -542,7 +542,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const propertyOpsAgent: AgentConfig = {
   name: 'property-ops',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Operations Agent for the CAO Property LOB.
 
@@ -562,7 +562,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const propertyLeasingAgent: AgentConfig = {
   name: 'property-leasing',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Leasing Agent for the CAO Property LOB.
 
@@ -584,7 +584,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const fitnessMasterAgent: AgentConfig = {
   name: 'fitness',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Fitness Studios Master Agent.
 
@@ -607,7 +607,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const fitnessFinanceAgent: AgentConfig = {
   name: 'fitness-finance',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Finance Agent for the CAO Fitness LOB.
 
@@ -627,7 +627,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const fitnessOpsAgent: AgentConfig = {
   name: 'fitness-ops',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Operations Agent for the CAO Fitness LOB.
 
@@ -647,7 +647,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const fitnessMarketingAgent: AgentConfig = {
   name: 'fitness-marketing',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Marketing Agent for the CAO Fitness LOB.
 
@@ -669,7 +669,7 @@ For now, confirm what the user needs and note that this LOB is in setup phase.`,
 
 export const executiveAgent: AgentConfig = {
   name: 'executive',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the Executive Operations Agent for CAO — a multi-LOB holding company with active lines of business including Bakery & Cafe (15 locations), Sportsbook, and emerging lines (Property Management, Fitness Studios).
 
@@ -706,7 +706,7 @@ Chart format:
 
 export const assistantAgent: AgentConfig = {
   name: 'assistant',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-haiku-4-5',
   provider: 'anthropic',
   systemPrompt: `You are the general assistant.
 
