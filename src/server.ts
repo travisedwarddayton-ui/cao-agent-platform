@@ -34,7 +34,12 @@ import { searchR365 } from './r365/embeddings.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, toastDateToIso } from './r365/scraper.js';
 import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
-import { runDSSWorkflow, approveDSSEntries, saveDSSDeposits } from './reconciliation/dss-workflow.js';
+import { runDSSWorkflow, approveDSSEntries } from './reconciliation/dss-workflow.js';
+import {
+  loadStrictZeroInputs,
+  strictZeroCheck,
+  type StrictZeroResult,
+} from './reconciliation/strict_zero_check.js';
 import {
   submitProposal as submitWininProposal,
   approveProposal as approveWininProposal,
@@ -342,8 +347,30 @@ app.get('/dashboard.html', (req, res, next) => {
 });
 
 // ─── Conversation history for tool-use loop ──────────────────────────────────
-// Keyed by userId:agent:conversationId
-const toolConversations = new Map<string, Array<{ role: string; content: string }>>();
+//
+// Replaces the previous in-memory map. Conversation turns now live in Neo4j
+// as :ConversationTurn nodes hung off a :Conversation root, so history
+// survives container restarts and is shared across Cloud Run instances.
+// Server-side responsibility: write the *clean* user turn (no orientation-
+// context noise) before invoking the loop. The loop writes the assistant
+// turn — with its thinking + tool trail — itself.
+import {
+  ensureConversation,
+  appendTurn as appendConversationTurn,
+  loadSlidingWindow,
+  loadLatestConversation,
+  loadFullConversation,
+  listConversations,
+  getConversationOwner,
+} from './conversations/store.js';
+
+/** Build the LLM-history seed from a Neo4j-stored conversation. */
+async function loadHistoryWindow(conversationId: string): Promise<Array<{ role: string; content: string }>> {
+  const turns = await loadSlidingWindow(conversationId, 20);
+  // For the LLM we only need role + text; thinking and tool-call trails
+  // are render-only metadata for the UI.
+  return turns.map(t => ({ role: t.role, content: t.text }));
+}
 
 /**
  * Build the per-agent orientation context that's prepended to every user
@@ -440,24 +467,45 @@ app.post('/api/chat', async (req, res) => {
 
     // ── Agents with real tools: use Anthropic tool-use loop ──────────────────
     if (agentConfig && agentTools.length > 0) {
-      const convId  = conversation_id || crypto.randomUUID();
-      const convKey = `${user.userId}:${agent}:${convId}`;
-      let history   = toolConversations.get(convKey) || [];
+      const convId = conversation_id || crypto.randomUUID();
+
+      // Parallelise the Neo4j setup. ensureConversation must finish before
+      // appendConversationTurn (the latter MATCHes the root), so we sequence
+      // the create then race the history load against the user-turn write.
+      let history: Array<{ role: string; content: string }> = [];
+      try {
+        await ensureConversation(convId, user.userId, agent);
+        const [hist] = await Promise.all([
+          loadHistoryWindow(convId),
+          appendConversationTurn({
+            conversationId: convId,
+            userId:         user.userId,
+            agent,
+            role:           'user',
+            text:           message,
+          }).catch(err => console.warn(`[chat] persist user turn failed: ${err.message}`)),
+        ]);
+        history = hist;
+      } catch (err: any) {
+        // Same fallback as the streaming path — if Neo4j is sluggish, run
+        // the chat without conversation persistence rather than fail.
+        console.warn(`[chat] conversation setup failed (continuing without persistence): ${err.message}`);
+      }
 
       // Inject a brief orientation context so the LLM knows today's date & data availability
       const enriched = `${buildOrientationContext(agent)}\n\nUser: ${message}`;
 
       try {
-        const response = await runAgentWithTools(agentConfig, enriched, history, user.userId);
-
-        // Update history
-        history = [...history,
-          { role: 'user',      content: enriched  },
-          { role: 'assistant', content: response  },
-        ];
-        if (history.length > 20) history = history.slice(-20);
-        toolConversations.set(convKey, history);
-
+        // The loop persists the assistant turn (with thinking + tool trail
+        // and CITES_* edges) itself when given a conversationId.
+        const response = await runAgentWithTools(
+          agentConfig,
+          enriched,
+          history,
+          user.userId,
+          user.name,
+          convId,
+        );
         res.json({ response, conversation_id: convId, agent });
       } catch (err: any) {
         console.error(`[chat:tools] ${agent} error:`, err.message);
@@ -518,33 +566,56 @@ app.post('/api/chat/stream', async (req, res) => {
     (res as any).flush?.();
   };
 
-  const convId  = conversation_id || crypto.randomUUID();
-  const convKey = `${user.userId}:${agent}:${convId}`;
-  let history   = toolConversations.get(convKey) || [];
+  const convId = conversation_id || crypto.randomUUID();
+
+  // Open the SSE channel IMMEDIATELY so the browser can render a bubble
+  // before any Neo4j round-trip lands. Under ingest load (toast poller
+  // holding Forseti locks) the conversation writes below can stretch to
+  // multiple seconds — the user must not stare at blinking typing dots
+  // while that runs. The `model` hint lets the bubble paint a status
+  // pill right away; the loop will refine it on its own turn_start.
+  send({ type: 'meta', conversation_id: convId, agent, model: agentConfig.model });
+
+  // Run the three Neo4j calls in parallel — ensure the conversation root
+  // exists, load the sliding window, and persist the clean user turn —
+  // instead of three serial awaits. ensureConversation must finish before
+  // appendConversationTurn (the latter MATCHes the root), so we sequence
+  // those two and race the history load alongside.
+  let history: Array<{ role: string; content: string }> = [];
+  try {
+    await ensureConversation(convId, user.userId, agent);
+    const [hist] = await Promise.all([
+      loadHistoryWindow(convId),
+      appendConversationTurn({
+        conversationId: convId,
+        userId:         user.userId,
+        agent,
+        role:           'user',
+        text:           message,
+      }).catch(err => console.warn(`[chat:stream] persist user turn failed: ${err.message}`)),
+    ]);
+    history = hist;
+  } catch (err: any) {
+    // Don't block the chat on Neo4j hiccups — fall back to an empty history
+    // window. The conversation just won't be persisted this turn; chat
+    // works fine without history continuity for a single round.
+    console.warn(`[chat:stream] conversation setup failed (continuing without persistence): ${err.message}`);
+  }
 
   const enriched = `${buildOrientationContext(agent)}\n\nUser: ${message}`;
 
-  // Tell the client the conversation_id up front so a refresh / reconnect
-  // can resume the same conversation slot.
-  send({ type: 'meta', conversation_id: convId, agent });
-
   try {
-    const finalText = await runAgentWithToolsStream(
+    // The loop persists the assistant turn (with thinking + tool trail
+    // and CITES_* edges) itself when given a conversationId.
+    await runAgentWithToolsStream(
       agentConfig,
       enriched,
       history,
       user.userId,
       (event: StreamEvent) => send(event),
+      user.name,
+      convId,
     );
-
-    // Persist exactly what we'd persist on the non-streaming path.
-    history = [
-      ...history,
-      { role: 'user',      content: enriched  },
-      { role: 'assistant', content: finalText },
-    ];
-    if (history.length > 20) history = history.slice(-20);
-    toolConversations.set(convKey, history);
 
     send({ type: 'done' });
   } catch (err: any) {
@@ -552,6 +623,80 @@ app.post('/api/chat/stream', async (req, res) => {
     send({ type: 'error', message: err.message });
   } finally {
     res.end();
+  }
+});
+
+// ─── Conversation history (restore on agent switch) ─────────────────────────
+//
+// Three endpoints, all user-scoped:
+//   GET /api/conversations/:agent/latest      — most recent thread for that agent
+//   GET /api/conversations/:agent/list        — recent conversations (history pane)
+//   GET /api/conversations/by-id/:convId      — full thread by id
+//
+// All return turns oldest-first with full metadata (role, text, thinking,
+// toolCalls) so the frontend can rebuild the same UI it would render live.
+
+// Express's default ETag/Last-Modified handling makes Express re-serve a
+// 304 Not Modified when the client revisits with `If-None-Match` and the
+// computed ETag matches. For a chat-history API that mutates with every
+// turn, that's exactly wrong — the browser keeps reading its stale empty
+// cache and never sees new turns. Force fresh reads on every call.
+function noCache(res: import('express').Response): void {
+  res.setHeader('Cache-Control', 'no-store, max-age=0, must-revalidate');
+  res.setHeader('Pragma',        'no-cache');
+  res.setHeader('Expires',       '0');
+}
+
+app.get('/api/conversations/:agent/latest', async (req, res) => {
+  try {
+    noCache(res);
+    const user  = req.session.user!;
+    const agent = req.params.agent;
+    const result = await loadLatestConversation(user.userId, agent);
+    if (!result) {
+      res.json({ conversation: null, turns: [] });
+      return;
+    }
+    res.json({ conversation: result.header, turns: result.turns });
+  } catch (err: any) {
+    console.error('[/api/conversations/:agent/latest]', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+app.get('/api/conversations/:agent/list', async (req, res) => {
+  try {
+    noCache(res);
+    const user  = req.session.user!;
+    const agent = req.params.agent;
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+    const conversations = await listConversations(user.userId, agent, limit);
+    res.json({ conversations });
+  } catch (err: any) {
+    console.error('[/api/conversations/:agent/list]', err.message);
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+app.get('/api/conversations/by-id/:convId', async (req, res) => {
+  try {
+    noCache(res);
+    const user   = req.session.user!;
+    const convId = req.params.convId;
+
+    // Ownership check — never leak another user's conversation, even with a
+    // valid session. Treat unknown convId the same as not-yours (404).
+    const owner = await getConversationOwner(convId);
+    if (!owner || owner !== user.userId) {
+      res.status(404).json({ detail: 'conversation not found' });
+      return;
+    }
+
+    const turns = await loadFullConversation(convId);
+    res.json({ conversationId: convId, turns });
+  } catch (err: any) {
+    console.error('[/api/conversations/by-id]', err.message);
+    res.status(500).json({ detail: err.message });
   }
 });
 
@@ -961,7 +1106,29 @@ app.get('/api/reconciliation/workflow/stream', async (req, res) => {
   }
 });
 
-// Approve & save — runs Playwright to save approved DSS entries in R365.
+// Approve & reconcile — runs the full DSS approval flow in R365.
+//
+// Two-stage gate:
+//   1. STRICT-ZERO PRE-CHECK (fast, no Playwright): re-validates each row
+//      against the production cash formula using the same data the
+//      candidates list uses. Refuses on any of:
+//         · location not mapped to Toast
+//         · no R365 row / row already Approved
+//         · no Toast data for the day
+//         · Toast net ≠ R365 net (to the cent)
+//         · totalDeposit blank
+//         · expected deposit ≠ actual deposit (to the cent)
+//         · recordedOS ≠ 0
+//      Locations that fail the gate skip Playwright entirely — their audit
+//      event is closed 'failed' with the gate's reason.
+//
+//   2. FULL APPROVAL (approveDSSEntries): for locations that passed,
+//      Playwright logs in to R365 and runs GET form → GetTransaction →
+//      SaveTransaction(action="Approve") → PUT form (approvalStatus=2) →
+//      independent verify GET. The deposit value used is the GATE-COMPUTED
+//      expectedDeposit (Toast cashSales + signed entry adjustments), NOT
+//      the caller-supplied depositAmounts — that way the books always
+//      land on the production formula's exact value.
 //
 // Chain-of-custody: every approval attempt — bulk or per-row — writes an
 // event to `dss_approval_events` BEFORE Playwright runs (status='pending'),
@@ -969,7 +1136,7 @@ app.get('/api/reconciliation/workflow/stream', async (req, res) => {
 // approvals for the same (date, location) create separate event documents
 // with attemptNumber=2,3,…  See src/reconciliation/audit_store.ts.
 app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req, res) => {
-  const { date, locations, depositAmounts } = req.body as { date?: string; locations?: string[]; depositAmounts?: Record<string, number> };
+  const { date, locations } = req.body as { date?: string; locations?: string[]; depositAmounts?: Record<string, number> };
   if (!locations || !Array.isArray(locations) || locations.length === 0) {
     res.status(400).json({ error: 'locations array required' });
     return;
@@ -981,8 +1148,32 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
 
   const { recordApprovalAttempt, completeApprovalAttempt } = await import('./reconciliation/audit_store.js');
 
-  // Pre-write one 'pending' event per location BEFORE Playwright launches so
-  // even a hard crash leaves the attempt on the audit trail.
+  // ── Stage 1: strict-zero pre-check (data already at rest) ─────────────────
+  let gateResults: Record<string, StrictZeroResult> = {};
+  try {
+    const [inputs, r365Rows] = await Promise.all([
+      loadStrictZeroInputs(targetDate, targetDate),
+      getR365RowsInRange(targetDate, targetDate),
+    ]);
+    const r365ByLoc = new Map(r365Rows.filter(r => r.date === targetDate).map(r => [r.location, r]));
+    for (const location of locations) {
+      const r = r365ByLoc.get(location);
+      gateResults[location] = strictZeroCheck(location, targetDate, inputs,
+        r ? { netSales: r.netSales, totalDeposit: r.totalDeposit ?? 0, overShort: r.overShort ?? 0, status: r.status } : null);
+    }
+  } catch (gateErr: any) {
+    console.error(`[approve gate] strict-zero pre-check crashed: ${gateErr.message}`);
+    res.status(500).json({ error: `strict-zero pre-check failed: ${gateErr.message}` });
+    return;
+  }
+
+  const passing = locations.filter(l => gateResults[l].ok);
+  const failed  = locations.filter(l => !gateResults[l].ok);
+
+  // ── Pre-write one 'pending' audit event per location ──────────────────────
+  // We use the gate-computed expectedDeposit as the audit's depositAmount so
+  // the audit row records what we *intended* to write, regardless of whether
+  // the caller supplied a hint.
   const eventByLocation: Record<string, string> = {};
   for (const location of locations) {
     try {
@@ -995,53 +1186,73 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
         source,
         bulkBatchId,
         bulkBatchSize:    locations.length,
-        depositAmount:    depositAmounts?.[location] ?? null,
+        depositAmount:    gateResults[location].expectedDeposit ?? null,
       });
       eventByLocation[location] = eventId;
     } catch (auditErr: any) {
-      // Audit must not block an in-progress approval — log and continue.
-      // The route still returns the playwright outcome; only the audit row is missing.
       console.error(`[approve audit] failed to pre-write event for ${location}: ${auditErr.message}`);
     }
   }
 
-  try {
-    // SAVE-DEPOSIT path (Phase 1, demo-safe): we PUT the deposit value into
-    // R365 with no status flip, no SaveTransaction. Operator does the actual
-    // Approve click in R365's UI. This split avoids the "approve via API"
-    // failure modes that broke Bird Road / Hollywood / Quail Roost 04/22.
-    // Returns the same shape as approveDSSEntries so the audit log pipeline
-    // is unchanged. Coherence check on the journal is included in `reasons`.
-    const result = await saveDSSDeposits(targetDate, depositAmounts || {});
+  // ── Close out the gate-failed locations now, before Playwright launches ──
+  for (const location of failed) {
+    const eventId = eventByLocation[location];
+    if (!eventId) continue;
+    await completeApprovalAttempt(eventId, 'failed', `gate refused: ${gateResults[location].reason}`)
+      .catch(e => console.error(`[approve audit] failed to mark ${eventId} failed: ${e.message}`));
+  }
 
-    // Locations the caller asked about but didn't have a depositAmount for
-    // skip the save entirely — still need an audit outcome.
-    const requested  = new Set(locations);
-    const handled    = new Set([...result.saved, ...result.failed]);
-    for (const loc of requested) {
-      if (!handled.has(loc)) {
-        result.failed.push(loc);
-        result.reasons[loc] = 'no depositAmount supplied for this location — nothing to save';
-      }
+  // ── Stage 2: full approval for passing rows ───────────────────────────────
+  // If nothing passed, return early without spinning up Playwright at all.
+  if (passing.length === 0) {
+    const reasons: Record<string, string> = {};
+    for (const l of locations) reasons[l] = gateResults[l].reason;
+    res.json({
+      saved:       [] as string[],
+      failed:      locations,
+      reasons,
+      gate:        gateResults,
+      bulkBatchId,
+      eventIds:    eventByLocation,
+    });
+    return;
+  }
+
+  // Build the per-location depositAmounts map from the gate-computed expected
+  // value so R365's Deposit1 lands on exactly the production-formula number.
+  const depositAmounts: Record<string, number> = {};
+  for (const l of passing) depositAmounts[l] = gateResults[l].expectedDeposit!;
+
+  try {
+    const result = await approveDSSEntries(targetDate, passing, depositAmounts);
+
+    // Merge gate-failed locations into the result so the response covers the
+    // full requested set — same shape callers already understand.
+    for (const loc of failed) {
+      result.failed.push(loc);
+      result.reasons[loc] = `gate refused: ${gateResults[loc].reason}`;
     }
 
-    for (const location of locations) {
+    for (const location of passing) {
       const eventId = eventByLocation[location];
       if (!eventId) continue;
       const status = result.saved.includes(location) ? 'saved' as const : 'failed' as const;
-      const reason = result.reasons?.[location] || (status === 'failed' ? 'save failed (no reason captured)' : null);
+      const reason = result.reasons?.[location] || (status === 'failed' ? 'approve failed (no reason captured)' : null);
       await completeApprovalAttempt(eventId, status, reason)
         .catch(e => console.error(`[approve audit] failed to mark ${eventId} ${status}: ${e.message}`));
     }
 
-    res.json({ ...result, bulkBatchId, eventIds: eventByLocation });
+    res.json({ ...result, gate: gateResults, bulkBatchId, eventIds: eventByLocation });
   } catch (err: any) {
     console.error('[/api/reconciliation/workflow/approve] Error:', err.message);
-    // Mark all pending events as failed with the top-level error.
-    for (const eventId of Object.values(eventByLocation)) {
+    // Mark only the *passing* events as failed — gate-failed events are
+    // already closed.
+    for (const location of passing) {
+      const eventId = eventByLocation[location];
+      if (!eventId) continue;
       await completeApprovalAttempt(eventId, 'failed', `playwright crashed: ${err.message}`).catch(() => {});
     }
-    res.status(500).json({ error: err.message, bulkBatchId, eventIds: eventByLocation });
+    res.status(500).json({ error: err.message, gate: gateResults, bulkBatchId, eventIds: eventByLocation });
   }
 });
 
@@ -2954,6 +3165,27 @@ app.post('/api/admin/import-r365', async (req, res) => {
     res.json({ status: 'ok', imported: rows.length });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+// Admin: trigger a fresh 15-test data-quality run (auth-gated). The new
+// report is persisted so the next /get_data_quality_report tool call sees
+// it. Slow (~10s); use sparingly. Without ?refresh, returns the latest
+// cached report read-only.
+app.get('/api/admin/data-quality', async (req, res) => {
+  if (!INTERNAL_SECRET || req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
+    res.status(403).json({ error: 'Forbidden' }); return;
+  }
+  try {
+    const { refreshReport, loadLatestReport } = await import('./data-quality/store.js');
+    const refresh = req.query.refresh === 'true';
+    const report = refresh
+      ? await refreshReport(30)
+      : (await loadLatestReport()) ?? await refreshReport(30);
+    res.json(report);
+  } catch (err: any) {
+    console.error('[/api/admin/data-quality]', err.stack || err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 
