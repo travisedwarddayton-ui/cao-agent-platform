@@ -108,6 +108,30 @@ def test_extracts_phone_digits_only() -> None:
     assert len(out.phone) == 10
 
 
+# ─── Source label feeds the canonical Reason (D-005) ────────────────────────
+
+
+def test_legacy_format_resolves_to_ath_movil_source() -> None:
+    """The legacy Nombre/Teléfono/Monto shape is still an ATH-Móvil email —
+    Carlos's accounting inbox today receives only ATH-Móvil. When Cash App
+    parsing lands (G-5 follow-up), that branch will set source='Cash App'."""
+    out = parse(_email(LEGACY_FIXTURE))
+    assert out.source == "ATH Movil"
+
+
+def test_real_ath_movil_format_resolves_to_ath_movil_source() -> None:
+    out = parse(_email(ATH_MOVIL_FIXTURE))
+    assert out.source == "ATH Movil"
+
+
+def test_to_cao_payload_carries_source_for_default_reason_prefill() -> None:
+    """The CAO server prefills the IWCS Reason from extracted.source +
+    receivedAt + operator nickname (D-005). The payload must surface
+    `source` so the prefill doesn't have to guess."""
+    out = parse(_email(ATH_MOVIL_FIXTURE))
+    assert out.to_cao_payload()["source"] == "ATH Movil"
+
+
 # ─── Failure modes — refuse-on-blank ────────────────────────────────────────
 
 

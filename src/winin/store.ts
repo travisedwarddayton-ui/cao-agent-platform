@@ -29,6 +29,17 @@ export interface WininExtractedFields {
   promoCode:       string | null;
   isFirstDeposit:  boolean;
   rawMessage:      string;   // body of the email, preserved for audit
+  // D-005: deposit source label that feeds the canonical IWCS Reason
+  // ("ATH Movil <date> <time> <nickname>"). The Python parser sets it
+  // per branch — "ATH Movil" today, "Cash App" once that parser lands.
+  // Optional for backwards-compat with pre-D-005 ledger rows.
+  source?:         string;
+  // D-005: pre-rendered canonical Reason string the worker proposes on
+  // every email. The ledger UI prefills the editable Note input from
+  // this; Carlos accepts or overrides before clicking Approve. Whatever
+  // ends up in approvedNote is what the bot types into IWCS — defaultReason
+  // is the prefill, never the post (D3 human-in-the-loop).
+  defaultReason?:  string;
 }
 
 export interface WininWalletLookup {
@@ -251,6 +262,12 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
     promoCode:       input.extracted.promoCode ? input.extracted.promoCode.toUpperCase() : null,
     isFirstDeposit:  Boolean(input.extracted.isFirstDeposit),
     rawMessage:      input.extracted.rawMessage ?? '',
+    // D-005: forward the worker's source label and pre-rendered canonical
+    // Reason verbatim. The UI prefills the editable Note input from
+    // defaultReason; the bot ultimately types whatever ends up in
+    // approvedNote (D3 human-in-the-loop).
+    ...(input.extracted.source        ? { source:        input.extracted.source        } : {}),
+    ...(input.extracted.defaultReason ? { defaultReason: input.extracted.defaultReason } : {}),
   };
 
   const wallet: WininWalletLookup = {

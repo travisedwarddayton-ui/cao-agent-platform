@@ -3337,15 +3337,49 @@ function renderWininRow(d) {
         </tr>`;
 }
 
-// Build the default IWCS deposit-note string for a proposal, matching the
-// format Carlos uses by hand: "Customer Name M/D/YYYY h:MM AM".
+// Build the default IWCS deposit-note string for a proposal in the
+// canonical format Carlos demonstrated on the 2026-04-22 walkthrough:
+//   "<source> M/D/YYYY h<MM><am|pm> <nickname>"
+//   e.g. "ATH Movil 4/22/2026 821am Dev"
+//
+// Source of truth: `memory/project_winin_workflow_canonical.md`.
+//
+// Preference order:
+//   1. `extracted.defaultReason` — pre-rendered server-side by the
+//      worker's reason_format helper. The single source of truth.
+//   2. Legacy reconstruction — for ledger rows whose ingest predates
+//      D-005 (no defaultReason on the doc). Reconstructed here in the
+//      same canonical format so old and new rows render consistently.
+//   3. Customer name fallback — last resort if receivedAt is unparseable;
+//      better than blank.
 function _defaultWininNoteFor(d) {
-    const name = (d.extracted && d.extracted.customerName) || '';
+    const fromWorker = d.extracted && d.extracted.defaultReason;
+    if (typeof fromWorker === 'string' && fromWorker.trim()) {
+        return fromWorker;
+    }
     const recv = d.receivedAt ? new Date(d.receivedAt) : null;
-    if (!recv || isNaN(recv.getTime())) return name;
-    const date = (recv.getMonth() + 1) + '/' + recv.getDate() + '/' + recv.getFullYear();
-    const time = recv.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
-    return `${name} ${date} ${time}`.trim();
+    if (!recv || isNaN(recv.getTime())) {
+        return (d.extracted && d.extracted.customerName) || '';
+    }
+    // Legacy reconstruction. Render in PR time so the audit trail matches
+    // Carlos's local clock regardless of where the browser runs.
+    const tz = 'America/Puerto_Rico';
+    const dateParts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz, month: 'numeric', day: 'numeric', year: 'numeric',
+    }).formatToParts(recv);
+    const month = dateParts.find(p => p.type === 'month').value;
+    const day   = dateParts.find(p => p.type === 'day').value;
+    const year  = dateParts.find(p => p.type === 'year').value;
+    const timeParts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: true,
+    }).formatToParts(recv);
+    const hour    = timeParts.find(p => p.type === 'hour').value;
+    const minute  = timeParts.find(p => p.type === 'minute').value;
+    const dayPeriod = timeParts.find(p => p.type === 'dayPeriod').value.toLowerCase();
+    const time = `${hour}${minute}${dayPeriod}`;
+    const source   = (d.extracted && d.extracted.source) || 'ATH Movil';
+    const nickname = 'Dev';  // matches the worker's WININ_OPERATOR_NICKNAME default
+    return `${source} ${month}/${day}/${year} ${time} ${nickname}`;
 }
 
 function renderWininError(msg) {

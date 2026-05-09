@@ -57,6 +57,16 @@ class Config:
     # and refuses to enter execute mode if the role check fails. Leave
     # unset to skip the check (backwards-compat).
     operator_role_check_phone: Optional[str]
+    # D-005: bot's signature in the IWCS Reason field. Manual operators
+    # sign with their personal nickname (Carlos uses "deal approved" per
+    # the 2026-04-22 walkthrough memo, line 96). The bot signs with
+    # whatever Carlos assigns it. The canonical-workflow doc uses "Dev"
+    # as a placeholder example; production deployments override via env.
+    # The reason this is config (not hardcoded) is twofold:
+    #   1. Carlos has not yet finalized the bot's signature (open ask).
+    #   2. Per-deployment: a future second operator (different LOB or
+    #      shift) would have a different nickname; one env per deploy.
+    operator_nickname: str
 
     @staticmethod
     def from_env(env: Optional[dict] = None) -> "Config":
@@ -127,6 +137,29 @@ class Config:
         gw_user = gw_user_raw or sf_user
         gw_pass = gw_pass_raw or sf_pass
 
+        # D-005: bot signature in the IWCS Reason field. Default "Dev"
+        # mirrors the canonical-workflow doc's example
+        # ("ATH Movil 4/22/2026 821am Dev"). The default is a placeholder
+        # only — production must set WININ_OPERATOR_NICKNAME to whatever
+        # Carlos assigns.
+        #
+        # Distinguish UNSET (use the placeholder) from SET-TO-EMPTY
+        # (operator clearly typoed). The standard `optional()` helper
+        # collapses both, which would silently produce "Dev" deposits in
+        # an env where the operator forgot to fill the value — that's the
+        # kind of audit-trail surprise we never want.
+        nickname_raw = e.get("WININ_OPERATOR_NICKNAME")
+        if nickname_raw is None:
+            nickname = "Dev"
+        else:
+            nickname = nickname_raw.strip()
+            if not nickname:
+                raise ConfigError(
+                    "WININ_OPERATOR_NICKNAME is set but empty — provide the bot's "
+                    "audit nickname (e.g. 'Dev', 'A.Movil') or unset the variable to use "
+                    "the canonical-doc placeholder 'Dev'."
+                )
+
         return Config(
             cao_base_url      = cao_base_url,
             cao_worker_token  = require("WININ_WORKER_TOKEN"),
@@ -144,4 +177,5 @@ class Config:
             execute_enabled    = execute_enabled,
             max_deposit_amount = max_dep,
             operator_role_check_phone = (e.get("WININ_OPERATOR_ROLE_CHECK_PHONE") or None),
+            operator_nickname  = nickname,
         )

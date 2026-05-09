@@ -19,6 +19,7 @@ import logging
 import signal
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +29,7 @@ from .config          import Config
 from .promo_catalog   import lookup_voucher, voucher_amount_for
 from .email_parser    import parse as parse_email, EmailParseError, ExtractedDeposit
 from .email_sources   import EmailSource, EmailSourceError, FilesystemEmailSource, HttpEmailSource
+from .reason_format   import format_canonical_reason
 
 log = logging.getLogger(__name__)
 
@@ -76,20 +78,46 @@ def _proposal_payload(
     extracted: ExtractedDeposit,
     wallet:    WalletRecord,
     screenshots: list[str],
+    *,
+    operator_nickname: str,
 ) -> dict:
-    """Shape matching the server's WininProposalInput TypeScript type."""
+    """Shape matching the server's WininProposalInput TypeScript type.
+
+    D-005: the extracted block carries a ``defaultReason`` rendered in the
+    canonical IWCS format (``<source> M/D/YYYY h<MM><am|pm> <nickname>``).
+    The CAO ledger UI prefills the editable Note input from this string,
+    so Carlos sees what the bot will type into IWCS unless he overrides
+    it before clicking Approve. The bot itself does NOT consume
+    defaultReason — D3 (human-in-the-loop) requires that the typed-into-
+    IWCS string is whatever Carlos approved (``approvedNote``), never a
+    bot-synthesized value. defaultReason is the prefill, not the post.
+    """
     received_at = email.get("receivedAt") or email.get("received_at")
     if not received_at:
         raise ValueError(
             f"email {email.get('id')!r} has no receivedAt — refusing to submit a proposal "
             f"without the originating email's timestamp"
         )
+
+    # ISO-8601 → datetime for the canonical Reason. Python 3.11+ accepts
+    # the trailing 'Z' shorthand; older versions don't, hence the swap.
+    received_str = received_at if isinstance(received_at, str) else received_at.isoformat()
+    received_dt = datetime.fromisoformat(received_str.replace("Z", "+00:00"))
+    default_reason = format_canonical_reason(
+        source   = extracted.source,
+        when     = received_dt,
+        nickname = operator_nickname,
+    )
+
+    extracted_payload = extracted.to_cao_payload()
+    extracted_payload["defaultReason"] = default_reason
+
     return {
         "emailId":      extracted.email_id,
         "emailFrom":    email.get("from") or email.get("emailFrom") or "",
         "emailSubject": email.get("subject") or email.get("emailSubject") or "",
         "receivedAt":   received_at,
-        "extracted":    extracted.to_cao_payload(),
+        "extracted":    extracted_payload,
         "wallet": {
             "phone":      wallet.phone,
             "customer":   wallet.customer,
@@ -163,6 +191,7 @@ def run_ingest_once(
             payload = _proposal_payload(
                 email, extracted, wallet,
                 screenshots=[shot] if shot else [],
+                operator_nickname=cfg.operator_nickname,
             )
             try:
                 doc = cao.submit_proposal(payload)
