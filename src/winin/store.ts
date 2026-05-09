@@ -248,7 +248,13 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
   const now = new Date();
 
   const existing = await col.findOne({ _id });
-  if (existing && existing.status !== 'pending') {
+  // In autonomous mode, a fresh ingest can land on an existing 'approved'
+  // row that hasn't been executed yet (the same email re-fetched before
+  // the worker drained the execute queue). Update in place. Terminal
+  // states (executed / failed / rejected) still refuse re-submit so the
+  // audit trail of completed actions is immutable.
+  const RESUBMITTABLE: WininDepositStatus[] = ['pending', 'approved'];
+  if (existing && !RESUBMITTABLE.includes(existing.status)) {
     throw new Error(
       `Cannot re-submit proposal ${_id}: it is already in status "${existing.status}". ` +
       `Delete the record manually if a genuine re-do is intended.`,
@@ -279,12 +285,57 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
 
   const match = computeMatch(extracted, wallet);
 
+  // Autonomous-mode disposition (per 2026-05-09 architectural directive).
+  // The bot's job is mechanical: copy email amount → paste into IWCS. No
+  // human-in-the-loop on the deposit path; Carlos's surface for the
+  // system is the chat agent. Match → auto-approve; mismatch → auto-
+  // reject. The strict-zero coherence gate (post-deposit, in the worker)
+  // catches any divergence between email_amount and the actual IWCS
+  // balance change, flipping the row to 'failed' if books don't close.
+  let status:           WininDepositStatus;
+  let approvedAt:       Date | null = null;
+  let approvedBy:       string | null = null;
+  let approvedAmount:   number | null = null;
+  let approvedNote:     string | null = null;
+  let rejectedAt:       Date | null = null;
+  let rejectedBy:       string | null = null;
+  let rejectionReason:  string | null = null;
+
+  if (match.overall === 'match') {
+    status         = 'approved';
+    approvedAt     = now;
+    approvedBy     = 'auto';
+    approvedAmount = extracted.amount;
+    // Worker pre-renders the canonical Reason in extracted.defaultReason
+    // (D-005). Use it verbatim when present; null otherwise so the
+    // executor falls through to the agent's note-empty branch (which
+    // skips the Reason step rather than typing the wrong string).
+    approvedNote   = extracted.defaultReason ?? null;
+  } else if (match.overall === 'mismatch') {
+    status          = 'rejected';
+    rejectedAt      = now;
+    rejectedBy      = 'auto';
+    rejectionReason = match.notes ?? 'auto: name/phone mismatch';
+  } else {
+    // 'unverified' — defensive branch; computeMatch does not currently
+    // produce this, but the type allows it. Treat as pending: leave the
+    // row visible for chat-agent inspection rather than auto-rejecting.
+    status = 'pending';
+  }
+
   const doc: WininDepositDoc = existing
     ? {
         ...existing,
         extracted,
         wallet,
         match,
+        // A re-submit may flip a previously-pending row to approved or
+        // rejected (e.g. the first ingest landed before IWCS had the
+        // customer; the re-ingest finds them). Update lifecycle fields
+        // so the new disposition takes effect.
+        status,
+        approvedAt, approvedBy, approvedAmount, approvedNote,
+        rejectedAt, rejectedBy, rejectionReason,
         evidenceScreenshots: input.evidenceScreenshots ?? existing.evidenceScreenshots,
         updatedAt: now,
       }
@@ -297,16 +348,16 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
         extracted,
         wallet,
         match,
-        status:               'pending',
+        status,
         createdAt:            now,
         updatedAt:            now,
-        approvedAt:           null,
-        approvedBy:           null,
-        approvedAmount:       null,
-        approvedNote:         null,
-        rejectedAt:           null,
-        rejectedBy:           null,
-        rejectionReason:      null,
+        approvedAt,
+        approvedBy,
+        approvedAmount,
+        approvedNote,
+        rejectedAt,
+        rejectedBy,
+        rejectionReason,
         execution:            null,
         evidenceScreenshots:  input.evidenceScreenshots ?? [],
       };
