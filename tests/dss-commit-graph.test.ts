@@ -1,0 +1,504 @@
+// Tests for the LangGraph DSS commit path.
+//
+// The graph is the single source of truth for the daily-close workflow.
+// These tests drive every branch of every node by mocking the external
+// dependencies (isApprovable, audit store, vision agents, R365 grid scrape,
+// probeUnapprove) and asserting that:
+//
+//   1. The final outcome is one of {'saved', 'failed'}
+//   2. The reasonCode matches the canonical taxonomy
+//   3. The audit event is closed with the matching status (saved/failed)
+//   4. Subsequent nodes are NOT called when an earlier node terminates
+//
+// We test through runDSSCommitGraph (the only public entry point) rather
+// than reaching into private nodes. This way the tests exercise reachable
+// behavior, not implementation detail.
+
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+// ─── Mock all external dependencies BEFORE importing the graph ──────────────
+// vi.mock hoists, so order doesn't matter, but keeping it at top is clear.
+
+vi.mock('../src/reconciliation/approval-gates.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/reconciliation/approval-gates.js')>(
+    '../src/reconciliation/approval-gates.js',
+  );
+  return {
+    ...actual,
+    isApprovable:    vi.fn(),
+    diffAccounting:  vi.fn(),
+  };
+});
+
+vi.mock('../src/reconciliation/audit_store.js', () => ({
+  recordApprovalAttempt:     vi.fn(),
+  completeApprovalAttempt:   vi.fn(),
+}));
+
+vi.mock('../src/reconciliation/vision-approve-agent.js', () => ({
+  runVisionTypeDeposit:  vi.fn(),
+  runVisionApprove:      vi.fn(),
+}));
+
+vi.mock('../src/reconciliation/dss-workflow.js', () => ({
+  fetchDSSStatusMap:     vi.fn(),
+  dismissBlockingModals: vi.fn().mockResolvedValue([]),
+  probeUnapprove:        vi.fn(),
+}));
+
+// ─── Imports come AFTER vi.mock ──────────────────────────────────────────────
+import { runDSSCommitGraph, type CommitGraphInput } from '../src/reconciliation/dss-commit-graph.js';
+import { isApprovable, diffAccounting, type AccountingDiagnostics } from '../src/reconciliation/approval-gates.js';
+import { recordApprovalAttempt, completeApprovalAttempt } from '../src/reconciliation/audit_store.js';
+import { runVisionTypeDeposit, runVisionApprove } from '../src/reconciliation/vision-approve-agent.js';
+import { fetchDSSStatusMap, probeUnapprove } from '../src/reconciliation/dss-workflow.js';
+
+// ─── Test fixtures ──────────────────────────────────────────────────────────
+
+// Diagnostics are stored in dollars (the codebase's `cents()` helper is a
+// misnomer — it rounds to 2 decimals but returns dollars, not integer cents).
+// Verified by the verifyGrid node comparing diagnostics.fullDayDeposit
+// directly against the grid's totalDeposit (which is in dollars).
+const passDiagnostics: AccountingDiagnostics = {
+  r365NetSales:           2127.72,
+  r365Deposit:            null,             // not yet entered
+  r365ApprovalStatus:     'Unapproved',
+  r365TransactionId:      'tx-bird-road-7',
+  r365ValidationMessage:  null,
+  journalDebit:           3018.01,
+  journalCredit:          3018.01,
+  journalVariance:        0,
+  toastNetSales:          2127.72,
+  toastFullDayCashPay:    319.13,
+  toastNonCashPayments:   0,
+  toastTax:               0,
+  toastEntryAdjustments:  0,
+  nonCashNet:             0,
+  fullDayDeposit:         319.13,           // cash + adjustments
+  netVarianceR365vsToast: 0,
+  coherenceVariance:      0,
+};
+
+/** A minimal Playwright Page stub. The graph calls .goto, .waitForTimeout,
+ *  and .frames — provide just enough to not crash. */
+function makeFakePage() {
+  const frame = { url: () => 'https://r365.example/DailySalesSummary/X' };
+  return {
+    goto:            vi.fn().mockResolvedValue(undefined),
+    waitForTimeout:  vi.fn().mockResolvedValue(undefined),
+    frames:          () => [frame],
+    keyboard:        { press: vi.fn() },
+    locator:         () => ({ first: () => ({ isVisible: vi.fn().mockResolvedValue(false) }) }),
+  } as any;
+}
+
+const fakeSink = {
+  capture: vi.fn().mockResolvedValue('s3://fake/screenshot'),
+} as any;
+
+const baseInput: CommitGraphInput = {
+  date:                '2026-05-07',
+  location:            'Bird Road',
+  formUrl:             'https://r365.example/DailySalesSummary/X',
+  user:                { userId: 'u1', name: 'Test User', email: 'u1@example.com' },
+  page:                makeFakePage(),
+  sink:                fakeSink,
+  previewedAccounting: null,
+  source:              'per-row',
+  bulkBatchId:         null,
+  bulkBatchSize:       1,
+};
+
+// Set up reasonable defaults for every test; individual tests override.
+beforeEach(() => {
+  vi.clearAllMocks();
+
+  vi.mocked(isApprovable).mockResolvedValue({
+    ok:           true,
+    reasonCode:   'pass',
+    diagnostics:  passDiagnostics,
+  });
+  vi.mocked(diffAccounting).mockReturnValue([]);
+  vi.mocked(recordApprovalAttempt).mockResolvedValue('audit-event-1');
+  vi.mocked(completeApprovalAttempt).mockResolvedValue();
+  vi.mocked(runVisionTypeDeposit).mockResolvedValue({
+    status: 'success', reason: null, steps: [], inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 100,
+  } as any);
+  vi.mocked(runVisionApprove).mockResolvedValue({
+    status: 'success', reason: null, steps: [], inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 100,
+  } as any);
+  vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+    ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: 0 } as any],
+  ]));
+  vi.mocked(probeUnapprove).mockResolvedValue({ verdict: 'UNAPPROVED' });
+});
+
+// ─── runGate node ────────────────────────────────────────────────────────────
+
+describe('runGate (isApprovable wrapper)', () => {
+  it('terminates with reasonCode=net_mismatch when sources disagree on net sales', async () => {
+    vi.mocked(isApprovable).mockResolvedValue({
+      ok: false,
+      reasonCode: 'net_mismatch',
+      reason: 'Toast $2,500.00 ≠ R365 $2,127.72',
+      diagnostics: { ...passDiagnostics, netVarianceR365vsToast: -37228 },
+    });
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('net_mismatch');
+    expect(result.reason).toContain('net_mismatch');
+    // Subsequent nodes never ran
+    expect(recordApprovalAttempt).not.toHaveBeenCalled();
+    expect(runVisionTypeDeposit).not.toHaveBeenCalled();
+    expect(runVisionApprove).not.toHaveBeenCalled();
+  });
+
+  it('terminates with reasonCode=journal_unbalanced when D ≠ C', async () => {
+    vi.mocked(isApprovable).mockResolvedValue({
+      ok: false,
+      reasonCode: 'journal_unbalanced',
+      reason: 'D $4,061.89 ≠ C $4,021.32',
+      diagnostics: { ...passDiagnostics, journalDebit: 406189, journalCredit: 402132, journalVariance: 4057 },
+    });
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('journal_unbalanced');
+    expect(runVisionTypeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('terminates with reasonCode=broken_form when R365 invalidated the row', async () => {
+    vi.mocked(isApprovable).mockResolvedValue({
+      ok: false,
+      reasonCode: 'broken_form',
+      reason: 'transactionId is null',
+      diagnostics: { ...passDiagnostics, r365TransactionId: null },
+    });
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('broken_form');
+  });
+
+  it('continues to subsequent nodes when isApprovable returns ok=true', async () => {
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('saved');
+    expect(recordApprovalAttempt).toHaveBeenCalledOnce();
+    expect(runVisionTypeDeposit).toHaveBeenCalledOnce();
+    expect(runVisionApprove).toHaveBeenCalledOnce();
+  });
+});
+
+// ─── diffAgainstPreview node ─────────────────────────────────────────────────
+
+describe('diffAgainstPreview', () => {
+  it('skips drift detection when previewedAccounting is null (single-click flow)', async () => {
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage(), previewedAccounting: null });
+
+    expect(diffAccounting).not.toHaveBeenCalled();
+    expect(result.outcome).toBe('saved');
+  });
+
+  it('terminates with reasonCode=snapshot_drift when preview accounting differs', async () => {
+    vi.mocked(diffAccounting).mockReturnValue([
+      { field: 'r365NetSales' as any, preview: 212772, commit: 213000 },
+    ]);
+
+    const result = await runDSSCommitGraph({
+      ...baseInput,
+      page: makeFakePage(),
+      previewedAccounting: passDiagnostics,
+    });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('snapshot_drift');
+    expect(recordApprovalAttempt).not.toHaveBeenCalled();
+  });
+
+  it('continues when preview accounting matches commit accounting', async () => {
+    vi.mocked(diffAccounting).mockReturnValue([]);
+
+    const result = await runDSSCommitGraph({
+      ...baseInput,
+      page: makeFakePage(),
+      previewedAccounting: passDiagnostics,
+    });
+
+    expect(result.outcome).toBe('saved');
+  });
+});
+
+// ─── recordAuditPending node ─────────────────────────────────────────────────
+
+describe('recordAuditPending', () => {
+  it('terminates with reasonCode=audit_pending_failed when Mongo write throws', async () => {
+    vi.mocked(recordApprovalAttempt).mockRejectedValue(new Error('mongo down'));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('audit_pending_failed');
+    expect(runVisionTypeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('passes the gate-computed expectedDeposit to the audit row', async () => {
+    await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(recordApprovalAttempt).toHaveBeenCalledOnce();
+    const arg = vi.mocked(recordApprovalAttempt).mock.calls[0][0];
+    expect(arg.depositAmount).toBe(319.13);   // matches passDiagnostics.fullDayDeposit
+    expect(arg.location).toBe('Bird Road');
+    expect(arg.date).toBe('2026-05-07');
+  });
+});
+
+// ─── typeDeposit node ────────────────────────────────────────────────────────
+
+describe('typeDeposit', () => {
+  it('terminates with reasonCode=type_deposit_failed when vision agent fails', async () => {
+    vi.mocked(runVisionTypeDeposit).mockResolvedValue({
+      status: 'failed', reason: 'could not locate Deposit1 field', steps: [],
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 100,
+    } as any);
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('type_deposit_failed');
+    expect(runVisionApprove).not.toHaveBeenCalled();
+  });
+
+  it('continues when typing succeeds', async () => {
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('saved');
+    expect(runVisionTypeDeposit).toHaveBeenCalledOnce();
+    expect(runVisionApprove).toHaveBeenCalledOnce();
+  });
+});
+
+// ─── visionApprove node ──────────────────────────────────────────────────────
+
+describe('visionApprove', () => {
+  it('terminates with reasonCode=vision_approve_failed when click fails', async () => {
+    vi.mocked(runVisionApprove).mockResolvedValue({
+      status: 'failed', reason: 'approve button not found', steps: [],
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 100,
+    } as any);
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('vision_approve_failed');
+    expect(fetchDSSStatusMap).not.toHaveBeenCalled();   // verifyGrid skipped
+  });
+});
+
+// ─── verifyGrid node ─────────────────────────────────────────────────────────
+
+describe('verifyGrid', () => {
+  it('terminates saved when status=Approved AND totalDeposit matches AND overShort=0', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: 0 } as any],
+    ]));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('saved');
+    expect(result.reasonCode).toBe('saved');
+    expect(probeUnapprove).not.toHaveBeenCalled();
+    expect(result.finalApprovalStatus).toBe('Approved');
+  });
+
+  it('terminates with reasonCode=grid_verify_mismatch when status did not flip to Approved', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Unapproved', totalDeposit: 319.13, overShort: 0 } as any],
+    ]));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('grid_verify_mismatch');
+    expect(probeUnapprove).not.toHaveBeenCalled();
+  });
+
+  it('routes to autoUnapprove when status=Approved but overShort ≠ 0 (real drawer issue)', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
+    ]));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('phantom_shortage_unapproved');
+    expect(result.reason).toContain('overShort=$-20.03');
+    expect(probeUnapprove).toHaveBeenCalledOnce();
+  });
+
+  it('routes to autoUnapprove when totalDeposit drifted from expected (typing did not propagate)', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      // expected was 319.13 (from passDiagnostics.fullDayDeposit), grid shows 0
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 0, overShort: 0 } as any],
+    ]));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('phantom_shortage_unapproved');
+    expect(result.reason).toContain('typing did not propagate');
+    expect(probeUnapprove).toHaveBeenCalledOnce();
+  });
+});
+
+// ─── autoUnapprove node ──────────────────────────────────────────────────────
+
+describe('autoUnapprove', () => {
+  it('reports phantom_shortage_unapproved when probeUnapprove succeeds', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
+    ]));
+    vi.mocked(probeUnapprove).mockResolvedValue({ verdict: 'UNAPPROVED' });
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.reasonCode).toBe('phantom_shortage_unapproved');
+    expect(result.reason).toContain('Auto-unapproved to restore pre-commit state');
+  });
+
+  it('reports phantom_shortage_unapprove_failed when probeUnapprove returns non-UNAPPROVED verdict', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
+    ]));
+    vi.mocked(probeUnapprove).mockResolvedValue({ verdict: 'STUCK' });
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.reasonCode).toBe('phantom_shortage_unapprove_failed');
+    expect(result.reason).toContain('Manual unapprove required');
+  });
+
+  it('reports phantom_shortage_unapprove_failed when probeUnapprove throws', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
+    ]));
+    vi.mocked(probeUnapprove).mockRejectedValue(new Error('R365 unreachable'));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.reasonCode).toBe('phantom_shortage_unapprove_failed');
+    expect(result.reason).toContain('R365 unreachable');
+  });
+});
+
+// ─── completeAudit node ──────────────────────────────────────────────────────
+
+describe('completeAudit (terminal node — every path reaches it)', () => {
+  it('writes "saved" to the audit event on the happy path', async () => {
+    await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(completeApprovalAttempt).toHaveBeenCalledOnce();
+    expect(completeApprovalAttempt).toHaveBeenCalledWith('audit-event-1', 'saved', null);
+  });
+
+  it('writes "failed" with the reason when the graph aborts at a node that ran after audit was opened', async () => {
+    vi.mocked(runVisionTypeDeposit).mockResolvedValue({
+      status: 'failed', reason: 'could not locate field', steps: [],
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 0,
+    } as any);
+
+    await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(completeApprovalAttempt).toHaveBeenCalledOnce();
+    const [eventId, status, errorMsg] = vi.mocked(completeApprovalAttempt).mock.calls[0];
+    expect(eventId).toBe('audit-event-1');
+    expect(status).toBe('failed');
+    expect(errorMsg).toContain('vision type-deposit failed');
+  });
+
+  it('skips audit completion when graph aborted BEFORE audit was opened', async () => {
+    // Net mismatch fires at runGate, before recordAuditPending
+    vi.mocked(isApprovable).mockResolvedValue({
+      ok: false, reasonCode: 'net_mismatch', reason: 'sources disagree',
+      diagnostics: passDiagnostics,
+    });
+
+    await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    // recordApprovalAttempt never ran, so completeApprovalAttempt has nothing to close
+    expect(recordApprovalAttempt).not.toHaveBeenCalled();
+    expect(completeApprovalAttempt).not.toHaveBeenCalled();
+  });
+});
+
+// ─── End-to-end scenario tests ───────────────────────────────────────────────
+
+describe('Full graph scenarios — end-to-end', () => {
+  it('SCENARIO: clean row → typed deposit → approved → verified → saved', async () => {
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('saved');
+    expect(result.reasonCode).toBe('saved');
+    expect(recordApprovalAttempt).toHaveBeenCalledOnce();
+    expect(runVisionTypeDeposit).toHaveBeenCalledOnce();
+    expect(runVisionApprove).toHaveBeenCalledOnce();
+    expect(fetchDSSStatusMap).toHaveBeenCalledOnce();
+    expect(probeUnapprove).not.toHaveBeenCalled();
+    expect(completeApprovalAttempt).toHaveBeenCalledWith('audit-event-1', 'saved', null);
+  });
+
+  it('SCENARIO: real drawer shortage → typing succeeds → verifyGrid catches overShort=−$20.03 → autoUnapprove → books restored', async () => {
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
+    ]));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('phantom_shortage_unapproved');
+    expect(result.reason).toContain('overShort=$-20.03');
+    expect(result.reason).toContain('books are unchanged from before this commit');
+    expect(probeUnapprove).toHaveBeenCalledOnce();
+    expect(completeApprovalAttempt).toHaveBeenCalledWith(
+      'audit-event-1',
+      'failed',
+      expect.stringContaining('phantom_shortage_unapproved' === 'phantom_shortage_unapproved' ? 'overShort' : ''),
+    );
+  });
+
+  it('SCENARIO: net mismatch → graph aborts at runGate → no Playwright work → no audit row', async () => {
+    vi.mocked(isApprovable).mockResolvedValue({
+      ok: false, reasonCode: 'net_mismatch',
+      reason: 'Toast $1,872.10 ≠ R365 $1,885.25 (Δ −$13.15)',
+      diagnostics: passDiagnostics,
+    });
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('net_mismatch');
+    expect(recordApprovalAttempt).not.toHaveBeenCalled();
+    expect(runVisionTypeDeposit).not.toHaveBeenCalled();
+    expect(runVisionApprove).not.toHaveBeenCalled();
+    expect(fetchDSSStatusMap).not.toHaveBeenCalled();
+    expect(probeUnapprove).not.toHaveBeenCalled();
+  });
+
+  it('SCENARIO: phantom deposit (typing did not propagate) → autoUnapprove walks back', async () => {
+    // Vision agents claim success but the grid shows totalDeposit=0
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 0, overShort: 0 } as any],
+    ]));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('phantom_shortage_unapproved');
+    expect(result.reason).toContain('typing did not propagate to journal');
+    expect(probeUnapprove).toHaveBeenCalledOnce();
+  });
+});
