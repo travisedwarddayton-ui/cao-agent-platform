@@ -4191,129 +4191,161 @@ function buildReconResultsHtml(summary) {
         return html;
     }
 
-    // Per-location review table — each row has its own Approve button
-    html += `
-        <div style="overflow-x:auto;margin-bottom:16px">
-            <table style="width:100%;border-collapse:collapse;font-size:0.82rem">
-                <thead>
-                    <tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
-                        <th style="text-align:left;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Location</th>
-                        <th style="text-align:right;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">R365 Net</th>
-                        <th style="text-align:right;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Toast Net</th>
-                        <th style="text-align:center;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Match</th>
-                        <th style="text-align:right;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Deposit</th>
-                        <th style="text-align:center;padding:6px 8px;opacity:0.4;font-weight:700;font-size:0.68rem;text-transform:uppercase;letter-spacing:.06em">Journal</th>
-                        <th style="padding:6px 8px"></th>
-                    </tr>
-                </thead>
-                <tbody>`;
+    // Per-location bookkeeping variance report — one card per location.
+    // Standard 4-column accounting layout: Toast | R365 | Variance | Status.
+    // Status uses bookkeeping convention:
+    //   ● Tied      (green)  — both sides agree to the cent (or n/a side is irrelevant)
+    //   ● Pending   (amber)  — data not yet entered (typically R365 totalDeposit blank)
+    //   ● Flagged   (red)    — real variance requiring action
+    // Final disposition is POST (all 4 lines Tied) or HOLD (any not Tied).
+    html += `<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px">`;
+
+    // Helper: render one variance line. Returns a row of the variance table.
+    // Uses standard accounting status language (Tied / Pending / Flagged).
+    //   amounts: { toast: number|null, r365: number|null }
+    //   variance: signed difference (R365 − Toast), or null when Toast n/a
+    //   status: 'tied' | 'pending' | 'flagged'
+    //   detail: optional string shown after the variance amount
+    const renderVarianceLine = (label, toast, r365, variance, status, detail) => {
+        const dot = status === 'tied'    ? '<span style="color:#00b894">●</span>'
+                  : status === 'pending' ? '<span style="color:#f0a500">●</span>'
+                  : status === 'flagged' ? '<span style="color:#ff6b6b">●</span>'
+                  : '<span style="opacity:0.3">●</span>';
+        const statusWord = status === 'tied' ? 'Tied'
+                         : status === 'pending' ? 'Pending'
+                         : status === 'flagged' ? 'Flagged'
+                         : '—';
+        const statusColor = status === 'tied' ? '#00b894'
+                          : status === 'pending' ? '#f0a500'
+                          : status === 'flagged' ? '#ff6b6b' : 'rgba(255,255,255,0.4)';
+        const fmtCell = (v) => v == null ? `<span style="opacity:0.4">—</span>` : fmtCur(v);
+        const fmtVarCell = (v) => {
+            if (v == null) return `<span style="opacity:0.4">—</span>`;
+            if (Math.abs(v) < 0.01) return `<span style="opacity:0.7">$0.00</span>`;
+            const sign = v < 0 ? '−' : '+';
+            const colour = status === 'tied' ? 'rgba(255,255,255,0.7)' : statusColor;
+            return `<span style="color:${colour}">(${sign}${fmtCur(Math.abs(v))})</span>`;
+        };
+        return `
+            <tr style="font-size:0.78rem">
+                <td style="padding:4px 8px;opacity:0.85">${label}</td>
+                <td style="padding:4px 8px;text-align:right;font-variant-numeric:tabular-nums">${fmtCell(toast)}</td>
+                <td style="padding:4px 8px;text-align:right;font-variant-numeric:tabular-nums">${fmtCell(r365)}</td>
+                <td style="padding:4px 8px;text-align:right;font-variant-numeric:tabular-nums">${fmtVarCell(variance)}</td>
+                <td style="padding:4px 8px;color:${statusColor};white-space:nowrap">${dot} ${statusWord}${detail ? `<span style="opacity:0.6;font-size:0.72rem;margin-left:4px">${detail}</span>` : ''}</td>
+            </tr>`;
+    };
 
     for (const e of entries) {
-        const matchIcon = e.netSalesMatch === true
-            ? `<span style="color:#00b894;font-weight:700">✓</span>`
-            : e.netSalesMatch === false
-            ? `<span style="color:#ff6b6b;font-weight:700">✗</span>`
-            : `<span style="opacity:0.3">—</span>`;
+        const locSafe = e.location.replace(/'/g, "\\'");
 
-        const journalCell = e.journalBalanced === true && e.debitTotal != null
-            ? `<span style="color:#00b894;font-weight:700;font-size:0.8rem">✓</span> <span style="font-size:0.78rem;opacity:0.7">D: ${fmtCur(e.debitTotal)} = C: ${fmtCur(e.creditTotal)}</span>`
-            : e.journalBalanced === false && e.debitTotal != null
-            ? `<span style="color:#ff6b6b;font-weight:700;font-size:0.8rem">✗</span> <span style="font-size:0.78rem;color:#ff6b6b">D: ${fmtCur(e.debitTotal)} ≠ C: ${fmtCur(e.creditTotal)}</span>`
-            : `<span style="opacity:0.3">—</span>`;
+        // ── Build the four variance lines ─────────────────────────────────
+        // 1) Net Sales — Toast vs R365
+        const netVariance = (e.toastNetSales != null && e.r365NetSales != null)
+            ? Math.round((e.r365NetSales - e.toastNetSales) * 100) / 100
+            : null;
+        const netStatus = e.netSalesMatch === true ? 'tied'
+                        : e.netSalesMatch === false ? 'flagged'
+                        : 'pending';
 
-        // Coherence indicator: journal balanced AND net ≈ deposit + non-cash
-        const showCoherence = e.journalBalanced === true && e.toastNonCash != null;
-        const coherenceCell = showCoherence
-            ? (e.coherenceOk
-                ? `<span style="color:#00b894;font-size:0.72rem" title="Net ≈ Deposit + Non-cash ✓">✓ coh</span>`
-                : `<span style="color:#f0a500;font-size:0.72rem" title="Net ≠ Deposit + Non-cash — journal may be wrong">⚠ coh</span>`)
-            : '';
-
-        const depositAmt = e.depositEntered != null ? e.depositEntered : 0;
-        const locSafe    = e.location.replace(/'/g, "\\'");
-
-        // Disable Approve when the underlying R365 row is in a state the
-        // strict-zero gate or the LangGraph's verifyGrid will refuse anyway.
-        // Surfacing it pre-click saves a 60s round-trip through Playwright +
-        // vision agents on rows that structurally cannot post:
-        //
-        //   · journal totals not loadable (journalBalanced == null) →
-        //     R365's defensive invalidation; manual recovery (delete + Connect
-        //     Tool repoll). [Miramar 2026-05-08 pattern]
-        //   · journal D ≠ C (journalBalanced === false) — R365 internal
-        //     accounting error; cannot post.
-        //   · netSales mismatch — Toast vs R365 disagree (rule A3).
-        //   · |overShort| > $0.01 — manager's drawer count doesn't tie.
-        //     Per the LangGraph commit graph header, this is a strict-zero
-        //     violation enforced by verifyGrid + autoUnapprove post-typing.
-        //     Catching it pre-click skips the unapprove dance entirely.
-        //     [Bird Road 2026-05-07 pattern: cash equation ties but drawer
-        //     was −$20.03 short.]
-        const journalBroken    = e.journalBalanced == null;
-        const journalUnbal     = e.journalBalanced === false;
-        const netMismatched    = e.netSalesMatch === false;
-        const overShortNonzero = Math.abs(e.overShort || 0) >= 0.01;
-        const approveDisabled  = journalBroken || journalUnbal || netMismatched || overShortNonzero;
-
-        let disabledLabel = null;
-        let disabledReason = null;
-        if (journalBroken) {
-            disabledLabel  = 'Broken — recover in R365';
-            disabledReason = 'R365 cannot load this row\'s journal totals — the row is in a broken state (likely after a failed prior approval). Delete it in R365\'s Daily Sales Summary list and wait ~30 min for Connect Tool to repoll from POS.';
-        } else if (journalUnbal) {
-            disabledLabel  = 'Journal D ≠ C';
-            disabledReason = `R365 journal entry is internally unbalanced (D=${fmtCur(e.debitTotal)} ≠ C=${fmtCur(e.creditTotal)}). This is an R365 internal accounting error — fix in R365 before approving.`;
-        } else if (netMismatched) {
-            disabledLabel  = 'Net mismatch';
-            disabledReason = `Toast (${fmtCur(e.toastNetSales)}) and R365 (${fmtCur(e.r365NetSales)}) disagree on net sales — strict-zero refuses until the source disagreement is resolved.`;
-        } else if (overShortNonzero) {
-            const sign = e.overShort < 0 ? '−' : '+';
-            disabledLabel  = `Drawer ${sign}${fmtCur(Math.abs(e.overShort))} — investigate at store`;
-            disabledReason = `Manager's drawer count is ${fmtCur(e.overShort)} off-zero. The cash equation may tie at the deposit level, but per the strict-zero rule, a non-zero overShort means store-level cash didn't tie. Investigate at the store (likely an unrecorded PAY_OUT, miscount, or actual shortage). Approving via the platform would auto-unapprove on verifyGrid anyway.`;
+        // 2) Cash Deposit — Toast expected (cash + adjustments) vs R365 totalDeposit
+        const toastExpected = e.depositEntered;        // Toast-derived expected
+        const r365Deposit   = e.totalDeposit ?? 0;     // R365's actual entered value
+        let depStatus, depVariance, depDetail;
+        if (toastExpected == null) {
+            depStatus = 'pending';   depVariance = null;
+            depDetail = 'no Toast data';
+        } else if (r365Deposit === 0) {
+            depStatus = 'pending';   depVariance = null;
+            depDetail = 'unentered';
+        } else {
+            depVariance = Math.round((r365Deposit - toastExpected) * 100) / 100;
+            depStatus = Math.abs(depVariance) < 0.01 ? 'tied' : 'flagged';
         }
 
-        // Show overShort inline so it's visible even on rows that ARE
-        // approvable (overShort=0). Same column as the journal cell.
-        const overShortCell = overShortNonzero
-            ? `<div style="font-size:0.72rem;color:#ff6b6b;margin-top:2px">⚠ overShort: ${e.overShort < 0 ? '−' : '+'}${fmtCur(Math.abs(e.overShort))}</div>`
-            : (e.overShort === 0
-                ? `<div style="font-size:0.7rem;color:#00b894;opacity:0.7;margin-top:2px">overShort: $0.00 ✓</div>`
-                : '');
+        // 3) Cash Drawer — R365 over/short only (Toast doesn't track drawer count)
+        const drawerStatus = Math.abs(e.overShort || 0) < 0.01 ? 'tied' : 'flagged';
+        const drawerDetail = drawerStatus === 'flagged' ? 'review with store' : null;
 
-        const approveButton = approveDisabled
-            ? `<button disabled
-                title="${disabledReason}"
-                style="background:rgba(255,107,107,0.15);color:#ff6b6b;border:1px solid rgba(255,107,107,0.3);border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:not-allowed;white-space:nowrap;opacity:0.7">
-                ${disabledLabel}
+        // 4) Journal D = C — R365 internal balance only
+        let jStatus, jVariance, jDetail;
+        if (e.debitTotal == null || e.creditTotal == null) {
+            jStatus = 'pending';   jVariance = null;
+            jDetail = 'not loadable';
+        } else {
+            jVariance = Math.round((e.debitTotal - e.creditTotal) * 100) / 100;
+            jStatus   = Math.abs(jVariance) < 0.01 ? 'tied' : 'flagged';
+            jDetail   = jStatus === 'flagged' ? 'R365 accounting error' : null;
+        }
+
+        // ── Disposition: POST iff all four are tied ───────────────────────
+        const lines      = [netStatus, depStatus, drawerStatus, jStatus];
+        const tied       = lines.filter(s => s === 'tied').length;
+        const flagged    = lines.filter(s => s === 'flagged').length;
+        const pending    = lines.filter(s => s === 'pending').length;
+        const canPost    = tied === 4;
+
+        // Build a precise HOLD reason from the four line statuses.
+        const holdReasons = [];
+        if (netStatus === 'flagged')    holdReasons.push(`Net Sales variance ${fmtCur(netVariance)}`);
+        if (depStatus === 'pending' && depDetail === 'unentered') holdReasons.push('Cash Deposit not entered in R365');
+        if (depStatus === 'flagged')    holdReasons.push(`Cash Deposit variance ${fmtCur(depVariance)}`);
+        if (drawerStatus === 'flagged') holdReasons.push(`Cash Drawer Over/Short ${fmtCur(e.overShort)}`);
+        if (jStatus === 'flagged')      holdReasons.push(`Journal unbalanced by ${fmtCur(jVariance)}`);
+        if (jStatus === 'pending' && jDetail === 'not loadable')   holdReasons.push('Journal totals not loadable (R365 row needs recovery)');
+
+        const dispositionBadge = canPost
+            ? `<span style="background:rgba(0,184,148,0.15);color:#00b894;border:1px solid rgba(0,184,148,0.3);border-radius:6px;padding:3px 10px;font-size:0.72rem;font-weight:800;letter-spacing:.04em">POST</span>`
+            : `<span style="background:rgba(240,165,0,0.12);color:#f0a500;border:1px solid rgba(240,165,0,0.3);border-radius:6px;padding:3px 10px;font-size:0.72rem;font-weight:800;letter-spacing:.04em">HOLD</span>`;
+
+        const actionButton = canPost
+            ? `<button onclick="approveLocation('${locSafe}', '${date}', ${toastExpected ?? 0}, this)"
+                title="All four lines tied. Approving will vision-type the deposit, click Approve in R365, and verify the post-state."
+                style="background:#00b894;color:#0c0f14;border:none;border-radius:8px;padding:6px 18px;font-size:0.78rem;font-weight:800;cursor:pointer;white-space:nowrap">
+                Post to R365
               </button>`
-            : `<button onclick="approveLocation('${locSafe}', '${date}', ${depositAmt}, this)"
-                title="Runs the strict-zero gate, then fully reconciles the row in R365 (vision-types deposit, vision-clicks Approve, verifies post-state). Refuses if the books don't tie to the cent."
-                style="background:#00b894;color:#0c0f14;border:none;border-radius:8px;padding:6px 16px;font-size:0.78rem;font-weight:800;cursor:pointer;white-space:nowrap">
-                Approve
+            : `<button disabled
+                title="${holdReasons.join(' · ')}"
+                style="background:rgba(255,255,255,0.04);color:rgba(255,255,255,0.4);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:6px 18px;font-size:0.78rem;font-weight:800;cursor:not-allowed;white-space:nowrap">
+                Hold
               </button>`;
 
-        html += `
-                    <tr style="border-bottom:1px solid rgba(255,255,255,0.05)" id="recon-row-${e.location.replace(/\s+/g,'-')}">
-                        <td style="padding:8px;font-weight:700">${e.location}</td>
-                        <td style="padding:8px;text-align:right">${fmtCur(e.r365NetSales)}</td>
-                        <td style="padding:8px;text-align:right">${fmtCur(e.toastNetSales)}</td>
-                        <td style="padding:8px;text-align:center">${matchIcon}</td>
-                        <td style="padding:8px;text-align:right">${fmtCur(e.depositEntered)}</td>
-                        <td style="padding:8px;text-align:left;white-space:nowrap">${journalCell} ${coherenceCell}${overShortCell}</td>
-                        <td style="padding:8px;text-align:right">${approveButton}</td>
-                    </tr>`;
+        const dispositionLine = canPost
+            ? `<div style="font-size:0.78rem;opacity:0.7">All 4 lines tied — ready to post.</div>`
+            : `<div style="font-size:0.78rem;color:rgba(255,255,255,0.7)">${tied} tied · ${pending} pending · ${flagged} flagged. ${holdReasons.length > 0 ? holdReasons[0] + (holdReasons.length > 1 ? ` <span style="opacity:0.5">(+${holdReasons.length - 1} more)</span>` : '') : ''}</div>`;
 
-        if (e.flags && e.flags.length > 0) {
-            html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.05)">
-                <td colspan="7" style="padding:2px 8px 8px 16px">`;
-            for (const flag of e.flags) {
-                html += `<div style="font-size:0.74rem;color:#f0a500;opacity:0.85">&#9888; ${flag}</div>`;
-            }
-            html += `</td></tr>`;
-        }
+        html += `
+            <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 14px" id="recon-row-${e.location.replace(/\s+/g,'-')}">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                    <div style="display:flex;align-items:center;gap:10px">
+                        <span style="font-weight:700;font-size:0.95rem">${e.location}</span>
+                        <span style="opacity:0.5;font-size:0.78rem">· ${date}</span>
+                        ${dispositionBadge}
+                    </div>
+                    ${actionButton}
+                </div>
+                <table style="width:100%;border-collapse:collapse;margin-bottom:6px">
+                    <thead>
+                        <tr style="font-size:0.66rem;text-transform:uppercase;letter-spacing:.06em;opacity:0.4">
+                            <th style="text-align:left;padding:2px 8px;font-weight:700"></th>
+                            <th style="text-align:right;padding:2px 8px;font-weight:700">Toast</th>
+                            <th style="text-align:right;padding:2px 8px;font-weight:700">R365</th>
+                            <th style="text-align:right;padding:2px 8px;font-weight:700">Variance</th>
+                            <th style="text-align:left;padding:2px 8px;font-weight:700">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${renderVarianceLine('Net Sales',    e.toastNetSales, e.r365NetSales, netVariance, netStatus, null)}
+                        ${renderVarianceLine('Cash Deposit', toastExpected,   r365Deposit === 0 ? null : r365Deposit, depVariance, depStatus, depDetail)}
+                        ${renderVarianceLine('Cash Drawer',  null,            e.overShort,    e.overShort, drawerStatus, drawerDetail)}
+                        ${renderVarianceLine('Journal D=C',  null,            e.debitTotal,   jVariance, jStatus, jDetail)}
+                    </tbody>
+                </table>
+                ${dispositionLine}
+            </div>`;
     }
 
-    html += `</tbody></table></div></div>`;
+    html += `</div></div>`;
     return html;
 }
 
