@@ -53,6 +53,7 @@ import {
   type DSSGridRow,
 } from './dss-workflow.js';
 import { scrapeUntilStable } from './scrape-stability.js';
+import { predictPostTypeOverShort } from './predict_post_type_overshort.js';
 
 // ─── Public types ───────────────────────────────────────────────────────────
 
@@ -65,12 +66,25 @@ export type GateReasonCode =
   | 'no_dss_row'
   | 'no_toast_data'
   | 'unmapped_location'
-  | 'deposit_write_failed';
+  | 'deposit_write_failed'
+  /** Toast's Expected Deposit and R365's view of expectedCash disagree.
+   *  Computed pre-typing from current R365 grid state (totalDeposit, overShort)
+   *  vs Toast's fullDayDeposit. If non-zero, typing the Toast value would
+   *  leave a residual that verifyGrid would catch (autoUnapprove would fire).
+   *  Refusing here avoids the round-trip. Documented in the Carlos walkthrough
+   *  video 2026-04-09: Islamorada Friday 4/3/2026 had R365 implied $449.89 vs
+   *  Toast $445.65, $4.24 disagreement. */
+  | 'expected_cash_disagreement';
 
 export interface AccountingDiagnostics {
   // R365 side
   r365NetSales:           number | null;
   r365Deposit:            number | null;
+  /** R365's auto-computed Over/Short field (totalDeposit − R365's view of
+   *  expected cash). Captured from the grid scrape so the gate can predict
+   *  what the post-typing residual will be without firing a Playwright run.
+   *  See predictPostTypeOverShort + the 'expected_cash_disagreement' check. */
+  r365OverShort:          number | null;
   r365ApprovalStatus:     string | null;
   r365TransactionId:      string | null;
   r365ValidationMessage:  string | null;
@@ -102,6 +116,7 @@ export interface GateResult {
 const EMPTY_DIAGNOSTICS: AccountingDiagnostics = {
   r365NetSales:           null,
   r365Deposit:            null,
+  r365OverShort:          null,
   r365ApprovalStatus:     null,
   r365TransactionId:      null,
   r365ValidationMessage:  null,
@@ -149,6 +164,7 @@ export function diffAccounting(
   const fields: Array<keyof AccountingDiagnostics> = [
     'r365NetSales',
     'r365Deposit',
+    'r365OverShort',
     'r365ApprovalStatus',
     'r365TransactionId',
     'r365ValidationMessage',
@@ -417,6 +433,7 @@ export async function isApprovable(opts: {
   // r365NetSales is read from the form body after the journal scrape lands
   // the page on the form (avoids re-navigating).
   diag.r365Deposit        = cents(row.totalDeposit);
+  diag.r365OverShort      = cents(row.overShort ?? 0);
   diag.r365ApprovalStatus = row.approvalStatus;
 
   // Skip if the row is already approved — agent shouldn't run.
@@ -600,7 +617,56 @@ export async function isApprovable(opts: {
     };
   }
 
-  // All four gates pass.
+  // ── Gate 5: predicted post-typing residual ────────────────────────────────
+  //
+  // Toast's "Expected Deposit" (fullDayDeposit) and R365's view of expected
+  // cash routinely disagree by small amounts. R365 auto-computes overShort =
+  // totalDeposit − R365.expectedCash, so we can recover R365's expectedCash
+  // from the current grid state and predict what overShort will be after the
+  // platform types the Toast value:
+  //
+  //     predicted = toastExpected − (totalDeposit − overShort)
+  //
+  // If the predicted residual is non-zero (≥ ½ ¢), verifyGrid will catch it
+  // post-typing and autoUnapprove will walk the row back. Refusing here
+  // avoids the round-trip through Playwright + 2 vision agents.
+  //
+  // Empirical evidence: Carlos walkthrough 2026-04-09 (Islamorada Friday
+  // 4/3/2026) — R365 showed Total Deposit 0.00, Over/Short −$449.89 (so
+  // implied expectedCash = $449.89), Toast Cash Drawer Report showed
+  // Expected Deposit $445.65. Δ $4.24. Carlos in practice typed Toast's
+  // value and accepted the residual; the strict-zero rule refuses it.
+  //
+  // Skip when both totalDeposit and overShort are zero — no signal to
+  // predict from (R365 may not have computed expectedCash yet).
+  const r365Deposit  = diag.r365Deposit  ?? 0;
+  const r365OverShortDollars = diag.r365OverShort ?? 0;
+  const toastExpected = diag.fullDayDeposit ?? 0;
+  if (!(r365Deposit === 0 && r365OverShortDollars === 0)) {
+    const prediction = predictPostTypeOverShort({
+      toastExpectedDeposit:    toastExpected,
+      r365TotalDepositCurrent: r365Deposit,
+      r365OverShortCurrent:    r365OverShortDollars,
+    });
+    if (!prediction.willPassStrictZero) {
+      const sign = prediction.predictedOverShortAfterTyping < 0 ? '−' : '+';
+      const abs = Math.abs(prediction.predictedOverShortAfterTyping).toFixed(2);
+      return {
+        ok:          false,
+        reasonCode:  'expected_cash_disagreement',
+        reason:      `Toast Expected Deposit $${toastExpected.toFixed(2)} ` +
+                     `disagrees with R365's implied expected cash ` +
+                     `$${prediction.r365ImpliedExpectedCash.toFixed(2)} ` +
+                     `(from current totalDeposit $${r365Deposit.toFixed(2)} − ` +
+                     `overShort $${r365OverShortDollars.toFixed(2)}). ` +
+                     `Typing the Toast value would leave overShort = ${sign}$${abs} ` +
+                     `— strict-zero refuses pre-typing instead of forcing autoUnapprove.`,
+        diagnostics: diag,
+      };
+    }
+  }
+
+  // All gates pass.
   return {
     ok:          true,
     reasonCode:  'pass',

@@ -62,6 +62,7 @@ import { fetchDSSStatusMap, probeUnapprove } from '../src/reconciliation/dss-wor
 const passDiagnostics: AccountingDiagnostics = {
   r365NetSales:           2127.72,
   r365Deposit:            null,             // not yet entered
+  r365OverShort:          null,             // captured from grid scrape
   r365ApprovalStatus:     'Unapproved',
   r365TransactionId:      'tx-bird-road-7',
   r365ValidationMessage:  null,
@@ -168,6 +169,35 @@ describe('runGate (isApprovable wrapper)', () => {
     expect(result.outcome).toBe('failed');
     expect(result.reasonCode).toBe('journal_unbalanced');
     expect(runVisionTypeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('terminates with reasonCode=expected_cash_disagreement when Toast and R365 disagree on expected cash (Carlos walkthrough Islamorada 4/3/2026 pattern)', async () => {
+    // Faithful reproduction of Frame 9 from the 2026-04-09 walkthrough:
+    //   R365 totalDeposit = 0, overShort = -449.89 → implies expectedCash = 449.89
+    //   Toast Expected Deposit = 445.65
+    //   Predicted post-typing overShort = 445.65 - 449.89 = -4.24 ≠ 0 → refuse
+    vi.mocked(isApprovable).mockResolvedValue({
+      ok: false,
+      reasonCode: 'expected_cash_disagreement',
+      reason: 'Toast Expected Deposit $445.65 disagrees with R365\'s implied expected cash $449.89 — typing would leave overShort = −$4.24',
+      diagnostics: {
+        ...passDiagnostics,
+        r365Deposit:    0,
+        r365OverShort:  -449.89,
+        fullDayDeposit: 445.65,
+      },
+    });
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('expected_cash_disagreement');
+    expect(result.reason).toContain('445.65');
+    // Critical: graph aborts at runGate — no Playwright vision agents fire.
+    expect(recordApprovalAttempt).not.toHaveBeenCalled();
+    expect(runVisionTypeDeposit).not.toHaveBeenCalled();
+    expect(runVisionApprove).not.toHaveBeenCalled();
+    expect(probeUnapprove).not.toHaveBeenCalled();
   });
 
   it('terminates with reasonCode=broken_form when R365 invalidated the row', async () => {

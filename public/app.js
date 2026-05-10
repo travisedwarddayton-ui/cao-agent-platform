@@ -4252,6 +4252,7 @@ function buildReconResultsHtml(summary) {
         no_toast_data:                 { severity: 'pending', label: 'No Toast data',        tooltip: 'No Toast orders found for this date.' },
         unmapped_location:             { severity: 'flagged', label: 'Unmapped location',    tooltip: 'Location is not in the Toast RESTAURANTS map.' },
         deposit_write_failed:          { severity: 'flagged', label: 'Deposit write failed', tooltip: 'R365 rejected the deposit value — see audit log for details.' },
+        expected_cash_disagreement:    { severity: 'flagged', label: 'Toast/R365 expected cash differ', tooltip: 'Toast and R365 disagree on what the day\'s expected cash should be. Typing the Toast value would leave a non-zero overShort residual that the platform would auto-unapprove. Refused pre-typing to avoid the round-trip — investigate why the two sources disagree.' },
         snapshot_drift:                { severity: 'flagged', label: 'Preview drifted',      tooltip: 'Accounting snapshot changed between preview and commit. Re-preview before approving.' },
         audit_pending_failed:          { severity: 'flagged', label: 'Audit failed',         tooltip: 'Could not write audit event — refusing to proceed.' },
         navigation_failed:             { severity: 'flagged', label: 'Navigation failed',    tooltip: 'R365 form did not load.' },
@@ -4295,21 +4296,43 @@ function buildReconResultsHtml(summary) {
 
         // 3) Cash Drawer — R365 over/short only (Toast doesn't track drawer count).
         //
-        // R365 auto-computes overShort = totalDeposit − expectedCash. When the
-        // manager hasn't entered totalDeposit yet, overShort = −expectedCash —
-        // a HUGE apparent shortage that's really just the math of an empty
-        // deposit field. That's not a flagged drawer; it's a Pending value
-        // the platform will resolve by typing the deposit (R365 then recomputes
-        // overShort to its real residual).
+        // R365 auto-computes overShort = totalDeposit − expectedCash, where
+        // expectedCash is R365's own internal view (synced from Toast Connect
+        // Tool). When totalDeposit is unentered (= 0), the current overShort
+        // is just −expectedCash. We can recover R365's expectedCash from the
+        // current state:
         //
-        // Status reflects this:
-        //   · deposit Pending → drawer Pending (will recompute after type)
-        //   · deposit Tied/Flagged → drawer reflects the real residual:
-        //       overShort=0 → tied; overShort≠0 → flagged (real drawer issue)
+        //     E_R = D_R − O_R     (rearranging the formula above)
+        //
+        // and predict what overShort will be AFTER the platform types the
+        // Toast-derived deposit D_T:
+        //
+        //     predicted O_R_after = D_T − E_R
+        //                         = D_T − D_R + O_R
+        //
+        // If that residual is non-zero, the LangGraph's verifyGrid will catch
+        // it and autoUnapprove will walk the row back. So the UI must classify
+        // the post-typing reality, not the pre-typing artifact.
+        //
+        // Three states:
+        //   · deposit unentered AND predicted residual is zero → Pending
+        //     (platform will type, R365 will recompute to 0, row will post)
+        //   · deposit unentered AND predicted residual ≠ 0 → Flagged
+        //     (Toast and R365 disagree on expected cash; post will refuse)
+        //   · deposit entered AND |overShort| < $0.01 → Tied
+        //   · deposit entered AND |overShort| ≥ $0.01 → Flagged (real drawer issue)
         let drawerStatus, drawerDetail;
-        if (depStatus === 'pending') {
-            drawerStatus = 'pending';
-            drawerDetail = 'recomputed when deposit is typed';
+        if (depStatus === 'pending' && r365Deposit === 0) {
+            // Predict post-typing residual from R365's currently-implied expectedCash
+            const predictedResidual = (toastExpected ?? 0) - 0 + (e.overShort || 0);
+            if (Math.abs(predictedResidual) < 0.01) {
+                drawerStatus = 'pending';
+                drawerDetail = 'recomputes to 0 when deposit is typed';
+            } else {
+                drawerStatus = 'flagged';
+                const sign = predictedResidual < 0 ? '−' : '+';
+                drawerDetail = `predicted post-type overShort = ${sign}${fmtCur(Math.abs(predictedResidual))} (Toast vs R365 disagree on expected cash by ${fmtCur(Math.abs(predictedResidual))})`;
+            }
         } else if (Math.abs(e.overShort || 0) < 0.01) {
             drawerStatus = 'tied';
             drawerDetail = null;
@@ -4371,9 +4394,20 @@ function buildReconResultsHtml(summary) {
                 Hold
               </button>`;
 
-        const dispositionLine = canPost
-            ? `<div style="font-size:0.78rem;opacity:0.7">All 4 lines tied — ready to post.</div>`
-            : `<div style="font-size:0.78rem;color:rgba(255,255,255,0.7)">${tied} tied · ${pending} pending · ${flagged} flagged. ${holdReasons.length > 0 ? holdReasons[0] + (holdReasons.length > 1 ? ` <span style="opacity:0.5">(+${holdReasons.length - 1} more)</span>` : '') : ''}</div>`;
+        let dispositionText;
+        if (canPost && tied === 4) {
+            dispositionText = 'All 4 lines tied — ready to post.';
+        } else if (canPost) {
+            // Mix of tied + pending, no flagged. Platform will type the deposit
+            // and let R365 recompute the drawer; will refuse if residual ≠ 0.
+            dispositionText = `${tied} tied · ${pending} pending — platform will type the deposit; verifyGrid checks the post-typing residual.`;
+        } else {
+            const tail = holdReasons.length > 0
+                ? holdReasons[0] + (holdReasons.length > 1 ? ` <span style="opacity:0.5">(+${holdReasons.length - 1} more)</span>` : '')
+                : '';
+            dispositionText = `${tied} tied · ${pending} pending · ${flagged} flagged. ${tail}`;
+        }
+        const dispositionLine = `<div style="font-size:0.78rem;color:rgba(255,255,255,${canPost ? '0.7' : '0.7'})">${dispositionText}</div>`;
 
         html += `
             <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 14px" id="recon-row-${e.location.replace(/\s+/g,'-')}">
