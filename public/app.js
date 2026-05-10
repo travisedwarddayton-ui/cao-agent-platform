@@ -4236,6 +4236,33 @@ function buildReconResultsHtml(summary) {
             </tr>`;
     };
 
+    // Canonical reason-code → display string map. Codes come from the
+    // LangGraph (src/reconciliation/dss-commit-graph.ts) + isApprovable
+    // (src/reconciliation/approval-gates.ts). The UI never invents its own
+    // refuse classification — it asks "what would the graph say" and shows
+    // exactly that. Status taxonomy: 'tied' (●green), 'pending' (●amber),
+    // 'flagged' (●red).
+    const GATE_CODE_DISPLAY = {
+        pass:                          { severity: 'ok',      label: 'Approvable',           tooltip: 'All four lines tied — graph would type the deposit and approve.' },
+        net_mismatch:                  { severity: 'flagged', label: 'Net Sales mismatch',   tooltip: 'Toast and R365 disagree on net sales — strict-zero refuses until the source disagreement is resolved.' },
+        journal_unbalanced:            { severity: 'flagged', label: 'Journal D ≠ C',         tooltip: 'R365 journal entry is internally unbalanced — fix in R365 before approving.' },
+        coherence_variance:            { severity: 'flagged', label: 'Coherence variance',   tooltip: 'Toast net ≠ cash deposit + non-cash. Books do not reconcile across tenders.' },
+        broken_form:                   { severity: 'flagged', label: 'Broken — recover',     tooltip: 'R365 form is in a broken state (likely after a failed prior approval). Delete the row in R365 → wait ~30 min for Connect Tool repoll.' },
+        no_dss_row:                    { severity: 'pending', label: 'No DSS row',           tooltip: 'No DSS row found for this date in R365.' },
+        no_toast_data:                 { severity: 'pending', label: 'No Toast data',        tooltip: 'No Toast orders found for this date.' },
+        unmapped_location:             { severity: 'flagged', label: 'Unmapped location',    tooltip: 'Location is not in the Toast RESTAURANTS map.' },
+        deposit_write_failed:          { severity: 'flagged', label: 'Deposit write failed', tooltip: 'R365 rejected the deposit value — see audit log for details.' },
+        snapshot_drift:                { severity: 'flagged', label: 'Preview drifted',      tooltip: 'Accounting snapshot changed between preview and commit. Re-preview before approving.' },
+        audit_pending_failed:          { severity: 'flagged', label: 'Audit failed',         tooltip: 'Could not write audit event — refusing to proceed.' },
+        navigation_failed:             { severity: 'flagged', label: 'Navigation failed',    tooltip: 'R365 form did not load.' },
+        type_deposit_failed:           { severity: 'flagged', label: 'Typing failed',        tooltip: 'Vision agent could not type the deposit value into R365.' },
+        vision_approve_failed:         { severity: 'flagged', label: 'Approve click failed', tooltip: 'Vision agent could not click the Approve button.' },
+        grid_verify_mismatch:          { severity: 'flagged', label: 'Verify mismatch',      tooltip: 'R365 grid did not show the row as Approved after the click — verification failed.' },
+        phantom_shortage_unapproved:   { severity: 'flagged', label: 'Strict-zero refused',  tooltip: 'Post-approve grid showed totalDeposit drift or non-zero overShort. Auto-unapproved to restore pre-commit state; books unchanged.' },
+        phantom_shortage_unapprove_failed: { severity: 'flagged', label: 'CRITICAL — manual fix needed', tooltip: 'Strict-zero violation occurred AND auto-unapprove failed. Manual unapprove required in R365.' },
+        saved:                         { severity: 'ok',      label: 'Approved',             tooltip: 'Posted to R365.' },
+    };
+
     for (const e of entries) {
         const locSafe = e.location.replace(/'/g, "\\'");
 
@@ -4249,50 +4276,84 @@ function buildReconResultsHtml(summary) {
                         : 'pending';
 
         // 2) Cash Deposit — Toast expected (cash + adjustments) vs R365 totalDeposit
+        //
+        // Pending = the platform will fill this in (deposit unentered).
+        // Flagged = the platform can't fix it (no Toast data, or values disagree).
         const toastExpected = e.depositEntered;        // Toast-derived expected
         const r365Deposit   = e.totalDeposit ?? 0;     // R365's actual entered value
         let depStatus, depVariance, depDetail;
         if (toastExpected == null) {
-            depStatus = 'pending';   depVariance = null;
+            depStatus = 'flagged';   depVariance = null;
             depDetail = 'no Toast data';
         } else if (r365Deposit === 0) {
             depStatus = 'pending';   depVariance = null;
-            depDetail = 'unentered';
+            depDetail = 'unentered — platform will type';
         } else {
             depVariance = Math.round((r365Deposit - toastExpected) * 100) / 100;
             depStatus = Math.abs(depVariance) < 0.01 ? 'tied' : 'flagged';
         }
 
-        // 3) Cash Drawer — R365 over/short only (Toast doesn't track drawer count)
-        const drawerStatus = Math.abs(e.overShort || 0) < 0.01 ? 'tied' : 'flagged';
-        const drawerDetail = drawerStatus === 'flagged' ? 'review with store' : null;
+        // 3) Cash Drawer — R365 over/short only (Toast doesn't track drawer count).
+        //
+        // R365 auto-computes overShort = totalDeposit − expectedCash. When the
+        // manager hasn't entered totalDeposit yet, overShort = −expectedCash —
+        // a HUGE apparent shortage that's really just the math of an empty
+        // deposit field. That's not a flagged drawer; it's a Pending value
+        // the platform will resolve by typing the deposit (R365 then recomputes
+        // overShort to its real residual).
+        //
+        // Status reflects this:
+        //   · deposit Pending → drawer Pending (will recompute after type)
+        //   · deposit Tied/Flagged → drawer reflects the real residual:
+        //       overShort=0 → tied; overShort≠0 → flagged (real drawer issue)
+        let drawerStatus, drawerDetail;
+        if (depStatus === 'pending') {
+            drawerStatus = 'pending';
+            drawerDetail = 'recomputed when deposit is typed';
+        } else if (Math.abs(e.overShort || 0) < 0.01) {
+            drawerStatus = 'tied';
+            drawerDetail = null;
+        } else {
+            drawerStatus = 'flagged';
+            drawerDetail = 'review with store';
+        }
 
-        // 4) Journal D = C — R365 internal balance only
+        // 4) Journal D = C — R365 internal balance only.
+        // "Not loadable" is broken_form territory (R365 invalidated the
+        // transaction); flagged not pending — platform can't resolve.
         let jStatus, jVariance, jDetail;
         if (e.debitTotal == null || e.creditTotal == null) {
-            jStatus = 'pending';   jVariance = null;
-            jDetail = 'not loadable';
+            jStatus = 'flagged';   jVariance = null;
+            jDetail = 'totals not loadable — recover row in R365';
         } else {
             jVariance = Math.round((e.debitTotal - e.creditTotal) * 100) / 100;
             jStatus   = Math.abs(jVariance) < 0.01 ? 'tied' : 'flagged';
             jDetail   = jStatus === 'flagged' ? 'R365 accounting error' : null;
         }
 
-        // ── Disposition: POST iff all four are tied ───────────────────────
+        // ── Disposition: POST iff the graph would accept this row ─────────
+        //
+        // The graph's runGate (isApprovable) refuses on net mismatch, journal
+        // unbalanced, coherence variance, broken form. Those are the FLAGGED
+        // statuses below — they require upstream action.
+        //
+        // PENDING statuses (deposit unentered, drawer pending pending-deposit)
+        // are the platform's primary job: type the deposit, R365 recomputes,
+        // graph approves. So a row that's all (Tied | Pending) with no
+        // Flagged is POST-able; the graph will resolve the pending values
+        // by typing the deposit.
         const lines      = [netStatus, depStatus, drawerStatus, jStatus];
         const tied       = lines.filter(s => s === 'tied').length;
         const flagged    = lines.filter(s => s === 'flagged').length;
         const pending    = lines.filter(s => s === 'pending').length;
-        const canPost    = tied === 4;
+        const canPost    = flagged === 0;
 
         // Build a precise HOLD reason from the four line statuses.
         const holdReasons = [];
         if (netStatus === 'flagged')    holdReasons.push(`Net Sales variance ${fmtCur(netVariance)}`);
-        if (depStatus === 'pending' && depDetail === 'unentered') holdReasons.push('Cash Deposit not entered in R365');
-        if (depStatus === 'flagged')    holdReasons.push(`Cash Deposit variance ${fmtCur(depVariance)}`);
-        if (drawerStatus === 'flagged') holdReasons.push(`Cash Drawer Over/Short ${fmtCur(e.overShort)}`);
-        if (jStatus === 'flagged')      holdReasons.push(`Journal unbalanced by ${fmtCur(jVariance)}`);
-        if (jStatus === 'pending' && jDetail === 'not loadable')   holdReasons.push('Journal totals not loadable (R365 row needs recovery)');
+        if (depStatus === 'flagged')    holdReasons.push(depDetail === 'no Toast data' ? 'No Toast data for this date' : `Cash Deposit variance ${fmtCur(depVariance)}`);
+        if (drawerStatus === 'flagged') holdReasons.push(`Cash Drawer Over/Short ${fmtCur(e.overShort)} — review with store`);
+        if (jStatus === 'flagged')      holdReasons.push(jDetail === 'totals not loadable — recover row in R365' ? 'Journal not loadable — recover row in R365' : `Journal unbalanced by ${fmtCur(jVariance)}`);
 
         const dispositionBadge = canPost
             ? `<span style="background:rgba(0,184,148,0.15);color:#00b894;border:1px solid rgba(0,184,148,0.3);border-radius:6px;padding:3px 10px;font-size:0.72rem;font-weight:800;letter-spacing:.04em">POST</span>`
