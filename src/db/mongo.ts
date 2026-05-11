@@ -236,6 +236,10 @@ export async function ensureIndexes(): Promise<void> {
   const { ensurePreviewBundlesIndexes } = await import('../reconciliation/preview_store.js');
   await ensurePreviewBundlesIndexes();
 
+  // ── Winin deposit audit log (sportsbook side, separate collection) ──
+  const { ensureWininDepositIndexes } = await import('../winin/audit_store.js');
+  await ensureWininDepositIndexes();
+
   console.log('[mongo] Indexes ensured');
 }
 
