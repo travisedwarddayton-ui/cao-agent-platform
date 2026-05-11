@@ -1078,7 +1078,15 @@ app.get('/api/ops/reconciliation', async (req, res) => {
 
 app.use('/api/reconciliation', requireAuth);
 
-// SSE stream — runs the full DSS workflow and streams events in real time
+// SSE stream — runs the full DSS workflow and streams events in real time.
+//
+// Heartbeat (`: keep-alive\n\n` every 15 s) is critical: Cloud Run's
+// load balancer drops idle TCP connections after ~60 s, and the vision
+// agent can be silent for minutes during a slow Anthropic call or a
+// Playwright wait. Without a heartbeat, a healthy in-progress run looks
+// indistinguishable from a hung one on the client side. The line starts
+// with `:` so it's a comment per the SSE spec — never delivered to
+// `onmessage`, never confused with a real event.
 app.get('/api/reconciliation/workflow/stream', async (req, res) => {
   const date = String(req.query.date || '');
 
@@ -1093,6 +1101,20 @@ app.get('/api/reconciliation/workflow/stream', async (req, res) => {
     (res as any).flush?.(); // flush if available (compression middleware)
   };
 
+  const heartbeat = setInterval(() => {
+    // Best-effort: if the client has already disconnected, the write will
+    // throw EPIPE — swallow it; the finally{} will clear this interval.
+    try {
+      res.write(': keep-alive\n\n');
+      (res as any).flush?.();
+    } catch { /* client gone */ }
+  }, 15_000);
+
+  // If the client closes the SSE connection (browser tab closed, navigation
+  // away), Node fires `close` on the response — clear the interval so we
+  // don't leak a timer per abandoned request.
+  res.on('close', () => clearInterval(heartbeat));
+
   try {
     for await (const event of runDSSWorkflow(date || undefined)) {
       send(event);
@@ -1100,6 +1122,7 @@ app.get('/api/reconciliation/workflow/stream', async (req, res) => {
   } catch (err: any) {
     send({ type: 'error', message: err.message });
   } finally {
+    clearInterval(heartbeat);
     res.end();
   }
 });
@@ -1357,7 +1380,10 @@ app.post('/api/reconciliation/workflow/commit', requireSessionUser, async (req, 
       if (!eventId) continue;
       const status = result.saved.includes(location) ? 'saved' as const : 'failed' as const;
       const reason = result.reasons?.[location] ?? (status === 'failed' ? 'commit failed (no reason captured)' : null);
-      await completeApprovalAttempt(eventId, status, reason)
+      // Legacy approveViaVision result shape doesn't carry a structured
+      // reasonCode for this endpoint; persist null so the audit row at
+      // least records status + errorMessage truthfully.
+      await completeApprovalAttempt(eventId, status, status === 'saved' ? 'saved' : null, reason)
         .catch(e => console.error(`[vision-commit audit] failed to mark ${eventId} ${status}: ${e.message}`));
     }
 
@@ -1365,7 +1391,7 @@ app.post('/api/reconciliation/workflow/commit', requireSessionUser, async (req, 
   } catch (err: any) {
     console.error('[/api/reconciliation/workflow/commit] Error:', err.message);
     for (const eventId of Object.values(eventByLocation)) {
-      await completeApprovalAttempt(eventId, 'failed', `vision commit crashed: ${err.message}`).catch(() => {});
+      await completeApprovalAttempt(eventId, 'failed', 'vision_commit_crashed', `vision commit crashed: ${err.message}`).catch(() => {});
     }
     res.status(500).json({ error: err.message, bulkBatchId, eventIds: eventByLocation });
   }

@@ -428,14 +428,14 @@ describe('autoUnapprove', () => {
 // ─── completeAudit node ──────────────────────────────────────────────────────
 
 describe('completeAudit (terminal node — every path reaches it)', () => {
-  it('writes "saved" to the audit event on the happy path', async () => {
+  it('writes "saved" + reasonCode="saved" + errorMessage=null on the happy path', async () => {
     await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 
     expect(completeApprovalAttempt).toHaveBeenCalledOnce();
-    expect(completeApprovalAttempt).toHaveBeenCalledWith('audit-event-1', 'saved', null);
+    expect(completeApprovalAttempt).toHaveBeenCalledWith('audit-event-1', 'saved', 'saved', null);
   });
 
-  it('writes "failed" with the reason when the graph aborts at a node that ran after audit was opened', async () => {
+  it('writes "failed" with the structured reasonCode + human errorMessage when a downstream node fails', async () => {
     vi.mocked(runVisionTypeDeposit).mockResolvedValue({
       status: 'failed', reason: 'could not locate field', steps: [],
       inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 0,
@@ -444,9 +444,10 @@ describe('completeAudit (terminal node — every path reaches it)', () => {
     await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 
     expect(completeApprovalAttempt).toHaveBeenCalledOnce();
-    const [eventId, status, errorMsg] = vi.mocked(completeApprovalAttempt).mock.calls[0];
+    const [eventId, status, reasonCode, errorMsg] = vi.mocked(completeApprovalAttempt).mock.calls[0];
     expect(eventId).toBe('audit-event-1');
     expect(status).toBe('failed');
+    expect(reasonCode).toBe('type_deposit_failed');
     expect(errorMsg).toContain('vision type-deposit failed');
   });
 
@@ -463,6 +464,38 @@ describe('completeAudit (terminal node — every path reaches it)', () => {
     expect(recordApprovalAttempt).not.toHaveBeenCalled();
     expect(completeApprovalAttempt).not.toHaveBeenCalled();
   });
+
+  it('retries Mongo write 3× before giving up (transient failure recovery)', async () => {
+    // First two attempts fail; third succeeds. Graph outcome must remain 'saved'.
+    vi.mocked(completeApprovalAttempt)
+      .mockRejectedValueOnce(new Error('mongo timeout 1'))
+      .mockRejectedValueOnce(new Error('mongo timeout 2'))
+      .mockResolvedValueOnce(undefined);
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(completeApprovalAttempt).toHaveBeenCalledTimes(3);
+    expect(result.outcome).toBe('saved');
+    expect(result.reasonCode).toBe('saved');
+  });
+
+  it('flips outcome to "failed" + reasonCode="audit_persist_failed" when ALL 3 Mongo retries fail on a saved row', async () => {
+    // R365 committed successfully (the graph reached the saved state), but
+    // every audit-persist attempt throws. We must NOT report saved — that
+    // would defeat the chain-of-custody guarantee.
+    vi.mocked(completeApprovalAttempt).mockRejectedValue(new Error('mongo down'));
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(completeApprovalAttempt).toHaveBeenCalledTimes(3);
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('audit_persist_failed');
+    // The reason must warn the operator NOT to re-approve (R365 likely shows
+    // Approved already; a retry would crash with "no transactions exist").
+    expect(result.reason).toContain('DO NOT re-approve');
+    expect(result.reason).toContain('R365 row may already be Approved');
+    expect(result.reason).toContain('mongo down');
+  });
 });
 
 // ─── End-to-end scenario tests ───────────────────────────────────────────────
@@ -478,7 +511,7 @@ describe('Full graph scenarios — end-to-end', () => {
     expect(runVisionApprove).toHaveBeenCalledOnce();
     expect(fetchDSSStatusMap).toHaveBeenCalledOnce();
     expect(probeUnapprove).not.toHaveBeenCalled();
-    expect(completeApprovalAttempt).toHaveBeenCalledWith('audit-event-1', 'saved', null);
+    expect(completeApprovalAttempt).toHaveBeenCalledWith('audit-event-1', 'saved', 'saved', null);
   });
 
   it('SCENARIO: real drawer shortage → typing succeeds → verifyGrid catches overShort=−$20.03 → autoUnapprove → books restored', async () => {
@@ -496,7 +529,8 @@ describe('Full graph scenarios — end-to-end', () => {
     expect(completeApprovalAttempt).toHaveBeenCalledWith(
       'audit-event-1',
       'failed',
-      expect.stringContaining('phantom_shortage_unapproved' === 'phantom_shortage_unapproved' ? 'overShort' : ''),
+      'phantom_shortage_unapproved',
+      expect.stringContaining('overShort'),
     );
   });
 

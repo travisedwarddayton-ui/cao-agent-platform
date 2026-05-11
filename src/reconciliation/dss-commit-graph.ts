@@ -129,7 +129,8 @@ export type CommitFailReason =
   | 'vision_approve_failed'
   | 'grid_verify_mismatch'
   | 'phantom_shortage_unapproved'
-  | 'phantom_shortage_unapprove_failed';
+  | 'phantom_shortage_unapprove_failed'
+  | 'audit_persist_failed';
 
 // ─── State ──────────────────────────────────────────────────────────────────
 //
@@ -428,14 +429,42 @@ async function autoUnapprove(s: State): Promise<Partial<State>> {
 
 async function completeAudit(s: State): Promise<Partial<State>> {
   if (s.auditEventId == null) return {};   // graph aborted before audit was opened
-  const status: 'saved' | 'failed' = s.outcome === 'saved' ? 'saved' : 'failed';
-  const errorMessage = status === 'failed' ? (s.reason ?? null) : null;
-  try {
-    await completeApprovalAttempt(s.auditEventId, status, errorMessage);
-  } catch (err: any) {
-    console.error(`[commit-graph] ${s.location}: failed to complete audit event ${s.auditEventId}: ${err?.message ?? err}`);
+  const status:       'saved' | 'failed' = s.outcome === 'saved' ? 'saved' : 'failed';
+  const reasonCode    = s.reasonCode ?? (status === 'saved' ? 'saved' : 'unknown');
+  const errorMessage  = status === 'failed' ? (s.reason ?? null) : null;
+
+  // Retry transient Mongo failures (3 attempts, 200 ms / 600 ms / 1.8 s backoff).
+  // Worst case: ~2.6 s added latency on a degraded primary failover. If all
+  // three fail, we cannot lie about audit persistence — see the override below.
+  let lastErr: any = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await completeApprovalAttempt(s.auditEventId, status, reasonCode, errorMessage);
+      return {};   // audit persisted; outcome unchanged
+    } catch (err: any) {
+      lastErr = err;
+      console.error(`[commit-graph] ${s.location}: audit persist attempt ${attempt}/3 failed: ${err?.message ?? err}`);
+      if (attempt < 3) await new Promise(r => setTimeout(r, 200 * Math.pow(3, attempt - 1)));
+    }
   }
-  return {};
+
+  // All 3 attempts failed. Two cases:
+  //   (a) status was 'saved' — R365 is Approved but we have no audit trail.
+  //       We MUST NOT report 'saved' to the caller; that would be a lie that
+  //       defeats the chain-of-custody guarantee. Flip outcome to 'failed'
+  //       with a specific code so the operator knows to verify R365 manually
+  //       (and not re-approve, which would crash with "no transactions").
+  //   (b) status was already 'failed' — compounded failure; surface the same
+  //       audit_persist_failed code so the dashboard can flag it.
+  const wasSaved = status === 'saved';
+  const baseMsg  = wasSaved
+    ? `R365 row may already be Approved (commit graph reached saved state) but the audit event ${s.auditEventId} could not be persisted after 3 retries. DO NOT re-approve — verify in R365 directly and complete the audit manually.`
+    : `Commit failed (${reasonCode}) AND audit event ${s.auditEventId} could not be persisted after 3 retries.`;
+  return {
+    outcome:    'failed',
+    reasonCode: 'audit_persist_failed',
+    reason:     `${baseMsg} Last Mongo error: ${lastErr?.message ?? lastErr}`,
+  };
 }
 
 // ─── Routers ───────────────────────────────────────────────────────────────

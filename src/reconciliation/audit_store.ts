@@ -64,6 +64,13 @@ export interface DSSApprovalEventDoc {
   attemptNumber:    number;
 
   status:           DSSApprovalStatus;
+  /** Structured taxonomy code matching the GateReasonCode/CommitFailReason
+   *  union. Always written on completion — `'saved'` on success, a specific
+   *  failure code (e.g. `'expected_cash_disagreement'`,
+   *  `'phantom_shortage_unapproved'`, `'audit_persist_failed'`) on failure.
+   *  Null while status='pending'. This is the queryable handle for
+   *  operational dashboards; `errorMessage` is the human-readable detail. */
+  reasonCode:       string | null;
   /** When status='failed', the message from the vision-agent's last step. */
   errorMessage:     string | null;
 }
@@ -123,6 +130,7 @@ export async function recordApprovalAttempt(input: RecordAttemptInput): Promise<
     depositAmount:    input.depositAmount,
     attemptNumber:    priorCount + 1,
     status:           'pending',
+    reasonCode:       null,
     errorMessage:     null,
   };
   await col.insertOne(doc);
@@ -132,12 +140,13 @@ export async function recordApprovalAttempt(input: RecordAttemptInput): Promise<
 export async function completeApprovalAttempt(
   eventId:      string,
   status:       Exclude<DSSApprovalStatus, 'pending'>,
+  reasonCode:   string | null,
   errorMessage: string | null,
 ): Promise<void> {
   const col = await dssApprovalsCol();
   await col.updateOne(
     { _id: eventId },
-    { $set: { status, errorMessage, completedAt: new Date() } },
+    { $set: { status, reasonCode, errorMessage, completedAt: new Date() } },
   );
 }
 
