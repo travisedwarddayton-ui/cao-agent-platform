@@ -1,0 +1,160 @@
+// Winin deposit pipeline — shared types.
+//
+// Contracts shared across the inbox listener, source router, parsers,
+// idempotency gate, deposit graph, confirmation replier, and operator
+// console. Every consumer imports from here so the contracts cannot drift.
+//
+// Evidence anchors:
+//   ~/winin-corpus/architecture.md §3 (component contracts)
+//   ~/winin-corpus/findings.md "Canonical reconciliation flow"
+//   ~/winin-corpus/memos/20260318 182145.txt:83-101 (canonical demo)
+
+// ─── Inbound: parsed email → routed candidate ──────────────────────────────
+
+/** Raw inbound deposit email from Gmail. Component A output → B input. */
+export interface DepositEmail {
+  message_id:  string;          // RFC 5322 Message-ID, stable across resends
+  thread_id:   string;          // Gmail thread id (for confirmation reply)
+  from:        string;
+  subject:     string;
+  raw_eml:     string;
+  received_at: Date;
+}
+
+/** The two known payment sources. Adding a third requires a new parser
+ *  AND an explicit decision in the router (architecture.md §4.6.4:
+ *  "Never collapse the two sources into one parser"). */
+export type DepositSource = 'ATH-Móvil' | 'Cash App';
+
+/** Output of components C1 (ATH-Móvil parser) and C2 (Cash App parser).
+ *  This is what flows into the deposit graph as input. */
+export interface DepositCandidate {
+  customer_name:   string;
+  customer_phone:  string;       // PR mobile format, e.g. 939-555-1234
+  customer_email:  string;
+  source:          DepositSource;
+  amount_cents:    number;       // integer cents — never floats for money
+  transaction_ref: string;       // auditable ref from the payment source
+  raw_email_id:    string;       // back-reference to DepositEmail.message_id
+}
+
+/** Quarantine reasons emitted by component B (router) and C1/C2 (parsers)
+ *  when an email cannot be advanced to a DepositCandidate. */
+export type QuarantineReason =
+  | 'unknown_sender'              // B: From: header didn't match either source
+  | 'parser_failed'               // C1/C2: regex didn't extract all required fields
+  | 'missing_field'               // C1/C2: a required field was empty after parse
+  | 'amount_unparseable'          // C1/C2: amount string couldn't be cents-ified
+  | 'phone_unparseable';          // C1/C2: phone string couldn't be normalized
+
+// ─── Deposit graph state ───────────────────────────────────────────────────
+
+/** IWCS customer record as returned by the IWCS lookup. The driver
+ *  abstracts whatever the actual IWCS DOM exposes; the graph only sees
+ *  these fields. */
+export interface IwcsCustomerRecord {
+  name:    string;
+  phone:   string;
+  balance: number;              // current credit balance in dollars
+}
+
+/** Reason taxonomy for the deposit graph. Every terminal state writes
+ *  one of these to the audit log. Mirrors CAO's CommitFailReason shape.
+ *  See docs/winin-deposit-graph.md §4 for the full taxonomy. */
+export type WininDepositReason =
+  | 'saved'                          // happy path
+
+  // Pre-action refusals (no IWCS state touched)
+  | 'operator_memo_unset'
+  | 'audit_pending_failed'
+
+  // Connectivity layer (F.1)
+  | 'vpn_failed'
+  | 'citrix_failed'
+  | 'iwcs_launch_failed'
+
+  // Customer matching (F.2, F.3)
+  | 'customer_not_found'
+  | 'name_mismatch'
+
+  // Navigation guardrail (F.4) — anti-requirement §4.6.1
+  | 'wrong_screen'
+
+  // Form + submit (F.5, F.6, F.7)
+  | 'form_load_failed'
+  | 'submit_failed'
+  | 'ledger_ref_missing'
+
+  // Post-action verification (no auto-rollback)
+  | 'balance_drift'
+
+  // Audit persistence (V2 pattern from CAO 4cba771)
+  | 'audit_persist_failed';
+
+/** Input shape for runWininDepositGraph. */
+export interface DepositGraphInput {
+  candidate:    DepositCandidate;
+  operatorMemo: string;
+  user:         { userId: string; name: string; email: string };
+  /** Override driver for tests + dry-run mode. Production callers MUST
+   *  NOT supply this — production resolves the driver via WININ_LIVE. */
+  driver?:      import('./iwcs-driver.js').IwcsDriver;
+}
+
+/** Output shape from runWininDepositGraph. */
+export interface DepositGraphResult {
+  outcome:      'saved' | 'failed' | 'quarantined';
+  reasonCode:   WininDepositReason;
+  reason:       string;
+
+  // Populated when the graph progressed far enough for them to exist.
+  auditEventId?: string;
+  ledgerRef?:    string;
+  balanceBefore?: number;
+  balanceAfter?:  number;
+  screenshotUri?: string;
+}
+
+// ─── Audit log row ─────────────────────────────────────────────────────────
+
+export type WininAuditStatus = 'pending' | 'saved' | 'failed';
+
+/** Schema for one row in the `winin_deposit_events` Mongo collection.
+ *  Pre-written at 'pending' on entry to the graph; mutated to terminal
+ *  state by completeDepositAttempt. Mirrors DSSApprovalEventDoc shape. */
+export interface WininDepositEventDoc {
+  _id:              string;       // UUID — one per attempt
+  startedAt:        Date;
+  completedAt:      Date | null;
+
+  // Reference to the source email
+  transaction_ref:  string;       // (source, transaction_ref) is the idempotency key
+  source:           DepositSource;
+  raw_email_id:     string;
+
+  // Customer + amount the attempt was for
+  customer_phone:   string;
+  customer_name_email: string;    // name as it appeared in email
+  customer_name_iwcs?: string;    // name as IWCS returned (only after lookup)
+  amount_cents:     number;
+
+  // Who triggered (bot user)
+  approvedBy:       string;
+  approvedByName:   string;
+  approvedByEmail:  string;
+  operatorMemo:     string;       // the literal memo string written into IWCS
+
+  // Terminal state + reasoning
+  status:           WininAuditStatus;
+  reasonCode:       string | null;
+  errorMessage:     string | null;
+
+  // Captured artifacts (populated incrementally)
+  ledgerRef:        string | null;
+  balanceBefore:    number | null;
+  balanceAfter:     number | null;
+  screenshotUri:    string | null;
+
+  // Repeat-attempt support
+  attemptNumber:    number;
+}

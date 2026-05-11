@@ -178,6 +178,52 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+// ─── Winin deposit pipeline health ──────────────────────────────────────────
+//
+// Proves the surface is alive: graph compiles, audit collection reachable,
+// driver resolution behaves per the WININ_LIVE contract. Returns a verdict
+// the operator dashboard can show as a single status pill.
+app.get('/api/winin/health', async (_req, res) => {
+  try {
+    const { wininDepositsCol } = await import('./winin/audit_store.js');
+    const { resolveIwcsDriver, NotImplementedDriver } = await import('./winin/iwcs-driver.js');
+
+    // 1. Audit collection reachable — count is a cheap read-only probe.
+    const col = await wininDepositsCol();
+    const auditRowCount = await col.countDocuments();
+
+    // 2. Driver resolution. With WININ_LIVE unset, must return
+    //    NotImplementedDriver (NOT throw, NOT return a half-baked
+    //    implementation). With WININ_LIVE=true and no real driver
+    //    wired, must throw — caught here.
+    let driverMode: 'not-implemented' | 'live' | 'misconfigured';
+    let driverError: string | null = null;
+    try {
+      const d = resolveIwcsDriver();
+      driverMode = d instanceof NotImplementedDriver ? 'not-implemented' : 'live';
+    } catch (err: any) {
+      driverMode  = 'misconfigured';
+      driverError = err?.message ?? String(err);
+    }
+
+    res.json({
+      status: 'ok',
+      auditCollection:    'winin_deposit_events',
+      auditRowCount,
+      driverMode,
+      driverError,
+      operatorMemoSet:    Boolean(process.env.WININ_OPERATOR_MEMO),
+      wininLive:          process.env.WININ_LIVE === 'true',
+      activationBlockers: [
+        process.env.WININ_OPERATOR_MEMO  ? null : 'WININ_OPERATOR_MEMO env not set (Carlos must assign bot nickname)',
+        driverMode === 'not-implemented' ? 'IWCS driver not yet implemented (Citrix sandbox + creds required)' : null,
+      ].filter(Boolean),
+    });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: err?.message ?? String(err) });
+  }
+});
+
 // ─── Google Login ────────────────────────────────────────────────────────────
 
 app.get('/auth/login', (_req, res) => {
