@@ -41,8 +41,11 @@ export interface IwcsDriver {
   launchCitrix():  Promise<OkResult<{ session: string }>>;
   launchIwcs():    Promise<OkResult<{ page: string }>>;
 
-  // F.2 — phone-only lookup (never by name; architecture.md §4.6.2)
-  findCustomerByPhone(page: string, phone: string): Promise<IwcsCustomerRecord | null>;
+  // F.2 — phone-only lookup (never by name; architecture.md §4.6.2).
+  // Returns the FULL list of matches. The graph refuses on length > 1
+  // (`multiple_matches`) rather than picking one — preventing the
+  // shared-phone / family-account edge from crediting the wrong customer.
+  findCustomerByPhone(page: string, phone: string): Promise<IwcsCustomerRecord[]>;
   readCustomerBalance(page: string, phone: string): Promise<number>;
 
   // F.4 — navigation guardrail (architecture.md §4.6.1: never Manage Payments)
@@ -100,11 +103,11 @@ export class NotImplementedDriver implements IwcsDriver {
   launchCitrix()  { return this.refuse<{ session: string }>('launchCitrix'); }
   launchIwcs()    { return this.refuse<{ page: string }>('launchIwcs'); }
 
-  // Lookup / read methods throw rather than return null, because the
-  // graph would interpret null as customer_not_found — a domain answer,
-  // not a connectivity refusal. These should never be reached if the
-  // graph correctly aborts on the connectVpn refusal above.
-  findCustomerByPhone(): Promise<IwcsCustomerRecord | null> {
+  // Lookup / read methods throw rather than return [] / 0, because the
+  // graph would interpret those as domain answers (customer_not_found /
+  // valid balance) — not connectivity refusals. These should never be
+  // reached if the graph correctly aborts on the connectVpn refusal above.
+  findCustomerByPhone(): Promise<IwcsCustomerRecord[]> {
     throw new Error(`findCustomerByPhone called: ${NOT_IMPLEMENTED_REASON}`);
   }
   readCustomerBalance(): Promise<number> {
@@ -176,3 +179,67 @@ export const submitTopUp    = (page: string) => resolveIwcsDriver().submitTopUp(
 export const readLedgerRef  = (page: string) => resolveIwcsDriver().readLedgerRef(page);
 export const captureScreenshot = (page: string) =>
   resolveIwcsDriver().captureScreenshot(page);
+
+// ─── Mitigation 3 — stable balance read ────────────────────────────────────
+//
+// A SINGLE balance read can be stale (DOM caching, async refresh from a
+// websocket update, etc.). If `balanceBefore` reads stale and
+// `balanceAfter` reads fresh, the computed delta is wrong — `balance_drift`
+// fires falsely AND the audit row reports a customer balance that doesn't
+// match reality.
+//
+// Mitigation: read twice with a configurable gap. Require the two reads
+// to MATCH within the strict-zero epsilon. If they disagree, the caller
+// refuses with `balance_read_unstable` rather than reporting a delta
+// computed from inconsistent reads.
+//
+// Env knobs (defaults sized to be invisible at activation time but
+// tunable if the real IWCS DOM proves noisier than expected):
+//   WININ_BALANCE_READ_RETRIES   = 2      (number of reads required to agree)
+//   WININ_BALANCE_READ_DELAY_MS  = 500    (gap between reads)
+//   WININ_BALANCE_READ_EPSILON   = 0.005  (max delta between reads — strict-zero)
+
+export interface StableBalanceResult {
+  /** Numerical balance when the reads agreed. Null when they disagreed. */
+  balance: number | null;
+  /** Every read taken — useful for the operator console on instability. */
+  reads:   number[];
+}
+
+export async function readBalanceStable(page: string, phone: string): Promise<StableBalanceResult> {
+  const retries  = Math.max(2, parseInt(process.env.WININ_BALANCE_READ_RETRIES ?? '2', 10));
+  const delayMs  = Math.max(0, parseInt(process.env.WININ_BALANCE_READ_DELAY_MS ?? '500', 10));
+  const epsilon  = Number(process.env.WININ_BALANCE_READ_EPSILON ?? '0.005');
+
+  const reads: number[] = [];
+  for (let i = 0; i < retries; i++) {
+    if (i > 0 && delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
+    reads.push(await readCustomerBalance(page, phone));
+  }
+  // All reads must agree within epsilon. min/max compare is sufficient
+  // because if min and max agree, every value in between does too.
+  const min = Math.min(...reads);
+  const max = Math.max(...reads);
+  if (max - min > epsilon) return { balance: null, reads };
+  return { balance: reads[reads.length - 1], reads };
+}
+
+// ─── Mitigation 5 — env-driven IWCS literals ───────────────────────────────
+//
+// Hardcoded "Adjust Funds" / source dropdown strings will likely false-
+// refuse on the real IWCS DOM (whisper rendered "ATH-Móvil" as "actual
+// movies" — the real label is some specific Unicode string we haven't
+// seen). Defaults are the values from the canonical memo; operator can
+// override without redeploy when the real DOM is observed.
+
+export const IWCS_LITERALS = {
+  screenAdjustFunds: () => process.env.WININ_SCREEN_ADJUST_FUNDS    ?? 'Adjust Funds',
+  screenManagePayments: () => process.env.WININ_SCREEN_MANAGE_PAYMENTS ?? 'Manage Payments',
+  /** Map a typed DepositSource to the exact IWCS dropdown label.
+   *  Defaults to the source string verbatim. Override via env when the
+   *  real IWCS dropdown literals are observed on first activation. */
+  sourceDropdown: (source: 'ATH-Móvil' | 'Cash App'): string => {
+    if (source === 'ATH-Móvil') return process.env.WININ_SOURCE_DROPDOWN_ATH_MOVIL ?? 'ATH-Móvil';
+    return process.env.WININ_SOURCE_DROPDOWN_CASH_APP ?? 'Cash App';
+  },
+};

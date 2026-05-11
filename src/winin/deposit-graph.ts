@@ -16,22 +16,26 @@
 // guardrail's behavior without updating both.
 
 import { Annotation, StateGraph, START, END } from '@langchain/langgraph';
+import { randomUUID } from 'crypto';
 import {
   recordDepositAttempt,
   completeDepositAttempt,
+  acquireCustomerLock,
+  releaseCustomerLock,
 } from './audit_store.js';
 import {
   connectVpn,
   launchCitrix,
   launchIwcs,
   findCustomerByPhone,
-  readCustomerBalance,
   navigateAdjustFunds,
   openTopUpForm,
   currentScreenTitle,
   fillTopUpForm,
   submitTopUp,
   readLedgerRef,
+  readBalanceStable,
+  IWCS_LITERALS,
 } from './iwcs-driver.js';
 import type {
   DepositCandidate,
@@ -51,6 +55,9 @@ const DepositState = Annotation.Root({
 
   // Computed
   auditEventId:   Annotation<string | null>(),
+  /** Unique id used as the lock-holder for the per-customer Mongo lock.
+   *  Set in acquireLock, cleared in completeAudit after release. */
+  runId:          Annotation<string | null>(),
   citrixSession:  Annotation<string | null>(),
   iwcsPage:       Annotation<string | null>(),
   iwcsCustomer:   Annotation<IwcsCustomerRecord | null>(),
@@ -67,8 +74,12 @@ const DepositState = Annotation.Root({
 
 type State = typeof DepositState.State;
 
-// Strict-zero tolerance — same as CAO. Half a cent.
-const STRICT_ZERO_EPSILON = 0.005;
+// Strict-zero tolerance — same as CAO default, but configurable per
+// Mitigation 7. Half a cent unless the operator overrides at runtime.
+function strictZeroEpsilon(): number {
+  const v = Number(process.env.WININ_STRICT_ZERO_EPSILON);
+  return Number.isFinite(v) && v >= 0 ? v : 0.005;
+}
 
 // ─── Node 1 — runGate ──────────────────────────────────────────────────────
 //
@@ -92,6 +103,23 @@ async function runGate(s: State): Promise<Partial<State>> {
       reasonCode: 'operator_memo_unset',
       reason:     'operatorMemo is set to "deal approved" — that is Carlos\'s personal nickname (memo 20260318 182145:95-96). The bot must have its own distinct nickname so audit trails distinguish bot-credited from human-approved deposits.',
     };
+  }
+
+  // Mitigation 1 — deposit amount cap. When WININ_MAX_DEPOSIT_CENTS is
+  // set, refuse anything larger. Activation can ramp $5 → $25 → $100
+  // → $500 → unset by adjusting one env var per stage, with no code
+  // change needed. The cap is optional: unset means no cap (existing
+  // behavior, preserves test suite).
+  const capRaw = process.env.WININ_MAX_DEPOSIT_CENTS;
+  if (capRaw !== undefined && capRaw !== '') {
+    const cap = parseInt(capRaw, 10);
+    if (Number.isFinite(cap) && cap > 0 && s.candidate.amount_cents > cap) {
+      return {
+        outcome:    'failed',
+        reasonCode: 'amount_over_cap',
+        reason:     `deposit amount $${(s.candidate.amount_cents/100).toFixed(2)} exceeds activation cap $${(cap/100).toFixed(2)} (WININ_MAX_DEPOSIT_CENTS=${cap}). Refusing pre-action — no IWCS state touched.`,
+      };
+    }
   }
   return {};   // pass-through
 }
@@ -124,6 +152,39 @@ async function recordAuditPending(s: State): Promise<Partial<State>> {
       reason:     `failed to record pending audit event: ${err?.message ?? err}`,
     };
   }
+}
+
+// ─── Mitigation 2 — per-customer lock acquire ──────────────────────────────
+//
+// Prevents two concurrent graphs for the same customer_phone from racing
+// the balance read/submit. The lock document's _id is the phone, so
+// Mongo's unique-key constraint enforces mutual exclusion atomically.
+// On collision, we refuse with `concurrent_customer_run` and the audit
+// row carries that reason — the queue will retry after the in-flight
+// run completes (or after the TTL expires the orphaned lock).
+
+async function acquireLock(s: State): Promise<Partial<State>> {
+  const runId = randomUUID();
+  const ttlMs = parseInt(process.env.WININ_LOCK_TTL_MS ?? '300000', 10);   // 5 min
+  let acquired: boolean;
+  try {
+    acquired = await acquireCustomerLock(s.candidate.customer_phone, runId, ttlMs);
+  } catch (err: any) {
+    // Mongo error (not a contention loss) — fail hard with the truth.
+    return {
+      outcome:    'failed',
+      reasonCode: 'audit_pending_failed',
+      reason:     `failed to acquire per-customer lock: ${err?.message ?? err}`,
+    };
+  }
+  if (!acquired) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'concurrent_customer_run',
+      reason:     `another graph is currently processing a deposit for ${s.candidate.customer_phone}. Refusing — the queue will retry this candidate when the in-flight run releases the lock (TTL ${Math.round(ttlMs/1000)}s).`,
+    };
+  }
+  return { runId };
 }
 
 // ─── Nodes 3-5 — connectivity layer ────────────────────────────────────────
@@ -172,16 +233,39 @@ async function iwcsNode(_s: State): Promise<Partial<State>> {
 
 async function lookupCustomerNode(s: State): Promise<Partial<State>> {
   const page = s.iwcsPage ?? '';
-  const customer = await findCustomerByPhone(page, s.candidate.customer_phone);
-  if (!customer) {
+
+  // Mitigation 4 — driver returns FULL list of phone matches. Length 0
+  // means no enrollment; length >1 means we cannot disambiguate
+  // (shared phone, family account). Refuse on >1 rather than picking.
+  const matches = await findCustomerByPhone(page, s.candidate.customer_phone);
+  if (matches.length === 0) {
     return {
       outcome:    'failed',
       reasonCode: 'customer_not_found',
       reason:     `IWCS has no customer record for phone ${s.candidate.customer_phone}. Possibly a new customer — operator must enroll.`,
     };
   }
-  const balanceBefore = await readCustomerBalance(page, s.candidate.customer_phone);
-  return { iwcsCustomer: customer, balanceBefore };
+  if (matches.length > 1) {
+    const names = matches.map(m => m.name).join(', ');
+    return {
+      outcome:    'failed',
+      reasonCode: 'multiple_matches',
+      reason:     `IWCS returned ${matches.length} customer records for phone ${s.candidate.customer_phone} (${names}). Refusing to auto-pick — operator must disambiguate manually.`,
+    };
+  }
+  const customer = matches[0];
+
+  // Mitigation 3 — two-read stable balance. A single DOM read can be
+  // stale; require two consecutive reads to agree within epsilon.
+  const stable = await readBalanceStable(page, s.candidate.customer_phone);
+  if (stable.balance === null) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'balance_read_unstable',
+      reason:     `Customer balance reads disagreed during lookup (${stable.reads.map(r => '$' + r.toFixed(2)).join(' vs ')}). IWCS DOM may be lagging; refusing rather than reporting a wrong delta.`,
+    };
+  }
+  return { iwcsCustomer: customer, balanceBefore: stable.balance };
 }
 
 // ─── Node 7 — verifyName (exact match after normalization) ─────────────────
@@ -235,13 +319,17 @@ async function navigateToTopUpNode(s: State): Promise<Partial<State>> {
       reason:     `Could not navigate to Adjust Funds: ${navRes.error}`,
     };
   }
-  // Hard guardrail — read the actual screen title and assert.
+  // Hard guardrail — read the actual screen title and assert against
+  // the env-configurable expected literal (Mitigation 5). The exact
+  // string the real IWCS displays can be tuned at activation without a
+  // redeploy.
+  const expectedTitle = IWCS_LITERALS.screenAdjustFunds();
   const title = await currentScreenTitle(page);
-  if (title !== 'Adjust Funds') {
+  if (title !== expectedTitle) {
     return {
       outcome:    'failed',
       reasonCode: 'wrong_screen',
-      reason:     `Expected screen "Adjust Funds" but got "${title}". Refusing to proceed — anti-requirement §4.6.1 (memo 20260318 182145:85-87).`,
+      reason:     `Expected screen "${expectedTitle}" but got "${title}". Refusing to proceed — anti-requirement §4.6.1 (memo 20260318 182145:85-87).`,
     };
   }
   // Open the Top Up of credit account form.
@@ -282,9 +370,11 @@ function prTimeNow(): string {
 
 async function submitTopUpNode(s: State): Promise<Partial<State>> {
   const page = s.iwcsPage ?? '';
+  // Mitigation 5 — map typed source to exact IWCS dropdown literal via
+  // env override. Default is the source string verbatim.
   const fillRes = await fillTopUpForm(page, {
     amount:       s.candidate.amount_cents / 100,    // dollars
-    source:       s.candidate.source,
+    source:       IWCS_LITERALS.sourceDropdown(s.candidate.source),
     date:         prDateToday(),
     time:         prTimeNow(),
     operatorMemo: s.operatorMemo,
@@ -331,18 +421,33 @@ async function readLedgerRefNode(s: State): Promise<Partial<State>> {
 
 async function verifyBalanceDeltaNode(s: State): Promise<Partial<State>> {
   const page = s.iwcsPage ?? '';
-  const balanceAfter = await readCustomerBalance(page, s.candidate.customer_phone);
+
+  // Mitigation 3 — same stable two-read used at lookup. If the
+  // post-submit reads disagree, we don't trust either to compute the
+  // delta; refuse with balance_read_unstable. Operator inspects IWCS
+  // directly to reconcile.
+  const stable = await readBalanceStable(page, s.candidate.customer_phone);
+  if (stable.balance === null) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'balance_read_unstable',
+      reason:     `Post-submit balance reads disagreed (${stable.reads.map(r => '$' + r.toFixed(2)).join(' vs ')}). IWCS state is uncertain — operator must verify the customer balance directly. Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
+    };
+  }
+  const balanceAfter = stable.balance;
   const expected = s.candidate.amount_cents / 100;
   const before   = s.balanceBefore ?? 0;
   const observed = balanceAfter - before;
   const drift    = observed - expected;
 
-  if (Math.abs(drift) > STRICT_ZERO_EPSILON) {
+  // Mitigation 7 — strict-zero epsilon read from env at call time.
+  const epsilon = strictZeroEpsilon();
+  if (Math.abs(drift) > epsilon) {
     return {
       balanceAfter,
       outcome:    'failed',
       reasonCode: 'balance_drift',
-      reason:     `Post-submit balance delta $${observed.toFixed(2)} differs from requested amount $${expected.toFixed(2)} by $${drift.toFixed(2)}. IWCS has no un-top-up operation — the customer balance is now wrong and requires manual operator reconciliation. Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
+      reason:     `Post-submit balance delta $${observed.toFixed(2)} differs from requested amount $${expected.toFixed(2)} by $${drift.toFixed(2)} (epsilon $${epsilon.toFixed(3)}). IWCS has no un-top-up operation — the customer balance is now wrong and requires manual operator reconciliation. Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
     };
   }
 
@@ -363,6 +468,16 @@ async function verifyBalanceDeltaNode(s: State): Promise<Partial<State>> {
 // chain-of-custody.
 
 async function completeAudit(s: State): Promise<Partial<State>> {
+  // Mitigation 2 — release the per-customer lock unconditionally
+  // before returning, regardless of outcome. Best-effort: TTL covers
+  // the rare case where this throws (lock auto-expires).
+  if (s.runId) {
+    try {
+      await releaseCustomerLock(s.candidate.customer_phone, s.runId);
+    } catch (err: any) {
+      console.error(`[winin-graph] failed to release customer lock (TTL will clean up): ${err?.message ?? err}`);
+    }
+  }
   if (s.auditEventId == null) return {};   // gate refused before audit opened
   const status:      'saved' | 'failed' = s.outcome === 'saved' ? 'saved' : 'failed';
   const reasonCode   = s.reasonCode ?? (status === 'saved' ? 'saved' : 'audit_persist_failed');
@@ -412,6 +527,7 @@ function buildGraph() {
   return new StateGraph(DepositState)
     .addNode('run_gate',              runGate)
     .addNode('record_audit_pending',  recordAuditPending)
+    .addNode('acquire_lock',          acquireLock)
     .addNode('connect_vpn',           vpnNode)
     .addNode('launch_citrix',         citrixNode)
     .addNode('launch_iwcs',           iwcsNode)
@@ -424,7 +540,8 @@ function buildGraph() {
     .addNode('complete_audit',        completeAudit)
     .addEdge(START, 'run_gate')
     .addConditionalEdges('run_gate',             continueOrAbort('record_audit_pending'), ['record_audit_pending', 'complete_audit'])
-    .addConditionalEdges('record_audit_pending', continueOrAbort('connect_vpn'),          ['connect_vpn', 'complete_audit'])
+    .addConditionalEdges('record_audit_pending', continueOrAbort('acquire_lock'),         ['acquire_lock', 'complete_audit'])
+    .addConditionalEdges('acquire_lock',         continueOrAbort('connect_vpn'),          ['connect_vpn', 'complete_audit'])
     .addConditionalEdges('connect_vpn',          continueOrAbort('launch_citrix'),        ['launch_citrix', 'complete_audit'])
     .addConditionalEdges('launch_citrix',        continueOrAbort('launch_iwcs'),          ['launch_iwcs', 'complete_audit'])
     .addConditionalEdges('launch_iwcs',          continueOrAbort('lookup_customer'),      ['lookup_customer', 'complete_audit'])
@@ -445,6 +562,7 @@ export async function runWininDepositGraph(input: DepositGraphInput): Promise<De
     operatorMemo:   input.operatorMemo,
     user:           input.user,
     auditEventId:   null,
+    runId:          null,
     citrixSession:  null,
     iwcsPage:       null,
     iwcsCustomer:   null,

@@ -23,6 +23,8 @@ import type { Mock } from 'vitest';
 vi.mock('../src/winin/audit_store.js', () => ({
   recordDepositAttempt:   vi.fn(),
   completeDepositAttempt: vi.fn(),
+  acquireCustomerLock:    vi.fn(),
+  releaseCustomerLock:    vi.fn(),
 }));
 
 vi.mock('../src/winin/iwcs-driver.js', () => ({
@@ -31,6 +33,7 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
   launchIwcs:      vi.fn(),
   findCustomerByPhone: vi.fn(),
   readCustomerBalance: vi.fn(),
+  readBalanceStable:   vi.fn(),
   navigateAdjustFunds: vi.fn(),
   openTopUpForm:   vi.fn(),
   fillTopUpForm:   vi.fn(),
@@ -38,6 +41,13 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
   readLedgerRef:   vi.fn(),
   currentScreenTitle: vi.fn(),
   captureScreenshot:  vi.fn(),
+  // The literal map and class export need to be replaced too — the
+  // graph imports IWCS_LITERALS from the same module.
+  IWCS_LITERALS: {
+    screenAdjustFunds:    () => 'Adjust Funds',
+    screenManagePayments: () => 'Manage Payments',
+    sourceDropdown: (s: string) => s,
+  },
 }));
 
 // Imports under test — these resolve once the modules exist. Tests will
@@ -51,6 +61,8 @@ import type {
 import {
   recordDepositAttempt,
   completeDepositAttempt,
+  acquireCustomerLock,
+  releaseCustomerLock,
 } from '../src/winin/audit_store.js';
 import {
   connectVpn,
@@ -58,6 +70,7 @@ import {
   launchIwcs,
   findCustomerByPhone,
   readCustomerBalance,
+  readBalanceStable,
   navigateAdjustFunds,
   openTopUpForm,
   fillTopUpForm,
@@ -97,15 +110,25 @@ const validIwcsCustomer = {
 // Individual tests override specific mocks to drive refusal paths.
 beforeEach(() => {
   vi.clearAllMocks();
+  // Reset env that earlier tests may have mutated.
+  delete process.env.WININ_MAX_DEPOSIT_CENTS;
+  delete process.env.WININ_STRICT_ZERO_EPSILON;
+
   (recordDepositAttempt as Mock).mockResolvedValue('audit-id-1');
   (completeDepositAttempt as Mock).mockResolvedValue(undefined);
+  (acquireCustomerLock as Mock).mockResolvedValue(true);
+  (releaseCustomerLock as Mock).mockResolvedValue(undefined);
   (connectVpn as Mock).mockResolvedValue({ ok: true });
   (launchCitrix as Mock).mockResolvedValue({ ok: true, session: 'citrix-1' });
   (launchIwcs as Mock).mockResolvedValue({ ok: true, page: 'iwcs-page-1' });
-  (findCustomerByPhone as Mock).mockResolvedValue(validIwcsCustomer);
-  (readCustomerBalance as Mock)
-    .mockResolvedValueOnce(0)         // before submit
-    .mockResolvedValueOnce(4);        // after submit (4 dollars credited)
+  // Driver now returns ARRAY of matches; default is exactly one.
+  (findCustomerByPhone as Mock).mockResolvedValue([validIwcsCustomer]);
+  // The graph uses readBalanceStable (two-read wrapper) — not the raw
+  // readCustomerBalance. Default to a stable read of $0 before / $4 after.
+  (readBalanceStable as Mock)
+    .mockResolvedValueOnce({ balance: 0, reads: [0, 0] })
+    .mockResolvedValueOnce({ balance: 4, reads: [4, 4] });
+  (readCustomerBalance as Mock).mockResolvedValue(0);
   (navigateAdjustFunds as Mock).mockResolvedValue({ ok: true });
   (openTopUpForm as Mock).mockResolvedValue({ ok: true });
   (fillTopUpForm as Mock).mockResolvedValue({ ok: true });
@@ -270,12 +293,13 @@ describe('Node 6 — lookupCustomer', () => {
       operatorMemo: validOperatorMemo,
       user:         validUser,
     });
-    // readCustomerBalance called once at lookup, once after submit.
-    expect(readCustomerBalance).toHaveBeenCalledTimes(2);
+    // readBalanceStable wraps readCustomerBalance — called once at lookup,
+    // once after submit. (Mitigation 3 — see new tests below.)
+    expect(readBalanceStable).toHaveBeenCalledTimes(2);
   });
 
-  it('refuses with customer_not_found when phone lookup returns null', async () => {
-    (findCustomerByPhone as Mock).mockResolvedValue(null);
+  it('refuses with customer_not_found when phone lookup returns []', async () => {
+    (findCustomerByPhone as Mock).mockResolvedValue([]);
     const result = await runWininDepositGraph({
       candidate:    validCandidate,
       operatorMemo: validOperatorMemo,
@@ -297,10 +321,10 @@ describe('Node 6 — lookupCustomer', () => {
 
 describe('Node 7 — verifyName', () => {
   it('passes when normalized names match exactly', async () => {
-    (findCustomerByPhone as Mock).mockResolvedValue({
+    (findCustomerByPhone as Mock).mockResolvedValue([{
       ...validIwcsCustomer,
       name: '  jose   rodriguez  ',     // whitespace + case differs
-    });
+    }]);
     const result = await runWininDepositGraph({
       candidate:    { ...validCandidate, customer_name: 'Jose Rodriguez' },
       operatorMemo: validOperatorMemo,
@@ -311,10 +335,10 @@ describe('Node 7 — verifyName', () => {
   });
 
   it('refuses with name_mismatch on a single-letter difference (no fuzzy match)', async () => {
-    (findCustomerByPhone as Mock).mockResolvedValue({
+    (findCustomerByPhone as Mock).mockResolvedValue([{
       ...validIwcsCustomer,
       name: 'Jose Rodriquez',          // Q instead of G — typo in IWCS
-    });
+    }]);
     const result = await runWininDepositGraph({
       candidate:    { ...validCandidate, customer_name: 'Jose Rodriguez' },
       operatorMemo: validOperatorMemo,
@@ -496,10 +520,10 @@ describe('Node 10 — readLedgerRef', () => {
 
 describe('Node 11 — verifyBalanceDelta', () => {
   it('passes when balance delta equals amount within $0.005', async () => {
-    (readCustomerBalance as Mock)
+    (readBalanceStable as Mock)
       .mockReset()
-      .mockResolvedValueOnce(100)        // before: $100
-      .mockResolvedValueOnce(104);       // after: $104 → delta $4 ✓
+      .mockResolvedValueOnce({ balance: 100,   reads: [100, 100] })
+      .mockResolvedValueOnce({ balance: 104,   reads: [104, 104] });
     const result = await runWininDepositGraph({
       candidate:    { ...validCandidate, amount_cents: 400 },
       operatorMemo: validOperatorMemo,
@@ -510,10 +534,10 @@ describe('Node 11 — verifyBalanceDelta', () => {
   });
 
   it('refuses with balance_drift when delta differs by 1 cent (strict-zero, no tolerance bands)', async () => {
-    (readCustomerBalance as Mock)
+    (readBalanceStable as Mock)
       .mockReset()
-      .mockResolvedValueOnce(100)
-      .mockResolvedValueOnce(103.99);    // delta $3.99 vs requested $4.00
+      .mockResolvedValueOnce({ balance: 100,    reads: [100, 100] })
+      .mockResolvedValueOnce({ balance: 103.99, reads: [103.99, 103.99] });
     const result = await runWininDepositGraph({
       candidate:    { ...validCandidate, amount_cents: 400 },
       operatorMemo: validOperatorMemo,
@@ -528,10 +552,10 @@ describe('Node 11 — verifyBalanceDelta', () => {
   // Critical: no auto-rollback exists. The audit row must be marked
   // 'failed' and the operator must be flagged. IWCS has no un-top-up API.
   it('does NOT attempt any rollback on balance_drift (operator alert only)', async () => {
-    (readCustomerBalance as Mock)
+    (readBalanceStable as Mock)
       .mockReset()
-      .mockResolvedValueOnce(100)
-      .mockResolvedValueOnce(108);       // delta $8 vs requested $4
+      .mockResolvedValueOnce({ balance: 100, reads: [100, 100] })
+      .mockResolvedValueOnce({ balance: 108, reads: [108, 108] });
     const result = await runWininDepositGraph({
       candidate:    { ...validCandidate, amount_cents: 400 },
       operatorMemo: validOperatorMemo,
@@ -637,7 +661,202 @@ describe('End-to-end happy path', () => {
     expect(fillTopUpForm).toHaveBeenCalledOnce();
     expect(submitTopUp).toHaveBeenCalledOnce();
     expect(readLedgerRef).toHaveBeenCalledOnce();
-    expect(readCustomerBalance).toHaveBeenCalledTimes(2);  // before + after
+    expect(readBalanceStable).toHaveBeenCalledTimes(2);   // before + after (Mitigation 3)
+    expect(acquireCustomerLock).toHaveBeenCalledOnce();    // Mitigation 2 — lock acquired
+    expect(releaseCustomerLock).toHaveBeenCalledOnce();    // Mitigation 2 — lock released
     expect(completeDepositAttempt).toHaveBeenCalledOnce();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// HARDENING MITIGATIONS — one test per mitigation, each backed by a
+// logical proof in `docs/winin-hardening-proofs.md`.
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Mitigation 1 — deposit amount cap (WININ_MAX_DEPOSIT_CENTS)', () => {
+  // Proof: ∀ candidate where amount_cents > cap, runGate refuses BEFORE
+  // recordAuditPending — no audit row, no driver call, no IWCS state.
+  it('refuses with amount_over_cap when amount > cap', async () => {
+    process.env.WININ_MAX_DEPOSIT_CENTS = '500';   // $5 cap
+    const result = await runWininDepositGraph({
+      candidate:    { ...validCandidate, amount_cents: 600 },   // $6
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe<WininDepositReason>('amount_over_cap');
+    expect(result.reason).toContain('$6.00');
+    expect(result.reason).toContain('$5.00');
+    // Pre-action refusal: NO audit row, NO driver touched
+    expect(recordDepositAttempt).not.toHaveBeenCalled();
+    expect(connectVpn).not.toHaveBeenCalled();
+  });
+
+  it('passes when amount ≤ cap', async () => {
+    process.env.WININ_MAX_DEPOSIT_CENTS = '500';   // $5 cap
+    (readBalanceStable as Mock)
+      .mockReset()
+      .mockResolvedValueOnce({ balance: 0, reads: [0, 0] })
+      .mockResolvedValueOnce({ balance: 5, reads: [5, 5] });
+    const result = await runWininDepositGraph({
+      candidate:    { ...validCandidate, amount_cents: 500 },   // exactly $5
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('saved');
+  });
+
+  it('passes any amount when cap is unset (default behavior preserved)', async () => {
+    // env intentionally not set
+    (readBalanceStable as Mock)
+      .mockReset()
+      .mockResolvedValueOnce({ balance: 0,     reads: [0, 0] })
+      .mockResolvedValueOnce({ balance: 10000, reads: [10000, 10000] });
+    const result = await runWininDepositGraph({
+      candidate:    { ...validCandidate, amount_cents: 1_000_000 },  // $10,000
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('saved');
+  });
+});
+
+describe('Mitigation 2 — per-customer Mongo lock', () => {
+  // Proof: when acquireCustomerLock returns false, the graph refuses
+  // with concurrent_customer_run BEFORE connectVpn fires. The audit
+  // row records the refusal so operators can see the contention.
+  it('refuses with concurrent_customer_run when lock acquisition fails', async () => {
+    (acquireCustomerLock as Mock).mockResolvedValue(false);
+    const result = await runWininDepositGraph({
+      candidate:    validCandidate,
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe<WininDepositReason>('concurrent_customer_run');
+    // Audit row IS written (the refusal is logged) but no IWCS touched
+    expect(recordDepositAttempt).toHaveBeenCalledOnce();
+    expect(connectVpn).not.toHaveBeenCalled();
+  });
+
+  // Proof: completeAudit releases the lock unconditionally on terminal
+  // states, so an in-flight crash doesn't permanently block the customer.
+  it('releases the lock on successful completion', async () => {
+    await runWininDepositGraph({
+      candidate:    validCandidate,
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(releaseCustomerLock).toHaveBeenCalledOnce();
+    const [phone, runId] = (releaseCustomerLock as Mock).mock.calls[0];
+    expect(phone).toBe(validCandidate.customer_phone);
+    expect(runId).toBeTruthy();                     // a real UUID, not null
+  });
+
+  it('releases the lock even on a failure path (e.g., vpn_failed)', async () => {
+    (connectVpn as Mock).mockResolvedValue({ ok: false, error: 'fortigate down' });
+    const result = await runWininDepositGraph({
+      candidate:    validCandidate,
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.reasonCode).toBe('vpn_failed');
+    expect(releaseCustomerLock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Mitigation 3 — stable balance read (readBalanceStable)', () => {
+  // Proof: when the two reads disagree, the graph refuses with
+  // balance_read_unstable rather than computing a delta from stale data.
+  // No false balance_drift, no wrong customer-balance report.
+  it('refuses with balance_read_unstable when pre-submit reads disagree', async () => {
+    (readBalanceStable as Mock)
+      .mockReset()
+      .mockResolvedValueOnce({ balance: null, reads: [100, 104] });
+    const result = await runWininDepositGraph({
+      candidate:    validCandidate,
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe<WininDepositReason>('balance_read_unstable');
+    // Reads visible in error message for operator console diagnostics
+    expect(result.reason).toContain('100');
+    expect(result.reason).toContain('104');
+    expect(navigateAdjustFunds).not.toHaveBeenCalled();
+  });
+
+  it('refuses with balance_read_unstable when post-submit reads disagree', async () => {
+    (readBalanceStable as Mock)
+      .mockReset()
+      .mockResolvedValueOnce({ balance: 0, reads: [0, 0] })
+      .mockResolvedValueOnce({ balance: null, reads: [4, 8] });
+    const result = await runWininDepositGraph({
+      candidate:    validCandidate,
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('balance_read_unstable');
+    // Critical: submit DID happen, so IWCS state IS affected — reason
+    // must guide operator to verify directly
+    expect(result.reason).toContain('IWCS state is uncertain');
+  });
+});
+
+describe('Mitigation 4 — multiple-match phone lookup', () => {
+  // Proof: when findCustomerByPhone returns >1 record, graph refuses
+  // with multiple_matches rather than auto-picking. Prevents crediting
+  // the wrong customer on shared-phone / family-account edge cases.
+  it('refuses with multiple_matches when lookup returns 2 records', async () => {
+    (findCustomerByPhone as Mock).mockResolvedValue([
+      { name: 'Jose Rodriguez',     phone: '939-555-1234', balance: 0 },
+      { name: 'Maria Rodriguez',    phone: '939-555-1234', balance: 50 },
+    ]);
+    const result = await runWininDepositGraph({
+      candidate:    validCandidate,
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe<WininDepositReason>('multiple_matches');
+    expect(result.reason).toContain('Jose Rodriguez');
+    expect(result.reason).toContain('Maria Rodriguez');
+    expect(result.reason).toContain('disambiguate');
+    expect(navigateAdjustFunds).not.toHaveBeenCalled();
+  });
+});
+
+describe('Mitigation 7 — configurable strict-zero epsilon', () => {
+  // Proof: epsilon is read from env at call time, defaulting to 0.005.
+  // Setting a wider epsilon allows real-world rounding tolerance without
+  // a code change.
+  it('passes a $0.01 drift when WININ_STRICT_ZERO_EPSILON=0.05', async () => {
+    process.env.WININ_STRICT_ZERO_EPSILON = '0.05';
+    (readBalanceStable as Mock)
+      .mockReset()
+      .mockResolvedValueOnce({ balance: 0,    reads: [0, 0] })
+      .mockResolvedValueOnce({ balance: 3.99, reads: [3.99, 3.99] });
+    const result = await runWininDepositGraph({
+      candidate:    { ...validCandidate, amount_cents: 400 },
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('saved');
+  });
+
+  it('default ($0.005) refuses the same $0.01 drift', async () => {
+    // env intentionally not set → default 0.005
+    (readBalanceStable as Mock)
+      .mockReset()
+      .mockResolvedValueOnce({ balance: 0,    reads: [0, 0] })
+      .mockResolvedValueOnce({ balance: 3.99, reads: [3.99, 3.99] });
+    const result = await runWininDepositGraph({
+      candidate:    { ...validCandidate, amount_cents: 400 },
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('balance_drift');
   });
 });
