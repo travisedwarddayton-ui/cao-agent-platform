@@ -15,6 +15,13 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { AgentConfig } from '@jackchen_me/open-multi-agent';
 import { AGENT_TOOLS, executeTool } from './tools.js';
+import { appendTurn, type ToolCallRecord } from '../conversations/store.js';
+import { DATA_RULEBOOK } from './data_rules.js';
+
+// The loop only writes the ASSISTANT turn — server.ts writes the clean user
+// turn (without orientation-context noise) before calling in. That split
+// keeps the persisted conversation thread readable on UI restore while the
+// LLM still receives the orientation-augmented prompt for grounding.
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -224,6 +231,8 @@ export async function runAgentWithTools(
   userMessage: string,
   history: Array<{ role: string; content: string }> = [],
   userId?: string,
+  userName?: string,
+  conversationId?: string,
 ): Promise<string> {
   const tools = AGENT_TOOLS[agentConfig.name] || [];
   const toolsAvailable = tools.length > 0;
@@ -240,12 +249,17 @@ export async function runAgentWithTools(
   // System prompt: prepend the integrity rules when the agent has tools to
   // ground itself with. Pure-chat agents (no tools) keep their native prompt.
   const systemPrompt = toolsAvailable
-    ? `${TOOL_GROUNDING_RULES}\n\n${agentConfig.systemPrompt}`
+    ? `${TOOL_GROUNDING_RULES}\n\n${DATA_RULEBOOK}\n\n${agentConfig.systemPrompt}`
     : agentConfig.systemPrompt;
 
   let turns = 0;
   let toolsCalledCount = 0;
   let correctedOnce = false;
+
+  // Tool-call records accumulate across every internal LLM round inside this
+  // single user-visible exchange, so the persisted assistant turn carries
+  // the full tool trail (used for CITES_* edge wiring).
+  const turnToolCalls: ToolCallRecord[] = [];
 
   while (turns < MAX_TOOL_TURNS) {
     const model = agentConfig.model || 'claude-sonnet-4-6';
@@ -276,17 +290,34 @@ export async function runAgentWithTools(
 
       const toolResults = await Promise.all(
         toolUseBlocks.map(async block => {
+          const t0 = Date.now();
           console.log(`[tool-use] ${agentConfig.name} → ${block.name}`, block.input);
           try {
-            const result = await executeTool(block.name, block.input as Record<string, any>, userId);
+            const result = await executeTool(block.name, block.input as Record<string, any>, userId, userName);
+            const durationMs = Date.now() - t0;
             console.log(`[tool-use] ${block.name} → ${JSON.stringify(result).slice(0, 120)}...`);
+            // Capture for the persisted ConversationTurn — drives CITES_* edges
+            // (search_emails → CITES_EMAIL, search_toast_orders → CITES_ORDER, etc.)
+            turnToolCalls.push({
+              name:   block.name,
+              input:  block.input as Record<string, any>,
+              result,
+              durationMs,
+            });
             return {
               type: 'tool_result' as const,
               tool_use_id: block.id,
               content: JSON.stringify(result),
             };
           } catch (err: any) {
+            const durationMs = Date.now() - t0;
             console.error(`[tool-use] ${block.name} error:`, err.message);
+            turnToolCalls.push({
+              name:  block.name,
+              input: block.input as Record<string, any>,
+              error: err.message,
+              durationMs,
+            });
             return {
               type: 'tool_result' as const,
               tool_use_id: block.id,
@@ -324,11 +355,33 @@ export async function runAgentWithTools(
         continue;
       }
 
+      if (conversationId && userId) {
+        await appendTurn({
+          conversationId,
+          userId,
+          agent:     agentConfig.name,
+          role:      'assistant',
+          text,
+          toolCalls: turnToolCalls.length > 0 ? turnToolCalls : undefined,
+        }).catch(err => console.warn(`[loop] persist assistant turn failed: ${err.message}`));
+      }
+
       return text;
     }
 
     // Any other stop reason — return whatever text we have
-    return textBlocks.map(b => (b as Anthropic.TextBlock).text).join('\n') || '';
+    const text = textBlocks.map(b => (b as Anthropic.TextBlock).text).join('\n') || '';
+    if (conversationId && userId && text) {
+      await appendTurn({
+        conversationId,
+        userId,
+        agent:     agentConfig.name,
+        role:      'assistant',
+        text,
+        toolCalls: turnToolCalls.length > 0 ? turnToolCalls : undefined,
+      }).catch(err => console.warn(`[loop] persist assistant turn failed: ${err.message}`));
+    }
+    return text;
   }
 
   return 'Tool call limit reached. Please try a more specific question.';
@@ -346,12 +399,21 @@ export async function runAgentWithTools(
 // to conversation history — same shape as runAgentWithTools.
 
 export type StreamEvent =
-  | { type: 'turn_start';     turn: number; model: string }
-  | { type: 'text_delta';     delta: string }
-  | { type: 'thinking_delta'; delta: string }
-  | { type: 'tool_start';     name: string; input: unknown }
-  | { type: 'tool_end';       name: string; error?: string; rowCount?: number; durationMs?: number }
-  | { type: 'correction';     reason: string };
+  | { type: 'turn_start';      turn: number; model: string }
+  | { type: 'text_delta';      delta: string }
+  | { type: 'thinking_delta';  delta: string }
+  // Fired the moment the model emits content_block_start for a tool_use
+  // block — *before* the full tool input has finished streaming. Lets the
+  // UI show a "preparing search_r365…" pill within ~200ms of stream open
+  // instead of after the model finishes assembling JSON args (1-2s for
+  // chain-wide queries on Haiku).
+  | { type: 'tool_planning';   name: string; index: number }
+  // Fired when execution actually starts — input is now fully assembled.
+  // UI transitions the matching planning pill from "preparing" to "running"
+  // and surfaces the args preview.
+  | { type: 'tool_start';      name: string; input: unknown; index?: number }
+  | { type: 'tool_end';        name: string; index?: number; error?: string; rowCount?: number; durationMs?: number }
+  | { type: 'correction';      reason: string };
 
 export async function runAgentWithToolsStream(
   agentConfig: AgentConfig,
@@ -359,6 +421,8 @@ export async function runAgentWithToolsStream(
   history: Array<{ role: string; content: string }> = [],
   userId: string | undefined,
   onEvent: (event: StreamEvent) => void,
+  userName?: string,
+  conversationId?: string,
 ): Promise<string> {
   const tools          = AGENT_TOOLS[agentConfig.name] || [];
   const toolsAvailable = tools.length > 0;
@@ -372,13 +436,15 @@ export async function runAgentWithToolsStream(
   ];
 
   const systemPrompt = toolsAvailable
-    ? `${TOOL_GROUNDING_RULES}\n\n${agentConfig.systemPrompt}`
+    ? `${TOOL_GROUNDING_RULES}\n\n${DATA_RULEBOOK}\n\n${agentConfig.systemPrompt}`
     : agentConfig.systemPrompt;
 
-  let turns            = 0;
-  let toolsCalledCount = 0;
-  let correctedOnce    = false;
-  let accumulatedText  = '';
+  let turns                 = 0;
+  let toolsCalledCount      = 0;
+  let correctedOnce         = false;
+  let accumulatedText       = '';
+  let accumulatedThinking   = '';
+  const turnToolCalls: ToolCallRecord[] = [];
 
   while (turns < MAX_TOOL_TURNS) {
     const model = agentConfig.model || 'claude-sonnet-4-6';
@@ -412,7 +478,23 @@ export async function runAgentWithToolsStream(
     // thinking stream — we mark the boundary with `thinking_done` when the
     // turn's text or tool call begins.
     stream.on('thinking', (delta: string) => {
+      accumulatedThinking += delta;
       onEvent({ type: 'thinking_delta', delta });
+    });
+    // Tool-planning indicator: surface tool calls the moment the model
+    // decides on them, not after we've waited for the full tool_use JSON
+    // to finish streaming. Critical UX for Haiku (no thinking deltas) —
+    // without this the user stares at a static status pill for 1-2 seconds
+    // while the model assembles tool arguments.
+    let blockIndex = 0;
+    stream.on('streamEvent', (event: any) => {
+      if (event?.type === 'content_block_start') {
+        const block = event.content_block;
+        if (block?.type === 'tool_use') {
+          onEvent({ type: 'tool_planning', name: block.name, index: blockIndex });
+        }
+        blockIndex += 1;
+      }
     });
 
     const finalMessage = await stream.finalMessage();
@@ -426,15 +508,26 @@ export async function runAgentWithToolsStream(
       ) as Anthropic.ToolUseBlock[];
       toolsCalledCount += toolUseBlocks.length;
 
+      // Match each tool_use block to its planning index using the block id —
+      // we re-use the position in the assistant content array. The model
+      // emits tool_use blocks in the same order as content_block_start
+      // events, so position-in-toolUseBlocks ≈ position the planning pill
+      // expects. Frontend pill registry keys on (name, index).
       const toolResults = await Promise.all(
-        toolUseBlocks.map(async block => {
+        toolUseBlocks.map(async (block, idx) => {
           const t0 = Date.now();
-          onEvent({ type: 'tool_start', name: block.name, input: block.input });
+          onEvent({ type: 'tool_start', name: block.name, input: block.input, index: idx });
           console.log(`[tool-use:stream] ${agentConfig.name} → ${block.name}`, block.input);
           try {
-            const result = await executeTool(block.name, block.input as Record<string, any>, userId);
+            const result = await executeTool(block.name, block.input as Record<string, any>, userId, userName);
             const durationMs = Date.now() - t0;
             console.log(`[tool-use:stream] ${block.name} → ${JSON.stringify(result).slice(0, 120)}... (${durationMs}ms)`);
+            turnToolCalls.push({
+              name:   block.name,
+              input:  block.input as Record<string, any>,
+              result,
+              durationMs,
+            });
             // Heuristic row count for the UI pill — works for any of our
             // RAG / aggregate tools that return { results: [...] } /
             // { records: [...] } / arrays / { count: N }. Falls back to
@@ -449,7 +542,7 @@ export async function runAgentWithToolsStream(
               : Array.isArray((result as any)?.trend)        ? (result as any).trend.length
               : typeof (result as any)?.count === 'number'   ? (result as any).count
               : undefined;
-            onEvent({ type: 'tool_end', name: block.name, rowCount, durationMs });
+            onEvent({ type: 'tool_end', name: block.name, index: idx, rowCount, durationMs });
             return {
               type:        'tool_result' as const,
               tool_use_id: block.id,
@@ -458,7 +551,13 @@ export async function runAgentWithToolsStream(
           } catch (err: any) {
             const durationMs = Date.now() - t0;
             console.error(`[tool-use:stream] ${block.name} error:`, err.message);
-            onEvent({ type: 'tool_end', name: block.name, error: err.message, durationMs });
+            turnToolCalls.push({
+              name:   block.name,
+              input:  block.input as Record<string, any>,
+              error:  err.message,
+              durationMs,
+            });
+            onEvent({ type: 'tool_end', name: block.name, index: idx, error: err.message, durationMs });
             return {
               type:        'tool_result' as const,
               tool_use_id: block.id,
@@ -477,8 +576,8 @@ export async function runAgentWithToolsStream(
       // Tool-grounding enforcement: same rule as the non-streaming path. The
       // first-pass text was already streamed to the browser; emitting a
       // `correction` event tells the UI to discard it before the re-answer
-      // streams in. accumulatedText is reset so the caller persists only
-      // the corrected response in conversation history.
+      // streams in. accumulatedText + accumulatedThinking are reset so the
+      // persisted assistant turn is only the corrected response.
       if (
         !correctedOnce &&
         toolsAvailable &&
@@ -492,16 +591,41 @@ export async function runAgentWithToolsStream(
         onEvent({ type: 'correction', reason: 'numeric claims without tool grounding' });
         messages.push({ role: 'assistant', content: finalMessage.content });
         messages.push({ role: 'user', content: CORRECTION_MESSAGE });
-        accumulatedText = '';
-        correctedOnce   = true;
+        accumulatedText     = '';
+        accumulatedThinking = '';
+        correctedOnce       = true;
         turns++;
         continue;
+      }
+
+      if (conversationId && userId) {
+        await appendTurn({
+          conversationId,
+          userId,
+          agent:     agentConfig.name,
+          role:      'assistant',
+          text:      accumulatedText,
+          thinking:  accumulatedThinking || undefined,
+          toolCalls: turnToolCalls.length > 0 ? turnToolCalls : undefined,
+        }).catch(err => console.warn(`[loop:stream] persist assistant turn failed: ${err.message}`));
       }
 
       return accumulatedText;
     }
 
-    // Other stop reasons (max_tokens, stop_sequence, …): return what we have.
+    // Other stop reasons (max_tokens, stop_sequence, …): persist what we have
+    // so the partial response is still recoverable on next page load.
+    if (conversationId && userId && accumulatedText) {
+      await appendTurn({
+        conversationId,
+        userId,
+        agent:     agentConfig.name,
+        role:      'assistant',
+        text:      accumulatedText,
+        thinking:  accumulatedThinking || undefined,
+        toolCalls: turnToolCalls.length > 0 ? turnToolCalls : undefined,
+      }).catch(err => console.warn(`[loop:stream] persist assistant turn failed: ${err.message}`));
+    }
     return accumulatedText;
   }
 

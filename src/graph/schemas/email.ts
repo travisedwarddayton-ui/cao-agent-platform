@@ -176,12 +176,34 @@ export const EMAIL_QUERIES = {
 
   // ─── Semantic search ────────────────────────────────────────────────────────
 
+  // Project email properties explicitly into a flat map. Returning the bare
+  // node `e` makes the driver wrap it as a Node instance (with .properties),
+  // which the JS rerank path doesn't unwrap — `c.email.subject` lands as
+  // undefined and the rerank doc-builder crashes on the second null-coalesce.
+  // Every other RAG query in the codebase already uses field-by-field
+  // projection (R365, Toast); doing the same here keeps the shape consistent.
+
   /** Semantic search — find similar emails by vector */
   semanticSearch: `
     CALL db.index.vector.queryNodes('email_embedding', $topK, $queryVector)
     YIELD node AS e, score
     MATCH (u:User {userId: $userId})-[:OWNS_ACCOUNT]->(ea:EmailAccount)-[:HAS_EMAIL]->(e)
-    RETURN ea.label AS account, e, score
+    RETURN ea.label AS account,
+           {
+             uid:           e.uid,
+             subject:       e.subject,
+             from:          e.from,
+             fromName:      e.fromName,
+             receivedAt:    toString(e.receivedAt),
+             summary:       e.summary,
+             actionNeeded:  e.actionRequired,
+             category:      e.category,
+             businessLine:  e.businessLine,
+             tags:          e.tags,
+             isRead:        e.isRead,
+             hasAttachments: e.hasAttachments
+           } AS email,
+           score
     ORDER BY score DESC`,
 
   /** Semantic search scoped to a specific LOB */
@@ -190,6 +212,21 @@ export const EMAIL_QUERIES = {
     YIELD node AS e, score
     MATCH (u:User {userId: $userId})-[:OWNS_ACCOUNT]->(ea:EmailAccount)-[:HAS_EMAIL]->(e)
     MATCH (e)-[:RELATES_TO]->(lob:LOB {name: $lobName})
-    RETURN ea.label AS account, e, score
+    RETURN ea.label AS account,
+           {
+             uid:           e.uid,
+             subject:       e.subject,
+             from:          e.from,
+             fromName:      e.fromName,
+             receivedAt:    toString(e.receivedAt),
+             summary:       e.summary,
+             actionNeeded:  e.actionRequired,
+             category:      e.category,
+             businessLine:  e.businessLine,
+             tags:          e.tags,
+             isRead:        e.isRead,
+             hasAttachments: e.hasAttachments
+           } AS email,
+           score
     ORDER BY score DESC`,
 };
