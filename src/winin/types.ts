@@ -66,7 +66,9 @@ export type WininDepositReason =
 
   // Pre-action refusals (no IWCS state touched)
   | 'operator_memo_unset'
+  | 'amount_over_cap'                // M1: deposit > WININ_MAX_DEPOSIT_CENTS
   | 'audit_pending_failed'
+  | 'concurrent_customer_run'        // M2: another graph holds the per-customer lock
 
   // Connectivity layer (F.1)
   | 'vpn_failed'
@@ -75,6 +77,7 @@ export type WininDepositReason =
 
   // Customer matching (F.2, F.3)
   | 'customer_not_found'
+  | 'multiple_matches'               // M4: phone lookup returned >1 record
   | 'name_mismatch'
 
   // Navigation guardrail (F.4) — anti-requirement §4.6.1
@@ -86,6 +89,7 @@ export type WininDepositReason =
   | 'ledger_ref_missing'
 
   // Post-action verification (no auto-rollback)
+  | 'balance_read_unstable'          // M3: two reads disagreed — refuse rather than report wrong delta
   | 'balance_drift'
 
   // Audit persistence (V2 pattern from CAO 4cba771)

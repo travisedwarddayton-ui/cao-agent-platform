@@ -169,3 +169,84 @@ export async function findStuckPending(olderThanMs = 5 * 60_000): Promise<WininD
   const cutoff = new Date(Date.now() - olderThanMs);
   return col.find({ status: 'pending', startedAt: { $lt: cutoff } }).sort({ startedAt: 1 }).toArray();
 }
+
+// ─── Mitigation 2 — per-customer Mongo lock ────────────────────────────────
+//
+// Two concurrent graphs for the same customer_phone could both:
+//   1. Read balanceBefore = $0
+//   2. Submit a $4 top-up
+//   3. Read balanceAfter — one sees $4, the other sees $8
+//   4. Compute delta — one passes ($4-$0=$4), the other fails ($8-$0=$8)
+// Result: the customer is credited $8 but one of the graphs reports
+// balance_drift, the operator chases a phantom variance, and the audit
+// log shows two saved rows + one failed. Wrong customer outcome.
+//
+// Mitigation: each graph run acquires a unique-key lock on the customer
+// phone BEFORE proceeding past recordAuditPending. Mongo's unique _id
+// constraint enforces mutual exclusion atomically. The second graph
+// receives the duplicate-key error, refuses with `concurrent_customer_run`,
+// and the queue retries later when the first run releases.
+//
+// TTL safety: if a graph crashes without releasing, the lock document
+// auto-expires after `expiresAt`, so the customer isn't permanently
+// blocked.
+
+interface WininCustomerLockDoc {
+  _id:         string;     // = customer_phone
+  acquiredBy:  string;     // graph run id (auditEventId or uuid)
+  acquiredAt:  Date;
+  expiresAt:   Date;       // TTL — Mongo auto-deletes
+}
+
+const LOCK_COLLECTION = 'winin_customer_locks';
+
+async function locksCol(): Promise<Collection<WininCustomerLockDoc>> {
+  return (await getDb()).collection<WininCustomerLockDoc>(LOCK_COLLECTION);
+}
+
+export async function ensureWininLockIndexes(): Promise<void> {
+  const col = await locksCol();
+  // TTL index — Mongo deletes documents where expiresAt < now. The
+  // single index is sufficient: _id is already unique by default and
+  // provides the mutual-exclusion semantics.
+  await col.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  console.log(`[winin-audit] Indexes ensured on ${LOCK_COLLECTION}`);
+}
+
+/** Attempt to acquire the per-customer lock. Returns true on success,
+ *  false if another graph holds it. Atomic via the unique _id constraint —
+ *  two concurrent acquireCustomerLock calls cannot both return true. */
+export async function acquireCustomerLock(
+  customerPhone: string,
+  runId:         string,
+  ttlMs:         number = 300_000,    // 5 minutes default
+): Promise<boolean> {
+  const col = await locksCol();
+  const now = Date.now();
+  const doc: WininCustomerLockDoc = {
+    _id:        customerPhone,
+    acquiredBy: runId,
+    acquiredAt: new Date(now),
+    expiresAt:  new Date(now + ttlMs),
+  };
+  try {
+    await col.insertOne(doc);
+    return true;
+  } catch (err: any) {
+    // 11000 = duplicate key. Any other error is a real Mongo problem —
+    // surface it so we fail loudly rather than silently mis-acquire.
+    if (err?.code === 11000) return false;
+    throw err;
+  }
+}
+
+/** Release the lock IFF the holder matches the given runId. Prevents a
+ *  late-cleanup from a previous run releasing a fresh acquisition.
+ *  Idempotent — calling release on a missing lock is a no-op. */
+export async function releaseCustomerLock(
+  customerPhone: string,
+  runId:         string,
+): Promise<void> {
+  const col = await locksCol();
+  await col.deleteOne({ _id: customerPhone, acquiredBy: runId });
+}
