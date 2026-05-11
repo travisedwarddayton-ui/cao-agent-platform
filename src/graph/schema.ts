@@ -10,6 +10,7 @@ import { initFitnessSchema } from './schemas/fitness.js';
 import { initEmailSchema } from './schemas/email.js';
 import { initR365Schema } from '../r365/embeddings.js';
 import { initToastSchema } from '../toast/schema.js';
+import { initConversationSchema } from '../conversations/store.js';
 import { getSchemaReport } from './enforcer.js';
 
 export async function initAllSchemas(): Promise<void> {
@@ -19,6 +20,7 @@ export async function initAllSchemas(): Promise<void> {
   await initEmailSchema();
   await initToastSchema();
   await initR365Schema();
+  await initConversationSchema();
 
   // Phase 1 — active LOBs
   await initBakerySchema();

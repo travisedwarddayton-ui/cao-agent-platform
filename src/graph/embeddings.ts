@@ -232,19 +232,23 @@ export async function searchSimilarEmails(
   const candidates = await query<{ account: string; email: Record<string, any>; score: number }>(cypher, params);
   if (candidates.length === 0) return [];
 
-  // Rerank with Voyage AI — builds document string from each email's metadata
-  const documents = candidates.map(c =>
-    buildEmbeddingText({
-      subject: c.email.subject || '',
-      fromName: c.email.fromName,
-      from: c.email.from,
-      summary: c.email.summary,
-      category: c.email.category,
-      businessLine: c.email.businessLine,
-      actionRequired: c.email.actionNeeded,
-      tags: c.email.tags,
-    }),
-  );
+  // Rerank with Voyage AI — builds document string from each email's metadata.
+  // Defensive null-coalesce: a single malformed row (driver shape drift,
+  // ingest gap, missing edge) shouldn't crash the whole rerank batch and
+  // surface as "Cannot read properties of undefined" to the agent.
+  const documents = candidates.map(c => {
+    const e = (c?.email ?? {}) as any;
+    return buildEmbeddingText({
+      subject:        e.subject        ?? '',
+      fromName:       e.fromName       ?? '',
+      from:           e.from           ?? '',
+      summary:        e.summary        ?? '',
+      category:       e.category       ?? '',
+      businessLine:   e.businessLine   ?? '',
+      actionRequired: e.actionNeeded   ?? '',
+      tags:           Array.isArray(e.tags) ? e.tags : [],
+    });
+  });
 
   try {
     const resp = await fetch(VOYAGE_RERANK_URL, {

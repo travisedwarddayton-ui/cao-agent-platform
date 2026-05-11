@@ -200,6 +200,26 @@ export const NODE_SCHEMAS: Record<string, NodeSchema> = {
     optional: ['trials', 'conversions', 'churnRate', 'createdAt'],
     uniqueKey: null,
   },
+
+  // ── Conversations (semantic memory) ──
+  Conversation: {
+    label: 'Conversation',
+    required: ['id', 'userId', 'agent'],
+    optional: ['createdAt', 'lastTurnAt', 'turnCount', 'summary', 'summaryEmbedding'],
+    uniqueKey: 'id',
+  },
+  ConversationTurn: {
+    label: 'ConversationTurn',
+    required: ['id', 'conversationId', 'turn', 'role', 'text'],
+    optional: ['thinking', 'toolCalls', 'createdAt', 'embedding'],
+    uniqueKey: 'id',
+  },
+  LocationMention: {
+    label: 'LocationMention',
+    required: ['name'],
+    optional: [],
+    uniqueKey: 'name',
+  },
 };
 
 // ─── Canonical Relationship Schemas ──────────────────────────────────────────
@@ -244,6 +264,16 @@ export const RELATIONSHIP_SCHEMAS: RelationshipSchema[] = [
   { type: 'HAS_MEMBER', fromLabels: ['StudioLocation'], toLabels: ['Member'] },
   { type: 'HAS_SUBSCRIPTION', fromLabels: ['LOB'], toLabels: ['Subscription'] },
   { type: 'HAS_METRIC', fromLabels: ['LOB'], toLabels: ['ConversionMetric'] },
+
+  // Conversations (semantic memory) — turns hang off a conversation root and
+  // CITE_* edges stitch each turn into the operational graph (Email / Toast
+  // orders / R365 day summaries) so dialogue is searchable by *noun*, not
+  // just by similarity.
+  { type: 'HAS_TURN',          fromLabels: ['Conversation'],     toLabels: ['ConversationTurn'] },
+  { type: 'CITES_EMAIL',       fromLabels: ['ConversationTurn'], toLabels: ['Email'] },
+  { type: 'CITES_ORDER',       fromLabels: ['ConversationTurn'], toLabels: ['ToastOrder'] },
+  { type: 'CITES_R365',        fromLabels: ['ConversationTurn'], toLabels: ['R365DaySummary'] },
+  { type: 'MENTIONS_LOCATION', fromLabels: ['ConversationTurn'], toLabels: ['LocationMention'] },
 ];
 
 // ─── Lookup indexes ──────────────────────────────────────────────────────────

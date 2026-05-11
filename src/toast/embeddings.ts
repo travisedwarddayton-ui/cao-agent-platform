@@ -155,8 +155,13 @@ export async function embedMenuItemsBatch(items: Array<{
   const BATCH = 128;
   let stored = 0;
 
-  for (let i = 0; i < items.length; i += BATCH) {
-    const slice = items.slice(i, i + BATCH);
+  // Same lock-ordering rule as the upsert path: alphabetical by name so all
+  // concurrent ingest transactions acquire MenuItem locks in identical
+  // order and can't form a deadlock cycle.
+  const sortedItems = [...items].sort((a, b) => a.name.localeCompare(b.name));
+
+  for (let i = 0; i < sortedItems.length; i += BATCH) {
+    const slice = sortedItems.slice(i, i + BATCH);
     const texts = slice.map(item => buildMenuItemEmbeddingText(item));
     const vectors = await generateEmbeddingsBatch(texts);
 

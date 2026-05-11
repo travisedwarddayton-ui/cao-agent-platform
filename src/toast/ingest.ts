@@ -222,7 +222,15 @@ async function persistMenuItems(
 
   if (itemMap.size === 0) return;
 
-  const uniqueItems = [...itemMap.values()];
+  // ── Lock-ordering: sort items before MERGE ───────────────────────────────
+  // MenuItem is keyed globally by name (one node across all 15 stores). When
+  // 15 locations ingest in parallel, UNWIND processes items in arbitrary
+  // order and Forseti deadlocks ensue (location A holds "Cuban Sandwich" and
+  // waits for "Café con Leche"; location B holds "Café con Leche" and waits
+  // for "Cuban Sandwich" → cycle). Sorting input alphabetically forces every
+  // concurrent transaction to acquire locks in the same global order, which
+  // mathematically rules out cycles. Same fix on the INCLUDES edges below.
+  const uniqueItems = [...itemMap.values()].sort((a, b) => a.name.localeCompare(b.name));
 
   // Upsert MenuItem nodes
   try {
@@ -234,8 +242,14 @@ async function persistMenuItems(
     return; // Can't link without nodes
   }
 
-  // Create INCLUDES edges
+  // Create INCLUDES edges. Sort by (itemName, orderGuid) — itemName is the
+  // shared lock dimension across locations; orderGuid is location-specific
+  // so it matters less, but a stable secondary key keeps the ordering total.
   if (linkRows.length > 0) {
+    linkRows.sort((a, b) => {
+      const c = a.itemName.localeCompare(b.itemName);
+      return c !== 0 ? c : a.orderGuid.localeCompare(b.orderGuid);
+    });
     try {
       await write(TOAST_QUERIES.linkOrderItemsBatch, { rows: linkRows });
     } catch (e: any) {

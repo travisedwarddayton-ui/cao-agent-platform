@@ -22,7 +22,7 @@ export async function ingestLocationCash(
 ): Promise<CashIngestResult> {
   try {
     const raw  = await fetchCashEntries(restaurantGuid, businessDate);
-    const docs: CashEntryDoc[] = raw.map(e => cashFromToast(e, location, restaurantGuid));
+    const docs: CashEntryDoc[] = raw.map(e => cashFromToast(e, location, restaurantGuid, businessDate));
     const { upserts, modifications } = await upsertCashEntries(location, docs);
     return { location, businessDate, fetched: docs.length, upserts, modifications, error: null };
   } catch (err: any) {

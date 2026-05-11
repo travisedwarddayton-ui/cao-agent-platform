@@ -59,12 +59,25 @@ export async function ensureCashIndexes(): Promise<void> {
   console.log(`[cash-entries] Indexes ensured on ${eachBakeryLocation().length} per-bakery collections`);
 }
 
-export function cashFromToast(e: ToastCashEntry, location: string, restaurantGuid: string): CashEntryDoc {
+export function cashFromToast(
+  e: ToastCashEntry,
+  location: string,
+  restaurantGuid: string,
+  /** YYYYMMDD — Toast's /cashmgmt/v1/entries response does NOT echo
+   *  businessDate back on each entry, so the ingester must pass the
+   *  query param it used. Without this, every entry was stored with
+   *  businessDate = String(undefined) = "undefined" and became
+   *  un-queryable by date — the bug found by the data-quality audit
+   *  on 2026-05-09. */
+  businessDate: string,
+): CashEntryDoc {
   return {
     _id:             e.guid,
     restaurantGuid,
     location,
-    businessDate:    String(e.businessDate),
+    // Prefer the function arg (Toast query param). Fall back to e.businessDate
+    // if it happens to be present (defensive for any future API change).
+    businessDate:    e.businessDate != null ? String(e.businessDate) : businessDate,
     date:            e.date ? new Date(e.date) : null,
     type:            String(e.type ?? ''),
     amount:          Number(e.amount) || 0,

@@ -6,9 +6,13 @@ import { getLocationRanking, getTopItems, getRevenueTrend } from '../toast/schem
 import { searchOrders } from '../toast/embeddings.js';
 import { searchR365 } from '../r365/embeddings.js';
 import { searchSimilarEmails } from '../graph/embeddings.js';
+import { getInbox, getAccountEmails, getUserAccounts } from '../email/inbox.js';
+import { searchPastConversations } from '../conversations/store.js';
 import { getRecentR365Rows, getR365RowsInRange } from '../r365/store.js';
 import { ingestAllLocations, todayBusinessDate } from '../toast/ingest.js';
 import { runReconciliation } from '../reconciliation/engine.js';
+import { checkDataCoherence } from '../reconciliation/coherence.js';
+import { loadLatestReport, refreshReport } from '../data-quality/store.js';
 import {
   listProposals as listWininProposals,
   getProposal as getWininProposal,
@@ -147,6 +151,19 @@ export const RECON_TOOLS: Tool[] = [
         days: { type: 'number', description: 'Number of days to look back (default 7, max 365)' },
       },
       required: [],
+    },
+  },
+  {
+    name: 'check_data_coherence',
+    description: 'MANDATORY GATE before concluding "theft", "skimming", "probable cash handling failure", or any cash-loss escalation. Inspects the DSS data underlying the overShort signal and tells you whether it is trustworthy. Returns: per-row flags (not_approved, no_deposit, no_paidout, toast_missing, toast_mismatch, overshort_extreme), per-location coherence rate, chain-wide pattern (systematic_negative / systematic_positive / mixed / isolated), and an `interpretation` field you should QUOTE before drawing your own conclusion. Key insights this tool encodes: (1) chain-wide same-direction overShort is a MEASUREMENT/data-entry pattern, NOT theft — theft is local; (2) Islamorada has a documented chronic incoherent-DSS backlog and must never be flagged theft without a per-day Toast↔R365 sales match; (3) DSS rows in "In Progress" or with blank totalDeposit cannot be interpreted as cash signals.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        location: { type: 'string', description: 'Optional canonical location name to scope the check (e.g. "Islamorada"). Omit for chain-wide.' },
+        dateFrom: { type: 'string', description: 'Inclusive lower bound, YYYY-MM-DD.' },
+        dateTo:   { type: 'string', description: 'Inclusive upper bound, YYYY-MM-DD.' },
+      },
+      required: ['dateFrom', 'dateTo'],
     },
   },
 ];
@@ -342,6 +359,61 @@ export const COMPLIANCE_TOOLS: Tool[] = [
   },
 ];
 
+export const MEMORY_TOOLS: Tool[] = [
+  {
+    name: 'search_past_conversations',
+    description: 'PRIMARY tool for "what did we talk about", "what did you tell me last week", "did Carlos ask about X before". Hybrid RAG over the same user\'s past chat history across every agent (Voyage 512-dim + Neo4j vector index, with citation edges into Email / Toast orders / R365 day summaries — so prior conversations remember which specific nouns they referenced). Returns each matching ASSISTANT turn: agent that answered, conversation date, the answer text, similarity score. Use it BEFORE answering anything historical, anything that references "earlier", "yesterday", "last time", or anything the user implies was previously discussed. Cross-agent by default — a Finance question can pull a thread the Sales agent answered. Pass agent=<id> to scope to one agent only.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        query:    { type: 'string', description: 'Natural-language description of what you\'re trying to recall.' },
+        topK:     { type: 'number', description: 'Max past turns to return. Default 10, max 50.' },
+        agent:    { type: 'string', description: 'Optional — restrict to one agent id (e.g. "bakery-finance", "bakery-sales"). Default cross-agent.' },
+        dateFrom: { type: 'string', description: 'Optional ISO datetime lower bound (e.g. "2026-04-01" or "2026-04-01T00:00:00Z").' },
+        dateTo:   { type: 'string', description: 'Optional ISO datetime upper bound.' },
+        location: { type: 'string', description: 'Optional canonical location name (e.g. "Bird Road"). Filters to past turns that mentioned that location.' },
+      },
+      required: ['query'],
+    },
+  },
+];
+
+export const QUALITY_TOOLS: Tool[] = [
+  {
+    name: 'get_data_quality_report',
+    description: 'PRIMARY TRUST GATE — call this BEFORE any answer that depends on R365 cash-layer data, on labor-% comparisons, or on chain-wide aggregates. Returns the latest 15-test data-quality report across five dimensions (coherence, validity, timeliness, centrality, completeness) plus a one-paragraph `headline` field you should QUOTE when qualifying your answer. Use the per-test `affectsRevenue` / `affectsCash` / `affectsLabor` / `affectsEmail` flags to decide which findings to surface for the user\'s specific question. If a relevant test has status="fail", lead the answer with that limitation rather than the data itself. Cheap (returns the cached report from Mongo, not a fresh 15-test run); call it freely. Pass refresh=true only when the user explicitly asks "is the data fresh now?".',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        refresh: { type: 'boolean', description: 'If true, run all 15 tests now (slow, ~10s) instead of returning the cached report. Default false.' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_proven_cash_overshort',
+    description: 'TRUSTED CASH AGGREGATE. Returns chain-wide and per-location overShort/cash-variance numbers computed ONLY from rows where the Toast-derived cash model and the manager-Approved R365 reconciliation INDEPENDENTLY AGREE within $5 (the "proven corpus"). Travis\'s framing 2026-05-09: if the model is correct, it\'s validated by manager sign-off; we trust those rows and only those rows. Use this whenever the user asks "what\'s the over/short", "is cash being lost", "how much cash variance" — instead of pulling raw R365 overShort which mixes proven and unproven rows. Disclose the corpus size in the answer ("based on N rows where both sources independently agree…"). Optionally filter by location.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        location: { type: 'string', description: 'Optional canonical location name (e.g. "Bird Road") to scope to one store.' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_cash_rule',
+    description: 'DATA-DISCOVERED CASH-HANDLING RULE per location. Returns the empirical noise floor and confidence tier for each store, fitted from 60 days of manager-Approved historical data. Critical findings the agent should incorporate: (1) Manager recordedOS is drawer-count noise (σ ≈ $82 chain-wide), structurally INDEPENDENT of the cash equation — do not treat recordedOS as a cash-loss signal. (2) The cash equation totalDeposit ≈ cashSales − paidouts has σ ≈ $355 chain-wide. (3) Per-location tiers: Tier-1 stores (Bird Road, Pinecrest, Miramar, Quail Roost, Sunset, Kendall) follow the rule cleanly with σ ≈ $60-$120; Tier-3 stores (Coral Way σ=$365, Ft Lauderdale, Hollywood) have significant off-system cash flows. Use the per-location signalThresholdUSD (≈ 2σ) as the threshold for flagging unusual cash variance — anything below is consistent with that store\'s natural noise and should not be escalated.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        location: { type: 'string', description: 'Optional canonical location name. If omitted, returns chain-wide + all per-location entries.' },
+      },
+      required: [],
+    },
+  },
+];
+
 export const FRESHNESS_TOOLS: Tool[] = [
   {
     name: 'get_data_freshness',
@@ -356,15 +428,45 @@ export const FRESHNESS_TOOLS: Tool[] = [
 export const EMAIL_TOOLS: Tool[] = [
   {
     name: 'search_emails',
-    description: 'Semantic search across all emails using natural language. Use for queries like "supplier invoices past due", "maintenance requests at Kendall", "contracts expiring", "HR complaints", "health inspection notices".',
+    description: 'PRIMARY tool for email questions. Hybrid RAG: semantic search across the unified inbox using Voyage embeddings + Neo4j vector index. One round-trip. Use for "vendor complaints last week", "maintenance requests at Kendall", "contracts expiring", "HR issues", "health inspection notices", "ATH Movil deposits", "anything from Carlos this month". Returns each matching email: subject, fromName, account, businessLine, summary, actionNeeded, tags, receivedAt. Default topK=20; bump to 100 for long-window scans.',
     input_schema: {
       type: 'object' as const,
       properties: {
-        query:  { type: 'string', description: 'Natural language search query' },
-        topK:   { type: 'number', description: 'Number of results to return (default 10)' },
-        userId: { type: 'string', description: 'User ID to scope the search (injected automatically)' },
+        query: { type: 'string', description: 'Natural language description of what you want to retrieve' },
+        topK:  { type: 'number', description: 'Max results to return. Default 20, max 100.' },
       },
       required: ['query'],
+    },
+  },
+  {
+    name: 'get_inbox',
+    description: 'Fetch the user\'s unified-inbox summary across all connected email accounts. Returns: totalUnread, urgent[], high[], normal[], low[], junk[] — already AI-triaged with priority + action-needed. Use when the user asks "what\'s in my inbox", "what needs attention", "any urgent stuff", or starts the conversation. Pass `force=true` to bypass cache and re-fetch from Gmail/Outlook.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        force: { type: 'boolean', description: 'Force a fresh fetch from the email providers (slower). Default false uses cached inbox.' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_account_emails',
+    description: 'Drill into ONE email account\'s inbox (e.g. just the Bakery account, just Winin, just personal). Use after the user names a specific account. Returns the same triaged-email shape as get_inbox but scoped to one account. Pair with list_email_accounts to discover the account ID.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        accountId: { type: 'string', description: 'The account ID returned by list_email_accounts.' },
+      },
+      required: ['accountId'],
+    },
+  },
+  {
+    name: 'list_email_accounts',
+    description: 'Show the user\'s connected email accounts. Returns one entry per account: id, label (display name), email, businessLine. Use when the user asks "which inboxes are you watching" or you need an accountId to pass to get_account_emails.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {},
+      required: [],
     },
   },
 ];
@@ -380,16 +482,28 @@ export const AGENT_TOOLS: Record<string, Tool[]> = {
   //    information awareness over the per-bakery Mongo collections (labor,
   //    cash, employees, jobs, info, r365). Existing Toast / R365 / Recon /
   //    Email tools cover graph queries + cross-LOB reads.
-  'bakery':                    [...FRESHNESS_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
-  'bakery-sales':              [...FRESHNESS_TOOLS, TOAST_TOOLS[1], TOAST_TOOLS[3], TOAST_TOOLS[0], ...BAKERY_TOOLS],
-  'bakery-menu':               [...FRESHNESS_TOOLS, TOAST_TOOLS[2], TOAST_TOOLS[0], ...BAKERY_TOOLS],
-  'bakery-labor':              [...FRESHNESS_TOOLS, ...R365_TOOLS, ...BAKERY_TOOLS],
-  'bakery-finance':            [...FRESHNESS_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...BAKERY_TOOLS],
+  'bakery':                    [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
+  'bakery-sales':              [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, TOAST_TOOLS[1], TOAST_TOOLS[3], TOAST_TOOLS[0], ...BAKERY_TOOLS],
+  'bakery-menu':               [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, TOAST_TOOLS[2], TOAST_TOOLS[0], ...BAKERY_TOOLS],
+  // Labor + Finance agents NEED chain-wide Toast access. Toast is the
+  // machine-collected source of truth; R365 is the human-entered cash
+  // layer with known low coherence (~14% chain-wide). Without TOAST_TOOLS
+  // here, these agents were forced to quote R365 numbers as authoritative
+  // for revenue — which is wrong.
+  'bakery-labor':              [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...BAKERY_TOOLS],
+  'bakery-finance':            [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...BAKERY_TOOLS],
+  'bakery-email':              [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...EMAIL_TOOLS],
+  // Legacy frontend alias — public/app.js has used 'email' as the agent id
+  // since the original Email Command Center, before the bakery- prefix was
+  // standardised. ALL_AGENTS already aliases 'email' → bakeryEmailAgent,
+  // and AGENT_TOOLS must mirror that or /api/chat/stream returns 400 for
+  // an "agent without tools" → "Could not reach the server" in the UI.
+  'email':                     [...FRESHNESS_TOOLS, ...MEMORY_TOOLS, ...EMAIL_TOOLS],
   'bakery-reconciliation':     [],  // dashboard-driven workflow — no LLM tools needed
 
   // ── Cross-LOB ───────────────────────────────────────────────────────────────
-  'executive':         [...FRESHNESS_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
-  'assistant':         [...FRESHNESS_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
+  'executive':         [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
+  'assistant':         [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
 
   // ── Sportsbook LOB ──────────────────────────────────────────────────────────
   'sportsbook':            [...FRESHNESS_TOOLS, ...WININ_TOOLS, ...COMPLIANCE_TOOLS],
@@ -414,17 +528,124 @@ export const AGENT_TOOLS: Record<string, Tool[]> = {
 
 /**
  * Execute a tool call by name, route to the real function.
- * userId is needed for email search scoping.
+ * userId is needed for email search/inbox scoping. userName is passed
+ * through to the email triager for personalised summaries (defaults to
+ * empty string when missing, which the triager handles).
  */
 export async function executeTool(
   name: string,
   input: Record<string, any>,
   userId?: string,
+  userName?: string,
 ): Promise<any> {
   switch (name) {
 
     case 'get_data_freshness': {
       return getDataFreshness();
+    }
+
+    case 'get_cash_rule': {
+      const { getDb } = await import('../db/mongo.js');
+      const db = await getDb();
+      const rule = await db.collection('cash_rule').findOne({});
+      if (!rule) {
+        return { error: 'No fitted cash rule available. Run scripts/fit-cash-rules.ts to populate.' };
+      }
+      delete (rule as any)._id;
+      if (typeof input.location === 'string' && input.location) {
+        const loc = (rule as any).perLocation?.find((p: any) => p.location === input.location);
+        if (!loc) return {
+          warning: `No fitted rule for ${input.location}. Returning chain-wide.`,
+          chainwide:        (rule as any).chainwide,
+          interpretation:   (rule as any).interpretation,
+        };
+        return {
+          location:               loc.location,
+          confidence:             loc.confidence,
+          rowsFitted:             loc.n,
+          r2:                     +loc.r2.toFixed(3),
+          noiseFloorUSD:          loc.noiseFloorUSD,
+          signalThresholdUSD:     loc.signalThresholdUSD,
+          managerRecordedOSSigmaUSD: +loc.recordedOSSigma.toFixed(0),
+          interpretation:
+            loc.confidence === 'high'
+              ? `${loc.location}: cash rule fits cleanly (R²=${loc.r2.toFixed(2)}, σ=$${loc.noiseFloorUSD}). Cash variance > $${loc.signalThresholdUSD} on a single day is statistically notable; below that is natural noise.`
+              : loc.confidence === 'low'
+                ? `${loc.location}: cash equation does NOT fit reliably (R²=${loc.r2.toFixed(2)}, σ=$${loc.noiseFloorUSD}). Off-system cash flows dominate this store. Do not interpret single-day cash variance as signal; only multi-week persistent patterns above $${loc.signalThresholdUSD} are meaningful.`
+                : `${loc.location}: moderate fit (R²=${loc.r2.toFixed(2)}, σ=$${loc.noiseFloorUSD}). Qualify cash-variance answers; signal threshold is ~$${loc.signalThresholdUSD}.`,
+        };
+      }
+      return rule;
+    }
+
+    case 'get_proven_cash_overshort': {
+      const { getDb } = await import('../db/mongo.js');
+      const db = await getDb();
+      let corpus = await db.collection('proven_cash_corpus').findOne({});
+      if (!corpus) {
+        // First call — trigger a fresh DQ run to populate the corpus.
+        await refreshReport(30);
+        corpus = await db.collection('proven_cash_corpus').findOne({});
+        if (!corpus) return { error: 'No proven corpus available yet. Run /api/admin/data-quality?refresh=true.' };
+      }
+      delete (corpus as any)._id;
+      // Optional location filter.
+      if (typeof input.location === 'string' && input.location) {
+        const loc = (corpus as any).byLocation?.find((b: any) => b.location === input.location);
+        if (!loc) return {
+          warning: `No proven rows for ${input.location} in the current window.`,
+          windowDays: (corpus as any).windowDays,
+          dateFrom: (corpus as any).dateFrom,
+          dateTo:   (corpus as any).dateTo,
+          rows: 0,
+        };
+        return {
+          location:           loc.location,
+          rows:               loc.rows,
+          recordedOSSum:      loc.recordedOSSum,
+          cashSalesSum:       loc.cashSalesSum,
+          overShortPctOfCash: loc.overShortPctOfCash,
+          windowDays:         (corpus as any).windowDays,
+          dateFrom:           (corpus as any).dateFrom,
+          dateTo:             (corpus as any).dateTo,
+          interpretation:     `${loc.rows} location-days where the Toast model and manager-Approved R365 reconciliation independently agree within $5 — the cash-variance signal on this corpus is trustworthy. ${loc.location}: ${loc.overShortPctOfCash}% over/short on $${loc.cashSalesSum.toFixed(2)} of cash sales.`,
+        };
+      }
+      return corpus;
+    }
+
+    case 'get_data_quality_report': {
+      // Default: return the cached report (cheap). Pass refresh=true to
+      // re-run all 15 tests now (~10s); the result is also persisted so
+      // subsequent calls hit the new cached snapshot.
+      const refresh = !!input.refresh;
+      const report = refresh
+        ? await refreshReport(30)
+        : (await loadLatestReport()) ?? await refreshReport(30);
+      // Compact projection — drop heavy details so the LLM context stays
+      // bounded; per-test observations are kept (those are the whole point).
+      return {
+        runAt:      report.runAt,
+        windowDays: report.windowDays,
+        headline:   report.headline,
+        summary:    report.summary,
+        results: report.results.map(r => ({
+          id:             r.id,
+          name:           r.name,
+          dimension:      r.dimension,
+          status:         r.status,
+          score:          +r.score.toFixed(3),
+          metrics:        r.metrics,
+          observations:   r.observations,
+          recommendation: r.recommendation,
+          affects: {
+            revenue: !!r.affectsRevenue,
+            cash:    !!r.affectsCash,
+            labor:   !!r.affectsLabor,
+            email:   !!r.affectsEmail,
+          },
+        })),
+      };
     }
 
     case 'search_toast_orders': {
@@ -572,8 +793,102 @@ export async function executeTool(
 
     case 'search_emails': {
       if (!userId) return { error: 'userId required for email search' };
-      const results = await searchSimilarEmails(input.query, input.topK || 10, undefined, userId);
+      const topK = Math.min(Number(input.topK) || 20, 100);
+      const results = await searchSimilarEmails(input.query, topK, undefined, userId);
       return { results, count: results.length };
+    }
+
+    case 'get_inbox': {
+      if (!userId) return { error: 'userId required for inbox' };
+      const inbox = await getInbox(userId, userName ?? '', { force: !!input.force });
+      // Compact shape — drop heavy fields (snippet, attachmentTexts, suggestedReply)
+      // the LLM doesn't need to reason about top-level triage.
+      const trim = (e: any) => ({
+        uid:          e.uid,
+        accountId:    e.accountId,
+        accountLabel: e.accountLabel,
+        businessLine: e.businessLine,
+        from:         e.fromName || e.from,
+        subject:      e.subject,
+        receivedAt:   e.receivedAt,
+        priority:     e.priority,
+        category:     e.category,
+        summary:      e.summary,
+        actionNeeded: e.actionNeeded,
+        tags:         e.tags,
+        hasAttachments: e.hasAttachments,
+      });
+      return {
+        totalUnread: inbox.totalUnread,
+        urgent:      (inbox.urgent  || []).map(trim),
+        high:        (inbox.high    || []).map(trim),
+        normal:      (inbox.normal  || []).map(trim),
+        low:         (inbox.low     || []).map(trim),
+        junk:        (inbox.junk    || []).map(trim),
+        fetchedAt:   inbox.fetchedAt,
+      };
+    }
+
+    case 'get_account_emails': {
+      if (!userId) return { error: 'userId required for account emails' };
+      if (!input.accountId) return { error: 'accountId required — call list_email_accounts first' };
+      const emails = await getAccountEmails(userId, userName ?? '', input.accountId);
+      const trimmed = emails.map(e => ({
+        uid:          e.uid,
+        accountId:    e.accountId,
+        accountLabel: e.accountLabel,
+        businessLine: e.businessLine,
+        from:         e.fromName || e.from,
+        subject:      e.subject,
+        receivedAt:   e.receivedAt,
+        priority:     e.priority,
+        category:     e.category,
+        summary:      e.summary,
+        actionNeeded: e.actionNeeded,
+        tags:         e.tags,
+        hasAttachments: e.hasAttachments,
+      }));
+      return { account: input.accountId, count: trimmed.length, emails: trimmed };
+    }
+
+    case 'list_email_accounts': {
+      if (!userId) return { error: 'userId required for accounts' };
+      const accounts = await getUserAccounts(userId);
+      return {
+        count: accounts.length,
+        accounts: accounts.map(a => ({
+          id:           a.id,
+          label:        a.label,
+          email:        a.email,
+          businessLine: a.businessLine,
+        })),
+      };
+    }
+
+    case 'search_past_conversations': {
+      if (!userId) return { error: 'userId required for conversation search' };
+      if (!input.query) return { error: 'query is required' };
+      const hits = await searchPastConversations(userId, input.query, {
+        topK:     typeof input.topK     === 'number' ? input.topK     : undefined,
+        agent:    typeof input.agent    === 'string' ? input.agent    : undefined,
+        dateFrom: typeof input.dateFrom === 'string' ? input.dateFrom : undefined,
+        dateTo:   typeof input.dateTo   === 'string' ? input.dateTo   : undefined,
+        location: typeof input.location === 'string' ? input.location : undefined,
+      });
+      // Compact shape — drop the embedding-only fields the LLM doesn't need.
+      return {
+        count:   hits.length,
+        results: hits.map(h => ({
+          agent:          h.agent,
+          conversationId: h.conversationId,
+          turn:           h.turn,
+          when:           h.createdAt,
+          // Trim excerpts so the LLM context stays bounded — it can ask for
+          // a specific conversationId via a follow-up tool call if it needs more.
+          text:           h.text.length > 1200 ? h.text.slice(0, 1200) + '…' : h.text,
+          score:          h.score,
+        })),
+      };
     }
 
     case 'get_reconciliation': return cached(
@@ -600,6 +915,32 @@ export async function executeTool(
         fetchedAt:       summary.fetchedAt,
       };
     });
+
+    case 'check_data_coherence': {
+      if (!input.dateFrom || !input.dateTo) {
+        return { error: 'dateFrom and dateTo are required (YYYY-MM-DD)' };
+      }
+      const result = await checkDataCoherence({
+        location: typeof input.location === 'string' ? input.location : undefined,
+        dateFrom: String(input.dateFrom),
+        dateTo:   String(input.dateTo),
+      });
+      // Return a compact shape: keep the headline interpretation prominent,
+      // include byLocation for the agent to point at outliers, and trim the
+      // per-row detail to the worst offenders so the LLM context stays bounded.
+      const incoherent = result.rows
+        .filter(r => !r.coherent)
+        .sort((a, b) => Math.abs(b.overShort) - Math.abs(a.overShort))
+        .slice(0, 30);
+      return {
+        dateRange:        result.dateRange,
+        summary:          result.summary,   // includes the `interpretation` headline to QUOTE
+        byLocation:       result.byLocation,
+        incoherentRows:   incoherent,
+        totalRowsChecked: result.rows.length,
+        fetchedAt:        result.fetchedAt,
+      };
+    }
 
     case 'list_winin_deposits': {
       const statuses: WininDepositStatus[] | undefined = typeof input.status === 'string' && input.status
