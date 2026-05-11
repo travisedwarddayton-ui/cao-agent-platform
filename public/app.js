@@ -4020,6 +4020,12 @@ function startReconciliation() {
     const evtSource = new EventSource(url);
     _reconEventSource = evtSource;
 
+    // EventSource fires `onerror` on ANY connection close — including the clean
+    // close the server initiates right after sending a 'complete' or 'error'
+    // frame. Without this flag, the generic "Connection error" message would
+    // overwrite the real final status. Set inside the terminal-event handlers.
+    let streamTerminatedCleanly = false;
+
     const stepProgress = { 1: 25, 2: 50, 3: 75, 4: 95 };
 
     evtSource.onmessage = (e) => {
@@ -4032,6 +4038,10 @@ function startReconciliation() {
     evtSource.onerror = () => {
         evtSource.close();
         _reconEventSource = null;
+        // Server-initiated close after a clean terminal frame ('complete' /
+        // 'error') is not a connection error — leave the real status message
+        // in place.
+        if (streamTerminatedCleanly) return;
         if (progressMsg) progressMsg.textContent = 'Connection error — check server logs.';
         if (progressBar) progressBar.style.background = '#ff6b6b';
     };
@@ -4110,6 +4120,7 @@ function startReconciliation() {
                 break;
 
             case 'complete':
+                streamTerminatedCleanly = true;
                 evtSource.close();
                 _reconEventSource = null;
                 if (progressBar) progressBar.style.width = '100%';
@@ -4123,6 +4134,7 @@ function startReconciliation() {
                 break;
 
             case 'error':
+                streamTerminatedCleanly = true;
                 evtSource.close();
                 _reconEventSource = null;
                 if (progressMsg) progressMsg.textContent = `Error: ${event.message}`;
