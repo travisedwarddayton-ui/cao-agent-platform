@@ -65,7 +65,13 @@ import {
   fetchDSSStatusMap,
   dismissBlockingModals,
   probeUnapprove,
+  captureJournalLines,
 } from './dss-workflow.js';
+import {
+  checkInvariants,
+  formatViolations,
+  type BalancedState,
+} from './dss-commit-invariants.js';
 import {
   runVisionTypeDeposit,
   runVisionApprove,
@@ -130,7 +136,12 @@ export type CommitFailReason =
   | 'grid_verify_mismatch'
   | 'phantom_shortage_unapproved'
   | 'phantom_shortage_unapprove_failed'
-  | 'audit_persist_failed';
+  | 'audit_persist_failed'
+  /** Travis 2026-05-13: balance OR consistency invariants violated
+   *  post-approve. The change broke double-entry OR the typed amount
+   *  didn't materialise in the journal. Routed to auto_unapprove. */
+  | 'invariant_violation'
+  | 'snapshot_failed';
 
 // ─── State ──────────────────────────────────────────────────────────────────
 //
@@ -166,6 +177,16 @@ const CommitState = Annotation.Root({
   finalApprovalStatus: Annotation<string | null>(),
   postGridState:       Annotation<{ approvalStatus: string; totalDeposit: number | null; overShort: number | null } | null>(),
   unapproveResult:     Annotation<any>(),
+
+  // Quality-gate snapshots (Travis 2026-05-13).
+  // Captured by snapshot_pre / snapshot_post nodes; consumed by
+  // assert_invariants. Pre is captured AFTER navigation but BEFORE
+  // type_deposit; post is captured AFTER vision_approve + grid settle.
+  snapshotPre:         Annotation<BalancedState | null>(),
+  snapshotPost:        Annotation<BalancedState | null>(),
+  /** True after verify_grid passes its grid-only checks; gates the
+   *  snapshot_post → assert_invariants path. */
+  strictZeroPassed:    Annotation<boolean>(),
 
   // Outcome (read by the END router).
   outcome:    Annotation<CommitOutcome | null>(),
@@ -367,13 +388,127 @@ async function verifyGrid(s: State): Promise<Partial<State>> {
     };
   }
 
-  // 3. Happy path: status=Approved AND totalDeposit matches AND overShort=0.
+  // 3. Strict-zero happy path on the GRID. We do NOT set outcome='saved'
+  // here anymore (Travis 2026-05-13): the snapshot_post + assert_invariants
+  // nodes downstream verify cross-layer (grid ↔ journal) before the
+  // commit can be declared safe. verifyGrid only certifies the grid
+  // half of the story.
   return {
     postGridState:       post,
     finalApprovalStatus: post.approvalStatus,
-    outcome:             'saved',
-    reasonCode:          'saved',
-    reason:              `verified Approved + totalDeposit=$${totalDep.toFixed(2)} + overShort=$0.00 in R365 grid (agent: ${s.approveRun?.status ?? 'unknown'}, ${s.approveRun?.steps.length ?? 0} steps)`,
+    strictZeroPassed:    true,
+  };
+}
+
+// ─── Quality-gate nodes (Travis 2026-05-13) ─────────────────────────────────
+
+async function snapshotPre(s: State): Promise<Partial<State>> {
+  // Capture BEFORE state: grid row + per-line journal totals.
+  // Runs after navigate_to_form, before type_deposit. We're already
+  // on the form; the helpers re-navigate as needed.
+  try {
+    const map = await fetchDSSStatusMap(s.page, s.date);
+    const row = map.get(s.location);
+    const journal = await captureJournalLines(s.page, s.formUrl);
+    if (journal.error) {
+      // Soft-fail: pre-snapshot is informational. If we can't capture
+      // it, assert_invariants will skip B1 + C4 but still run the rest.
+      console.warn(`[commit-graph] ${s.location}: snapshot_pre journal capture: ${journal.error}`);
+    }
+    const snap: BalancedState = {
+      capturedAt: new Date().toISOString(),
+      grid: {
+        approvalStatus: row?.approvalStatus ?? 'unknown',
+        totalDeposit:   row?.totalDeposit ?? null,
+        overShort:      row?.overShort ?? null,
+      },
+      journal: {
+        totalDebit:  journal.totalDebit,
+        totalCredit: journal.totalCredit,
+        lines:       journal.lines,
+      },
+    };
+    return { snapshotPre: snap };
+  } catch (err: any) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'snapshot_failed',
+      reason:     `snapshot_pre failed: ${err?.message ?? err}`,
+    };
+  }
+}
+
+async function snapshotPost(s: State): Promise<Partial<State>> {
+  // Capture AFTER state. Runs only when verify_grid passed strict-zero.
+  try {
+    const map = await fetchDSSStatusMap(s.page, s.date);
+    const row = map.get(s.location);
+    const journal = await captureJournalLines(s.page, s.formUrl);
+    if (journal.error) {
+      return {
+        outcome:    'failed',
+        reasonCode: 'snapshot_failed',
+        reason:     `snapshot_post journal capture failed: ${journal.error}`,
+      };
+    }
+    const snap: BalancedState = {
+      capturedAt: new Date().toISOString(),
+      grid: {
+        approvalStatus: row?.approvalStatus ?? 'unknown',
+        totalDeposit:   row?.totalDeposit ?? null,
+        overShort:      row?.overShort ?? null,
+      },
+      journal: {
+        totalDebit:  journal.totalDebit,
+        totalCredit: journal.totalCredit,
+        lines:       journal.lines,
+      },
+    };
+    return { snapshotPost: snap };
+  } catch (err: any) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'snapshot_failed',
+      reason:     `snapshot_post failed: ${err?.message ?? err}`,
+    };
+  }
+}
+
+async function assertInvariants(s: State): Promise<Partial<State>> {
+  // Pure invariant check. snapshot_pre + snapshot_post must both be
+  // present (snapshot_pre is captured before type_deposit, snapshot_post
+  // is captured by the previous node). If either is missing it's an
+  // internal error.
+  if (!s.snapshotPre || !s.snapshotPost) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'snapshot_failed',
+      reason:     `assert_invariants ran without both snapshots (pre=${!!s.snapshotPre}, post=${!!s.snapshotPost})`,
+    };
+  }
+  const expected = s.expectedDeposit ?? 0;
+  const result = checkInvariants({
+    before:      s.snapshotPre,
+    after:       s.snapshotPost,
+    typedAmount: expected,
+  });
+
+  if (result.ok) {
+    // ALL invariants passed. NOW we can declare the commit saved.
+    const td = s.snapshotPost.grid.totalDeposit ?? 0;
+    return {
+      outcome:    'saved',
+      reasonCode: 'saved',
+      reason:     `committed: grid Approved + totalDeposit=$${td.toFixed(2)} + overShort=$0 + journal balanced + deposit line materialised (agent: ${s.approveRun?.status ?? 'unknown'}, ${s.approveRun?.steps.length ?? 0} steps)`,
+    };
+  }
+
+  // Violations detected. DO NOT set outcome here — fall through so the
+  // router sends us to auto_unapprove with the violation detail.
+  console.log(`[commit-graph] ${s.location}: INVARIANT VIOLATIONS:\n${formatViolations(result.violations)}`);
+  return {
+    reasonCode: 'invariant_violation',
+    reason:     `commit failed (invariant_violation):\n${formatViolations(result.violations)}`,
   };
 }
 
@@ -482,13 +617,21 @@ function continueOrAbort(next: string) {
 let compiled: ReturnType<ReturnType<typeof buildGraph>['compile']> | null = null;
 
 function buildGraph() {
-  // Router that runs after verify_grid. Three outcomes:
-  //   • outcome='saved'    → straight to complete_audit (success)
-  //   • outcome='failed'   → straight to complete_audit (status didn't flip)
-  //   • outcome=null       → status flipped but totalDeposit drifted → auto_unapprove
+  // Router after verify_grid. Three branches:
+  //   • outcome='failed'         → complete_audit (status didn't flip; hard fail)
+  //   • strictZeroPassed=true    → snapshot_post (proceed to invariant check)
+  //   • strictZeroPassed=false   → auto_unapprove (grid-level violation; legacy path)
   const afterVerifyGrid = (s: State): string => {
-    if (s.outcome === 'saved')  return 'complete_audit';
     if (s.outcome === 'failed') return 'complete_audit';
+    if (s.strictZeroPassed)     return 'snapshot_post';
+    return 'auto_unapprove';
+  };
+
+  // Router after assert_invariants. Two branches:
+  //   • outcome='saved'    → complete_audit (all invariants passed)
+  //   • otherwise          → auto_unapprove (invariant violation; walk back)
+  const afterAssertInvariants = (s: State): string => {
+    if (s.outcome === 'saved') return 'complete_audit';
     return 'auto_unapprove';
   };
 
@@ -497,19 +640,25 @@ function buildGraph() {
     .addNode('diff_against_preview',  diffAgainstPreview)
     .addNode('record_audit_pending',  recordAuditPending)
     .addNode('navigate_to_form',      navigateToForm)
+    .addNode('snapshot_pre',          snapshotPre)
     .addNode('type_deposit',          typeDeposit)
     .addNode('vision_approve',        visionApprove)
     .addNode('verify_grid',           verifyGrid)
+    .addNode('snapshot_post',         snapshotPost)
+    .addNode('assert_invariants',     assertInvariants)
     .addNode('auto_unapprove',        autoUnapprove)
     .addNode('complete_audit',        completeAudit)
     .addEdge(START, 'run_gate')
     .addConditionalEdges('run_gate',             continueOrAbort('diff_against_preview'),  ['diff_against_preview', 'complete_audit'])
     .addConditionalEdges('diff_against_preview', continueOrAbort('record_audit_pending'),  ['record_audit_pending', 'complete_audit'])
     .addConditionalEdges('record_audit_pending', continueOrAbort('navigate_to_form'),      ['navigate_to_form', 'complete_audit'])
-    .addConditionalEdges('navigate_to_form',     continueOrAbort('type_deposit'),          ['type_deposit', 'complete_audit'])
+    .addConditionalEdges('navigate_to_form',     continueOrAbort('snapshot_pre'),          ['snapshot_pre', 'complete_audit'])
+    .addConditionalEdges('snapshot_pre',         continueOrAbort('type_deposit'),          ['type_deposit', 'complete_audit'])
     .addConditionalEdges('type_deposit',         continueOrAbort('vision_approve'),        ['vision_approve', 'complete_audit'])
     .addConditionalEdges('vision_approve',       continueOrAbort('verify_grid'),           ['verify_grid', 'complete_audit'])
-    .addConditionalEdges('verify_grid',          afterVerifyGrid,                          ['complete_audit', 'auto_unapprove'])
+    .addConditionalEdges('verify_grid',          afterVerifyGrid,                          ['complete_audit', 'snapshot_post', 'auto_unapprove'])
+    .addConditionalEdges('snapshot_post',        continueOrAbort('assert_invariants'),     ['assert_invariants', 'complete_audit'])
+    .addConditionalEdges('assert_invariants',    afterAssertInvariants,                    ['complete_audit', 'auto_unapprove'])
     .addEdge('auto_unapprove',  'complete_audit')
     .addEdge('complete_audit',  END);
 }
@@ -535,6 +684,9 @@ export async function runDSSCommitGraph(input: CommitGraphInput): Promise<Commit
     finalApprovalStatus: null,
     postGridState:       null,
     unapproveResult:     null,
+    snapshotPre:         null,
+    snapshotPost:        null,
+    strictZeroPassed:    false,
     outcome:             null,
     reasonCode:          null,
     reason:              null,
