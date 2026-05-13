@@ -616,7 +616,10 @@ function continueOrAbort(next: string) {
 
 let compiled: ReturnType<ReturnType<typeof buildGraph>['compile']> | null = null;
 
-function buildGraph() {
+// Exported so scripts/draw-dss-commit-graph.ts can compile + render
+// the graph for visual inspection. Production code uses the singleton
+// `compiled` below.
+export function buildGraph() {
   // Router after verify_grid. Three branches:
   //   • outcome='failed'         → complete_audit (status didn't flip; hard fail)
   //   • strictZeroPassed=true    → snapshot_post (proceed to invariant check)
