@@ -1,0 +1,43 @@
+%%{init: {'flowchart': {'curve': 'linear'}}}%%
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	run_gate(run_gate)
+	diff_against_preview(diff_against_preview)
+	record_audit_pending(record_audit_pending)
+	navigate_to_form(navigate_to_form)
+	snapshot_pre(snapshot_pre)
+	type_deposit(type_deposit)
+	vision_approve(vision_approve)
+	verify_grid(verify_grid)
+	snapshot_post(snapshot_post)
+	assert_invariants(assert_invariants)
+	auto_unapprove(auto_unapprove)
+	complete_audit(complete_audit)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> run_gate;
+	auto_unapprove --> complete_audit;
+	complete_audit --> __end__;
+	run_gate -.-> diff_against_preview;
+	run_gate -.-> complete_audit;
+	diff_against_preview -.-> record_audit_pending;
+	diff_against_preview -.-> complete_audit;
+	record_audit_pending -.-> navigate_to_form;
+	record_audit_pending -.-> complete_audit;
+	navigate_to_form -.-> snapshot_pre;
+	navigate_to_form -.-> complete_audit;
+	snapshot_pre -.-> type_deposit;
+	snapshot_pre -.-> complete_audit;
+	type_deposit -.-> vision_approve;
+	type_deposit -.-> complete_audit;
+	vision_approve -.-> verify_grid;
+	vision_approve -.-> complete_audit;
+	verify_grid -.-> complete_audit;
+	verify_grid -.-> snapshot_post;
+	verify_grid -.-> auto_unapprove;
+	snapshot_post -.-> assert_invariants;
+	snapshot_post -.-> complete_audit;
+	assert_invariants -.-> complete_audit;
+	assert_invariants -.-> auto_unapprove;
+	classDef default fill:#f2f0ff,line-height:1.2;
+	classDef first fill-opacity:0;
+	classDef last fill:#bfb6fc;
