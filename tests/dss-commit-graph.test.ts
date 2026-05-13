@@ -44,6 +44,8 @@ vi.mock('../src/reconciliation/dss-workflow.js', () => ({
   fetchDSSStatusMap:     vi.fn(),
   dismissBlockingModals: vi.fn().mockResolvedValue([]),
   probeUnapprove:        vi.fn(),
+  // 2026-05-13: new quality-gate primitive used by snapshot_pre / _post.
+  captureJournalLines:   vi.fn(),
 }));
 
 // ─── Imports come AFTER vi.mock ──────────────────────────────────────────────
@@ -51,7 +53,7 @@ import { runDSSCommitGraph, type CommitGraphInput } from '../src/reconciliation/
 import { isApprovable, diffAccounting, type AccountingDiagnostics } from '../src/reconciliation/approval-gates.js';
 import { recordApprovalAttempt, completeApprovalAttempt } from '../src/reconciliation/audit_store.js';
 import { runVisionTypeDeposit, runVisionApprove } from '../src/reconciliation/vision-approve-agent.js';
-import { fetchDSSStatusMap, probeUnapprove } from '../src/reconciliation/dss-workflow.js';
+import { fetchDSSStatusMap, probeUnapprove, captureJournalLines } from '../src/reconciliation/dss-workflow.js';
 
 // ─── Test fixtures ──────────────────────────────────────────────────────────
 
@@ -132,6 +134,47 @@ beforeEach(() => {
     ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: 0 } as any],
   ]));
   vi.mocked(probeUnapprove).mockResolvedValue({ verdict: 'UNAPPROVED' });
+
+  // Default snapshot mocks for the new quality-gate nodes:
+  // pre-state is unapproved with an Over/Short line absorbing the cash;
+  // post-state is approved with the same cash moved to a Deposit 1 line.
+  // Individual tests override these to simulate violation scenarios.
+  const passLines_pre = [
+    { debit: 0,      credit: 2698.88, account: '41000', comment: null },
+    { debit: 2379.75, credit: 0,      account: '14200', comment: 'Credit Card' },
+    { debit: 319.13,  credit: 0,      account: '47000', comment: 'Over / Short' },
+  ];
+  const passLines_post = [
+    { debit: 0,      credit: 2698.88, account: '41000', comment: null },
+    { debit: 2379.75, credit: 0,      account: '14200', comment: 'Credit Card' },
+    { debit: 319.13,  credit: 0,      account: '14200', comment: 'Deposit 1' },
+  ];
+  let snapshotCallCount = 0;
+  vi.mocked(captureJournalLines).mockImplementation(async () => {
+    snapshotCallCount += 1;
+    const lines = snapshotCallCount === 1 ? passLines_pre : passLines_post;
+    const totalDebit  = Math.round(lines.reduce((a, l) => a + l.debit,  0) * 100) / 100;
+    const totalCredit = Math.round(lines.reduce((a, l) => a + l.credit, 0) * 100) / 100;
+    return { totalDebit, totalCredit, lines, error: null } as any;
+  });
+
+  // fetchDSSStatusMap is called twice (snapshot_pre + verify_grid +
+  // snapshot_post). The default mock returns approved+correct, but
+  // tests for pre-state need an Unapproved row. Make a stateful default.
+  let statusCallCount = 0;
+  vi.mocked(fetchDSSStatusMap).mockImplementation(async () => {
+    statusCallCount += 1;
+    // First call (snapshot_pre): unapproved, cash in overShort.
+    // Later calls (verify_grid, snapshot_post): approved.
+    if (statusCallCount === 1) {
+      return new Map([
+        ['Bird Road', { approvalStatus: 'Unapproved', totalDeposit: 0, overShort: -319.13 } as any],
+      ]);
+    }
+    return new Map([
+      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: 0 } as any],
+    ]);
+  });
 });
 
 // ─── runGate node ────────────────────────────────────────────────────────────
@@ -325,7 +368,10 @@ describe('visionApprove', () => {
 
     expect(result.outcome).toBe('failed');
     expect(result.reasonCode).toBe('vision_approve_failed');
-    expect(fetchDSSStatusMap).not.toHaveBeenCalled();   // verifyGrid skipped
+    // 2026-05-13: snapshot_pre runs before type_deposit so fetchDSSStatusMap
+    // is called once (by snapshot_pre) even when vision_approve fails.
+    // verifyGrid and snapshot_post don't run.
+    expect(fetchDSSStatusMap).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -509,7 +555,12 @@ describe('Full graph scenarios — end-to-end', () => {
     expect(recordApprovalAttempt).toHaveBeenCalledOnce();
     expect(runVisionTypeDeposit).toHaveBeenCalledOnce();
     expect(runVisionApprove).toHaveBeenCalledOnce();
-    expect(fetchDSSStatusMap).toHaveBeenCalledOnce();
+    // 2026-05-13: fetchDSSStatusMap is now called 3 times — by
+    // snapshot_pre, verify_grid, and snapshot_post. captureJournalLines
+    // called twice (pre + post). assert_invariants confirms the
+    // cross-layer check passed.
+    expect(fetchDSSStatusMap).toHaveBeenCalledTimes(3);
+    expect(captureJournalLines).toHaveBeenCalledTimes(2);
     expect(probeUnapprove).not.toHaveBeenCalled();
     expect(completeApprovalAttempt).toHaveBeenCalledWith('audit-event-1', 'saved', 'saved', null);
   });

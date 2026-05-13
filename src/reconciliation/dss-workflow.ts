@@ -1927,6 +1927,81 @@ export async function checkJournalEntryDirect(
   }
 }
 
+// ─── Per-line journal capture (for invariant snapshots) ─────────────────────
+//
+// Variant of checkJournalEntryDirect that keeps the per-line array
+// instead of throwing it away. Used by snapshot_pre / snapshot_post in
+// the commit graph so the invariant check can verify a NEW debit-side
+// line ≈ typed amount appears in the post-state (C4 invariant — phantom
+// shortage gate).
+
+export interface CapturedJournal {
+  totalDebit:  number;
+  totalCredit: number;
+  lines:       Array<{ debit: number; credit: number; account: string | null; comment: string | null }>;
+  error:       string | null;
+}
+
+export async function captureJournalLines(page: Page, formUrl: string): Promise<CapturedJournal> {
+  let captured: CapturedJournal | null = null;
+  let _resolve!: () => void;
+  const ready = new Promise<void>(r => { _resolve = r; });
+
+  const handler = async (route: any) => {
+    try {
+      const resp = await route.fetch();
+      const text = await resp.text();
+      let body: any;
+      try { body = JSON.parse(text); }
+      catch { try { await route.fulfill({ response: resp }); } catch {} return; }
+      const items: any[] = Array.isArray(body) ? body : (body?.value ?? body?.data ?? []);
+      if (items.length > 0) {
+        let td = 0, tc = 0;
+        const lines: CapturedJournal['lines'] = [];
+        for (const it of items) {
+          const d = Number(it.debit  ?? it.Debit  ?? it.debitAmount  ?? 0);
+          const c = Number(it.credit ?? it.Credit ?? it.creditAmount ?? 0);
+          td += d; tc += c;
+          lines.push({
+            debit:   Math.round(d * 100) / 100,
+            credit:  Math.round(c * 100) / 100,
+            account: it.glAccountName ?? it.GLAccountName ?? it.accountName ?? it.AccountName ?? it.account ?? null,
+            comment: it.comment ?? it.Comment ?? it.description ?? it.Description ?? null,
+          });
+        }
+        captured = {
+          totalDebit:  Math.round(td * 100) / 100,
+          totalCredit: Math.round(tc * 100) / 100,
+          lines,
+          error: null,
+        };
+        if (lines.length > 0) _resolve();
+      }
+      try { await route.fulfill({ response: resp }); } catch {}
+    } catch { await route.continue().catch(() => {}); }
+  };
+
+  await page.route('**/ServiceStack/GetTransactionDetails**', handler);
+  try {
+    await page.goto(formUrl, { waitUntil: 'commit', timeout: 60_000 });
+    await page.waitForTimeout(2500);
+    // Click Journal Entry tab to trigger the XHR if it hasn't auto-fired.
+    const strategies: Array<() => Promise<void>> = [
+      async () => { await page.locator('[role="tab"]').filter({ hasText: /^journal entry$/i }).first().click({ timeout: 5000 }); },
+      async () => { await page.locator('button, li[role="tab"], a[role="tab"]').filter({ hasText: /journal entry/i }).first().click({ timeout: 5000 }); },
+      async () => { await page.getByText('Journal Entry', { exact: true }).first().click({ timeout: 5000 }); },
+    ];
+    for (const s of strategies) {
+      try { await s(); break; } catch {}
+    }
+    await Promise.race([ready, page.waitForTimeout(8000)]);
+    if (captured) return captured;
+    return { totalDebit: 0, totalCredit: 0, lines: [], error: 'GetTransactionDetails did not return data' };
+  } finally {
+    await page.unroute('**/ServiceStack/GetTransactionDetails**', handler).catch(() => {});
+  }
+}
+
 // ─── AI summary ───────────────────────────────────────────────────────────────
 
 async function generateSummary(date: string, entries: DSSEntry[]): Promise<string> {
