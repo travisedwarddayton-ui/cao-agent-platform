@@ -61,7 +61,7 @@ import { routeDepositEmail } from './source-router.js';
 import { parseDepositEmail } from './parser.js';
 import { getProposal, submitProposal, submitProposalAwaitingLookup } from './store.js';
 import { retryWithBackoff } from './retry.js';
-import { verifyCustomer } from './iwcs-driver.js';
+import { verifyCustomerWithSelfHeal } from './iwcs-driver.js';
 import type { ParseResult } from './parser.js';
 import type { DepositSource } from './types.js';
 import type { WalletReceipt } from './iwcs-driver.js';
@@ -259,8 +259,12 @@ async function verifyCustomerAtIngest(s: State): Promise<Partial<State>> {
   }
   const phone = s.parsed.extracted.phone;
   try {
+    // Self-healing wrapper: on the first "logged out" sidecar signature
+    // (Playwright timeout on the IWCS #username locator), it auto-triggers
+    // /iwcs-full-login and retries the verify ONCE. Other failure modes
+    // (network, generic 500) flow through to the existing 3× backoff retry.
     const receipt = await retryWithBackoff(
-      () => verifyCustomer(phone),
+      () => verifyCustomerWithSelfHeal(phone),
       { attempts: 3, backoffMs: 500, backoffFactor: 2.5, label: `verify_customer_at_ingest ${phone}` },
     );
     return { walletLookup: receipt, walletLookupError: null };

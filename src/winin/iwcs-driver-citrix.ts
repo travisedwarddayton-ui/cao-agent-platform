@@ -28,6 +28,7 @@ import type {
   VoucherReceipt,
   RoleCheckReceipt,
   SidecarHealth,
+  IwcsFullLoginReceipt,
   ExecuteDepositArgs,
   IssueVoucherArgs,
 } from './iwcs-driver.js';
@@ -223,5 +224,40 @@ export class CitrixSidecarDriver implements IwcsDriver {
 
   async roleCheck(testPhone: string): Promise<RoleCheckReceipt> {
     return this.request<RoleCheckReceipt>('POST', '/role-check', { testPhone });
+  }
+
+  async iwcsFullLogin(): Promise<IwcsFullLoginReceipt> {
+    // Re-login can take 60-120 seconds (Playwright + Citrix Workspace
+    // launch + vision-agent IWCS login). Bump the per-call timeout for
+    // this method specifically so the default 60s doesn't truncate a
+    // legitimate slow re-login.
+    const url = `${this.baseUrl}/iwcs-full-login`;
+    const headers: Record<string, string> = {
+      Accept:        'application/json',
+      Authorization: `Bearer ${this.token}`,
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 180_000);  // 3 min hard cap
+    try {
+      const resp = await this.fetchImpl(url, { method: 'POST', headers, signal: controller.signal });
+      const text = await resp.text();
+      if (!resp.ok) {
+        throw new SidecarHttpError('/iwcs-full-login', resp.status, text);
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch (jsonErr) {
+        throw new SidecarTransportError('/iwcs-full-login',
+          new Error(`response was not JSON (status ${resp.status}): ${text.slice(0, 200)}`));
+      }
+      return normalizeKeys<IwcsFullLoginReceipt>(parsed);
+    } catch (err) {
+      if (err instanceof SidecarHttpError) throw err;
+      if (err instanceof SidecarTransportError) throw err;
+      throw new SidecarTransportError('/iwcs-full-login', err);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
