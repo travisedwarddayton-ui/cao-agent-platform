@@ -59,7 +59,7 @@
 import { StateGraph, Annotation, START, END } from '@langchain/langgraph';
 import { routeDepositEmail } from './source-router.js';
 import { parseDepositEmail } from './parser.js';
-import { getProposal, submitProposalAwaitingLookup } from './store.js';
+import { getProposal, submitProposal, submitProposalAwaitingLookup } from './store.js';
 import { retryWithBackoff } from './retry.js';
 import { verifyCustomer } from './iwcs-driver.js';
 import type { ParseResult } from './parser.js';
@@ -275,13 +275,13 @@ async function verifyCustomerAtIngest(s: State): Promise<Partial<State>> {
   }
 }
 
-async function submitProposal(s: State): Promise<Partial<State>> {
+async function submitProposalNode(s: State): Promise<Partial<State>> {
   if (!s.parsed || !s.parsed.ok) {
     return { outcome: 'submit_failed', reason: 'submit_proposal reached without parsed fields (state-machine bug)' };
   }
-  // Pattern A retry on both reads — both Mongo, both idempotent.
-  // submitProposalAwaitingLookup is an upsert keyed on a stable _id, so
-  // re-running it on a transient blip produces the same final state.
+  // Pattern A retry on both reads — both Mongo, both idempotent. Both
+  // store helpers are upserts keyed on a stable _id, so re-running on a
+  // transient blip produces the same final state.
   // The shouldRetry predicate fast-fails on validation errors (e.g.
   // phone-doesn't-match) because retrying won't change the input.
   const isValidationError = (err: any) => {
@@ -291,36 +291,60 @@ async function submitProposal(s: State): Promise<Partial<State>> {
   // Capture parsed locally so TypeScript can narrow within the retry closure.
   const parsed = s.parsed;
 
-  // Wallet field: prefer the live sidecar lookup if verify_customer landed
-  // a receipt. The receipt's `phone` will match parsed.extracted.phone
-  // (sidecar echoes what we sent), so validateProposal's "wallet.phone
-  // must match extracted.phone" gate is satisfied. If the lookup failed
-  // or returned an error, fall back to null wallet — same as pre-fix
-  // behavior, so no regression on degraded paths.
-  const walletField = s.walletLookup
-    ? {
-        phone:    parsed.extracted.phone,
-        customer: s.walletLookup.customer,
-        balance:  s.walletLookup.balance,
-      }
-    : { phone: parsed.extracted.phone, customer: null, balance: null };
-
+  // Choose the autonomous-mode or deferred-lookup variant based on whether
+  // verify_customer landed a real receipt:
+  //
+  //   • walletLookup != null  → autonomous submitProposal.
+  //     Reads the wallet, computes match, AUTO-APPROVES on match and
+  //     AUTO-REJECTS on mismatch (per the 2026-05-09 directive
+  //     "remove human-in-the-loop from the deposit path"). This is what
+  //     restores the autonomous flow that was inadvertently bypassed
+  //     when the ingest graph called submitProposalAwaitingLookup
+  //     unconditionally — the root cause of the "$198K · 4,360 backlog"
+  //     pile-up (every row stuck at status=pending with match=unverified).
+  //
+  //   • walletLookup == null  → submitProposalAwaitingLookup.
+  //     Sidecar was unreachable or the driver isn't live. Proposal lands
+  //     as status=pending with match=unverified so the operator (or a
+  //     future re-ingest pass) can dispose of it once IWCS is available.
+  //
+  // Failures fall back to the deferred path so the proposal is at least
+  // durably stored — the row can be re-dispositioned later via re-ingest
+  // or a Carlos-driven Approve.
   try {
     const before = await retryWithBackoff(
       () => getProposal(`winin-${s.input.messageId}`),
       { label: `submit_proposal read ${s.input.messageId}` },
     );
-    const doc = await retryWithBackoff(
-      () => submitProposalAwaitingLookup({
-        emailId:      s.input.messageId,
-        emailFrom:    s.input.from,
-        emailSubject: s.input.subject,
-        receivedAt:   s.input.receivedAt,
-        extracted:    parsed.extracted,
-        wallet:       walletField,
-      }),
-      { label: `submit_proposal write ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },
-    );
+
+    const baseInput = {
+      emailId:      s.input.messageId,
+      emailFrom:    s.input.from,
+      emailSubject: s.input.subject,
+      receivedAt:   s.input.receivedAt,
+      extracted:    parsed.extracted,
+    };
+
+    const doc = s.walletLookup
+      ? await retryWithBackoff(
+          () => submitProposal({
+            ...baseInput,
+            wallet: {
+              phone:    parsed.extracted.phone,
+              customer: s.walletLookup!.customer,
+              balance:  s.walletLookup!.balance,
+            },
+          }),
+          { label: `submit_proposal write (autonomous) ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },
+        )
+      : await retryWithBackoff(
+          () => submitProposalAwaitingLookup({
+            ...baseInput,
+            wallet: { phone: parsed.extracted.phone, customer: null, balance: null },
+          }),
+          { label: `submit_proposal write (deferred) ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },
+        );
+
     return {
       proposalId: doc._id,
       wasUpdate:  Boolean(before),
@@ -328,7 +352,7 @@ async function submitProposal(s: State): Promise<Partial<State>> {
   } catch (err: any) {
     return {
       outcome: 'submit_failed',
-      reason:  `submitProposalAwaitingLookup threw after retries: ${err?.message ?? err}`,
+      reason:  `submitProposal threw after retries: ${err?.message ?? err}`,
     };
   }
 }
@@ -371,7 +395,7 @@ export function buildIngestGraph() {
     .addNode('parse_email',       parseEmail)
     .addNode('check_idempotency', checkIdempotency)
     .addNode('verify_customer',   verifyCustomerAtIngest)
-    .addNode('submit_proposal',   submitProposal)
+    .addNode('submit_proposal',   submitProposalNode)
     .addNode('mark_email_read',   markEmailRead)
     .addEdge(START, 'route_email')
     .addConditionalEdges('route_email',       continueOrEnd('parse_email'),       ['parse_email',       END])

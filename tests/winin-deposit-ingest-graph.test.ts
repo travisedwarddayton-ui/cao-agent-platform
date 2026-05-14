@@ -12,6 +12,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../src/winin/store.js', () => ({
   getProposal:                    vi.fn(),
+  // Autonomous variant — used when verify_customer landed a real receipt.
+  // Computes match and auto-approves/auto-rejects per the 2026-05-09
+  // directive. Mocked so tests can pin the autonomous disposition.
+  submitProposal:                 vi.fn(),
   submitProposalAwaitingLookup:   vi.fn(),
 }));
 
@@ -24,7 +28,7 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
 }));
 
 import { runDepositIngestGraph } from '../src/winin/deposit-ingest-graph.js';
-import { getProposal, submitProposalAwaitingLookup } from '../src/winin/store.js';
+import { getProposal, submitProposal, submitProposalAwaitingLookup } from '../src/winin/store.js';
 import { verifyCustomer } from '../src/winin/iwcs-driver.js';
 
 function baseInput(over: Partial<Parameters<typeof runDepositIngestGraph>[0]> = {}) {
@@ -41,13 +45,17 @@ function baseInput(over: Partial<Parameters<typeof runDepositIngestGraph>[0]> = 
 
 beforeEach(() => {
   vi.mocked(getProposal).mockReset().mockResolvedValue(null);
+  // Both submit variants get a permissive default: returns a pending row
+  // shape. Tests that assert on the autonomous dispositions
+  // (approved/rejected) pin specific return values.
   vi.mocked(submitProposalAwaitingLookup).mockReset().mockResolvedValue({ _id: 'winin-msg-pedro-1', status: 'pending' } as any);
+  vi.mocked(submitProposal).mockReset().mockResolvedValue({ _id: 'winin-msg-pedro-1', status: 'pending' } as any);
   // Default verify_customer to "successful lookup, customer not found".
-  // This matches pre-fix wallet shape (customer/balance null) so existing
-  // assertions stay valid, AND it skips the retry-backoff delay that would
-  // otherwise blow up the suite runtime. Tests that need a different
-  // behavior (sidecar throw, customer found) override with mockResolvedValueOnce
-  // or mockRejectedValueOnce.
+  // With the autonomous-mode wiring, this DOES now reach submitProposal
+  // (not submitProposalAwaitingLookup) — verify still landed a receipt,
+  // it just happens to be the "not found" answer. submitProposal will
+  // compute match='mismatch' and auto-reject. Tests that need a found
+  // customer override with mockResolvedValueOnce.
   vi.mocked(verifyCustomer).mockReset().mockResolvedValue({
     phone:              '7875034109',
     customer:           null,
@@ -66,25 +74,27 @@ beforeEach(() => {
 // ─── Happy path: created ───────────────────────────────────────────────────
 
 describe('runDepositIngestGraph — happy path', () => {
-  it('routes → parses → checks idempotency (new) → submits → marks read → outcome=created', async () => {
+  it('routes → parses → checks idempotency (new) → verify_customer succeeds → autonomous submit → marks read → outcome=created', async () => {
     const markRead = vi.fn().mockResolvedValue(undefined);
     const r = await runDepositIngestGraph(baseInput({ markRead }));
 
     expect(r.outcome).toBe('created');
     expect(r.source).toBe('ATH-Móvil');
     expect(r.proposalId).toBe('winin-msg-pedro-1');
-    // Every node fires exactly once on the happy path
     expect(getProposal).toHaveBeenCalledTimes(2);   // once in check_idempotency, once in submit_proposal (wasUpdate check)
-    expect(submitProposalAwaitingLookup).toHaveBeenCalledTimes(1);
+    // Default verify_customer mock resolves with a "not-found" receipt,
+    // so the autonomous submitProposal is called (not the deferred variant).
+    expect(submitProposal).toHaveBeenCalledTimes(1);
+    expect(submitProposalAwaitingLookup).not.toHaveBeenCalled();
     expect(markRead).toHaveBeenCalledWith('msg-pedro-1');
 
-    // submit_proposal builds wallet from parsed phone (lookup-deferred)
-    const submitArg = vi.mocked(submitProposalAwaitingLookup).mock.calls[0][0];
+    const submitArg = vi.mocked(submitProposal).mock.calls[0][0];
     expect(submitArg.emailId).toBe('msg-pedro-1');
     expect(submitArg.extracted.customerName).toBe('Pedro Ithier');
     expect(submitArg.extracted.phone).toBe('7875034109');
     expect(submitArg.extracted.amount).toBeCloseTo(50, 2);
     expect(submitArg.wallet.phone).toBe('7875034109');
+    // Default fixture is "customer not found in IWCS" — receipt fields null.
     expect(submitArg.wallet.customer).toBeNull();
     expect(submitArg.wallet.balance).toBeNull();
   });
@@ -99,7 +109,8 @@ describe('runDepositIngestGraph — updated', () => {
     const r = await runDepositIngestGraph(baseInput());
 
     expect(r.outcome).toBe('updated');
-    expect(submitProposalAwaitingLookup).toHaveBeenCalledTimes(1);
+    // Autonomous path — verify_customer succeeded (default mock).
+    expect(submitProposal).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -113,7 +124,8 @@ describe('runDepositIngestGraph — saved_unread', () => {
     expect(r.outcome).toBe('saved_unread');
     expect(r.reason).toMatch(/mark-read failed/i);
     expect(r.proposalId).toBe('winin-msg-pedro-1');
-    expect(submitProposalAwaitingLookup).toHaveBeenCalledTimes(1);
+    // Autonomous path on the happy verify_customer default.
+    expect(submitProposal).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -183,6 +195,8 @@ describe('runDepositIngestGraph — duplicate', () => {
 
       expect(r.outcome).toBe('duplicate');
       expect(r.proposalId).toBe('winin-msg-pedro-1');
+      // Neither submit variant fires; check_idempotency short-circuits.
+      expect(submitProposal).not.toHaveBeenCalled();
       expect(submitProposalAwaitingLookup).not.toHaveBeenCalled();
       expect(markRead).not.toHaveBeenCalled();   // don't re-mark; it's already in a settled state
     });
@@ -192,8 +206,8 @@ describe('runDepositIngestGraph — duplicate', () => {
 // ─── Outcome: submit_failed ────────────────────────────────────────────────
 
 describe('runDepositIngestGraph — submit_failed', () => {
-  it('records submit_failed when submitProposalAwaitingLookup throws (and does not mark-read)', async () => {
-    vi.mocked(submitProposalAwaitingLookup).mockRejectedValue(new Error('mongo write failed'));
+  it('records submit_failed when the autonomous submitProposal throws (and does not mark-read)', async () => {
+    vi.mocked(submitProposal).mockRejectedValue(new Error('mongo write failed'));
     const markRead = vi.fn();
 
     const r = await runDepositIngestGraph(baseInput({ markRead }));
@@ -201,6 +215,22 @@ describe('runDepositIngestGraph — submit_failed', () => {
     expect(r.outcome).toBe('submit_failed');
     expect(r.reason).toMatch(/mongo write failed/);
     expect(markRead).not.toHaveBeenCalled();    // critical: proposal didn't save → don't strand the email
+  });
+
+  it('records submit_failed when the deferred submitProposalAwaitingLookup throws (sidecar-down path)', async () => {
+    // Force the deferred path by failing verify_customer.
+    vi.mocked(verifyCustomer).mockReset()
+      .mockRejectedValueOnce(new Error('sidecar 503'))
+      .mockRejectedValueOnce(new Error('sidecar 503'))
+      .mockRejectedValueOnce(new Error('sidecar 503'));
+    vi.mocked(submitProposalAwaitingLookup).mockRejectedValue(new Error('mongo write failed (deferred)'));
+    const markRead = vi.fn();
+
+    const r = await runDepositIngestGraph(baseInput({ markRead }));
+
+    expect(r.outcome).toBe('submit_failed');
+    expect(r.reason).toMatch(/mongo write failed \(deferred\)/);
+    expect(markRead).not.toHaveBeenCalled();
   });
 });
 
@@ -268,7 +298,7 @@ describe('runDepositIngestGraph — state-machine invariants', () => {
 // /verify endpoint at ingest time so the dashboard surfaces live IWCS state.
 
 describe('runDepositIngestGraph — verify_customer (live IWCS lookup at ingest)', () => {
-  it('populates wallet with the sidecar receipt when the customer is found in IWCS', async () => {
+  it('populates wallet via autonomous submitProposal when the sidecar finds the customer in IWCS', async () => {
     vi.mocked(verifyCustomer).mockResolvedValueOnce({
       phone:              '7875034109',
       customer:           'PEDRO ITHIER',
@@ -288,16 +318,24 @@ describe('runDepositIngestGraph — verify_customer (live IWCS lookup at ingest)
     expect(r.outcome).toBe('created');
     expect(verifyCustomer).toHaveBeenCalledWith('7875034109');
 
-    // submit_proposal must have used the sidecar's receipt verbatim.
-    const submitArg = vi.mocked(submitProposalAwaitingLookup).mock.calls[0][0];
+    // Verify landed a receipt → autonomous path (submitProposal, NOT
+    // submitProposalAwaitingLookup). The receipt's customer + balance
+    // flow through verbatim — that's what restores the match-based
+    // auto-disposition the deferred-lookup path was bypassing.
+    expect(submitProposal).toHaveBeenCalledTimes(1);
+    expect(submitProposalAwaitingLookup).not.toHaveBeenCalled();
+    const submitArg = vi.mocked(submitProposal).mock.calls[0][0];
     expect(submitArg.wallet.phone).toBe('7875034109');
     expect(submitArg.wallet.customer).toBe('PEDRO ITHIER');
     expect(submitArg.wallet.balance).toBe(42.50);
   });
 
-  it('falls back to wallet=null when the sidecar reports the customer is not in IWCS', async () => {
+  it('uses autonomous submitProposal even when the sidecar reports customer not found (so the autonomous-reject policy fires)', async () => {
     // Sidecar returned a successful receipt with customer=null — that's a
-    // legitimate "not found" answer, not an error.
+    // legitimate "not found" answer, not an error. The autonomous path
+    // STILL runs (it's a real lookup result); submitProposal will
+    // compute match='mismatch' and auto-reject. This is the post-2026-05-09
+    // autonomous policy that the deferred path was bypassing.
     vi.mocked(verifyCustomer).mockResolvedValueOnce({
       phone:              '7875034109',
       customer:           null,
@@ -315,12 +353,14 @@ describe('runDepositIngestGraph — verify_customer (live IWCS lookup at ingest)
     const r = await runDepositIngestGraph(baseInput());
 
     expect(r.outcome).toBe('created');
-    const submitArg = vi.mocked(submitProposalAwaitingLookup).mock.calls[0][0];
+    expect(submitProposal).toHaveBeenCalledTimes(1);
+    expect(submitProposalAwaitingLookup).not.toHaveBeenCalled();
+    const submitArg = vi.mocked(submitProposal).mock.calls[0][0];
     expect(submitArg.wallet.customer).toBeNull();
     expect(submitArg.wallet.balance).toBeNull();
   });
 
-  it('still creates the proposal when the sidecar throws (best-effort node never fails the graph)', async () => {
+  it('falls back to deferred submitProposalAwaitingLookup when the sidecar throws (best-effort verify_customer)', async () => {
     vi.mocked(verifyCustomer).mockReset()
       .mockRejectedValueOnce(new Error('ECONNREFUSED 10.128.0.2:8080'))
       .mockRejectedValueOnce(new Error('ECONNREFUSED 10.128.0.2:8080'))
@@ -328,12 +368,13 @@ describe('runDepositIngestGraph — verify_customer (live IWCS lookup at ingest)
 
     const r = await runDepositIngestGraph(baseInput());
 
-    // The proposal MUST still get created. The verify failure is a UI
-    // enrichment miss, not a deposit-pipeline failure.
+    // The proposal MUST still get created. The verify failure means we
+    // don't trust an autonomous disposition — fall back to the deferred
+    // path so the row sits as status=pending awaiting human review.
     expect(r.outcome).toBe('created');
+    expect(submitProposal).not.toHaveBeenCalled();
     expect(submitProposalAwaitingLookup).toHaveBeenCalledTimes(1);
 
-    // Wallet falls back to null since the lookup failed.
     const submitArg = vi.mocked(submitProposalAwaitingLookup).mock.calls[0][0];
     expect(submitArg.wallet.customer).toBeNull();
     expect(submitArg.wallet.balance).toBeNull();
