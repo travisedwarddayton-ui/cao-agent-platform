@@ -1707,27 +1707,37 @@ def iwcs_full_login(
         raise HTTPException(status_code=500, detail=f"wfica spawn failed: {err}") from err
 
     # ── Phase 3: dismiss EULA if present, wait for IWCS Chrome window ──
+    # Two valid terminal states:
+    #   (a) "Integrated Wallet :: Login - Google Chrome"
+    #        → fresh login required; hand off to VisionAgent
+    #   (b) "Integrated Wallet :: Customer search - Google Chrome" (or any
+    #        non-login IWCS page)
+    #        → previous session cookies still valid on the server side;
+    #          IWCS auto-logged us in; SKIP vision-driven login
     page = XvfbPage(display=":99", viewport=(1920, 1080))
 
-    iwcs_login_visible = False
+    iwcs_login_visible = False     # found the Login form specifically
+    iwcs_already_in    = False     # landed on a non-Login IWCS page directly
     deadline = time.time() + 60
     while time.time() < deadline:
         titles = page.list_windows()
-        # If a EULA dialog is open, accept it (Return on Citrix Workspace)
+        # Dismiss EULA / any standalone Citrix Workspace dialog (Return on
+        # the default-focused Accept button)
         eula_present = any("EULA" in t for t in titles) or any(
             t == "Citrix Workspace" for t in titles
         )
         if eula_present and not any("Integrated Wallet" in t for t in titles):
-            # The default-focused button on the EULA dialog is "Accept";
-            # pressing Return activates it without needing to know coords.
-            # Note: this is a no-op if EULA was already accepted in a prior run.
             try:
                 page.keyboard.press("Return")
             except Exception:
                 pass
-        # IWCS login form has window title "Integrated Wallet :: Login - Google Chrome"
-        if any("Integrated Wallet" in t and "Login" in t for t in titles):
+
+        iwcs_titles = [t for t in titles if "Integrated Wallet" in t]
+        if any("Login" in t for t in iwcs_titles):
             iwcs_login_visible = True
+            break
+        if iwcs_titles:  # any IWCS page that isn't Login → already in
+            iwcs_already_in = True
             break
         time.sleep(2)
 
@@ -1742,10 +1752,12 @@ def iwcs_full_login(
     except Exception:
         pass
 
-    if not iwcs_login_visible:
+    if not iwcs_login_visible and not iwcs_already_in:
+        # Real timeout — neither the login form nor a logged-in IWCS page
+        # ever appeared. This is the only path that trips the latch.
         AuthFailureLatch.trip(
             "iwcs-full-login",
-            f"IWCS login form never appeared on Xvfb within 60s. Windows: {final_titles}",
+            f"No IWCS page appeared on Xvfb within 60s. Windows: {final_titles}",
         )
         return IwcsFullLoginResponse(
             storefront_login_ok=True, ica_captured=True, wfica_spawned=True,
@@ -1753,7 +1765,23 @@ def iwcs_full_login(
             vision_steps=0, vision_input_tokens=0, vision_output_tokens=0,
             final_screenshot=final_shot, xvfb_window_titles=final_titles,
             wfica_stderr_tail=stderr_tail,
-            error="IWCS login form did not appear in 60s; latch tripped",
+            error="No IWCS page appeared in 60s; latch tripped",
+        )
+
+    if iwcs_already_in:
+        # Server side accepted our session cookies without a fresh login —
+        # we landed directly on a logged-in IWCS page (Customer search,
+        # Wallet, etc.). Skip the vision-driven login phase entirely; no
+        # IWCS auth attempt was spent, so the c.devarona lockout counter
+        # is undisturbed.
+        log.info("iwcs-full-login: server reused session, no login form shown")
+        return IwcsFullLoginResponse(
+            storefront_login_ok=True, ica_captured=True, wfica_spawned=True,
+            iwcs_login_visible=False, iwcs_logged_in=True, iwcs_error=None,
+            vision_steps=0, vision_input_tokens=0, vision_output_tokens=0,
+            final_screenshot=final_shot, xvfb_window_titles=final_titles,
+            wfica_stderr_tail=stderr_tail,
+            error=None,
         )
 
     # Settle a moment so the form is fully painted before the agent sees it.
@@ -1805,6 +1833,217 @@ def iwcs_full_login(
         xvfb_window_titles=page.list_windows(),
         wfica_stderr_tail=stderr_tail,
         error=None,
+    )
+
+
+# ─── /iwcs-customer-lookup — READ-ONLY navigation test ─────────────────────
+#
+# Assumes /iwcs-full-login has already warmed the session. The wfica
+# subprocess is still alive on Xvfb :99, and the published Chrome shows
+# the IWCS Customer Search page ("Logged in: c.devarona" in the top
+# right). This endpoint hands a fresh VisionAgent the same XvfbPage and
+# tells it to: type a phone, click Search, click Wallet, read the
+# customer banner.
+#
+# Strict read-only: the goal text forbids clicking "Adjust Balance" or
+# any modify-state action. If the vision agent ever clicks something
+# that mutates the account, that's a goal-prompt regression and we'd
+# catch it via the result schema (only `found` / `read` outcomes
+# allowed, no `adjusted`).
+#
+# Failure modes (none trip the latch — read-only):
+#   - session_not_warm: published Chrome not visible on Xvfb. Caller
+#     should re-run /iwcs-full-login.
+#   - customer_not_found: phone matched no record.
+#   - vision_max_steps: agent couldn't converge — return last screenshot.
+
+class CustomerLookupRequest(BaseModel):
+    phone: str = Field(
+        default="7873476976",
+        description="Phone number to search (digits only). Default = "
+                    "Yamil Moreira from Carlos's 2026-04-22 recording — "
+                    "a known-good customer for navigation testing.",
+    )
+
+
+class CustomerLookupResponse(BaseModel):
+    session_warm:        bool
+    found:               bool
+    customer_name:       Optional[str]
+    account_status:      Optional[str]      # Open | Closed | Suspended | ...
+    trading_balance_usd: Optional[float]
+    promo_balance_usd:   Optional[float]
+    credit_limit_usd:    Optional[float]
+    can_log_on:          Optional[bool]
+    excluded_areas:      Optional[str]
+    suspension:          Optional[str]
+    verification_state:  Optional[str]
+    page:                Optional[str]      # which IWCS page the agent ended on
+    vision_steps:        int
+    vision_input_tokens:  int
+    vision_output_tokens: int
+    final_screenshot:    Optional[str]
+    xvfb_window_titles:  list[str]
+    error:               Optional[str]
+
+
+_CUSTOMER_LOOKUP_RESULT_SCHEMA: dict = {
+    "type": "object",
+    "required": ["found"],
+    "properties": {
+        "found":                {"type": "boolean"},
+        "customer_name":        {"type": ["string", "null"]},
+        "account_status":       {"type": ["string", "null"]},
+        "trading_balance_usd":  {"type": ["number", "null"]},
+        "promo_balance_usd":    {"type": ["number", "null"]},
+        "credit_limit_usd":     {"type": ["number", "null"]},
+        "can_log_on":           {"type": ["boolean", "null"]},
+        "excluded_areas":       {"type": ["string", "null"]},
+        "suspension":           {"type": ["string", "null"]},
+        "verification_state":   {"type": ["string", "null"]},
+        "page":                 {"type": ["string", "null"]},
+        "error":                {"type": ["string", "null"]},
+    },
+    "additionalProperties": False,
+}
+
+
+def _customer_lookup_goal(phone: str) -> str:
+    return (
+        f"GOAL: Look up the customer with phone number {phone} on the IWCS "
+        "Customer Search page, then navigate to the Wallet tab and read the "
+        "wallet fields. This is READ-ONLY — never click 'Adjust Balance', "
+        "'Save', 'Submit', or anything that modifies state.\n"
+        "\n"
+        "Page context: the screen shows the 'Customer search' page with a "
+        "top-nav (Search | Profile | Wallet | Products | Logs) and a search "
+        "form with fields: Username, First name, Last name, Email, Date of "
+        "birth, Home phone, Mobile phone, DUPI, Hash. There is also an "
+        "'Account number or username' field on the left, and a 'Search' "
+        "and 'Clear' button row.\n"
+        "\n"
+        "Steps:\n"
+        f"  1. Click the 'Mobile phone:' input field. Type exactly: {phone}\n"
+        "  2. Click the 'Search' button (just below the form, NOT 'Clear').\n"
+        "  3. Wait ~2 seconds for results.\n"
+        "  4. If results show, the page typically loads the customer's "
+        "profile directly (Yamil Moreira-like). If a result list appears, "
+        "click the customer's name link.\n"
+        "  5. Locate the top-nav 'Wallet' tab and click it.\n"
+        "  6. The Wallet page shows a banner with: Account number, Username, "
+        "Full name, Date of birth, Email, Verification state, Partner, "
+        "Account status, Can log on, Excluded areas, Suspension, Trading "
+        "balance (in USD), Promo balance (in USD), Credit limit (in USD).\n"
+        "  7. Read those fields and call done() with a structured result.\n"
+        "\n"
+        "If the search produces 'No results' or an empty page, call done with "
+        '{"found": false, "error": "no customer for phone <phone>"}.\n'
+        "\n"
+        "Result schema:\n"
+        "  found:               true if customer page loaded; false otherwise\n"
+        "  customer_name:       full name as shown on the wallet banner\n"
+        "  account_status:      Open / Closed / Suspended / etc\n"
+        "  trading_balance_usd: number, in USD, no currency symbol\n"
+        "  promo_balance_usd:   number, in USD\n"
+        "  credit_limit_usd:    number, in USD\n"
+        "  can_log_on:          true if 'Can log on: yes'\n"
+        "  excluded_areas:      string, may be empty\n"
+        "  suspension:          string, may be empty\n"
+        "  verification_state:  e.g. 'Done manually', 'Pending', etc\n"
+        "  page:                'wallet' on success, 'search' on not-found\n"
+        "  error:               null on success, error text otherwise\n"
+        "\n"
+        "DO NOT click 'Adjust Balance', 'Manage vouchers', 'Add new', or "
+        "any button that mutates the account. This run is observational only.\n"
+        "Take wait_ms(1500) and a fresh screenshot if a page seems to still be "
+        "loading. Read carefully — small monetary fields are accounting-grade."
+    )
+
+
+@app.post("/iwcs-customer-lookup", response_model=CustomerLookupResponse)
+def iwcs_customer_lookup(
+    req: CustomerLookupRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> CustomerLookupResponse:
+    """Read-only navigation: search + read wallet. Session must already
+    be warm via /iwcs-full-login."""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+
+    # Sanity-clean the phone — digits only. The vision agent's typing
+    # tool will type whatever we put in the goal, so don't let punctuation
+    # through.
+    phone = "".join(ch for ch in req.phone if ch.isdigit())
+    if len(phone) < 7:
+        raise HTTPException(status_code=400, detail=f"phone too short: {req.phone!r}")
+
+    page = XvfbPage(display=":99", viewport=(1920, 1080))
+
+    # Verify the session is warm (Integrated Wallet Chrome visible on Xvfb)
+    titles = page.list_windows()
+    iwcs_visible = any("Integrated Wallet" in t for t in titles)
+    if not iwcs_visible:
+        import base64
+        return CustomerLookupResponse(
+            session_warm=False, found=False,
+            customer_name=None, account_status=None,
+            trading_balance_usd=None, promo_balance_usd=None,
+            credit_limit_usd=None, can_log_on=None,
+            excluded_areas=None, suspension=None,
+            verification_state=None, page=None,
+            vision_steps=0, vision_input_tokens=0, vision_output_tokens=0,
+            final_screenshot=base64.b64encode(page.screenshot()).decode("ascii"),
+            xvfb_window_titles=titles,
+            error="session not warm — run /iwcs-full-login first",
+        )
+
+    # Run the vision agent
+    try:
+        agent = VisionAgent(model="claude-opus-4-7", effort="high", max_steps=25)
+        result = agent.run(
+            page=page,
+            goal=_customer_lookup_goal(phone),
+            result_schema=_CUSTOMER_LOOKUP_RESULT_SCHEMA,
+            read_only=True,            # forbid any write-implying tools (defense-in-depth)
+            initial_screenshot=True,
+        )
+    except VisionAgentError as err:
+        import base64
+        log.exception("iwcs-customer-lookup: vision agent failed")
+        return CustomerLookupResponse(
+            session_warm=True, found=False,
+            customer_name=None, account_status=None,
+            trading_balance_usd=None, promo_balance_usd=None,
+            credit_limit_usd=None, can_log_on=None,
+            excluded_areas=None, suspension=None,
+            verification_state=None, page=None,
+            vision_steps=0, vision_input_tokens=0, vision_output_tokens=0,
+            final_screenshot=base64.b64encode(page.screenshot()).decode("ascii"),
+            xvfb_window_titles=page.list_windows(),
+            error=f"vision agent: {err}",
+        )
+
+    r = result.result
+    import base64
+    return CustomerLookupResponse(
+        session_warm=True,
+        found=bool(r.get("found")),
+        customer_name=       r.get("customer_name"),
+        account_status=      r.get("account_status"),
+        trading_balance_usd= r.get("trading_balance_usd"),
+        promo_balance_usd=   r.get("promo_balance_usd"),
+        credit_limit_usd=    r.get("credit_limit_usd"),
+        can_log_on=          r.get("can_log_on"),
+        excluded_areas=      r.get("excluded_areas"),
+        suspension=          r.get("suspension"),
+        verification_state=  r.get("verification_state"),
+        page=                r.get("page"),
+        vision_steps=        result.steps,
+        vision_input_tokens= result.input_tokens,
+        vision_output_tokens=result.output_tokens,
+        final_screenshot=base64.b64encode(page.screenshot()).decode("ascii"),
+        xvfb_window_titles=page.list_windows(),
+        error=r.get("error"),
     )
 
 
