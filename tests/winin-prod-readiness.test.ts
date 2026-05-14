@@ -360,6 +360,54 @@ describe('Scenario 4 — balance drift (strict-zero ε=$0.005)', () => {
 // Scenario 5 — Pattern B: /deposit throws → NEVER retry
 // ═══════════════════════════════════════════════════════════════════════════
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Scenario 6 — Preflight gate prevents stuck-approved rows (2026-05-14 fix)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Scenario 6 — preflight gate (avoids stuck-approved rows)', () => {
+  beforeEach(() => {
+    // No sidecar scripts — the test asserts the gate refuses BEFORE
+    // any sidecar call. If the graph reaches /verify, the fake fetch
+    // throws "no scripted response" and the test fails loudly.
+    const fetchImpl = makeFetch({
+      '/healthz': HEALTHZ_OK,   // healthz can be called; not the gate itself
+    });
+    testDriver = new CitrixSidecarDriver({
+      baseUrl: 'http://10.128.0.2:8080', token: 'test-token', fetchImpl,
+    });
+  });
+
+  it('refuses with operator_memo_unset when WININ_OPERATOR_MEMO is empty', async () => {
+    const result = await runWininDepositGraph({
+      candidate, operatorMemo: '', user, reasonNote,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('operator_memo_unset');
+    // Critical: graph never reached citrix_connect → /verify was never called →
+    // customer-store was never asked to flip.
+    expect(recordExecution).not.toHaveBeenCalled();
+  });
+
+  it('refuses when memo equals Carlos\'s personal nickname', async () => {
+    const result = await runWininDepositGraph({
+      candidate, operatorMemo: 'deal approved', user, reasonNote,
+    });
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('operator_memo_unset');
+    expect(result.reason).toContain('Carlos');
+  });
+
+  it('refuses on amount_over_cap during staged rollout', async () => {
+    process.env.WININ_MAX_DEPOSIT_CENTS = '1000';   // $10 cap
+    // candidate is $23 — over the cap
+    const result = await runGraph();
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('amount_over_cap');
+    expect(recordExecution).not.toHaveBeenCalled();
+    delete process.env.WININ_MAX_DEPOSIT_CENTS;
+  });
+});
+
 describe('Scenario 5 — Pattern B no-retry on execute failure', () => {
   let depositCallCount = 0;
 

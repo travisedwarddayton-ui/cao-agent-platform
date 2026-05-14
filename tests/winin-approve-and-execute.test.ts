@@ -16,6 +16,7 @@ import {
   mapDocToCandidate,
   buildGraphInput,
   runDepositGraphForProposal,
+  preflightCheck,
   DepositMappingError,
 } from '../src/winin/approve-and-execute.js';
 import { runWininDepositGraph } from '../src/winin/deposit-graph.js';
@@ -184,6 +185,55 @@ describe('buildGraphInput', () => {
   it('treats whitespace-only approvedNote as empty (falls back to defaultReason)', () => {
     const i = buildGraphInput({ ...validDoc, approvedNote: '   ' }, validUser);
     expect(i.reasonNote).toBe('ATH Movil 4/22/2026 1:00pm Devo');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// preflightCheck — pre-graph gate (avoids stuck-approved rows)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('preflightCheck', () => {
+  it('passes when WININ_OPERATOR_MEMO is set to a non-Carlos value', () => {
+    const r = preflightCheck(validDoc);
+    expect(r.ok).toBe(true);
+  });
+
+  it('refuses with operator_memo_unset when env is empty', () => {
+    delete process.env.WININ_OPERATOR_MEMO;
+    const r = preflightCheck(validDoc);
+    expect(r.ok).toBe(false);
+    expect(r.reasonCode).toBe('operator_memo_unset');
+  });
+
+  it('refuses when memo equals Carlos\'s personal nickname', () => {
+    process.env.WININ_OPERATOR_MEMO = 'deal approved';
+    const r = preflightCheck(validDoc);
+    expect(r.ok).toBe(false);
+    expect(r.reasonCode).toBe('operator_memo_unset');
+    expect(r.reason).toContain('Carlos');
+  });
+
+  it('refuses with amount_over_cap when WININ_MAX_DEPOSIT_CENTS is set below the deposit', () => {
+    process.env.WININ_MAX_DEPOSIT_CENTS = '1000';   // $10 cap
+    const r = preflightCheck({ ...validDoc, approvedAmount: 50 });  // $50 deposit
+    expect(r.ok).toBe(false);
+    expect(r.reasonCode).toBe('amount_over_cap');
+    delete process.env.WININ_MAX_DEPOSIT_CENTS;
+  });
+
+  it('passes when WININ_MAX_DEPOSIT_CENTS is unset (no cap)', () => {
+    delete process.env.WININ_MAX_DEPOSIT_CENTS;
+    const r = preflightCheck({ ...validDoc, approvedAmount: 1_000_000 });
+    expect(r.ok).toBe(true);
+  });
+
+  it('mirrors runGate by refusing on non-positive amount', () => {
+    const r = preflightCheck({
+      ...validDoc,
+      approvedAmount: null,
+      extracted: { ...validDoc.extracted, amount: 0 },
+    });
+    expect(r.ok).toBe(false);
   });
 });
 

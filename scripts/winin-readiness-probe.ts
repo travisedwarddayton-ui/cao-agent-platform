@@ -129,6 +129,36 @@ async function probePendingProposals(): Promise<ProbeResult> {
   }
 }
 
+async function probeStuckApprovedRows(): Promise<ProbeResult> {
+  // Surfaces stuck-approved rows — proposals that flipped to 'approved'
+  // but never reached executed/failed. Before the 2026-05-14 preflight
+  // fix, this could happen when the graph's gate failed mid-flow. With
+  // the preflight in place, this count should stay at 0; any rows here
+  // are either pre-fix legacy or genuine in-flight runs.
+  const token = process.env.WININ_WORKER_TOKEN;
+  if (!token) {
+    return expected(
+      'Stuck-approved row count',
+      'WININ_WORKER_TOKEN not set locally — skipping',
+    );
+  }
+  try {
+    const r = await fetchJson(`${CLOUD_RUN_URL}/api/winin/deposits?status=approved&limit=200`, {
+      headers: { 'X-Winin-Worker-Token': token },
+    });
+    if (r.status !== 200) return fail('Stuck-approved row count', `HTTP ${r.status}`);
+    const count = Array.isArray(r.body?.deposits) ? r.body.deposits.length : -1;
+    if (count === 0) return pass('Stuck-approved row count', '0 (clean)');
+    if (count > 0) return fail(
+      'Stuck-approved row count',
+      `${count} row(s) stuck at 'approved' — graph never reached terminal state. Investigate or /reject them.`,
+    );
+    return fail('Stuck-approved row count', 'unexpected response shape');
+  } catch (err: any) {
+    return fail('Stuck-approved row count', `transport error: ${err?.message ?? err}`);
+  }
+}
+
 async function probeAuditCollection(): Promise<ProbeResult> {
   // We can't read Mongo directly from outside the VPC, but the auditRowCount
   // in the health response confirms reachability + index integrity.
@@ -155,6 +185,7 @@ async function main(): Promise<void> {
   results.push(...await probeWininHealth());
   results.push(await probeAuditCollection());
   results.push(await probePendingProposals());
+  results.push(await probeStuckApprovedRows());
 
   const padLayer = Math.max(...results.map(r => r.layer.length));
   for (const r of results) {
