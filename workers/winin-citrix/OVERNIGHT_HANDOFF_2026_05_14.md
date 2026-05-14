@@ -47,6 +47,16 @@ Summary: 6 pass · 2 expected-blocker · 0 fail
 - Sidecar journal shows incoming traffic from `10.8.0.2` (VPC connector
   range) — Cloud Run → VPC → VM path is verifiably live.
 
+## Cloud Run revisions deployed tonight
+
+| Rev | Why | Status |
+|-----|-----|--------|
+| 00049-fkr | First TS deploy with sidecar driver code | rolled forward |
+| 00051-jdh | Added VPC connector + WININ_LIVE=true env | rolled forward |
+| 00052-82n | ESM `require` fix | rolled forward |
+| 00053-6gz | Sidecar handshake in /api/winin/health | rolled forward |
+| 00054-smb | **Current** — preflight gate prevents stuck-approved rows | **serving 100%** |
+
 ## Bugs found and fixed during dry-run (committed)
 
 ### #1: ESM `require is not defined`
@@ -71,6 +81,21 @@ Summary: 6 pass · 2 expected-blocker · 0 fail
   Route handlers push closures via `_pw_requests` queue and block on a
   private response queue. No asyncio. This also serializes Citrix ops
   naturally — one worker, one queue, no contention. Committed in `a520814`.
+
+### #4: Approve handler left rows stuck at 'approved' on gate failure
+- **Symptom (latent, not yet observed in prod):** if a human clicked
+  Approve while `WININ_OPERATOR_MEMO` was unset, the customer-store
+  row flipped to `approved` BEFORE the graph's `runGate` failed —
+  leaving the row in a state that needs `/reject` or env-fix +
+  `/execute` to clear.
+- **Cause:** the gate ran INSIDE the graph (correct for cron/retry
+  callers) but AFTER the Mongo flip (incorrect for HTTP callers).
+- **Fix:** added `preflightCheck(doc)` in `approve-and-execute.ts`,
+  mirroring runGate's conditions. Both `/approve` and `/execute`
+  handlers call it BEFORE invoking the graph. Returns 412 with
+  `activationBlocker: true` so the UI can distinguish "deferred
+  pending activation" from "rejected". `runGate` stays in the graph
+  as defense-in-depth for any non-HTTP caller. Committed in `e013f29`.
 
 ### #3: systemd `ProtectHome=true` hid Playwright's browser cache
 - **Symptom:** After #2 was fixed, `/verify` returned 500 with
