@@ -37,7 +37,7 @@ import {
   acquireOrConfirmOwnership,
   releaseCustomerLock,
 } from './audit_store.js';
-import { computeIdempotencyKey } from './idempotency.js';
+import { computeIdempotencyKey, formatNoteWithIdempotencyKey } from './idempotency.js';
 import {
   healthz,
   verifyCustomer,
@@ -86,6 +86,12 @@ const DepositState = Annotation.Root({
    *  threaded forward to executeDeposit so the sidecar types it into the
    *  IWCS Note. See idempotency.ts (`computeIdempotencyKey`). */
   idempotencyKey: Annotation<string | null>(),
+  /** The full Note string the bot actually typed into IWCS (reasonNote
+   *  with the [idempotencyKey] tag appended). Persisted to the audit
+   *  row by completeAudit so reconcile cron can substring-match against
+   *  IWCS-side notes without recomputing. Set in executeDepositNode
+   *  just before the sidecar call. */
+  iwcsNoteTyped:  Annotation<string | null>(),
   /** Unique id used as the lock-holder for the per-customer Mongo lock.
    *  Set in acquireLock, cleared in completeAudit after release. */
   runId:          Annotation<string | null>(),
@@ -372,36 +378,52 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
 // the audit trail rather than retrying blindly.
 
 async function executeDepositNode(s: State): Promise<Partial<State>> {
+  // Compose the IWCS Note: reasonNote with the [WININ-...] tag appended.
+  // The tag is what the reconcile cron (Phase D) will substring-match
+  // against IWCS Customer Logs to detect ghost-writes or crash-recovery
+  // candidates. If somehow idempotencyKey wasn't set (shouldn't happen —
+  // recordAuditPending guarantees it), fall back to the bare reasonNote
+  // so we still attempt the deposit; reconcile will flag the missing tag.
+  const noteToType =
+    s.idempotencyKey
+      ? formatNoteWithIdempotencyKey(s.reasonNote, s.idempotencyKey)
+      : (s.reasonNote ?? null);
+
   // Pattern B — single attempt, NO retry wrapper here. The transport-level
   // timeout is the only "give up after N ms" signal; any HTTP error means
   // we surface the ambiguity in the audit trail.
   let receipt: DepositReceipt;
   try {
     receipt = await executeDeposit({
-      phone:        s.candidate.customer_phone,
-      amount:       s.candidate.amount_cents / 100,
-      note:         s.reasonNote,
-      externalRef:  s.candidate.raw_email_id,
-      screenshot:   `exec_${s.candidate.raw_email_id}.png`,
+      phone:          s.candidate.customer_phone,
+      amount:         s.candidate.amount_cents / 100,
+      note:           noteToType,
+      externalRef:    s.candidate.raw_email_id,
+      idempotencyKey: s.idempotencyKey ?? undefined,
+      screenshot:     `exec_${s.candidate.raw_email_id}.png`,
     });
   } catch (err: any) {
     return {
-      outcome:    'failed',
-      reasonCode: 'iwcs_execute_failed',
-      reason:     `sidecar /deposit threw before producing a receipt — DO NOT retry. ` +
-                  `IWCS state is unknown (the write may or may not have landed). ` +
-                  `Operator must verify the customer balance in IWCS before any retry. ` +
-                  `Underlying error: ${err?.message ?? err}`,
+      outcome:       'failed',
+      reasonCode:    'iwcs_execute_failed',
+      iwcsNoteTyped: noteToType,
+      reason:        `sidecar /deposit threw before producing a receipt — DO NOT retry. ` +
+                     `IWCS state is unknown (the write may or may not have landed). ` +
+                     `Operator must verify the customer balance in IWCS before any retry. ` +
+                     `Underlying error: ${err?.message ?? err}`,
     };
   }
 
   // Persist the captured artifacts regardless of outcome — they're useful
-  // for forensic reconstruction even when error is set.
+  // for forensic reconstruction even when error is set. iwcsNoteTyped is
+  // what we BELIEVE was typed (the sidecar's vision agent honors whatever
+  // we pass as `note`); reconcile cron cross-checks IWCS-side reality.
   const captured: Partial<State> = {
     balanceBefore: receipt.balanceBefore,
     balanceAfter:  receipt.balanceAfter,
     ledgerRef:     receipt.ledgerRef,
     screenshotUri: receipt.evidencePath,
+    iwcsNoteTyped: noteToType,
   };
 
   if (receipt.error) {
@@ -596,6 +618,14 @@ async function completeAudit(s: State): Promise<Partial<State>> {
     balanceBefore:      s.balanceBefore,
     balanceAfter:       s.balanceAfter,
     screenshotUri:      s.screenshotUri,
+    // Ledger anchors (Phase A/C): what we typed into IWCS Notes and
+    // who populated this terminal state. 'in_flight' means the
+    // originating graph run got far enough to write the terminal
+    // outcome itself. crash_recovery / cron_reconcile values are set
+    // by the recovery node (Phase B) and reconcile cron (Phase D)
+    // respectively.
+    iwcsNoteTyped:      s.iwcsNoteTyped ?? undefined,
+    recoverySource:     'in_flight' as const,
   };
 
   let lastErr: any = null;

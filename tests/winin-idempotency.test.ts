@@ -219,3 +219,76 @@ describe('computeIdempotencyKey', () => {
     expect(isIdempotencyKey('WININ-20260514-abcdef123456')).toBe(true);      // canonical
   });
 });
+
+// ─── formatNoteWithIdempotencyKey / extractIdempotencyKey ───────────────────
+//
+// These are the bridge between the TS ledger and IWCS-side reality:
+// what we typed (formatNote) vs what we read back (extract). Both have
+// to be robust against the messy real-world inputs Carlos might
+// produce — extra spaces, manual annotations, etc.
+
+import {
+  formatNoteWithIdempotencyKey,
+  extractIdempotencyKey,
+} from '../src/winin/idempotency.js';
+
+describe('formatNoteWithIdempotencyKey', () => {
+  const key = 'WININ-20260514-abcdef123456';
+
+  it('appends the tag to a reason note with a single space separator', () => {
+    expect(formatNoteWithIdempotencyKey('ATH Movil 4/22/2026 821am', key))
+      .toBe('ATH Movil 4/22/2026 821am [WININ-20260514-abcdef123456]');
+  });
+
+  it('handles a null reason note (tag only)', () => {
+    expect(formatNoteWithIdempotencyKey(null, key))
+      .toBe('[WININ-20260514-abcdef123456]');
+  });
+
+  it('handles an empty reason note (tag only, no leading space)', () => {
+    expect(formatNoteWithIdempotencyKey('', key))
+      .toBe('[WININ-20260514-abcdef123456]');
+    expect(formatNoteWithIdempotencyKey('   ', key))
+      .toBe('[WININ-20260514-abcdef123456]');
+  });
+
+  it('is idempotent — calling twice does not double-append', () => {
+    const once  = formatNoteWithIdempotencyKey('reason', key);
+    const twice = formatNoteWithIdempotencyKey(once, key);
+    expect(twice).toBe(once);
+  });
+
+  it('does NOT double-append even if the tag is in the middle of an existing note', () => {
+    const annotated = `prefix [${key}] suffix`;
+    expect(formatNoteWithIdempotencyKey(annotated, key)).toBe(annotated);
+  });
+});
+
+describe('extractIdempotencyKey', () => {
+  it('extracts a key from the end of a note', () => {
+    expect(extractIdempotencyKey('reason text [WININ-20260514-abcdef123456]'))
+      .toBe('WININ-20260514-abcdef123456');
+  });
+
+  it('extracts a key from a bare-tag note', () => {
+    expect(extractIdempotencyKey('[WININ-20260514-abcdef123456]'))
+      .toBe('WININ-20260514-abcdef123456');
+  });
+
+  it('extracts even without surrounding brackets (defensive)', () => {
+    expect(extractIdempotencyKey('something WININ-20260514-abcdef123456 something else'))
+      .toBe('WININ-20260514-abcdef123456');
+  });
+
+  it('returns null for notes without a key', () => {
+    expect(extractIdempotencyKey('just a regular note')).toBeNull();
+    expect(extractIdempotencyKey('')).toBeNull();
+    expect(extractIdempotencyKey('[NOT-A-KEY-FORMAT]')).toBeNull();
+  });
+
+  it('roundtrips with formatNoteWithIdempotencyKey', () => {
+    const key = 'WININ-20260514-abcdef123456';
+    const composed = formatNoteWithIdempotencyKey('canonical reason', key);
+    expect(extractIdempotencyKey(composed)).toBe(key);
+  });
+});

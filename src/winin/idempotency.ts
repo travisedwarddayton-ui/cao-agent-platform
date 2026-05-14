@@ -96,6 +96,44 @@ export function isIdempotencyKey(s: string): boolean {
   return /^WININ-\d{8}-[0-9a-f]{12}$/.test(s);
 }
 
+/**
+ * Compose an IWCS Note string that combines the human-readable canonical
+ * reason with the machine-grepable idempotency key in `[brackets]`.
+ *
+ * Examples:
+ *   formatNoteWithIdempotencyKey('ATH Movil 4/22/2026 821am Devo',
+ *                                'WININ-20260514-abc123def456')
+ *     → 'ATH Movil 4/22/2026 821am Devo [WININ-20260514-abc123def456]'
+ *
+ *   formatNoteWithIdempotencyKey(null, 'WININ-20260514-abc123def456')
+ *     → '[WININ-20260514-abc123def456]'
+ *
+ * Idempotent — if the note already contains the bracketed key, returns
+ * the input unchanged. Lets us safely re-compose on retry without
+ * accumulating `[key][key][key]` tails.
+ */
+export function formatNoteWithIdempotencyKey(
+  reasonNote:     string | null,
+  idempotencyKey: string,
+): string {
+  const tag = `[${idempotencyKey}]`;
+  if (reasonNote && reasonNote.includes(tag)) {
+    return reasonNote;
+  }
+  const reason = (reasonNote ?? '').trim();
+  return reason ? `${reason} ${tag}` : tag;
+}
+
+/**
+ * Extract a WININ-... idempotency key from an IWCS Note string. Returns
+ * null if no canonical key is found. Used by the reconcile cron
+ * (Phase D) to match an IWCS row back to a ledger row.
+ */
+export function extractIdempotencyKey(note: string): string | null {
+  const m = note.match(/\bWININ-\d{8}-[0-9a-f]{12}\b/);
+  return m ? m[0] : null;
+}
+
 export interface IdempotencyDecision {
   /** True if this is a new candidate that should be forwarded. */
   forward: boolean;

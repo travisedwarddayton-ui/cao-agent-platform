@@ -206,11 +206,18 @@ describe('Happy path — full graph traversal', () => {
     expect(healthz).toHaveBeenCalledTimes(1);
     expect(verifyCustomer).toHaveBeenCalledWith('939-555-1234');
     expect(executeDeposit).toHaveBeenCalledTimes(1);
+    // The Note now carries the appended [WININ-...] idempotency-key tag
+    // so the reconcile cron (Phase D) can substring-match IWCS-side
+    // notes back to the originating ledger row. The bare reason text
+    // is still the prefix — human readers see both.
     expect(executeDeposit).toHaveBeenCalledWith(expect.objectContaining({
       phone:        '939-555-1234',
       amount:       4,
-      note:         validReasonNote,
+      note:         expect.stringMatching(
+        new RegExp(`^${validReasonNote.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')} \\[WININ-\\d{8}-[0-9a-f]{12}\\]$`),
+      ),
       externalRef:  'msg-abc',
+      idempotencyKey: expect.stringMatching(/^WININ-\d{8}-[0-9a-f]{12}$/),
     }));
   });
 
@@ -483,12 +490,18 @@ describe('Node 5 — verifyCustomer', () => {
 describe('Node 6 — executeDeposit', () => {
   it('passes through the email-derived fields to the sidecar', async () => {
     await runHappyPath();
+    // After Phase C: the note is the canonical reason with the
+    // [WININ-...] tag appended, and idempotencyKey is passed through
+    // for the sidecar's future use (Phase B /find-deposit).
     expect(executeDeposit).toHaveBeenCalledWith({
-      phone:        '939-555-1234',
-      amount:       4,
-      note:         validReasonNote,
-      externalRef:  'msg-abc',
-      screenshot:   'exec_msg-abc.png',
+      phone:          '939-555-1234',
+      amount:         4,
+      note:           expect.stringMatching(
+        new RegExp(`^${validReasonNote.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')} \\[WININ-\\d{8}-[0-9a-f]{12}\\]$`),
+      ),
+      externalRef:    'msg-abc',
+      idempotencyKey: expect.stringMatching(/^WININ-\d{8}-[0-9a-f]{12}$/),
+      screenshot:     'exec_msg-abc.png',
     });
   });
 

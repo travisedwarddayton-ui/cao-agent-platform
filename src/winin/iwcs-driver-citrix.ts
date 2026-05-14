@@ -195,12 +195,18 @@ export class CitrixSidecarDriver implements IwcsDriver {
 
   async executeDeposit(args: ExecuteDepositArgs): Promise<DepositReceipt> {
     return this.request<DepositReceipt>('POST', '/deposit', {
-      phone:        args.phone,
-      amount:       args.amount,
-      note:         args.note,
-      externalRef:  args.externalRef,
-      maxAmount:    args.maxAmount,
-      screenshot:   args.screenshot,
+      phone:            args.phone,
+      amount:           args.amount,
+      note:             args.note,
+      externalRef:      args.externalRef,
+      // Cross-system idempotency key — currently informational on the
+      // sidecar side (TS embeds it in `note` for the human-readable
+      // tag). The sidecar will start consuming it once Phase B lands
+      // /find-deposit / /list-recent-deposits, which need to look up
+      // IWCS rows by this exact key.
+      idempotency_key:  args.idempotencyKey,
+      maxAmount:        args.maxAmount,
+      screenshot:       args.screenshot,
     });
   }
 
