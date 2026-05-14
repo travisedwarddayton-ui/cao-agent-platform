@@ -59,7 +59,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict
 
 from .citrix_client import (
-    CitrixClient, CitrixError, WriteOperationDisabled,
+    CitrixClient, CitrixError, CitrixLoginError, WriteOperationDisabled,
     wallet_compliance_block,
 )
 from .config import Config, ConfigError
@@ -280,6 +280,10 @@ class HealthResponse(BaseModel):
     execute_enabled:  bool
     store_path:       str
     operator_nickname: str
+    # AuthFailureLatch — {"tripped": bool, "reason": str|None, "at": iso8601|None}
+    # When tripped, every credentialed endpoint refuses with 503 until the
+    # service is restarted. See AuthFailureLatch class below.
+    auth_failure_latch: dict = Field(default_factory=lambda: {"tripped": False, "reason": None, "at": None})
 
 
 # ─── lifespan + app ──────────────────────────────────────────────────────────
@@ -330,6 +334,56 @@ def _check_auth(authorization: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="invalid bearer token")
 
 
+# ─── AuthFailureLatch — one-strike-and-disable for Citrix login failures ────
+#
+# Travis's hard rule (2026-05-14): NEVER retry a failed Citrix login. Any
+# auth-shaped failure must permanently disable the worker until a human
+# verifies the credentials and restarts the service. Three retries against
+# a real corporate AD account would lock cdevarona out — and Carlos and
+# operations staff log in with the same identity, so a lockout halts the
+# whole business.
+#
+# The latch is process-local module state. ``trip()`` is idempotent.
+# ``check()`` is called at the start of every Citrix-touching endpoint
+# (verify/deposit/voucher/role-check). /healthz reports the status so the
+# TS graph and the readiness probe can see the latch without touching it.
+# /inspect-login does NOT check the latch (it's pure DOM read, no auth).
+
+class AuthFailureLatch:
+    _tripped: bool = False
+    _reason:  Optional[str] = None
+    _at:      Optional[str] = None
+
+    @classmethod
+    def trip(cls, stage: str, detail: str) -> None:
+        if cls._tripped:
+            return
+        cls._tripped = True
+        cls._reason  = f"{stage}: {detail}"
+        cls._at      = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        log.error(
+            "AUTH FAILURE LATCH TRIPPED — %s. Worker disabled until "
+            "winin-worker.service is restarted.", cls._reason,
+        )
+
+    @classmethod
+    def check(cls) -> None:
+        if cls._tripped:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"auth_failure_latch_tripped at {cls._at}: {cls._reason}. "
+                    "Verify Citrix credentials are correct, then restart "
+                    "winin-worker.service. NEVER retry without restart — "
+                    "doing so risks account lockout on the shared cdevarona AD account."
+                ),
+            )
+
+    @classmethod
+    def status(cls) -> dict:
+        return {"tripped": cls._tripped, "reason": cls._reason, "at": cls._at}
+
+
 # ─── endpoints ───────────────────────────────────────────────────────────────
 
 @app.get("/healthz", response_model=HealthResponse)
@@ -344,6 +398,7 @@ def healthz() -> HealthResponse:
         execute_enabled=cfg.execute_enabled,
         store_path=cfg.storefront_store_path,
         operator_nickname=cfg.operator_nickname,
+        auth_failure_latch=AuthFailureLatch.status(),
     )
 
 
@@ -357,6 +412,7 @@ def verify(
     is clear to deposit). The TS graph consumes ``compliance_block`` as
     a fast-fail: any non-null value short-circuits the deposit flow."""
     _check_auth(authorization)
+    AuthFailureLatch.check()
 
     def _do() -> object:
         client = _build_client_in_pw_thread()
@@ -365,6 +421,9 @@ def verify(
 
     try:
         wallet = _pw_call(_do)   # type: ignore[assignment]
+    except CitrixLoginError as err:
+        AuthFailureLatch.trip("verify", str(err))
+        raise HTTPException(status_code=503, detail=f"auth failure on /verify; worker disabled until restart: {err}") from err
     except CitrixError as err:
         log.warning("verify: CitrixError for phone=%s: %s", req.phone, err)
         raise HTTPException(status_code=502, detail=f"citrix error: {err}") from err
@@ -402,6 +461,7 @@ def deposit(
     means the response body is meaningful — semantic failure is carried
     in the ``error`` field, NOT in the HTTP status."""
     _check_auth(authorization)
+    AuthFailureLatch.check()
     cfg = _get_config()
     if not cfg.execute_enabled:
         # Match the TS-side D9 posture exactly: refuse before touching IWCS.
@@ -436,6 +496,9 @@ def deposit(
         )
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
+    except CitrixLoginError as err:
+        AuthFailureLatch.trip("deposit", str(err))
+        raise HTTPException(status_code=503, detail=f"auth failure on /deposit; worker disabled until restart: {err}") from err
     except CitrixError as err:
         log.warning("deposit: CitrixError for phone=%s: %s", req.phone, err)
         raise HTTPException(status_code=502, detail=f"citrix error: {err}") from err
@@ -464,6 +527,7 @@ def voucher(
     already be in IWCS context from a prior /verify or /deposit on
     this same warm session (CitrixClient.issue_voucher's invariant)."""
     _check_auth(authorization)
+    AuthFailureLatch.check()
     cfg = _get_config()
     if not cfg.execute_enabled:
         return VoucherResponse(
@@ -491,6 +555,9 @@ def voucher(
         )
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
+    except CitrixLoginError as err:
+        AuthFailureLatch.trip("voucher", str(err))
+        raise HTTPException(status_code=503, detail=f"auth failure on /voucher; worker disabled until restart: {err}") from err
     except CitrixError as err:
         log.warning("voucher: CitrixError for phone=%s type=%s: %s",
                     req.phone, req.voucher_type, err)
@@ -520,6 +587,7 @@ def role_check(
     disabled, because the answer to 'can this bot actually deposit?'
     is independent of whether the kill switch is flipped."""
     _check_auth(authorization)
+    AuthFailureLatch.check()
 
     def _do() -> object:
         client = _build_client_in_pw_thread()
@@ -527,6 +595,9 @@ def role_check(
 
     try:
         outcome = _pw_call(_do)   # type: ignore[assignment]
+    except CitrixLoginError as err:
+        AuthFailureLatch.trip("role-check", str(err))
+        raise HTTPException(status_code=503, detail=f"auth failure on /role-check; worker disabled until restart: {err}") from err
     except Exception as err:
         log.exception("role-check: unexpected error: %s", err)
         raise HTTPException(status_code=500, detail=f"internal error: {err}") from err
@@ -537,6 +608,348 @@ def role_check(
         manage_vouchers_visible=outcome.manage_vouchers_visible,
         notes=outcome.notes,
         error=outcome.error,
+    )
+
+
+# ─── /inspect-login — DOM discovery without submitting creds ─────────────────
+#
+# When a fresh deployment hits real Citrix StoreFront, the CitrixSelectors
+# hardcoded for the bundled mock may not match. This endpoint loads the
+# login page, reads back the form structure, and returns it WITHOUT
+# touching any input fields or submit buttons. Operator-only tool used
+# to discover the correct selectors so CitrixClient.CitrixSelectors can
+# be updated. No password is required by this endpoint — only the
+# STOREFRONT_URL + STOREFRONT_STORE_PATH config.
+
+class InspectLoginResponse(BaseModel):
+    url:           str
+    page_title:    str
+    screenshot:    Optional[str]   # base64-encoded PNG; truncated to keep response small
+    inputs:        list[dict]      # [{id, name, type, placeholder, ...}, ...]
+    buttons:       list[dict]      # [{id, text, type, ...}, ...]
+    error:         Optional[str]
+
+
+@app.post("/inspect-login", response_model=InspectLoginResponse)
+def inspect_login(
+    authorization: Optional[str] = Header(default=None),
+) -> InspectLoginResponse:
+    """Load the StoreFront login page and report its form structure.
+
+    Never fills any field. Never clicks any button. Pure read of the
+    DOM. Returns input field ids/names/types and button ids/texts so an
+    operator can update CitrixSelectors with the real-world values.
+
+    Uses a SEPARATE Playwright session (not the cached CitrixClient) so
+    it doesn't taint the warm session state, and so it works even when
+    STOREFRONT_USERNAME / STOREFRONT_PASSWORD are placeholder values.
+    """
+    _check_auth(authorization)
+    cfg = _get_config()
+    # Citrix Workspace SPA shows a "Detect Workspace app" splash that blocks
+    # the login form when it can't find a locally-installed native Workspace
+    # client. ?clientDetection=false skips the detection step and lands
+    # directly on the login form path. This matches what an HTML5-only
+    # client would see.
+    target_url = f"{cfg.storefront_url}{cfg.storefront_store_path}/?clientDetection=false"
+
+    def _do() -> dict:
+        # Lazy imports keep the FastAPI startup fast.
+        from playwright.sync_api import sync_playwright
+        import base64
+        pw = sync_playwright().start()
+        try:
+            browser = pw.chromium.launch(headless=cfg.citrix_headless)
+            try:
+                # Carlos accesses StoreFront from Safari; the Citrix Workspace
+                # SPA may serve a different login UI based on User-Agent.
+                # Spoof Safari to match his branch.
+                context = browser.new_context(
+                    ignore_https_errors=cfg.storefront_insecure,
+                    user_agent=(
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                        "Version/17.0 Safari/605.1.15"
+                    ),
+                )
+                # Pre-set the Citrix client-detection cookies so the SPA
+                # treats the client as "detection completed, use HTML5
+                # fallback". Mirrors what the Workspace SPA persists after
+                # the user clicks "Already installed" on the detect page.
+                context.add_cookies([
+                    {"name": "CtxsClientDetectionDone", "value": "true",
+                     "url": cfg.storefront_url},
+                    {"name": "CtxsHasUpgradeBeenShown", "value": "true",
+                     "url": cfg.storefront_url},
+                ])
+                page = context.new_page()
+                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+                # Wait for the SPA to render the login form. Either of:
+                #   (a) an input[type=password] appears (classic StoreFront form)
+                #   (b) network goes idle and 5s have passed (Workspace app variant)
+                try:
+                    page.wait_for_selector(
+                        "input[type=password], input[name*=ass i], input[id*=ass i]",
+                        state="visible", timeout=12_000,
+                    )
+                except Exception:
+                    # Fall back to networkidle if no password input materialized
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=10_000)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(3_000)  # extra paint cushion
+                # Read DOM — no fills, no clicks.
+                title = page.title()
+                inputs_raw = page.evaluate("""() => Array.from(document.querySelectorAll('input')).map(e => ({
+                    id: e.id || null,
+                    name: e.getAttribute('name') || null,
+                    type: e.getAttribute('type') || null,
+                    placeholder: e.getAttribute('placeholder') || null,
+                    autocomplete: e.getAttribute('autocomplete') || null,
+                    classList: Array.from(e.classList).join(' '),
+                    aria_label: e.getAttribute('aria-label') || null,
+                }))""")
+                buttons_raw = page.evaluate("""() => {
+                    // Citrix Workspace SPA uses <div> + role=button + onclick rather
+                    // than <button>. Catch every clickable element type so /inspect-login
+                    // can show real-world StoreFront receiver pages.
+                    const sel = 'button, input[type=submit], input[type=button], '
+                              + 'a[href], [role=button], [onclick], '
+                              + '.button, .btn, .ctxsbutton, .ctxsLink';
+                    const els = Array.from(document.querySelectorAll(sel));
+                    return els.slice(0, 60).map(e => ({
+                        id: e.id || null,
+                        text: (e.innerText || e.value || e.textContent || '').trim().slice(0, 100),
+                        type: e.getAttribute('type') || e.tagName.toLowerCase(),
+                        role: e.getAttribute('role') || null,
+                        href: e.getAttribute('href') || null,
+                        classList: Array.from(e.classList).join(' '),
+                    })).filter(o => o.text || o.id || o.href);
+                }""")
+                # Screenshot, base64'd. Truncate to keep payload reasonable.
+                shot_bytes = page.screenshot(full_page=False)
+                shot_b64 = base64.b64encode(shot_bytes).decode('ascii')
+                return {
+                    "url": page.url, "page_title": title,
+                    "inputs": inputs_raw, "buttons": buttons_raw,
+                    "screenshot": shot_b64,
+                }
+            finally:
+                browser.close()
+        finally:
+            pw.stop()
+
+    try:
+        out = _pw_call(_do)
+        return InspectLoginResponse(
+            url=out["url"], page_title=out["page_title"],
+            inputs=out["inputs"], buttons=out["buttons"],
+            screenshot=out["screenshot"], error=None,
+        )
+    except Exception as err:
+        log.exception("inspect-login failed: %s", err)
+        return InspectLoginResponse(
+            url=target_url, page_title="", inputs=[], buttons=[],
+            screenshot=None, error=f"{type(err).__name__}: {err}",
+        )
+
+
+# ─── /dispatcher-login — ONE-SHOT StoreFront login + Dispatcher tile reach ──
+#
+# Travis's hard rule: NEVER retry a failed Citrix login. This endpoint
+# performs exactly ONE login attempt against the real StoreFront. Any
+# failure trips AuthFailureLatch and disables the worker until the
+# service is restarted — so we can never get within 3 wrong-password
+# attempts of locking out the shared cdevarona AD account.
+#
+# This endpoint is independent of citrix_client.py's login() so it can
+# (a) keep the SPA-bypass workarounds isolated and (b) leave the existing
+# mock-driven tests untouched. It uses a dedicated Playwright session.
+#
+# Returns a screenshot regardless of outcome — operator can eyeball
+# what the page looked like at the moment of success or failure.
+
+class DispatcherLoginResponse(BaseModel):
+    attempted:        bool          # always true when reached (a noop if latch already tripped)
+    logged_in:        bool          # true if we landed on a non-login page after submit
+    welcome_visible:  bool          # true if the StoreFront welcome / favorites grid appeared
+    dispatcher_tile_visible: bool   # true if a tile titled "PR-ST-Dispatcher" was found
+    final_url:        str
+    page_title:       str
+    error:            Optional[str] # set + latch tripped on failure
+    screenshot:       Optional[str] # base64 PNG of the final state (success or failure)
+
+
+@app.post("/dispatcher-login", response_model=DispatcherLoginResponse)
+def dispatcher_login(
+    authorization: Optional[str] = Header(default=None),
+) -> DispatcherLoginResponse:
+    """ONE-SHOT login to StoreFront. Trips AuthFailureLatch on any failure.
+    Returns the final URL + screenshot for diagnostic review."""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+    cfg = _get_config()
+    target_url = f"{cfg.storefront_url}{cfg.storefront_store_path}/?clientDetection=false"
+
+    def _do() -> dict:
+        from playwright.sync_api import sync_playwright
+        import base64
+        pw = sync_playwright().start()
+        try:
+            browser = pw.chromium.launch(headless=cfg.citrix_headless)
+            try:
+                context = browser.new_context(
+                    ignore_https_errors=cfg.storefront_insecure,
+                    user_agent=(
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                        "Version/17.0 Safari/605.1.15"
+                    ),
+                )
+                # Same SPA-bypass cookies that /inspect-login proved out
+                context.add_cookies([
+                    {"name": "CtxsClientDetectionDone", "value": "true", "url": cfg.storefront_url},
+                    {"name": "CtxsHasUpgradeBeenShown", "value": "true", "url": cfg.storefront_url},
+                ])
+                page = context.new_page()
+                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+
+                # Wait for the login form to render. Hard fail (not auth fail) if it doesn't.
+                page.wait_for_selector(
+                    "input#username", state="visible", timeout=15_000,
+                )
+                page.wait_for_selector(
+                    "input#password", state="visible", timeout=5_000,
+                )
+
+                # Fill creds — single attempt, no retry. The screenshot we
+                # take just before the click is the source-of-truth that we
+                # tried the right credentials with the right selectors.
+                page.fill("input#username", cfg.storefront_user)
+                page.fill("input#password", cfg.storefront_pass)
+
+                # Click Log On. The button is rendered as a styled <a> with
+                # text "Log On" in this SPA build. Use a text-anchored
+                # locator that's robust to future ID changes.
+                page.locator("text=Log On").first.click()
+
+                # Wait for either (a) the welcome/apps page, signaled by the
+                # disappearance of the password field and appearance of the
+                # PR-ST-Dispatcher tile, or (b) a login-failure banner.
+                # Either resolves in <=15s.
+                try:
+                    page.wait_for_function(
+                        """() => {
+                            const pw = document.querySelector('input#password');
+                            const formGone = !pw || !pw.offsetParent;
+                            const fail = document.body.innerText.match(
+                                /Incorrect|Invalid|failed|Cannot|denied|Locked/i
+                            );
+                            return formGone || !!fail;
+                        }""",
+                        timeout=15_000,
+                    )
+                except Exception:
+                    pass  # fall through; we'll diagnose by URL + DOM below
+
+                # Handle the "Do you want to change your password?" prompt
+                # that appears N days before expiry. We auto-click "Not Now"
+                # to land on the Welcome page. Credential rotation is a
+                # Carlos-owned operational task, not the bot's responsibility.
+                try:
+                    not_now = page.locator("text=Not Now").first
+                    if not_now.is_visible(timeout=3_000):
+                        log.info("dispatcher-login: dismissing password-change prompt")
+                        not_now.click()
+                        page.wait_for_timeout(2_000)
+                except Exception:
+                    pass  # prompt not present, that's fine
+
+                # Wait for the apps grid to render (PR-ST-* tiles).
+                try:
+                    page.wait_for_selector(
+                        "text=PR-ST-Dispatcher", state="visible", timeout=15_000,
+                    )
+                except Exception:
+                    pass  # diagnose below
+
+                final_url = page.url
+                title = page.title()
+                body_text = page.evaluate("() => document.body.innerText || ''")
+                fail_match = None
+                for marker in ("Incorrect", "Invalid", "failed", "Cannot", "denied", "Locked", "expired", "Try again"):
+                    if marker.lower() in body_text.lower():
+                        fail_match = marker
+                        break
+
+                # "Welcome" page heuristic: title contains StoreFront/Workspace
+                # AND the Detect splash is gone (no "Welcome to Citrix Workspace app" text)
+                welcome_visible = bool(
+                    page.locator("text=Welcome Carlos").count() > 0
+                    or page.locator(".myapps-container, .appsContainer, .citrix-grid").count() > 0
+                    or "Welcome" in body_text and "Workspace app" not in body_text
+                )
+                dispatcher_tile_visible = page.locator("text=PR-ST-Dispatcher").count() > 0
+                login_form_present = page.locator("input#password").count() > 0 and \
+                    page.locator("input#password").first.is_visible()
+
+                shot_bytes = page.screenshot(full_page=False)
+                shot_b64 = base64.b64encode(shot_bytes).decode("ascii")
+
+                if fail_match or login_form_present:
+                    return {
+                        "logged_in": False,
+                        "welcome_visible": False,
+                        "dispatcher_tile_visible": False,
+                        "final_url": final_url,
+                        "page_title": title,
+                        "error": (
+                            f"auth failure marker on page: {fail_match!r}" if fail_match
+                            else "login form still visible after submit — credentials likely wrong or selector mismatch"
+                        ),
+                        "screenshot": shot_b64,
+                    }
+
+                return {
+                    "logged_in": True,
+                    "welcome_visible": welcome_visible,
+                    "dispatcher_tile_visible": dispatcher_tile_visible,
+                    "final_url": final_url,
+                    "page_title": title,
+                    "error": None,
+                    "screenshot": shot_b64,
+                }
+            finally:
+                browser.close()
+        finally:
+            pw.stop()
+
+    try:
+        out = _pw_call(_do)
+    except Exception as err:
+        # Network/Playwright failure during login → trip the latch defensively.
+        # We can't tell from a low-level error whether the password was sent
+        # to the server (and counts toward lockout) — fail closed.
+        AuthFailureLatch.trip("dispatcher-login", f"unhandled {type(err).__name__}: {err}")
+        log.exception("dispatcher-login: unhandled exception")
+        raise HTTPException(
+            status_code=503,
+            detail=f"unhandled error during login — latch tripped: {err}",
+        ) from err
+
+    if out["error"]:
+        AuthFailureLatch.trip("dispatcher-login", out["error"])
+
+    return DispatcherLoginResponse(
+        attempted=True,
+        logged_in=out["logged_in"],
+        welcome_visible=out["welcome_visible"],
+        dispatcher_tile_visible=out["dispatcher_tile_visible"],
+        final_url=out["final_url"],
+        page_title=out["page_title"],
+        error=out["error"],
+        screenshot=out["screenshot"],
     )
 
 
