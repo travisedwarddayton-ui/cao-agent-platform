@@ -410,7 +410,15 @@ export const listRecentDeposits = (opts: { sinceDays: number }) => resolveIwcsDr
 // is uniquely diagnostic — that selector only appears on the IWCS login
 // form, so the message can't be confused with a generic 500.
 
-const LOGGED_OUT_SIGNATURE = /waiting for locator\(["']#username["']\)|Page\.fill: Timeout.*#username/;
+// The three distinct sidecar-session-needs-relogin signatures we recognize:
+//   1. Old CitrixClient (Chrome-page) path was hung on the StoreFront login
+//      form (#username locator).
+//   2. The new XvfbPage/VisionAgent /verify rewrite returns 503 with
+//      "IWCS session not warm" when the Xvfb session hasn't been
+//      established yet (post-restart or post-StoreFront-cookie-expiry).
+//   3. The original Page.fill timeout signature, kept as a fallback for
+//      any code path still using CitrixClient.
+const LOGGED_OUT_SIGNATURE = /waiting for locator\(["']#username["']\)|Page\.fill: Timeout.*#username|IWCS session not warm/;
 const AUTH_LATCH_SIGNATURE = /auth_failure_latch_tripped/;
 
 /** Returns true iff the error's message indicates the sidecar's Citrix

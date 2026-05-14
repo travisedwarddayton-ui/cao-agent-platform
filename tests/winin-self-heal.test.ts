@@ -86,6 +86,16 @@ describe('isLoggedOutSignature', () => {
     expect(isLoggedOutSignature(alt)).toBe(true);
   });
 
+  it('matches the XvfbPage/VisionAgent "IWCS session not warm" signature', () => {
+    // The /verify rewrite returns 503 with this detail when the Xvfb
+    // session hasn't been established yet. Same recovery action (call
+    // /iwcs-full-login), so we treat it as logged-out for self-heal.
+    const sidecarErr = new Error(
+      'sidecar /verify: HTTP 503 {"detail":"IWCS session not warm — call /iwcs-full-login first (windows=[])"}',
+    );
+    expect(isLoggedOutSignature(sidecarErr)).toBe(true);
+  });
+
   it('does NOT match a generic 500 without the locator signature', () => {
     const generic500 = new Error('sidecar /verify: HTTP 500 {"detail":"internal error: division by zero"}');
     expect(isLoggedOutSignature(generic500)).toBe(false);
