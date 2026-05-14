@@ -1,0 +1,230 @@
+// approve-and-execute — the bridge from WininDepositDoc to DepositCandidate.
+//
+// Server route tests would require spinning up Express + Mongo; we test
+// the pure mapping + graph-invocation in isolation so the route handler
+// itself is reduced to one-liners that delegate to functions whose
+// contracts these tests pin down.
+
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Mock } from 'vitest';
+
+vi.mock('../src/winin/deposit-graph.js', () => ({
+  runWininDepositGraph: vi.fn(),
+}));
+
+import {
+  mapDocToCandidate,
+  buildGraphInput,
+  runDepositGraphForProposal,
+  DepositMappingError,
+} from '../src/winin/approve-and-execute.js';
+import { runWininDepositGraph } from '../src/winin/deposit-graph.js';
+import type { WininDepositDoc } from '../src/winin/store.js';
+
+// ─── Fixtures ──────────────────────────────────────────────────────────────
+
+/** Canonical doc the parser would produce for an ATH-Móvil deposit
+ *  email — the typed source enum is recovered by the source-router
+ *  re-running on emailFrom (the only stable source identifier on the
+ *  stored doc). */
+const validDoc: WininDepositDoc = {
+  _id:          'winin-msg-abc',
+  emailId:      'msg-abc',
+  emailFrom:    'info@notifications.evertecinc.com',
+  emailSubject: 'Pedro Ithier-(787) 503-4109 te pagó $50.00',
+  receivedAt:   new Date('2026-04-22T17:00:00Z'),
+
+  extracted: {
+    customerName:   'Pedro Ithier',
+    phone:          '7875034109',
+    amount:         50.00,
+    promoCode:      null,
+    isFirstDeposit: false,
+    rawMessage:     'raw email body',
+    source:         'ATH Movil',           // IWCS-label form (NOT the enum form)
+    defaultReason:  'ATH Movil 4/22/2026 1:00pm Devo',
+  },
+  wallet: {
+    phone:       '7875034109',
+    customer:    null,
+    balance:     null,
+    lookedUpAt:  new Date('2026-04-22T17:00:00Z'),
+  },
+  match: { overall: 'unverified', nameMatch: false, phoneFound: false, notes: null },
+
+  status:     'approved',
+  createdAt:  new Date('2026-04-22T17:00:00Z'),
+  updatedAt:  new Date('2026-04-22T17:00:30Z'),
+
+  approvedAt:        new Date('2026-04-22T17:00:30Z'),
+  approvedBy:        'user-carlos',
+  approvedAmount:    null,                 // Carlos didn't override the parsed value
+  approvedNote:      null,
+  rejectedAt:        null,
+  rejectedBy:        null,
+  rejectionReason:   null,
+  execution:         null,
+  evidenceScreenshots: [],
+};
+
+const validUser = { userId: 'u-1', name: 'Carlos D.', email: 'carlos@winpr.example' };
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  process.env.WININ_OPERATOR_MEMO = 'bot-approved-1';
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// mapDocToCandidate
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('mapDocToCandidate', () => {
+  it('produces a valid DepositCandidate for an ATH-Móvil doc', () => {
+    const c = mapDocToCandidate(validDoc);
+    expect(c).toEqual({
+      customer_name:   'Pedro Ithier',
+      customer_phone:  '7875034109',
+      customer_email:  'info@notifications.evertecinc.com',
+      source:          'ATH-Móvil',
+      amount_cents:    5000,
+      transaction_ref: 'msg-abc',
+      raw_email_id:    'msg-abc',
+    });
+  });
+
+  it('recovers the typed DepositSource from emailFrom (not from extracted.source)', () => {
+    // extracted.source is the IWCS label "ATH Movil"; the source-router
+    // must re-derive 'ATH-Móvil' from the From header.
+    const c = mapDocToCandidate(validDoc);
+    expect(c.source).toBe('ATH-Móvil');
+  });
+
+  it('prefers approvedAmount over extracted.amount when set', () => {
+    const c = mapDocToCandidate({ ...validDoc, approvedAmount: 75 });
+    expect(c.amount_cents).toBe(7500);
+  });
+
+  it('falls back to extracted.amount when approvedAmount is null', () => {
+    const c = mapDocToCandidate({ ...validDoc, approvedAmount: null });
+    expect(c.amount_cents).toBe(5000);
+  });
+
+  it('throws DepositMappingError when emailFrom is unrecognized', () => {
+    expect(() => mapDocToCandidate({ ...validDoc, emailFrom: 'random@example.com' }))
+      .toThrow(DepositMappingError);
+  });
+
+  it('throws DepositMappingError when the amount is non-positive', () => {
+    expect(() => mapDocToCandidate({
+      ...validDoc,
+      approvedAmount: null,
+      extracted: { ...validDoc.extracted, amount: 0 },
+    })).toThrow(DepositMappingError);
+  });
+
+  it('throws DepositMappingError when phone is empty', () => {
+    expect(() => mapDocToCandidate({
+      ...validDoc,
+      extracted: { ...validDoc.extracted, phone: '' },
+    })).toThrow(/phone/);
+  });
+
+  it('throws DepositMappingError when customerName is empty', () => {
+    expect(() => mapDocToCandidate({
+      ...validDoc,
+      extracted: { ...validDoc.extracted, customerName: '' },
+    })).toThrow(/customerName/);
+  });
+
+  it('rounds cents half-up to defeat float drift', () => {
+    const c = mapDocToCandidate({ ...validDoc, approvedAmount: 4.005 });
+    // 4.005 * 100 = 400.5 → round half-up = 401
+    expect(c.amount_cents).toBe(401);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// buildGraphInput
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('buildGraphInput', () => {
+  it('prefers approvedNote over defaultReason for the reason note', () => {
+    const i = buildGraphInput({
+      ...validDoc,
+      approvedNote: 'Operator override — ATH Movil 4/22/2026 859am Devo',
+    }, validUser);
+    expect(i.reasonNote).toBe('Operator override — ATH Movil 4/22/2026 859am Devo');
+  });
+
+  it('falls back to defaultReason when approvedNote is null/empty', () => {
+    const i = buildGraphInput({ ...validDoc, approvedNote: null }, validUser);
+    expect(i.reasonNote).toBe('ATH Movil 4/22/2026 1:00pm Devo');
+  });
+
+  it('returns null reasonNote when both fields are empty', () => {
+    const i = buildGraphInput({
+      ...validDoc,
+      approvedNote:                                       null,
+      extracted: { ...validDoc.extracted, defaultReason: undefined },
+    }, validUser);
+    expect(i.reasonNote).toBeNull();
+  });
+
+  it('reads operatorMemo from env at call time (not import time)', () => {
+    process.env.WININ_OPERATOR_MEMO = 'changed-after-import';
+    const i = buildGraphInput(validDoc, validUser);
+    expect(i.operatorMemo).toBe('changed-after-import');
+  });
+
+  it('passes through the approving user verbatim', () => {
+    const i = buildGraphInput(validDoc, validUser);
+    expect(i.user).toEqual(validUser);
+  });
+
+  it('treats whitespace-only approvedNote as empty (falls back to defaultReason)', () => {
+    const i = buildGraphInput({ ...validDoc, approvedNote: '   ' }, validUser);
+    expect(i.reasonNote).toBe('ATH Movil 4/22/2026 1:00pm Devo');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// runDepositGraphForProposal
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('runDepositGraphForProposal', () => {
+  it('invokes runWininDepositGraph with the built input', async () => {
+    (runWininDepositGraph as Mock).mockResolvedValue({
+      outcome: 'saved', reasonCode: 'saved', reason: 'ok',
+    });
+    await runDepositGraphForProposal(validDoc, validUser);
+    expect(runWininDepositGraph).toHaveBeenCalledTimes(1);
+    const [input] = (runWininDepositGraph as Mock).mock.calls[0]!;
+    expect(input.candidate.customer_phone).toBe('7875034109');
+    expect(input.candidate.source).toBe('ATH-Móvil');
+    expect(input.operatorMemo).toBe('bot-approved-1');
+    expect(input.user).toEqual(validUser);
+  });
+
+  it('returns the graph result verbatim on success', async () => {
+    (runWininDepositGraph as Mock).mockResolvedValue({
+      outcome: 'saved', reasonCode: 'saved', reason: 'ok',
+      ledgerRef: 'LEDGER-42', balanceBefore: 0, balanceAfter: 50,
+    });
+    const result = await runDepositGraphForProposal(validDoc, validUser);
+    expect(result.outcome).toBe('saved');
+    expect(result.ledgerRef).toBe('LEDGER-42');
+    expect(result.balanceAfter).toBe(50);
+  });
+
+  it('propagates DepositMappingError without calling the graph', async () => {
+    await expect(
+      runDepositGraphForProposal({ ...validDoc, emailFrom: 'bogus@example.com' }, validUser),
+    ).rejects.toBeInstanceOf(DepositMappingError);
+    expect(runWininDepositGraph).not.toHaveBeenCalled();
+  });
+
+  it('propagates graph throws so the caller can decide how to handle them', async () => {
+    (runWininDepositGraph as Mock).mockRejectedValue(new Error('mongo unavailable'));
+    await expect(runDepositGraphForProposal(validDoc, validUser)).rejects.toThrow(/mongo unavailable/);
+  });
+});

@@ -134,10 +134,11 @@ const EMPTY_DIAGNOSTICS: AccountingDiagnostics = {
   coherenceVariance:      null,
 };
 
-// Helper: round to cents to avoid floating-point drift in equality checks.
-function cents(n: number): number {
-  return Math.round(n * 100) / 100;
-}
+// `cents` and `aggregateToast` moved to ./toast-aggregate.ts so the dashboard
+// preview (runDSSWorkflow Step 2) and the runtime gate (this file) share one
+// canonical computation. See toast-aggregate.ts for the rationale (the
+// 2026-05-13 Islamorada 5/5 UX-vs-gate disagreement bug).
+import { cents, aggregateToast } from './toast-aggregate.js';
 
 // ─── Snapshot diff ──────────────────────────────────────────────────────────
 //
@@ -197,118 +198,7 @@ export function diffAccounting(
   return out;
 }
 
-// ─── Toast accounting aggregation ───────────────────────────────────────────
-//
-// Mirrors the calculation in dss-workflow.ts runDSSWorkflow (lines 2429-2499).
-// Pure function — no I/O, no side effects.
-
-/**
- * Toast accounting aggregation with proper handling of voids and refunds.
- *
- * Closed-loop identity (top-line):
- *
- *   sum(payment.amount + payment.tipAmount)  ===  sum(check.totalAmount)
- *
- *   net of voided checks (check.voided / check.deleted),
- *   net of voided payments (payment.voidInfo),
- *   net of refunds (payment.refundAmount).
- *
- * Using check.totalAmount instead of (net + tax + serviceCharges + surcharges)
- * sidesteps the need to enumerate every revenue component — Toast already
- * computed the total billed for us. Same on the collected side: payment.amount
- * + payment.tipAmount is the full swipe.
- *
- * Anything that doesn't reduce to $0 after this is a real accounting
- * anomaly (open tabs, data integrity issue, dispute/chargeback edge case).
- */
-function aggregateToast(orders: ToastOrder[], cashEntries: ToastCashEntry[]): {
-  net:                  number;     // sum(check.amount) — items post-comp/discount, excluding voided checks
-  totalTax:             number;     // sum(check.taxAmount) on non-voided checks
-  totalAmount:          number;     // sum(check.totalAmount) — full billed, excluding voided checks
-  fullDayCashPayments:  number;     // CASH net of refunds (payment.amount only, no tip)
-  nonCashPayments:      number;     // non-CASH net of refunds (payment.amount only, no tip)
-  totalPayments:        number;     // sum(payment.amount) net of refunds, excluding voided payments
-  totalTips:            number;     // sum(payment.tipAmount) on non-voided payments
-  refundedTotal:        number;     // total refundAmount across non-voided payments
-  voidedCheckAmount:    number;     // sum of check.amount on voided/deleted checks (not in net)
-  voidedCheckCount:     number;
-  voidedPaymentCount:   number;
-  refundedPaymentCount: number;
-  entryAdjustments:     number;
-} {
-  let net                  = 0;
-  let totalTax             = 0;
-  let totalAmount          = 0;
-  let fullDayCashPayments  = 0;
-  let nonCashPayments      = 0;
-  let totalPayments        = 0;
-  let totalTips            = 0;
-  let refundedTotal        = 0;
-  let voidedCheckAmount    = 0;
-  let voidedCheckCount     = 0;
-  let voidedPaymentCount   = 0;
-  let refundedPaymentCount = 0;
-
-  for (const order of orders as any[]) {
-    if (order.voided) continue;
-
-    for (const check of (order.checks ?? []) as any[]) {
-      if (check.voided || check.deleted) {
-        voidedCheckCount++;
-        voidedCheckAmount += Number(check.amount ?? 0);
-        continue;
-      }
-
-      net         += Number(check.amount      ?? 0);
-      totalTax    += Number(check.taxAmount   ?? 0);
-      totalAmount += Number(check.totalAmount ?? 0);
-
-      for (const payment of (check.payments ?? []) as any[]) {
-        if (payment.voidInfo) {
-          voidedPaymentCount++;
-          continue;
-        }
-
-        const amt          = Number(payment.amount       ?? 0);
-        const tipAmt       = Number(payment.tipAmount    ?? 0);
-        const refundAmt    = Number(payment.refundAmount ?? 0);
-        const refundStatus = String(payment.refundStatus ?? 'NONE').toUpperCase();
-
-        if (refundStatus !== 'NONE' && refundAmt > 0) refundedPaymentCount++;
-
-        const netCollected = amt - refundAmt;
-
-        const type = String(payment.type ?? '').toUpperCase();
-        if (type === 'CASH') fullDayCashPayments += netCollected;
-        else                 nonCashPayments     += netCollected;
-        totalPayments  += netCollected;
-        totalTips      += tipAmt;
-        refundedTotal  += refundAmt;
-      }
-    }
-  }
-
-  let entryAdjustments = 0;
-  for (const e of cashEntries as any[]) {
-    entryAdjustments += Number(e.amount ?? 0);
-  }
-
-  return {
-    net:                  cents(net),
-    totalTax:             cents(totalTax),
-    totalAmount:          cents(totalAmount),
-    fullDayCashPayments:  cents(fullDayCashPayments),
-    nonCashPayments:      cents(nonCashPayments),
-    totalPayments:        cents(totalPayments),
-    totalTips:            cents(totalTips),
-    refundedTotal:        cents(refundedTotal),
-    voidedCheckAmount:    cents(voidedCheckAmount),
-    voidedCheckCount,
-    voidedPaymentCount,
-    refundedPaymentCount,
-    entryAdjustments:     cents(entryAdjustments),
-  };
-}
+// Toast accounting aggregation lives in ./toast-aggregate.ts (imported above).
 
 // ─── R365 form-state probe ──────────────────────────────────────────────────
 //

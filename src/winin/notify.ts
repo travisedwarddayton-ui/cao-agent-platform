@@ -28,7 +28,8 @@ import { google } from 'googleapis';
 import { getAuthenticatedClient } from '../email/oauth.js';
 import { sendReply } from '../email/send.js';
 import { getWininDepositSource } from './user_config.js';
-import { wininDepositsCol } from './store.js';
+// Note: confirmation-outcome writes go through customer-store now (post-2026-05-13
+// refactor). recordConfirmationOutcome below dynamic-imports updateTransactionFields.
 import type { WininDepositDoc } from './store.js';
 
 export interface ConfirmationOutcome {
@@ -231,21 +232,16 @@ export async function recordConfirmationOutcome(
   proposalId: string,
   outcome:    ConfirmationOutcome,
 ): Promise<void> {
-  const col = await wininDepositsCol();
-  await col.updateOne(
-    { _id: proposalId },
-    {
-      $set: {
-        confirmationEmail: {
-          sent:     outcome.sent,
-          sentAt:   outcome.sentAt,
-          threadId: outcome.threadId,
-          error:    outcome.error,
-        },
-        updatedAt: new Date(),
-      },
+  const { updateTransactionFields } = await import('./customer-store.js');
+  await updateTransactionFields(proposalId, {
+    confirmationEmail: {
+      sent:     outcome.sent,
+      sentAt:   outcome.sentAt,
+      threadId: outcome.threadId,
+      error:    outcome.error,
     },
-  );
+    updatedAt: new Date(),
+  });
 }
 
 /**

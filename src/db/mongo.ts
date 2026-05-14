@@ -184,12 +184,18 @@ export async function ensureIndexes(): Promise<void> {
   const snapshots = db.collection('agent_snapshots');
   await snapshots.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // MongoDB TTL auto-delete
 
-  // ── winin_deposits ──
-  const wininDeposits = db.collection('winin_deposits');
-  await wininDeposits.createIndex({ status: 1, createdAt: -1 });              // ledger listing by status
-  await wininDeposits.createIndex({ createdAt: -1 });                          // daily/summary queries
-  await wininDeposits.createIndex({ 'extracted.phone': 1, createdAt: -1 });   // per-customer history
-  await wininDeposits.createIndex({ emailId: 1 }, { unique: true });          // idempotency guard
+  // ── winin_customers ── single source of truth for the Winin pipeline.
+  // (The legacy `winin_deposits` collection was empty in production on
+  // 2026-05-13 and dropped as part of the customer-centric refactor.)
+  // One doc per phone; deposits live INSIDE the doc as `transactions[]`.
+  // See src/winin/customer-store.ts for the schema.
+  const wininCustomers = db.collection('winin_customers');
+  await wininCustomers.createIndex({ 'identity.phone': 1 }, { unique: true });   // customer lookup (matches _id)
+  await wininCustomers.createIndex({ 'transactions._id': 1 });                    // find customer by transaction id
+  await wininCustomers.createIndex({ 'transactions.status': 1, updatedAt: -1 });  // queue lists across all customers
+  await wininCustomers.createIndex({ updatedAt: -1 });                            // recent-activity sort
+  await wininCustomers.createIndex({ 'compliance.verdict': 1 });                  // block-list queries
+  await wininCustomers.createIndex({ 'flags.code': 1, 'flags.clearedAt': 1 });    // open-flag scans
 
   // ── compliance_items ──
   const complianceItems = db.collection('compliance_items');

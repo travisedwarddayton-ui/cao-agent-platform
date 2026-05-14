@@ -48,6 +48,16 @@ vi.mock('../src/reconciliation/dss-workflow.js', () => ({
   captureJournalLines:   vi.fn(),
 }));
 
+// 2026-05-13 (later same day): commit-graph mirrors the post-approve grid
+// state into bakery_*_r365 so the dashboard sees the row as Approved
+// immediately, rather than waiting up to 60 min for the next poller scrape.
+// Stub the collection accessor so tests don't reach for a real Mongo connection.
+vi.mock('../src/bakery/r365_store.js', () => ({
+  r365Col: vi.fn().mockResolvedValue({
+    updateOne: vi.fn().mockResolvedValue({ matchedCount: 1, modifiedCount: 1 }),
+  }),
+}));
+
 // ─── Imports come AFTER vi.mock ──────────────────────────────────────────────
 import { runDSSCommitGraph, type CommitGraphInput } from '../src/reconciliation/dss-commit-graph.js';
 import { isApprovable, diffAccounting, type AccountingDiagnostics } from '../src/reconciliation/approval-gates.js';
@@ -158,14 +168,12 @@ beforeEach(() => {
     return { totalDebit, totalCredit, lines, error: null } as any;
   });
 
-  // fetchDSSStatusMap is called twice (snapshot_pre + verify_grid +
-  // snapshot_post). The default mock returns approved+correct, but
-  // tests for pre-state need an Unapproved row. Make a stateful default.
+  // fetchDSSStatusMap is called 3× (snapshot_pre + verify_grid + snapshot_post).
+  // Default: Unapproved on call #1 (so snapshot_pre's already_approved
+  // precondition lets us through), Approved+matching on later calls.
   let statusCallCount = 0;
   vi.mocked(fetchDSSStatusMap).mockImplementation(async () => {
     statusCallCount += 1;
-    // First call (snapshot_pre): unapproved, cash in overShort.
-    // Later calls (verify_grid, snapshot_post): approved.
     if (statusCallCount === 1) {
       return new Map([
         ['Bird Road', { approvalStatus: 'Unapproved', totalDeposit: 0, overShort: -319.13 } as any],
@@ -176,6 +184,29 @@ beforeEach(() => {
     ]);
   });
 });
+
+/**
+ * Test helper for verifyGrid / autoUnapprove tests: configure what the grid
+ * looks like on call #2 (verify_grid) and #3 (snapshot_post) while keeping
+ * call #1 (snapshot_pre) Unapproved so the new precondition lets execution
+ * proceed. Without this helper each test was overriding the stateful default
+ * with a flat mockResolvedValue, which made snapshot_pre see "Approved" and
+ * (correctly) refuse with reasonCode=already_approved before any of the
+ * code under test could run.
+ */
+function mockGridAfterTyping(rowAfter: { approvalStatus: string; totalDeposit: number | null; overShort: number | null }): void {
+  let n = 0;
+  vi.mocked(fetchDSSStatusMap).mockReset();
+  vi.mocked(fetchDSSStatusMap).mockImplementation(async () => {
+    n += 1;
+    if (n === 1) {
+      return new Map([
+        ['Bird Road', { approvalStatus: 'Unapproved', totalDeposit: 0, overShort: -319.13 } as any],
+      ]);
+    }
+    return new Map([['Bird Road', rowAfter as any]]);
+  });
+}
 
 // ─── runGate node ────────────────────────────────────────────────────────────
 
@@ -330,6 +361,55 @@ describe('recordAuditPending', () => {
   });
 });
 
+// ─── snapshotPre precondition (Travis 2026-05-13) ─────────────────────────
+//
+// Between run_gate (which passes Toast↔R365 + journal balance + expected-cash
+// checks) and the first mutation (type_deposit), R365 state can change:
+//   (a) double-click race in the dashboard
+//   (b) another operator approves the same row in a parallel session
+//   (c) Mongo was stale; row was already Approved when the gate ran
+// snapshotPre re-reads R365's live grid and refuses with already_approved
+// if the row is no longer Unapproved. No auto_unapprove follow-up — nothing
+// was mutated.
+describe('snapshotPre — precondition: row must still be Unapproved', () => {
+  it('refuses with reasonCode=already_approved when R365 grid shows the row Approved before typing', async () => {
+    // Override the stateful default: this time fetchDSSStatusMap returns
+    // Approved on the FIRST call (snapshot_pre). Simulates a race where R365
+    // flipped between run_gate and snapshot_pre.
+    vi.mocked(fetchDSSStatusMap).mockReset();
+    vi.mocked(fetchDSSStatusMap).mockResolvedValue(
+      new Map([
+        ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: 0 } as any],
+      ]),
+    );
+
+    const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('already_approved');
+    expect(result.reason).toMatch(/already shows this row Approved/i);
+    // Critical: vision agents must NOT have been invoked — no mutation.
+    expect(runVisionTypeDeposit).not.toHaveBeenCalled();
+    expect(runVisionApprove).not.toHaveBeenCalled();
+  });
+
+  it('proceeds to type_deposit when the row is still Unapproved (happy path unchanged)', async () => {
+    // Default beforeEach gives Unapproved on call #1. typeDeposit should run.
+    vi.mocked(runVisionTypeDeposit).mockResolvedValue({
+      status: 'success', reason: 'typed', steps: ['typed 319.13'],
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 100,
+    } as any);
+    vi.mocked(runVisionApprove).mockResolvedValue({
+      status: 'approved', reason: 'clicked', steps: ['approved'],
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: 100,
+    } as any);
+
+    await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
+
+    expect(runVisionTypeDeposit).toHaveBeenCalled();
+  });
+});
+
 // ─── typeDeposit node ────────────────────────────────────────────────────────
 
 describe('typeDeposit', () => {
@@ -379,9 +459,7 @@ describe('visionApprove', () => {
 
 describe('verifyGrid', () => {
   it('terminates saved when status=Approved AND totalDeposit matches AND overShort=0', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: 0 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 319.13, overShort: 0 });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 
@@ -392,9 +470,7 @@ describe('verifyGrid', () => {
   });
 
   it('terminates with reasonCode=grid_verify_mismatch when status did not flip to Approved', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Unapproved', totalDeposit: 319.13, overShort: 0 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Unapproved', totalDeposit: 319.13, overShort: 0 });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 
@@ -404,9 +480,7 @@ describe('verifyGrid', () => {
   });
 
   it('routes to autoUnapprove when status=Approved but overShort ≠ 0 (real drawer issue)', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 
@@ -417,10 +491,8 @@ describe('verifyGrid', () => {
   });
 
   it('routes to autoUnapprove when totalDeposit drifted from expected (typing did not propagate)', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      // expected was 319.13 (from passDiagnostics.fullDayDeposit), grid shows 0
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 0, overShort: 0 } as any],
-    ]));
+    // expected was 319.13 (from passDiagnostics.fullDayDeposit), grid shows 0
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 0, overShort: 0 });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 
@@ -435,9 +507,7 @@ describe('verifyGrid', () => {
 
 describe('autoUnapprove', () => {
   it('reports phantom_shortage_unapproved when probeUnapprove succeeds', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 });
     vi.mocked(probeUnapprove).mockResolvedValue({ verdict: 'UNAPPROVED' });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
@@ -447,9 +517,7 @@ describe('autoUnapprove', () => {
   });
 
   it('reports phantom_shortage_unapprove_failed when probeUnapprove returns non-UNAPPROVED verdict', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 });
     vi.mocked(probeUnapprove).mockResolvedValue({ verdict: 'STUCK' });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
@@ -459,9 +527,7 @@ describe('autoUnapprove', () => {
   });
 
   it('reports phantom_shortage_unapprove_failed when probeUnapprove throws', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 });
     vi.mocked(probeUnapprove).mockRejectedValue(new Error('R365 unreachable'));
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
@@ -566,9 +632,7 @@ describe('Full graph scenarios — end-to-end', () => {
   });
 
   it('SCENARIO: real drawer shortage → typing succeeds → verifyGrid catches overShort=−$20.03 → autoUnapprove → books restored', async () => {
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 319.13, overShort: -20.03 });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 
@@ -605,9 +669,7 @@ describe('Full graph scenarios — end-to-end', () => {
 
   it('SCENARIO: phantom deposit (typing did not propagate) → autoUnapprove walks back', async () => {
     // Vision agents claim success but the grid shows totalDeposit=0
-    vi.mocked(fetchDSSStatusMap).mockResolvedValue(new Map([
-      ['Bird Road', { approvalStatus: 'Approved', totalDeposit: 0, overShort: 0 } as any],
-    ]));
+    mockGridAfterTyping({ approvalStatus: 'Approved', totalDeposit: 0, overShort: 0 });
 
     const result = await runDSSCommitGraph({ ...baseInput, page: makeFakePage() });
 

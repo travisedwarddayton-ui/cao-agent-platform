@@ -110,6 +110,12 @@ class DepositOutcome:
     balance_after:   Optional[float]
     evidence_path:   Optional[Path]
     error:           Optional[str]
+    # IWCS journal entry / transaction reference number captured from the
+    # post-submit confirmation banner. None when IWCS shows no such number
+    # (some Adjust Balance variants don't), or when the vision agent
+    # couldn't read it. Threads through to winin_customers.transactions[i].
+    # execution.txId for cross-system audit backlinks.
+    ledger_ref:      Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +489,10 @@ class CitrixClient:
                 "type": ["string", "null"],
                 "description": "Verbatim text of any success banner the canvas shows (e.g. 'Deposit successful', 'Transaction completed'). Null if no such text appears.",
             },
+            "ledger_ref": {
+                "type": ["string", "null"],
+                "description": "IWCS journal entry / transaction reference number shown on the post-submit confirmation (often a numeric or alphanumeric ID labelled 'Transaction ID', 'Reference', 'Journal #', or shown beside the success banner). Null if no such number is visible.",
+            },
             "error_text": {
                 "type": ["string", "null"],
                 "description": "Verbatim text of any error/red-banner the canvas shows. Null if none.",
@@ -492,7 +502,7 @@ class CitrixClient:
                 "description": "One-sentence description of what you observed.",
             },
         },
-        "required": ["submitted", "balance_after", "confirmation_text", "error_text", "notes"],
+        "required": ["submitted", "balance_after", "confirmation_text", "ledger_ref", "error_text", "notes"],
         "additionalProperties": False,
     }
 
@@ -615,8 +625,12 @@ class CitrixClient:
             f"{reason_step}"
             f"{ext_ref_step}"
             f"(6) click the final Submit/Confirm button on the Adjust Balance form ONCE; "
-            f"(7) wait for the canvas to update, then read the new balance and any "
-            f"confirmation or error text and call done() with what you observed. "
+            f"(7) wait for the canvas to update, then read the new balance, any "
+            f"confirmation or error text, AND any IWCS transaction reference / "
+            f"journal entry number shown on the confirmation (often labelled "
+            f"'Transaction ID', 'Reference', 'Journal #', or similar — return "
+            f"it verbatim in ledger_ref, or null if no such number is visible). "
+            f"Then call done() with what you observed. "
             f"CRITICAL: click Adjust Balance and the final Submit button AT MOST ONCE each. "
             f"Do NOT click them again even if you think nothing happened — wait for the "
             f"UI to settle. Do NOT modify any field other than {allowed_fields}. "
@@ -764,17 +778,21 @@ class CitrixClient:
         submitted        = bool(r.get("submitted"))
         balance_after    = r.get("balance_after")
         confirmation     = r.get("confirmation_text")
+        ledger_ref_raw   = r.get("ledger_ref")
         error_text       = r.get("error_text")
         notes            = r.get("notes", "")
         balance_after_f: Optional[float] = (
             float(balance_after) if isinstance(balance_after, (int, float)) else None
         )
+        ledger_ref: Optional[str] = (
+            ledger_ref_raw.strip() if isinstance(ledger_ref_raw, str) and ledger_ref_raw.strip() else None
+        )
 
         log.info(
             "deposit: phone=%s amount=%.2f submitted=%s before=%.2f after=%s "
-            "confirmation=%r error=%r notes=%r (vision steps=%d)",
+            "ledger_ref=%r confirmation=%r error=%r notes=%r (vision steps=%d)",
             digits, amount, submitted, balance_before, balance_after_f,
-            confirmation, error_text, notes, outcome.steps,
+            ledger_ref, confirmation, error_text, notes, outcome.steps,
         )
 
         # ── (5) Python-side delta check — never trust vision math ────────────
@@ -784,6 +802,7 @@ class CitrixClient:
                 balance_before=balance_before, balance_after=balance_after_f,
                 evidence_path=evidence_path,
                 error=f"vision agent did not submit the form (notes: {notes!r})",
+                ledger_ref=ledger_ref,
             )
         if error_text:
             return DepositOutcome(
@@ -791,6 +810,7 @@ class CitrixClient:
                 balance_before=balance_before, balance_after=balance_after_f,
                 evidence_path=evidence_path,
                 error=f"IWCS reported an error: {error_text!r}",
+                ledger_ref=ledger_ref,
             )
         if balance_after_f is None:
             # Submitted, but we can't confirm the new balance. Don't claim
@@ -800,6 +820,7 @@ class CitrixClient:
                 balance_before=balance_before, balance_after=None,
                 evidence_path=evidence_path,
                 error="deposit was submitted but post-submit balance could not be read",
+                ledger_ref=ledger_ref,
             )
         delta = round(balance_after_f - balance_before, 2)
         if abs(delta - amount) > 0.005:
@@ -812,12 +833,14 @@ class CitrixClient:
                     f"(before={balance_before:.2f}, after={balance_after_f:.2f}, "
                     f"confirmation={confirmation!r}). Manual reconciliation required."
                 ),
+                ledger_ref=ledger_ref,
             )
         return DepositOutcome(
             phone=digits, amount=amount,
             balance_before=balance_before, balance_after=balance_after_f,
             evidence_path=evidence_path,
             error=None,
+            ledger_ref=ledger_ref,
         )
 
     # ─── FTDM voucher issuance (D-007) ─────────────────────────────────────

@@ -1,132 +1,169 @@
-# Winin deposit reconciliation worker
+# Winin Citrix sidecar
 
-Python worker that runs on a dedicated VM inside Winin's network. Reads customer
-deposit emails, verifies each against IWCS via a Citrix HTML5 session, posts
-proposals to the CAO Sportsbook Finance ledger, and — after Carlos approves the
-proposal from the CAO dashboard — executes the deposit in IWCS and records the
-outcome.
+HTTP sidecar that runs on the always-on VPN VM and exposes the Citrix
+automation behind a 4-endpoint API. The TS LangGraph at
+`src/winin/deposit-graph.ts` is the orchestrator; this worker only owns
+the warm Citrix session and the vision-driven IWCS actions.
 
 ## How it fits into the stack
 
 ```
-Winin VM                              CAO server (this repo)
-┌───────────────────────────────┐     ┌──────────────────────────────────┐
-│ winin-worker (this package)   │     │ /api/winin/deposits              │
-│                               │     │   POST  (worker token)           │
-│ emails → parse → Citrix       ├────►│   GET   (worker token or session)│
-│         → POST /deposits      │     │                                  │
-│                               │     │ /api/winin/deposits/:id/approve  │
-│                               │     │   POST  (session only — Carlos)  │
-│                               │     │                                  │
-│ polls approved → Citrix       │     │ /api/winin/deposits/:id/executed │
-│         → POST /executed      ├────►│   POST  (worker token)           │
-└───────────────────────────────┘     └──────────────────────────────────┘
+Cloud Run (TS)                               winin-vpn-gateway VM (Python)
+┌──────────────────────────────────┐         ┌─────────────────────────────────┐
+│ deposit-graph.ts                 │         │ winin-worker serve               │
+│                                  │  HTTPS  │   POST /verify    → WalletRecord │
+│   ┌──────────────────────────┐   ├────────►│   POST /deposit   → DepositOutc. │
+│   │ CitrixSidecarDriver      │   │ Bearer  │   POST /voucher   → VoucherOutc. │
+│   │  (iwcs-driver-citrix.ts) │   │ token   │   POST /role-check               │
+│   └──────────────────────────┘   │         │   GET  /healthz                  │
+│                                  │         │                                  │
+│  graph: gate → audit-pending →   │         │   ┌──────────────────────────┐   │
+│   acquire-lock → citrix-connect  │         │   │ singleton CitrixClient   │   │
+│   → verify-customer → execute    │         │   │  (Playwright + vision)   │   │
+│   -deposit → drift-check →       │         │   └──────────────────────────┘   │
+│   write-audit → verify-audit →   │         │           │                      │
+│   complete-audit                 │         │           ▼                      │
+└──────────────────────────────────┘         │   Citrix StoreFront/HTML5         │
+                                             │       (inside VPN tunnel)         │
+                                             └─────────────────────────────────┘
 ```
 
-The worker never approves anything on its own — approval is a human-only
-operation at the CAO dashboard. Every deposit that moves money was approved by
-a signed-in user.
+The orchestration (Mongo audit row, per-customer lock, coherence verify)
+lives in the TS graph. The Python sidecar is a thin layer over
+`CitrixClient.{verify_customer, deposit, issue_voucher,
+verify_operator_role}` plus an auth check.
 
-## Install
+## Install on the VPN VM
+
+The VM already runs the openfortivpn service that gives Cloud Run private
+access to Winin's network (`project_winin_vpn_gateway`). Add this sidecar
+alongside that.
 
 ```bash
-cd workers/winin-citrix
-python3 -m pip install -e '.[dev]'
-python3 -m playwright install chromium
+# 1. System deps for headless Chromium
+sudo apt-get update
+sudo apt-get install -y python3.11 python3.11-venv \
+  libnss3 libatk-bridge2.0-0 libdrm2 libxkbcommon0 libxcomposite1 \
+  libxdamage1 libxrandr2 libgbm1 libxss1 libasound2
+
+# 2. Worker user + dirs
+sudo useradd --system --create-home --shell /bin/false winin
+sudo mkdir -p /opt/winin-worker /etc/winin-worker /var/log/winin-worker \
+              /var/lib/winin-worker/screenshots
+sudo chown -R winin:winin /opt/winin-worker /var/log/winin-worker /var/lib/winin-worker
+
+# 3. Install the worker into a venv (run as the winin user)
+sudo -u winin python3.11 -m venv /opt/winin-worker/.venv
+sudo -u winin /opt/winin-worker/.venv/bin/pip install --upgrade pip
+sudo -u winin /opt/winin-worker/.venv/bin/pip install -e /path/to/this/dir
+sudo -u winin /opt/winin-worker/.venv/bin/python -m playwright install chromium
 ```
 
 ## Configure
 
-Copy `.env.example` to `.env` and fill in:
-
-- `CAO_BASE_URL` — base URL of the CAO server (no trailing slash)
-- `WININ_WORKER_TOKEN` — must match the CAO server's `WININ_WORKER_TOKEN`
-- `STOREFRONT_URL` / `STOREFRONT_USERNAME` / `STOREFRONT_PASSWORD` — Citrix
-- `WININ_EMAIL_SOURCE_PATH` — directory of email JSON files (filesystem source)
-
-## Run
-
 ```bash
-# one ingest pass (reads emails → posts proposals → exits)
-winin-worker ingest
+# 4. Pull the sidecar token from Secret Manager and lay down the env file
+gcloud secrets versions access latest --secret=winin-sidecar-token > /tmp/tok
+gcloud secrets versions access latest --secret=winin-citrix-username > /tmp/cu
+gcloud secrets versions access latest --secret=winin-citrix-password > /tmp/cp
 
-# one execute pass (picks up approved → runs IWCS → exits)
-winin-worker execute
-
-# supervisor — alternates ingest and execute forever, this is what systemd runs
-winin-worker run
+sudo tee /etc/winin-worker/env > /dev/null <<EOF
+WININ_SIDECAR_TOKEN=$(cat /tmp/tok)
+STOREFRONT_URL=https://10.101.116.41
+STOREFRONT_USERNAME=$(cat /tmp/cu)
+STOREFRONT_PASSWORD=$(cat /tmp/cp)
+STOREFRONT_INSECURE=true
+STOREFRONT_STORE_PATH=/Citrix/PR-STWeb
+CITRIX_HEADLESS=true
+WININ_EXECUTE_ENABLED=false
+WININ_MAX_DEPOSIT_AMOUNT=5000
+WININ_OPERATOR_NICKNAME=Devo
+WININ_SCREENSHOTS_DIR=/var/lib/winin-worker/screenshots
+ANTHROPIC_API_KEY=$(gcloud secrets versions access latest --secret=anthropic-api-key)
+EOF
+sudo chown winin:winin /etc/winin-worker/env
+sudo chmod 0600 /etc/winin-worker/env
+rm -f /tmp/tok /tmp/cu /tmp/cp
 ```
 
-## Email sources
+## Start
 
-The worker decouples email transport from processing via the
-`winin_worker.email_sources.EmailSource` interface. Shipped today:
+```bash
+# 5. Install + start the systemd unit
+sudo cp docker/winin-worker.service /etc/systemd/system/winin-worker.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now winin-worker
+sudo systemctl status winin-worker
+sudo journalctl -u winin-worker -f
+```
 
-- `FilesystemEmailSource` — reads `*.json` from a directory. After successful
-  processing, the file is moved into `.processed/` so it isn't read again.
-  This is what the tests use and what dev runs against.
+## Healthcheck
 
-When Winin provisions Gmail/IMAP credentials, add a `GmailEmailSource` that
-implements the same interface. The orchestrator won't change.
+```bash
+# Local — proves the sidecar process is up and config is valid
+curl -s http://127.0.0.1:8080/healthz | jq
 
-## What goes where in the workflow
+# From Cloud Run TS service — proves VPC connectivity + bearer auth
+curl -s -H "Authorization: Bearer $WININ_SIDECAR_TOKEN" \
+     http://10.x.x.x:8080/healthz | jq
+```
 
-| Step | Component | Notes |
-|------|-----------|-------|
-| Fetch unprocessed email | `EmailSource.fetch_unprocessed()` | Filesystem today, Gmail/IMAP later |
-| Extract fields | `email_parser.parse()` | Regex-based; falls back to LLM in a later pass |
-| Open Citrix session | `CitrixClient.login() + launch_iwcs()` | One session per ingest/execute pass, reused across rows |
-| Verify customer | `CitrixClient.verify_customer(phone)` | Types phone into canvas, reads back name+balance |
-| Post proposal | `CAOClient.submit_proposal()` | Idempotent on emailId while status=pending |
-| Mark email processed | `EmailSource.mark_processed()` | Only after successful submit OR 409 already-terminal |
-| Poll approved | `CAOClient.list_approved()` | Worker token (GET accepts both token and session) |
-| Execute deposit | `CitrixClient.deposit(phone, amount)` | Canvas clicks; real IWCS form fields come next |
-| Record execution | `CAOClient.record_execution()` | Worker token; transitions approved → executed/failed |
+A healthy response:
+```json
+{
+  "ok": true,
+  "session_state": "cold",
+  "uptime_seconds": 0,
+  "execute_enabled": false,
+  "store_path": "/Citrix/PR-STWeb",
+  "operator_nickname": "Devo"
+}
+```
 
-## Wallet state reading
+`session_state: cold` is expected on first boot — the Citrix session opens
+lazily on the first `/verify` or `/deposit`. After that, `warm`.
 
-The `CitrixClient` has a pluggable `WalletStateReader`. In tests it uses
-`MockSessionEventsReader`, which hits the bundled mock's `/session/events`
-endpoint. Real Citrix doesn't have this endpoint — when we flip to real
-StoreFront, provide a reader that either (a) uses a vision model on the canvas
-screenshot or (b) makes direct HTTP calls to IWCS's JSF endpoints from inside
-the Citrix-hosted browser. The orchestrator is agnostic.
+## Activation gates (D9 posture)
+
+The kill switch is `WININ_EXECUTE_ENABLED`. Until you flip it to `true`
+and restart the service, `/deposit` and `/voucher` return an `error`
+field of `"execute disabled"` without touching IWCS. `/verify` and
+`/role-check` work either way — both are read-only.
+
+To activate live deposits, ALL must be true:
+
+1. **VM**: `WININ_EXECUTE_ENABLED=true` in `/etc/winin-worker/env`, service restarted
+2. **VM**: Citrix + IWCS credentials valid (test with `/role-check`)
+3. **Cloud Run (TS)**: `WININ_LIVE=true`, `WININ_SIDECAR_URL`, `WININ_SIDECAR_TOKEN`
+4. **Cloud Run (TS)**: `WININ_OPERATOR_MEMO` set to whatever Carlos assigns
+5. **Sanity probe**: TS `/api/winin/health` reports `driverMode: live`
+
+## Endpoints
+
+| Path | Auth | Purpose |
+|---|---|---|
+| `GET /healthz` | none | Liveness + structural state. Safe for monitors. |
+| `POST /verify` | bearer | Phone-only lookup + compliance reads. No writes. |
+| `POST /deposit` | bearer | The one irreversible write. HTTP 200 + `error` field signals ambiguity. |
+| `POST /voucher` | bearer | Post-deposit voucher (Manage Vouchers → Add new). |
+| `POST /role-check` | bearer | G-4 startup probe: bot operator visibility. |
+
+All write endpoints honor `WININ_EXECUTE_ENABLED` and refuse cleanly when
+the kill switch is off.
 
 ## Tests
-
-The test suite spawns the mock Citrix StoreFront AND the real CAO Express
-server as subprocesses, so it exercises the full stack.
-
-**Prerequisites:**
-- MongoDB reachable at `MONGO_URI` (or the default — `docker compose up mongodb`)
-- CAO repo's Node deps installed (`npm install` at the repo root)
-
-**Run:**
 
 ```bash
 cd workers/winin-citrix
 python3 -m pytest -v
 ```
 
-The primary test covers:
-1. 3 seed emails → ingest → 3 proposals posted, match/mismatch verdicts correct
-2. Worker-token GET of the ledger returns the 3 pending rows
-3. Emails marked processed (moved to `.processed/`)
-4. Simulated approval via direct Mongo update (mirrors the UI button)
-5. execute pass → 2 deposits executed in IWCS mock with correct balance deltas
-6. Re-running ingest is a no-op (emails already processed)
-7. Re-running execute is a no-op (no more approved rows)
+Covers:
+- HTTP server auth + endpoint shapes (`test_http_server.py`)
+- Wallet compliance gate (`test_compliance_check.py`, `test_deposit_compliance_integration.py`)
+- Config (`test_config_credentials.py`, `test_config_operator_nickname.py`)
+- Deposit + voucher goal builders (`test_deposit_goal.py`, `test_voucher_goal.py`)
+- Operator-role guard (`test_operator_role_guard.py`)
 
-Plus:
-- Unparseable emails don't get marked processed and don't post bogus proposals
-- Bad worker token → 401 from the CAO server; bad payload → 400 with error detail
-
-## Deploying to the Winin VM
-
-1. Install FortiClient VPN and autoconnect at boot (see `docker/systemd/winin-vpn.service`)
-2. Install Python 3.11+, Chromium, Playwright
-3. `pip install -e .` from this directory
-4. Copy `.env` with production values
-5. Install the systemd unit: `sudo cp docker/systemd/winin-worker.service /etc/systemd/system/ && sudo systemctl enable --now winin-worker`
-
-The worker runs under its own user, logs to journald, and restarts on failure.
+No real Citrix is touched in unit tests — the integration tests use the
+bundled mock StoreFront under `tests/mock/`.

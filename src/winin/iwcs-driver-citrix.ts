@@ -1,0 +1,221 @@
+// Citrix sidecar HTTP driver — the production implementation of IwcsDriver.
+//
+// Talks to the Python sidecar that runs on the always-on VPN VM
+// (`workers/winin-citrix/src/winin_worker/http_server.py`). The sidecar
+// owns the warm Citrix session; this client is stateless, just a bearer-
+// token-authenticated HTTP shim that marshals JSON in both directions.
+//
+// Why HTTP rather than RPC / shared library:
+//   1. Python owns Playwright + the vision agent. Calling Python from TS
+//      via a native binding would force a single-process deployment that
+//      ties the TS Cloud Run service to a long-lived browser session.
+//   2. The sidecar's mutex serializes Citrix ops process-wide. An HTTP
+//      seam makes that mutex visible (it's just a queue of in-flight
+//      requests) and lets ops scale the sidecar independently if needed.
+//   3. Cloud Run TS service scales to zero; the sidecar must NOT — its
+//      session is expensive to rebuild. HTTP between them lets each
+//      component live in the right runtime.
+//
+// Wire format: the sidecar uses snake_case in JSON (Python convention);
+// this client normalizes to camelCase on receive and back to snake_case
+// on send. The transformation lives entirely in this file — graph code
+// only sees camelCase TypeScript types.
+
+import type {
+  IwcsDriver,
+  WalletReceipt,
+  DepositReceipt,
+  VoucherReceipt,
+  RoleCheckReceipt,
+  SidecarHealth,
+  ExecuteDepositArgs,
+  IssueVoucherArgs,
+} from './iwcs-driver.js';
+
+// ─── Configuration ───────────────────────────────────────────────────────
+//
+// Env vars are read once at construction. A misconfiguration produces a
+// loud sync throw rather than a hidden runtime failure on the first deposit.
+
+function envInt(name: string, fallback: number): number {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+
+export interface CitrixSidecarOptions {
+  /** Base URL of the Python sidecar (no trailing slash).
+   *  E.g. `http://10.128.0.5:8080` for the VPN VM private IP. */
+  baseUrl?:        string;
+  /** Bearer token. Must match the sidecar's WININ_SIDECAR_TOKEN env. */
+  token?:          string;
+  /** Per-call timeout in milliseconds. /deposit and /voucher can take
+   *  20–40 s on cold sessions; default 60 s leaves headroom. */
+  timeoutMs?:      number;
+  /** Override fetch (tests). Defaults to global fetch. */
+  fetchImpl?:      typeof fetch;
+}
+
+// ─── Wire-format helpers ─────────────────────────────────────────────────
+//
+// snake_case → camelCase normalization is shallow on purpose — every field
+// the sidecar returns is a scalar or null, so a per-key rename is enough
+// and avoids the surprise of a deep transform mangling a future
+// string-valued ID that happens to contain underscores.
+
+function snakeToCamel(s: string): string {
+  return s.replace(/_([a-z])/g, (_m, c) => c.toUpperCase());
+}
+
+function normalizeKeys<T = unknown>(obj: Record<string, unknown>): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) out[snakeToCamel(k)] = v;
+  return out as T;
+}
+
+function camelToSnake(s: string): string {
+  return s.replace(/[A-Z]/g, (m) => '_' + m.toLowerCase());
+}
+
+function denormalizeKeys(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;  // don't send absent fields
+    out[camelToSnake(k)] = v;
+  }
+  return out;
+}
+
+// ─── Errors ──────────────────────────────────────────────────────────────
+
+export class SidecarTransportError extends Error {
+  constructor(
+    public readonly endpoint: string,
+    public readonly cause:    unknown,
+  ) {
+    super(`sidecar ${endpoint}: ${String((cause as Error)?.message ?? cause)}`);
+  }
+}
+
+export class SidecarHttpError extends Error {
+  constructor(
+    public readonly endpoint:   string,
+    public readonly status:     number,
+    public readonly bodyText:   string,
+  ) {
+    super(`sidecar ${endpoint}: HTTP ${status} ${bodyText.slice(0, 200)}`);
+  }
+}
+
+// ─── The driver ──────────────────────────────────────────────────────────
+
+export class CitrixSidecarDriver implements IwcsDriver {
+  private readonly baseUrl:   string;
+  private readonly token:     string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(opts: CitrixSidecarOptions = {}) {
+    const baseUrl = opts.baseUrl ?? process.env.WININ_SIDECAR_URL;
+    if (!baseUrl) {
+      throw new Error(
+        'CitrixSidecarDriver: WININ_SIDECAR_URL env var is not set. ' +
+        'Point this at the Python sidecar on the VPN VM (e.g. http://10.x.x.x:8080).',
+      );
+    }
+    const token = opts.token ?? process.env.WININ_SIDECAR_TOKEN;
+    if (!token) {
+      throw new Error(
+        'CitrixSidecarDriver: WININ_SIDECAR_TOKEN env var is not set. ' +
+        'Must match the value on the sidecar. Refusing to start without auth.',
+      );
+    }
+    this.baseUrl   = baseUrl.replace(/\/+$/, '');
+    this.token     = token;
+    this.timeoutMs = opts.timeoutMs ?? envInt('WININ_SIDECAR_TIMEOUT_MS', 60_000);
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+  }
+
+  // ── transport ──────────────────────────────────────────────────────────
+
+  private async request<T>(
+    method:   'GET' | 'POST',
+    path:     string,
+    body?:    Record<string, unknown>,
+    auth:     boolean = true,
+  ): Promise<T> {
+    const url = `${this.baseUrl}${path}`;
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (auth) headers.Authorization = `Bearer ${this.token}`;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const resp = await this.fetchImpl(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(denormalizeKeys(body)) : undefined,
+        signal: controller.signal,
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        throw new SidecarHttpError(path, resp.status, text);
+      }
+      // Parse JSON only after the OK check so 5xx with HTML doesn't blow up
+      // before we have the chance to surface the HTTP error.
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch (jsonErr) {
+        throw new SidecarTransportError(path,
+          new Error(`response was not JSON (status ${resp.status}): ${text.slice(0, 200)}`));
+      }
+      return normalizeKeys<T>(parsed);
+    } catch (err) {
+      if (err instanceof SidecarHttpError) throw err;
+      if (err instanceof SidecarTransportError) throw err;
+      throw new SidecarTransportError(path, err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ── interface implementation ───────────────────────────────────────────
+
+  async healthz(): Promise<SidecarHealth> {
+    // GET /healthz is unauthenticated on the sidecar (it reveals only
+    // structural state), but we send the bearer anyway so the network
+    // log shows uniform auth across all calls.
+    return this.request<SidecarHealth>('GET', '/healthz');
+  }
+
+  async verifyCustomer(phone: string): Promise<WalletReceipt> {
+    return this.request<WalletReceipt>('POST', '/verify', { phone });
+  }
+
+  async executeDeposit(args: ExecuteDepositArgs): Promise<DepositReceipt> {
+    return this.request<DepositReceipt>('POST', '/deposit', {
+      phone:        args.phone,
+      amount:       args.amount,
+      note:         args.note,
+      externalRef:  args.externalRef,
+      maxAmount:    args.maxAmount,
+      screenshot:   args.screenshot,
+    });
+  }
+
+  async issueVoucher(args: IssueVoucherArgs): Promise<VoucherReceipt> {
+    return this.request<VoucherReceipt>('POST', '/voucher', {
+      phone:        args.phone,
+      voucherType:  args.voucherType,
+      amount:       args.amount,
+      description:  args.description ?? '',
+      note:         args.note ?? null,
+      screenshot:   args.screenshot,
+    });
+  }
+
+  async roleCheck(testPhone: string): Promise<RoleCheckReceipt> {
+    return this.request<RoleCheckReceipt>('POST', '/role-check', { testPhone });
+  }
+}

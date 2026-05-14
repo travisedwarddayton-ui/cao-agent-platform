@@ -3425,7 +3425,21 @@ async function loadWininLedger() {
 
         _wininLastLoadedAt = new Date();
         renderWininConnectedBanner(cfg);
-        renderWininSummary(summary);
+        // CFO-grade tile strip replaces the legacy raw-status counts.
+        // Pulls a richer aggregation (volume, source mix, SLA, trend, queue).
+        // Tier 2/3 (IWCS balances + P&L) render as "—" placeholders until
+        // the Citrix worker writes the underlying Mongo collections.
+        try {
+            const cfoResp = await fetch('/api/winin/cfo/dashboard?days=30');
+            if (cfoResp.ok) {
+                renderWininCfoDashboard(await cfoResp.json());
+            } else {
+                // Fall back to legacy tile strip if the new endpoint fails.
+                renderWininSummary(summary);
+            }
+        } catch {
+            renderWininSummary(summary);
+        }
         renderWininTable(deposits);
         updateWininFooter(summary.total);
         // Refresh cached HTML so switching away/back shows the latest snapshot
@@ -3435,6 +3449,99 @@ async function loadWininLedger() {
         console.error('[winin] ledger load failed:', err);
         renderWininError(`Failed to load ledger: ${err.message || err}`);
     }
+}
+
+// ─── CFO-grade Sportsbook Finance dashboard ───────────────────────────────
+// Replaces the legacy 7-tile strip (pending/approved/executed/rejected/failed/
+// total/match-rate) with a CFO-readable layout: today's volume + posted +
+// backlog + SLA on top, source mix + 7-day trend below, reconciliation queue
+// already exists in the table further down. Tier 2/3 (IWCS trading balances,
+// hold %, net win) render as "—" with a tooltip until the Citrix worker fills
+// those collections. Single read → single paint, no flicker.
+function renderWininCfoDashboard(d) {
+    const host = document.getElementById('winin-summary');
+    if (!host) return;
+
+    const fmt$  = (cents) => cents == null ? '—' : `$${(cents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const fmtN  = (n)     => n == null ? '—' : n.toLocaleString();
+    const fmtPct = (p)    => p == null ? '—' : `${p.toFixed(1)}%`;
+    const fmtSla = (ms)   => {
+        if (ms == null) return '—';
+        const mins = Math.round(ms / 60_000);
+        if (mins < 60) return `${mins} min`;
+        const hr = (mins / 60).toFixed(1);
+        return `${hr} hr`;
+    };
+
+    const tile = (label, value, sub, tip) => `
+        <div title="${tip || ''}" style="flex:1;min-width:140px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+            <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">${label}</div>
+            <div style="font-size:1.1rem;font-weight:800;font-variant-numeric:tabular-nums">${value}</div>
+            ${sub ? `<div style="font-size:0.7rem;opacity:0.55;margin-top:2px">${sub}</div>` : ''}
+        </div>`;
+
+    // Source-mix as a horizontal stacked bar (visual donut would be heavy; bar
+    // is cleaner for ≤4 sources). Width-proportional to total cents per source.
+    const totalMixCents = d.sourceMix.reduce((s, r) => s + r.totalCents, 0) || 1;
+    const colors = { 'ATH Movil': '#00b894', 'Cash App': '#7fa9ff', 'unknown': '#f0a500', 'quarantine': '#ff6b6b' };
+    const mixBar = d.sourceMix.length > 0 ? `
+        <div style="display:flex;height:6px;border-radius:3px;overflow:hidden;background:rgba(255,255,255,0.04);margin-top:6px">
+            ${d.sourceMix.map(r => `<div title="${escapeHtml(r.source)}: ${fmt$(r.totalCents)} (${r.count})" style="width:${(r.totalCents / totalMixCents * 100).toFixed(1)}%;background:${colors[r.source] || '#888'}"></div>`).join('')}
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;font-size:0.7rem">
+            ${d.sourceMix.map(r => `<span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${colors[r.source] || '#888'};margin-right:4px"></span>${escapeHtml(r.source)} <b>${fmt$(r.totalCents)}</b> · ${r.count}</span>`).join('')}
+        </div>` : '<div style="opacity:0.4;font-size:0.74rem;margin-top:4px">No deposit data in window yet.</div>';
+
+    // 7-day sparkline of the most-recent 7 days of the trend buckets.
+    // SVG; height 28 px; auto-scale Y to max.
+    const last7 = d.trend.slice(-7);
+    const maxCents = Math.max(1, ...last7.map(b => b.totalCents));
+    const sparkPoints = last7.map((b, i) => {
+        const x = i * (100 / Math.max(1, last7.length - 1));
+        const y = 28 - (b.totalCents / maxCents) * 26;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+    const spark = `
+        <svg viewBox="0 0 100 28" preserveAspectRatio="none" style="width:100%;height:32px;display:block">
+            <polyline points="${sparkPoints}" fill="none" stroke="#7fa9ff" stroke-width="1.5" />
+        </svg>
+        <div style="display:flex;justify-content:space-between;font-size:0.66rem;opacity:0.45;margin-top:2px">
+            <span>${escapeHtml(last7[0]?.date ?? '')}</span><span>${escapeHtml(last7[last7.length - 1]?.date ?? '')}</span>
+        </div>`;
+
+    host.innerHTML = `
+        <!-- Row 1: today's tiles -->
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            ${tile('RECEIVED TODAY',     `${fmt$(d.today.received.totalCents)} <span style="font-size:0.74rem;opacity:0.55">· ${fmtN(d.today.received.count)}</span>`, null, 'Deposits proposed (any status) today, Puerto Rico local time.')}
+            ${tile('POSTED TODAY',       `${fmt$(d.today.posted.totalCents)} <span style="font-size:0.74rem;opacity:0.55">· ${fmtN(d.today.posted.count)}</span>`, null, 'Deposits executed in IWCS today.')}
+            ${tile('BACKLOG',            `${fmt$(d.today.backlog.totalCents)} <span style="font-size:0.74rem;opacity:0.55">· ${fmtN(d.today.backlog.count)}</span>`, 'pending + approved', 'Proposals not yet executed — pending operator approval OR queued for the Citrix worker.')}
+            ${tile('SLA (p50 → p95)',    `${fmtSla(d.today.sla.p50Ms)} <span style="font-size:0.74rem;opacity:0.55">→ ${fmtSla(d.today.sla.p95Ms)}</span>`, `n=${d.today.sla.n}`, 'receivedAt → executedAt for today\'s posted deposits.')}
+        </div>
+
+        <!-- Row 2: source mix + sparkline side by side -->
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <div style="flex:2;min-width:280px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+                <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">SOURCE MIX (${d.windowDays}d)</div>
+                ${mixBar}
+            </div>
+            <div style="flex:1;min-width:200px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+                <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">7-DAY VOLUME</div>
+                ${spark}
+            </div>
+        </div>
+
+        <!-- Row 3: Tier 2/3 placeholders (IWCS balances + P&L) — render with
+             "—" + tooltip until the Citrix worker writes the source collections.
+             Showing them with the right label communicates "this is coming"
+             and tells a CFO what they're going to see when it's live. -->
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:4px;opacity:${d.iwcs.tradingBalanceCents == null ? '0.55' : '1'}">
+            ${tile('TRADING BALANCE',  fmt$(d.iwcs.tradingBalanceCents),   d.iwcs.tradingBalanceCents == null ? 'awaiting IWCS read' : null, 'Sum of trading balances across all open customer accounts. From the IWCS Customer Services list.')}
+            ${tile('PROMO BALANCE',    fmt$(d.iwcs.promoBalanceCents),     d.iwcs.promoBalanceCents == null ? 'awaiting IWCS read' : null,  'Outstanding promotional credits, system-wide.')}
+            ${tile('OPEN ACCOUNTS',    fmtN(d.iwcs.openAccounts),          d.iwcs.openAccounts == null ? 'awaiting IWCS read' : null,       'Customer accounts with status=Open.')}
+            ${tile('HANDLE / NET WIN', `${fmt$(d.pnl.handleCents)} → ${fmt$(d.pnl.netWinCents)}`, d.pnl.handleCents == null ? 'awaiting IWCS ad-hoc P&L' : `hold ${fmtPct(d.pnl.holdPercent)}`, 'Total handle (bets placed) → net win after payouts. Hold % = net_win / handle. From the IWCS Ad-Hoc Profit and Loss report.')}
+        </div>
+        <div style="font-size:0.66rem;opacity:0.4;margin-top:4px">Auto-refreshes every 4s · CFO view (Tier 1 live, Tier 2/3 awaiting Citrix worker)</div>
+    `;
 }
 
 // Show the "connect your deposit inbox" setup screen when no Gmail account
@@ -3489,23 +3596,233 @@ async function connectWininInbox() {
 }
 
 // Small banner above the summary strip showing which inbox is feeding the
-// ledger — so operators can see at a glance which Gmail account is active.
+// ledger AND the autonomous poller's live status. Per Travis 2026-05-13: the
+// agent should fire off when you open the panel, not when you click a button.
+// So the prominent "Process" button is gone — the server-side poller runs
+// every 180s on its own (see src/winin/poller.ts). This banner reads
+// /api/winin/poller/status every 4s and surfaces last-sweep outcome inline.
 function renderWininConnectedBanner(cfg) {
     const summary = document.getElementById('winin-summary');
     if (!summary || !cfg || !cfg.configured) return;
-    // Prepend a single "source" chip to the summary; it'll sit above the
-    // stat tiles that renderWininSummary will write next.
     const existing = document.getElementById('winin-source-banner');
     if (existing) existing.remove();
     const banner = document.createElement('div');
     banner.id = 'winin-source-banner';
-    banner.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:0.78rem;opacity:0.7';
+    banner.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:0.78rem;opacity:0.85;flex-wrap:wrap';
     banner.innerHTML = `
         <span style="padding:3px 10px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-weight:600">● connected</span>
-        <span>Reading deposit emails from <b>${escapeHtml(cfg.address)}</b></span>
+        <span style="opacity:0.7">Reading deposit emails from <b>${escapeHtml(cfg.address)}</b></span>
+        <span id="winin-poller-status"
+              title="The deposit-ingest LangGraph runs autonomously every 180s. No button-clicking needed — open the agent and watch the tiles fill in."
+              style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:10px;background:rgba(120,160,255,0.10);color:#7fa9ff;font-weight:600;font-variant-numeric:tabular-nums">
+            <span class="winin-poller-dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#7fa9ff;opacity:0.5"></span>
+            <span class="winin-poller-text">Loading status…</span>
+        </span>
+        <a href="#" id="winin-force-link" onclick="forceWininSweep();return false;"
+           title="Force an immediate sweep right now instead of waiting for the next scheduled tick. Rarely needed — the autonomous poller already runs every 180s."
+           style="font-size:0.70rem;color:#7fa9ff;text-decoration:none;opacity:0.7">force sweep now</a>
+        <a href="#" id="winin-preview-link" onclick="previewWininInbox();return false;"
+           title="Read-only: pull the most recent unread emails and show the source-router verdict. No proposals created."
+           style="font-size:0.70rem;color:#7fa9ff;text-decoration:none;opacity:0.7">👁 preview</a>
         <span style="opacity:0.5">· <a href="#" onclick="disconnectWininInbox();return false;" style="color:#ff6b6b;text-decoration:none">disconnect</a></span>
     `;
     summary.parentNode.insertBefore(banner, summary);
+    // Kick off the live-status updater. refreshWininPollerStatus is idempotent
+    // and self-terminating once the banner is removed (e.g. switching agents).
+    refreshWininPollerStatus();
+}
+
+let _wininPollerStatusTimer = null;
+
+/** Read /api/winin/poller/status and update the banner's status chip. Auto-
+ *  reschedules itself every 4s while the chip is on the page. Polling stops
+ *  naturally when the user navigates away (the chip vanishes → next tick
+ *  finds nothing to update and clears its own timer). */
+async function refreshWininPollerStatus() {
+    if (_wininPollerStatusTimer) { clearTimeout(_wininPollerStatusTimer); _wininPollerStatusTimer = null; }
+    const chip = document.getElementById('winin-poller-status');
+    if (!chip) return;   // banner gone — stop polling
+    try {
+        const r = await fetch('/api/winin/poller/status');
+        if (r.ok) {
+            const s = await r.json();
+            paintWininPollerStatus(s);
+        }
+    } catch (err) {
+        // Network blip — keep the last paint up; try again on the next tick.
+        console.warn('[winin-poller-status]', err);
+    }
+    // Self-reschedule only if the chip is still on the page.
+    if (document.getElementById('winin-poller-status')) {
+        _wininPollerStatusTimer = setTimeout(refreshWininPollerStatus, 4000);
+    }
+}
+
+/** Paint one tick of poller status into the banner chip. Status shape comes
+ *  straight from getWininPollerStatus() in src/winin/poller.ts:
+ *    { running, intervalMs, batchLimit, inFlight, lastResult } */
+function paintWininPollerStatus(s) {
+    const dot  = document.querySelector('#winin-poller-status .winin-poller-dot');
+    const text = document.querySelector('#winin-poller-status .winin-poller-text');
+    if (!dot || !text) return;
+
+    if (!s.running) {
+        dot.style.background = '#666';
+        dot.style.opacity    = '0.5';
+        text.textContent = 'poller idle';
+        return;
+    }
+    if (s.inFlight) {
+        dot.style.background = '#7fa9ff';
+        dot.style.opacity    = '1';
+        dot.style.animation  = 'wininPollerPulse 1.2s ease-in-out infinite';
+        text.textContent = 'sweeping now…';
+        return;
+    }
+    dot.style.animation  = '';
+
+    const intervalSec = Math.round(s.intervalMs / 1000);
+    if (!s.lastResult) {
+        dot.style.background = '#7fa9ff';
+        dot.style.opacity    = '0.6';
+        text.textContent = `● live · every ${intervalSec}s · first sweep starting…`;
+        return;
+    }
+
+    const r = s.lastResult;
+    const ageSec = Math.max(0, Math.round((Date.now() - new Date(r.finishedAt).getTime()) / 1000));
+    const ageStr = ageSec < 60 ? `${ageSec}s ago` : `${Math.round(ageSec / 60)}m ago`;
+
+    // Color + label by outcome class.
+    if (r.errorMessage) {
+        dot.style.background = '#ff6b6b';
+        dot.style.opacity    = '1';
+        text.textContent = `● live · last sweep ${ageStr} · error: ${r.errorMessage.slice(0, 60)}`;
+        return;
+    }
+    if (r.skipped) {
+        dot.style.background = '#f0a500';
+        dot.style.opacity    = '0.9';
+        const reason = r.skipped === 'no_source'         ? 'no inbox connected'
+                     : r.skipped === 'no_token'          ? 'token expired'
+                     : r.skipped === 'previous_in_flight' ? 'overlap'
+                     : r.skipped;
+        text.textContent = `● live · last sweep ${ageStr} · skipped (${reason})`;
+        return;
+    }
+    const oc = r.byOutcome || {};
+    const created     = oc.created || 0;
+    const updated     = oc.updated || 0;
+    const quarantined = oc.quarantined || 0;
+    const parts = [];
+    if (created)     parts.push(`${created} created`);
+    if (updated)     parts.push(`${updated} updated`);
+    if (quarantined) parts.push(`${quarantined} quarantined`);
+    const detail = parts.length ? parts.join(' · ') : `${r.fetched || 0} fetched`;
+    dot.style.background = '#00b894';
+    dot.style.opacity    = '1';
+    text.textContent = `● live · last sweep ${ageStr} · ${detail}`;
+}
+
+/** Force-sweep link handler. Same code path as a scheduled tick — single-
+ *  flight protection in the poller guarantees no overlap with a tick already
+ *  in progress. Used only when an operator wants to see immediate results. */
+async function forceWininSweep() {
+    const link = document.getElementById('winin-force-link');
+    if (link) { link.textContent = 'sweeping…'; link.style.opacity = '0.4'; }
+    try {
+        const r = await fetch('/api/winin/emails/process-now?limit=25', { method: 'POST' });
+        // Don't render a per-message table any more — the live status chip
+        // already conveys the outcome. Just refresh the dashboard so the
+        // operator sees the new tiles immediately.
+        if (r.ok && typeof loadWininLedger === 'function') loadWininLedger();
+    } catch (err) {
+        console.error('[forceWininSweep]', err);
+    } finally {
+        if (link) { link.textContent = 'force sweep now'; link.style.opacity = '0.7'; }
+        refreshWininPollerStatus();
+    }
+}
+
+// Note: the operator-initiated `processWininInbox` was removed on 2026-05-13
+// when the agent went autonomous. Manual sweeps still work via the "force
+// sweep now" link in the banner → forceWininSweep() above → same
+// /api/winin/emails/process-now endpoint, but the per-message result table
+// is gone (the live status chip + dashboard tiles communicate the outcome).
+
+/** Pull the latest unread emails from the connected Winin inbox and show
+ *  the source-router classification in a table. Read-only (no proposals,
+ *  no Gmail label changes). Proves the OAuth connection is live and surfaces
+ *  routing accuracy on real production data — the precondition before we
+ *  wire up email→proposal extraction. */
+async function previewWininInbox() {
+    // The Preview affordance is now an unobtrusive link in the banner (id=winin-preview-link).
+    const btn = document.getElementById('winin-preview-link');
+    if (btn) { btn.textContent = 'pulling…'; btn.style.opacity = '0.4'; }
+    // Render result into the existing "no proposals yet" zone so it's visually anchored.
+    const host = document.getElementById('winin-proposals') || document.getElementById('winin-summary')?.parentNode;
+    try {
+        const r = await fetch('/api/winin/emails/preview?limit=25');
+        const data = await r.json();
+        if (!r.ok) {
+            if (host) host.insertAdjacentHTML('afterbegin', `<div id="winin-preview-result" style="margin:10px 0;padding:10px 12px;border-radius:8px;background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.25);color:#ff8a8a;font-size:0.8rem">Preview failed: ${escapeHtml(data.error || String(r.status))}</div>`);
+            return;
+        }
+        const old = document.getElementById('winin-preview-result');
+        if (old) old.remove();
+
+        const rows = (data.routed || []).map(x => {
+            const sourceBadge = x.source
+                ? `<span style="background:rgba(0,184,148,0.15);color:#00b894;border:1px solid rgba(0,184,148,0.3);border-radius:5px;padding:1px 8px;font-size:0.66rem;font-weight:700">${escapeHtml(x.source)}</span>`
+                : `<span style="background:rgba(240,165,0,0.12);color:#f0a500;border:1px solid rgba(240,165,0,0.3);border-radius:5px;padding:1px 8px;font-size:0.66rem;font-weight:700">${escapeHtml(x.quarantine || 'quarantine')}</span>`;
+            const when = x.receivedAt ? new Date(x.receivedAt).toLocaleString() : '';
+            return `<tr style="border-top:1px solid rgba(255,255,255,0.04)">
+                <td style="padding:6px 10px">${sourceBadge}</td>
+                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.85);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.from)}">${escapeHtml(x.from)}</td>
+                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.7);max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.subject)}">${escapeHtml(x.subject)}</td>
+                <td style="padding:6px 10px;font-size:0.72rem;color:rgba(255,255,255,0.5);white-space:nowrap">${escapeHtml(when)}</td>
+            </tr>`;
+        }).join('');
+
+        // Breakdown of source-router verdicts for the summary line.
+        const counts = (data.routed || []).reduce((acc, x) => {
+            const k = x.source || x.quarantine || 'unknown';
+            acc[k] = (acc[k] || 0) + 1;
+            return acc;
+        }, {});
+        const summaryParts = Object.entries(counts)
+            .sort((a, b) => b[1] - a[1])
+            .map(([k, v]) => `${escapeHtml(k)} <b>${v}</b>`)
+            .join(' · ');
+
+        const html = `
+            <div id="winin-preview-result" style="margin:10px 0;background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                    <div style="font-size:0.84rem;font-weight:700">Inbox preview — ${data.fetched} unread</div>
+                    <div style="font-size:0.74rem;opacity:0.65">${summaryParts || '(empty inbox)'}</div>
+                </div>
+                ${data.fetched > 0 ? `
+                    <table style="width:100%;border-collapse:collapse">
+                        <thead>
+                            <tr style="font-size:0.62rem;text-transform:uppercase;letter-spacing:.06em;opacity:0.4;text-align:left">
+                                <th style="padding:4px 10px;font-weight:700">Source</th>
+                                <th style="padding:4px 10px;font-weight:700">From</th>
+                                <th style="padding:4px 10px;font-weight:700">Subject</th>
+                                <th style="padding:4px 10px;font-weight:700">Received</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                ` : `<div style="opacity:0.55;font-size:0.78rem;padding:4px 2px">No unread messages in ${escapeHtml(data.address || 'the inbox')}.</div>`}
+                <div style="margin-top:8px;font-size:0.7rem;opacity:0.4">Read-only — these messages are still unread in Gmail; no proposals were created.</div>
+            </div>`;
+        if (host) host.insertAdjacentHTML('afterbegin', html);
+    } catch (err) {
+        console.error('[previewWininInbox]', err);
+        if (host) host.insertAdjacentHTML('afterbegin', `<div id="winin-preview-result" style="margin:10px 0;padding:10px 12px;border-radius:8px;background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.25);color:#ff8a8a;font-size:0.8rem">Network error: ${escapeHtml(err.message || String(err))}</div>`);
+    } finally {
+        if (btn) { btn.textContent = '👁 preview'; btn.style.opacity = '0.7'; }
+    }
 }
 
 async function disconnectWininInbox() {
@@ -4273,8 +4590,13 @@ function buildReconResultsHtml(summary) {
         grid_verify_mismatch:          { severity: 'flagged', label: 'Verify mismatch',      tooltip: 'R365 grid did not show the row as Approved after the click — verification failed.' },
         phantom_shortage_unapproved:   { severity: 'flagged', label: 'Strict-zero refused',  tooltip: 'Post-approve grid showed totalDeposit drift or non-zero overShort. Auto-unapproved to restore pre-commit state; books unchanged.' },
         phantom_shortage_unapprove_failed: { severity: 'flagged', label: 'CRITICAL — manual fix needed', tooltip: 'Strict-zero violation occurred AND auto-unapprove failed. Manual unapprove required in R365.' },
+        already_approved:              { severity: 'flagged', label: 'Already Approved',     tooltip: 'R365 grid showed the row Approved at snapshot_pre — likely a double-click race or a parallel operator. No mutation performed; safe to refresh the dashboard.' },
+        dss_grid_unavailable:          { severity: 'flagged', label: 'DSS grid unavailable', tooltip: 'R365 grid did not load within 45s — infrastructure flake. Safe to retry.' },
         saved:                         { severity: 'ok',      label: 'Approved',             tooltip: 'Posted to R365.' },
     };
+    // Expose for approveLocation() (which runs outside this closure) so the
+    // refusal banner can render the canonical label/tooltip per reasonCode.
+    window.__GATE_CODE_DISPLAY = GATE_CODE_DISPLAY;
 
     for (const e of entries) {
         const locSafe = e.location.replace(/'/g, "\\'");
@@ -4366,6 +4688,30 @@ function buildReconResultsHtml(summary) {
             jDetail   = jStatus === 'flagged' ? 'R365 accounting error' : null;
         }
 
+        // 5) Toast Self-Balance — the gate's strict `coherence_variance` check.
+        //
+        // Σ(payment.amount net of refunds + tipAmount)  ===  Σ(check.totalAmount)
+        //
+        // This is INTERNAL to Toast — completely separate from the cross-tender
+        // "Coherence" computation (which is more lenient with $20/8% tolerance).
+        // Strict zero rule applies here because if Toast itself doesn't balance,
+        // no downstream R365 math can be trusted. The runtime gate refuses with
+        // reasonCode='coherence_variance' on any non-zero variance — so we must
+        // surface this BEFORE the operator clicks Post. Added 2026-05-13 after
+        // the Islamorada 5/5 UX bug (card looked clean, gate refused with $35.08
+        // self-balance variance the dashboard wasn't showing).
+        let sbStatus, sbDetail;
+        if (e.toastSelfBalanceVariance == null) {
+            sbStatus = 'pending';       // Toast data not yet computed
+            sbDetail = 'pending';
+        } else if (Math.abs(e.toastSelfBalanceVariance) < 0.005) {
+            sbStatus = 'tied';
+            sbDetail = null;
+        } else {
+            sbStatus = 'flagged';
+            sbDetail = `payments don't tie to bills by ${fmtCur(e.toastSelfBalanceVariance)} — open tab, overtip, or refund timing`;
+        }
+
         // ── Disposition: POST iff the graph would accept this row ─────────
         //
         // The graph's runGate (isApprovable) refuses on net mismatch, journal
@@ -4377,18 +4723,19 @@ function buildReconResultsHtml(summary) {
         // graph approves. So a row that's all (Tied | Pending) with no
         // Flagged is POST-able; the graph will resolve the pending values
         // by typing the deposit.
-        const lines      = [netStatus, depStatus, drawerStatus, jStatus];
+        const lines      = [netStatus, depStatus, drawerStatus, jStatus, sbStatus];
         const tied       = lines.filter(s => s === 'tied').length;
         const flagged    = lines.filter(s => s === 'flagged').length;
         const pending    = lines.filter(s => s === 'pending').length;
         const canPost    = flagged === 0;
 
-        // Build a precise HOLD reason from the four line statuses.
+        // Build a precise HOLD reason from the line statuses.
         const holdReasons = [];
         if (netStatus === 'flagged')    holdReasons.push(`Net Sales variance ${fmtCur(netVariance)}`);
         if (depStatus === 'flagged')    holdReasons.push(depDetail === 'no Toast data' ? 'No Toast data for this date' : `Cash Deposit variance ${fmtCur(depVariance)}`);
         if (drawerStatus === 'flagged') holdReasons.push(`Cash Drawer Over/Short ${fmtCur(e.overShort)} — review with store`);
         if (jStatus === 'flagged')      holdReasons.push(jDetail === 'totals not loadable — recover row in R365' ? 'Journal not loadable — recover row in R365' : `Journal unbalanced by ${fmtCur(jVariance)}`);
+        if (sbStatus === 'flagged')     holdReasons.push(`Toast Self-Balance variance ${fmtCur(e.toastSelfBalanceVariance)} (collected vs billed) — gate will refuse with coherence_variance`);
 
         const dispositionBadge = canPost
             ? `<span style="background:rgba(0,184,148,0.15);color:#00b894;border:1px solid rgba(0,184,148,0.3);border-radius:6px;padding:3px 10px;font-size:0.72rem;font-weight:800;letter-spacing:.04em">POST</span>`
@@ -4407,8 +4754,8 @@ function buildReconResultsHtml(summary) {
               </button>`;
 
         let dispositionText;
-        if (canPost && tied === 4) {
-            dispositionText = 'All 4 lines tied — ready to post.';
+        if (canPost && tied === 5) {
+            dispositionText = 'All 5 lines tied — ready to post.';
         } else if (canPost) {
             // Mix of tied + pending, no flagged. Platform will type the deposit
             // and let R365 recompute the drawer; will refuse if residual ≠ 0.
@@ -4420,6 +4767,12 @@ function buildReconResultsHtml(summary) {
             dispositionText = `${tied} tied · ${pending} pending · ${flagged} flagged. ${tail}`;
         }
         const dispositionLine = `<div style="font-size:0.78rem;color:rgba(255,255,255,${canPost ? '0.7' : '0.7'})">${dispositionText}</div>`;
+
+        // Refusal banner — empty until approveLocation fires. Populated post-click
+        // with the structured reasonCode + human reason so operators don't have
+        // to hover the button to see why an approve refused. id is per-location
+        // so multiple cards can refuse independently.
+        const refusalBanner = `<div id="recon-refusal-${e.location.replace(/\s+/g,'-')}" style="display:none;margin-top:6px;font-size:0.74rem;padding:6px 8px;border-radius:6px;background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.25);color:#ff8a8a"></div>`;
 
         html += `
             <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 14px" id="recon-row-${e.location.replace(/\s+/g,'-')}">
@@ -4442,13 +4795,15 @@ function buildReconResultsHtml(summary) {
                         </tr>
                     </thead>
                     <tbody>
-                        ${renderVarianceLine('Net Sales',    e.toastNetSales, e.r365NetSales, netVariance, netStatus, null)}
-                        ${renderVarianceLine('Cash Deposit', toastExpected,   r365Deposit === 0 ? null : r365Deposit, depVariance, depStatus, depDetail)}
-                        ${renderVarianceLine('Cash Drawer',  null,            e.overShort,    e.overShort, drawerStatus, drawerDetail)}
-                        ${renderVarianceLine('Journal D=C',  null,            e.debitTotal,   jVariance, jStatus, jDetail)}
+                        ${renderVarianceLine('Net Sales',         e.toastNetSales, e.r365NetSales, netVariance, netStatus, null)}
+                        ${renderVarianceLine('Cash Deposit',      toastExpected,   r365Deposit === 0 ? null : r365Deposit, depVariance, depStatus, depDetail)}
+                        ${renderVarianceLine('Cash Drawer',       null,            e.overShort,    e.overShort, drawerStatus, drawerDetail)}
+                        ${renderVarianceLine('Journal D=C',       null,            e.debitTotal,   jVariance, jStatus, jDetail)}
+                        ${renderVarianceLine('Toast Self-Balance', e.toastCollected, e.toastBilled, e.toastSelfBalanceVariance, sbStatus, sbDetail)}
                     </tbody>
                 </table>
                 ${dispositionLine}
+                ${refusalBanner}
             </div>`;
     }
 
@@ -4461,6 +4816,8 @@ async function approveLocation(location, date, depositAmount, btn) {
     // production-formula deposit (Toast cashSales + signed entry adjustments).
     // We only pass {date, locations} now. Passing depositAmounts is ignored.
     if (btn) { btn.disabled = true; btn.textContent = 'Approving...'; btn.style.opacity = '0.6'; }
+    const banner = document.getElementById(`recon-refusal-${location.replace(/\s+/g,'-')}`);
+    if (banner) { banner.style.display = 'none'; banner.innerHTML = ''; }
     try {
         const resp = await fetch('/api/reconciliation/workflow/approve', {
             method: 'POST',
@@ -4468,7 +4825,8 @@ async function approveLocation(location, date, depositAmount, btn) {
             body: JSON.stringify({ date, locations: [location] }),
         });
         const data = await resp.json();
-        const reason = data.reasons?.[location] || '';
+        const reason     = data.reasons?.[location]     || '';
+        const reasonCode = data.reasonCodes?.[location] || '';
         if (resp.ok && data.saved && data.saved.includes(location)) {
             if (btn) {
                 btn.textContent = '✓ Approved';
@@ -4487,10 +4845,26 @@ async function approveLocation(location, date, depositAmount, btn) {
                 btn.disabled = false;
                 btn.style.opacity = '1';
             }
+            // Visible refusal banner — show the structured reasonCode (via the
+            // canonical GATE_CODE_DISPLAY map) + the full human reason. Operators
+            // shouldn't have to hover the button to find out why an approve
+            // refused. Origin: 2026-05-13 Islamorada 5/5 — gate refused with
+            // coherence_variance but the UI gave no surfaced explanation.
+            if (banner) {
+                const info = (typeof window !== 'undefined' && window.__GATE_CODE_DISPLAY?.[reasonCode]) || null;
+                const codeLabel = info?.label || reasonCode || 'Refused';
+                const tooltip   = info?.tooltip || '';
+                banner.innerHTML = `<div style="font-weight:700;letter-spacing:.02em">⚠ Refused — ${codeLabel}${reasonCode ? ` <span style="opacity:0.6;font-weight:400">[${reasonCode}]</span>` : ''}</div><div style="opacity:0.85;margin-top:2px;line-height:1.4">${reason || tooltip || 'No reason returned by the server.'}</div>`;
+                banner.style.display = 'block';
+            }
         }
     } catch (err) {
         console.error('[approveLocation]', err);
         if (btn) { btn.textContent = 'Error'; btn.disabled = false; btn.style.opacity = '1'; }
+        if (banner) {
+            banner.innerHTML = `<div style="font-weight:700">⚠ Network error</div><div style="opacity:0.85;margin-top:2px">${(err && err.message) || String(err)}</div>`;
+            banner.style.display = 'block';
+        }
     }
 }
 

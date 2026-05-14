@@ -60,6 +60,14 @@ export interface IwcsCustomerRecord {
 
 /** Reason taxonomy for the deposit graph. Every terminal state writes
  *  one of these to the audit log. Mirrors CAO's CommitFailReason shape.
+ *
+ *  2026-05-14 — collapsed from the fine-grained 12-node-driver shape to
+ *  the coarse 4-method sidecar shape. Removed: vpn_failed,
+ *  iwcs_launch_failed, wrong_screen, form_load_failed, submit_failed,
+ *  ledger_ref_missing, balance_read_unstable — these were artifacts of
+ *  the selector-driven driver design that never shipped. The vision-
+ *  driven sidecar collapses them into one of the new codes below.
+ *
  *  See docs/winin-deposit-graph.md §4 for the full taxonomy. */
 export type WininDepositReason =
   | 'saved'                          // happy path
@@ -70,27 +78,22 @@ export type WininDepositReason =
   | 'audit_pending_failed'
   | 'concurrent_customer_run'        // M2: another graph holds the per-customer lock
 
-  // Connectivity layer (F.1)
-  | 'vpn_failed'
-  | 'citrix_failed'
-  | 'iwcs_launch_failed'
+  // Sidecar connectivity layer (collapses old vpn_failed / citrix_failed /
+  // iwcs_launch_failed — the Python sidecar handles all three internally).
+  | 'citrix_connect_failed'
 
-  // Customer matching (F.2, F.3)
-  | 'customer_not_found'
-  | 'multiple_matches'               // M4: phone lookup returned >1 record
-  | 'name_mismatch'
+  // Customer verification (lookup + compliance gate)
+  | 'customer_not_found'             // sidecar returned customer=null
+  | 'compliance_refused'             // G-6: sidecar's wallet_compliance_block returned a reason
+  | 'name_mismatch'                  // email name doesn't match IWCS name
 
-  // Navigation guardrail (F.4) — anti-requirement §4.6.1
-  | 'wrong_screen'
+  // Execute layer — the single non-retryable IWCS write
+  | 'iwcs_execute_failed'            // sidecar /deposit returned with error field set
+  | 'balance_drift'                  // strict-zero against email amount failed
 
-  // Form + submit (F.5, F.6, F.7)
-  | 'form_load_failed'
-  | 'submit_failed'
-  | 'ledger_ref_missing'
-
-  // Post-action verification (no auto-rollback)
-  | 'balance_read_unstable'          // M3: two reads disagreed — refuse rather than report wrong delta
-  | 'balance_drift'
+  // Customer-profile audit verification (Travis 2026-05-14 directive).
+  | 'customer_audit_write_failed'    // Mongo write of the execution result threw or matched nothing
+  | 'customer_audit_mismatch'        // customer profile re-read disagreed with IWCS receipt
 
   // Audit persistence (V2 pattern from CAO 4cba771)
   | 'audit_persist_failed';
@@ -100,6 +103,11 @@ export interface DepositGraphInput {
   candidate:    DepositCandidate;
   operatorMemo: string;
   user:         { userId: string; name: string; email: string };
+  /** Pre-formatted canonical Reason string typed into IWCS Adjust Balance.
+   *  Built by the caller (the approve handler) from extracted-deposit +
+   *  receivedAt + operator nickname using the existing reason formatter.
+   *  Null skips the Reason step on the sidecar's vision goal. */
+  reasonNote?:  string | null;
   /** Override driver for tests + dry-run mode. Production callers MUST
    *  NOT supply this — production resolves the driver via WININ_LIVE. */
   driver?:      import('./iwcs-driver.js').IwcsDriver;

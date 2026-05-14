@@ -240,6 +240,44 @@ export async function acquireCustomerLock(
   }
 }
 
+/**
+ * Acquire-or-confirm: idempotent variant of acquireCustomerLock that
+ * distinguishes "I just acquired it" from "I already had it" from
+ * "someone else has it." Used by the deposit-graph's Pattern A retry
+ * wrapper: if the first acquire succeeded server-side but the response
+ * was lost on the network, the retry sees the dup-key error AND can
+ * recognize that the existing lock is its own (matching runId), so it
+ * returns 'already-mine' instead of declaring contention.
+ *
+ * Returns:
+ *   'acquired'     — newly inserted; this graph now owns the lock
+ *   'already-mine' — lock already held by this same runId (retry case)
+ *   'contended'    — lock held by a different runId
+ */
+export async function acquireOrConfirmOwnership(
+  customerPhone: string,
+  runId:         string,
+  ttlMs:         number = 300_000,
+): Promise<'acquired' | 'already-mine' | 'contended'> {
+  const col = await locksCol();
+  const now = Date.now();
+  try {
+    await col.insertOne({
+      _id:        customerPhone,
+      acquiredBy: runId,
+      acquiredAt: new Date(now),
+      expiresAt:  new Date(now + ttlMs),
+    });
+    return 'acquired';
+  } catch (err: any) {
+    if (err?.code !== 11000) throw err;   // real Mongo error — let it bubble
+    // Dup-key. Read back the existing lock and check if it's ours.
+    const existing = await col.findOne({ _id: customerPhone });
+    if (existing?.acquiredBy === runId) return 'already-mine';
+    return 'contended';
+  }
+}
+
 /** Release the lock IFF the holder matches the given runId. Prevents a
  *  late-cleanup from a previous run releasing a fresh acquisition.
  *  Idempotent — calling release on a missing lock is a no-op. */
