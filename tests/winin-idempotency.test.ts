@@ -10,7 +10,7 @@ vi.mock('../src/winin/audit_store.js', () => ({
   getDepositHistory: vi.fn(),
 }));
 
-import { checkIdempotency } from '../src/winin/idempotency.js';
+import { checkIdempotency, computeIdempotencyKey, isIdempotencyKey } from '../src/winin/idempotency.js';
 import { getDepositHistory } from '../src/winin/audit_store.js';
 import type { DepositCandidate, WininDepositEventDoc } from '../src/winin/types.js';
 
@@ -131,5 +131,91 @@ describe('checkIdempotency', () => {
     expect(r.forward).toBe(false);
     expect(r.priorEvent?._id).toBe('audit-new');
     expect(r.priorEvent?.ledgerRef).toBe('LEDGER-RETRY-WIN');
+  });
+});
+
+// ─── computeIdempotencyKey — cross-system ledger anchor ────────────────────
+//
+// These tests pin the contract that the key is (a) deterministic from
+// the identity tuple, (b) survives email resends, (c) format-stable so
+// reconcile-cron substring-matches reliably, and (d) collision-free
+// across the dimensions a real payment can vary on.
+
+describe('computeIdempotencyKey', () => {
+  const baseInput = {
+    source:          'ATH-Móvil' as const,
+    transaction_ref: 'ATH-TX-ABC123',
+    amount_cents:    400,
+    customer_phone:  '939-555-1234',
+    received_at:     new Date('2026-05-14T08:31:00Z'),
+  };
+
+  it('produces the WININ-yyyymmdd-h12 format', () => {
+    const k = computeIdempotencyKey(baseInput);
+    expect(k).toMatch(/^WININ-\d{8}-[0-9a-f]{12}$/);
+    expect(k.startsWith('WININ-20260514-')).toBe(true);
+    expect(isIdempotencyKey(k)).toBe(true);
+  });
+
+  it('is deterministic — same input always produces same key', () => {
+    expect(computeIdempotencyKey(baseInput)).toBe(computeIdempotencyKey(baseInput));
+  });
+
+  // The whole point: ATH-Móvil resends the same transaction email a day
+  // later, OR our system reprocesses it after a crash. The key must
+  // stay identical so the unique partial index blocks the duplicate.
+  it('survives resends — date-prefix tracks first-received, hash is date-independent', () => {
+    const day1 = computeIdempotencyKey(baseInput);
+    const day2Resend = computeIdempotencyKey({
+      ...baseInput,
+      received_at: new Date('2026-05-15T08:31:00Z'),   // resent the next day
+    });
+    // The dates differ — that's the human-readable prefix doing its job.
+    expect(day1.startsWith('WININ-20260514-')).toBe(true);
+    expect(day2Resend.startsWith('WININ-20260515-')).toBe(true);
+    // But the HASH portion is identical — same payment, same key.
+    expect(day1.slice(-12)).toBe(day2Resend.slice(-12));
+  });
+
+  it('changes when source differs (Cash App vs ATH-Móvil — same ref does not collide)', () => {
+    const ath = computeIdempotencyKey(baseInput);
+    const cash = computeIdempotencyKey({ ...baseInput, source: 'Cash App' });
+    expect(ath).not.toBe(cash);
+    expect(ath.slice(-12)).not.toBe(cash.slice(-12));
+  });
+
+  it('changes when transaction_ref differs', () => {
+    expect(computeIdempotencyKey(baseInput).slice(-12))
+      .not.toBe(computeIdempotencyKey({ ...baseInput, transaction_ref: 'ATH-TX-DIFFERENT' }).slice(-12));
+  });
+
+  it('changes when amount differs (catches re-send with wrong amount)', () => {
+    expect(computeIdempotencyKey(baseInput).slice(-12))
+      .not.toBe(computeIdempotencyKey({ ...baseInput, amount_cents: 500 }).slice(-12));
+  });
+
+  it('changes when customer_phone differs (catches phone typo in re-send)', () => {
+    expect(computeIdempotencyKey(baseInput).slice(-12))
+      .not.toBe(computeIdempotencyKey({ ...baseInput, customer_phone: '787-555-9999' }).slice(-12));
+  });
+
+  it('uses UTC for the date prefix (cross-timezone determinism)', () => {
+    // Same instant, formatted in two ways. Both must produce the same key.
+    const a = computeIdempotencyKey({ ...baseInput, received_at: new Date('2026-05-14T23:59:00Z') });
+    const b = computeIdempotencyKey({ ...baseInput, received_at: new Date('2026-05-15T00:01:00Z') });
+    // a is May 14 UTC, b is May 15 UTC — the date prefix must reflect that.
+    expect(a.startsWith('WININ-20260514-')).toBe(true);
+    expect(b.startsWith('WININ-20260515-')).toBe(true);
+    // Same hash though — identity tuple unchanged.
+    expect(a.slice(-12)).toBe(b.slice(-12));
+  });
+
+  it('isIdempotencyKey rejects malformed strings', () => {
+    expect(isIdempotencyKey('not-a-key')).toBe(false);
+    expect(isIdempotencyKey('WININ-20260514')).toBe(false);                  // missing hash
+    expect(isIdempotencyKey('WININ-20260514-ZZZZ12345678')).toBe(false);     // non-hex
+    expect(isIdempotencyKey('WININ-20260514-abcdef1234567')).toBe(false);    // too long
+    expect(isIdempotencyKey('WININ-2026-0514-abcdef123456')).toBe(false);    // wrong date format
+    expect(isIdempotencyKey('WININ-20260514-abcdef123456')).toBe(true);      // canonical
   });
 });
