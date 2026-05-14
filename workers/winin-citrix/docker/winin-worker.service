@@ -10,6 +10,12 @@ User=winin
 Group=winin
 WorkingDirectory=/opt/winin-worker
 EnvironmentFile=/etc/winin-worker/env
+# Playwright browser cache MUST live under a directory listed in
+# ReadWritePaths below — systemd's ProtectHome=true blocks reads from
+# /home/winin/ even though the service runs as that user. The bin/
+# subdir is where `playwright install --with-deps chromium` will drop
+# the cached browser binaries when this env var is set.
+Environment="PLAYWRIGHT_BROWSERS_PATH=/var/lib/winin-worker/playwright-browsers"
 # Bind to the VPC-private interface only (do not expose the sidecar on the
 # public IP). The TS Cloud Run service reaches this via Serverless VPC
 # Access; everything else on the VM should NOT be able to call /deposit.
