@@ -40,6 +40,7 @@ import type {
 import type {
   DepositCandidate,
   DepositGraphResult,
+  WininDepositReason,
 } from './types.js';
 
 export interface GraphRunUser {
@@ -53,6 +54,64 @@ export class DepositMappingError extends Error {
     super(message);
     this.name = 'DepositMappingError';
   }
+}
+
+/** Pre-graph gate check. Mirrors the conditions runGate enforces inside
+ *  the graph, but runs BEFORE the customer-store status flip so a failed
+ *  gate doesn't leave a row stuck at 'approved'. Both `/approve` and
+ *  `/execute` handlers call this before invoking the graph.
+ *
+ *  Why duplicate runGate: defense in depth. runGate is inside the graph
+ *  so it ALSO fires from any other graph caller (cron, retry, etc.).
+ *  This preflight check protects the HTTP layer from corrupting state. */
+export interface PreflightResult {
+  ok:         boolean;
+  reasonCode?: WininDepositReason;
+  reason?:    string;
+}
+
+export function preflightCheck(doc: WininDepositDoc): PreflightResult {
+  // Mirrors runGate node logic — keep in sync.
+  const memo = (process.env.WININ_OPERATOR_MEMO ?? '').trim();
+  if (memo === '') {
+    return {
+      ok: false,
+      reasonCode: 'operator_memo_unset',
+      reason:     'WININ_OPERATOR_MEMO env is not set. Set it on the TS service to the bot nickname Carlos assigns before approving deposits.',
+    };
+  }
+  if (memo.toLowerCase() === 'deal approved') {
+    return {
+      ok: false,
+      reasonCode: 'operator_memo_unset',
+      reason:     'WININ_OPERATOR_MEMO is set to "deal approved" — that is Carlos\'s personal nickname. The bot must have its own distinct nickname.',
+    };
+  }
+
+  // Amount cap — staged activation knob. The cap is optional; absent
+  // means no cap.
+  const amountDollars = doc.approvedAmount ?? doc.extracted.amount;
+  if (!Number.isFinite(amountDollars) || amountDollars <= 0) {
+    return {
+      ok: false,
+      reasonCode: 'audit_pending_failed',   // closest existing code; refusal happens before pending row would write
+      reason:     `proposal has non-positive amount: approvedAmount=${doc.approvedAmount}, extracted.amount=${doc.extracted.amount}`,
+    };
+  }
+  const amountCents = Math.round(amountDollars * 100);
+  const capRaw = process.env.WININ_MAX_DEPOSIT_CENTS;
+  if (capRaw !== undefined && capRaw !== '') {
+    const cap = parseInt(capRaw, 10);
+    if (Number.isFinite(cap) && cap > 0 && amountCents > cap) {
+      return {
+        ok: false,
+        reasonCode: 'amount_over_cap',
+        reason:     `deposit amount $${(amountCents/100).toFixed(2)} exceeds activation cap $${(cap/100).toFixed(2)} (WININ_MAX_DEPOSIT_CENTS=${cap}). Raise the cap or wait for staged rollout.`,
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 /** Map a stored WininDepositDoc to a DepositCandidate ready for the

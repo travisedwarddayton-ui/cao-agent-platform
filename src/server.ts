@@ -62,7 +62,7 @@ import {
 } from './winin/emails.js';
 import { routeDepositEmail } from './winin/source-router.js';
 import { runDepositIngestGraph } from './winin/deposit-ingest-graph.js';
-import { runDepositGraphForProposal, DepositMappingError } from './winin/approve-and-execute.js';
+import { runDepositGraphForProposal, DepositMappingError, preflightCheck } from './winin/approve-and-execute.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -1876,6 +1876,29 @@ app.post('/api/winin/deposits/:id/approve', requireSessionUser, async (req, res)
       }
     }
 
+    // Pre-flight gate check — refuse BEFORE the Mongo flip when the
+    // graph's gate (runGate) would fail. This prevents stuck-approved
+    // rows in the customer-store. Carlos sees the activation blocker
+    // immediately in the UI; no manual reject needed afterwards.
+    //
+    // The current pending doc is needed for the cap check; getWininProposal
+    // is a cheap read.
+    const proposalForCheck = await getWininProposal(id);
+    if (proposalForCheck) {
+      const pre = preflightCheck(proposalForCheck);
+      if (!pre.ok) {
+        res.status(412).json({
+          error:       pre.reason,
+          reasonCode:  pre.reasonCode,
+          activationBlocker: true,
+          docId:       id,
+        });
+        return;
+      }
+    }
+    // If the proposal doesn't exist, the approve call below will return
+    // a 404-equivalent error — handled by the outer try/catch.
+
     const doc = await approveWininProposal(id, user.userId, approvedAmount, approvedNote);
 
     // 2026-05-14: run the deposit graph synchronously after the Mongo
@@ -1962,6 +1985,20 @@ app.post('/api/winin/deposits/:id/execute', requireSessionUser, async (req, res)
       res.status(409).json({
         error:  `cannot execute: status is "${doc.status}", expected "approved"`,
         status: doc.status,
+      });
+      return;
+    }
+
+    // Same preflight as /approve — refuse BEFORE invoking the graph if
+    // the gate would fail. Without this, /execute calls would burn
+    // graph runs on rows that we already know will fail at runGate.
+    const pre = preflightCheck(doc);
+    if (!pre.ok) {
+      res.status(412).json({
+        error:       pre.reason,
+        reasonCode:  pre.reasonCode,
+        activationBlocker: true,
+        docId:       id,
       });
       return;
     }
