@@ -471,6 +471,47 @@ export const EMAIL_TOOLS: Tool[] = [
   },
 ];
 
+export const UBER_TOOLS: Tool[] = [
+  {
+    name: 'search_uber_reconciliations',
+    description: 'PRIMARY tool for Uber-payout questions. Reads the uber_reconciliation_events Mongo collection — one row per reconciliation attempt. Returns: locationCode, payPeriodStart, payPeriodEnd, status (pending|approved|refused|escalated), outcome, reasonCode, uberTransactionId, uberPayout.totalPayout, mappedLinesTotal, residualAmount (= /Diff), residualAccountId, attemptNumber, r365Bd.bdNumber, startedAt, completedAt, reason. Use for "what happened to last week\'s Uber run at Quail Roost", "show me all escalations in May", "which locations have not been reconciled yet this week", "why did Hollywood refuse", "/Diff distribution by location". Filter by locationCode, payPeriodStart, status, or date range.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        location:        { type: 'string',  description: 'Canonical R365 location code, e.g. "21 - Quail Roost" or just "Quail Roost" (substring match).' },
+        status:          { type: 'string',  description: 'pending | approved | refused | escalated' },
+        payPeriodStart:  { type: 'string',  description: 'ISO YYYY-MM-DD — match exactly to a Mon pay-period start.' },
+        dateFrom:        { type: 'string',  description: 'ISO YYYY-MM-DD — startedAt lower bound.' },
+        dateTo:          { type: 'string',  description: 'ISO YYYY-MM-DD — startedAt upper bound.' },
+        limit:           { type: 'number',  description: 'Max rows (default 50, max 500).' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_uber_location_mapping',
+    description: 'Fetch the canonical (R365 location ↔ UEM store ↔ checking account) triples from the cao_store_mapping collection. Use to answer "which locations have Uber configured", "what\'s Quail Roost\'s checking account", or to verify the mapping before the user runs a reconciliation. Returns one entry per locationCode with uemStoreName, r365CheckingAccount, lastVerifiedAt.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        location: { type: 'string', description: 'Optional substring match to scope to one location.' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_uber_diff_distribution',
+    description: 'Aggregate the /Diff (44500 - Ubereats /Diff) residual distribution across approved Uber reconciliations, by location, over a date window. Returns per-location: n (runs), mean diffAmount, max |diffAmount|. Use to surface "which locations are accumulating residual drift" — a per-location mean that\'s trending away from zero is the early-warning indicator for an upstream Uber category-mapping change.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        sinceIso: { type: 'string', description: 'ISO date or datetime; aggregate from this point forward. Default: 90 days ago.' },
+      },
+      required: [],
+    },
+  },
+];
+
 // Per-agent tool sets
 //
 // FRESHNESS_TOOLS is attached to every data-bearing agent so they can ground
@@ -492,6 +533,10 @@ export const AGENT_TOOLS: Record<string, Tool[]> = {
   // for revenue — which is wrong.
   'bakery-labor':              [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...BAKERY_TOOLS],
   'bakery-finance':            [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...BAKERY_TOOLS],
+  // Bakery → Uber: owns the weekly Uber Eats payout reconciliation into R365.
+  // Gets R365 + RECON for cross-checking Toast vs R365 sales; UBER_TOOLS for
+  // its own audit collection + store-mapping + /Diff distribution analytics.
+  'bakery-uber':               [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...UBER_TOOLS],
   'bakery-email':              [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...EMAIL_TOOLS],
   // Legacy frontend alias — public/app.js has used 'email' as the agent id
   // since the original Email Command Center, before the bakery- prefix was
@@ -939,6 +984,101 @@ export async function executeTool(
         incoherentRows:   incoherent,
         totalRowsChecked: result.rows.length,
         fetchedAt:        result.fetchedAt,
+      };
+    }
+
+    case 'search_uber_reconciliations': {
+      const { uberReconCol } = await import('../reconciliation/uber-audit-store.js');
+      const col = await uberReconCol();
+      const filter: Record<string, unknown> = {};
+      if (typeof input.location === 'string' && input.location) {
+        // Substring match — operator natural language might say "Quail Roost"
+        // while the canonical locationCode is "21 - Quail Roost".
+        filter.locationCode = { $regex: input.location.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+      }
+      if (typeof input.status === 'string' && input.status) {
+        filter.status = input.status;
+      }
+      if (typeof input.payPeriodStart === 'string' && input.payPeriodStart) {
+        filter.payPeriodStart = input.payPeriodStart;
+      }
+      if (typeof input.dateFrom === 'string' || typeof input.dateTo === 'string') {
+        const startedAt: Record<string, Date> = {};
+        if (typeof input.dateFrom === 'string') startedAt.$gte = new Date(input.dateFrom);
+        if (typeof input.dateTo   === 'string') startedAt.$lte = new Date(input.dateTo);
+        filter.startedAt = startedAt;
+      }
+      const limit = Math.min(Math.max(Number(input.limit) || 50, 1), 500);
+      const docs = await col.find(filter, {
+        projection: {
+          _id: 1, locationCode: 1, payPeriodStart: 1, payPeriodEnd: 1,
+          status: 1, outcome: 1, reasonCode: 1, reason: 1, attemptNumber: 1,
+          uberTransactionId: 1, mappedLinesTotal: 1, residualAmount: 1, residualAccountId: 1,
+          'r365Bd.bdNumber': 1, 'r365Bd.status': 1,
+          'uberPayout.totalPayout': 1, 'uberPayout.settlementDate': 1,
+          startedAt: 1, completedAt: 1, source: 1,
+        },
+        sort: { startedAt: -1 },
+        limit,
+      }).toArray();
+      return {
+        count: docs.length,
+        filter,
+        results: docs.map(d => ({
+          runId:             d._id,
+          locationCode:      d.locationCode,
+          payPeriod:         `${d.payPeriodStart}..${d.payPeriodEnd}`,
+          status:            d.status,
+          outcome:           d.outcome,
+          reasonCode:        d.reasonCode,
+          reason:            d.reason,
+          attemptNumber:     d.attemptNumber,
+          uberTransactionId: d.uberTransactionId,
+          uberTotalPayout:   d.uberPayout?.totalPayout ?? null,
+          settlementDate:    d.uberPayout?.settlementDate ?? null,
+          mappedLinesTotal:  d.mappedLinesTotal,
+          residualAmount:    d.residualAmount,
+          residualAccountId: d.residualAccountId,
+          bdNumber:          d.r365Bd?.bdNumber ?? null,
+          bdStatus:          d.r365Bd?.status   ?? null,
+          source:            d.source,
+          startedAt:         d.startedAt,
+          completedAt:       d.completedAt,
+        })),
+      };
+    }
+
+    case 'get_uber_location_mapping': {
+      const { storeMappingCol } = await import('../reconciliation/uber-store-mapping.js');
+      const col = await storeMappingCol();
+      const filter: Record<string, unknown> = {};
+      if (typeof input.location === 'string' && input.location) {
+        filter.locationCode = { $regex: input.location.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+      }
+      const docs = await col.find(filter, {
+        projection: { _id: 0, locationCode: 1, uemStoreName: 1, r365Location: 1, r365CheckingAccount: 1, lastVerifiedAt: 1 },
+      }).toArray();
+      return {
+        count:   docs.length,
+        results: docs,
+        note:    docs.length === 0
+          ? 'No store mappings configured. An operator must seed cao_store_mapping before any Uber reconciliation can run (R-UBER-1).'
+          : undefined,
+      };
+    }
+
+    case 'get_uber_diff_distribution': {
+      const { uberDiffDistributionByLocation } = await import('../reconciliation/uber-audit-store.js');
+      const defaultSince = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+      const sinceIso = typeof input.sinceIso === 'string' && input.sinceIso ? input.sinceIso : defaultSince;
+      const rows = await uberDiffDistributionByLocation(sinceIso);
+      return {
+        sinceIso,
+        count: rows.length,
+        results: rows,
+        interpretation: rows.length === 0
+          ? 'No approved Uber reconciliations in the window. Either nothing has run yet or all runs escalated/refused.'
+          : `Aggregated /Diff residuals across ${rows.length} location(s). Per-location mean should hover near $0; trending away from zero is the early-warning signal that an upstream Uber category mapping has drifted. Compare each location's mean against the soft-cap (default max($1.00, 0.1% × payout)).`,
       };
     }
 

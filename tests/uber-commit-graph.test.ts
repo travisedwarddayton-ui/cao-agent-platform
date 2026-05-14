@@ -1,0 +1,483 @@
+// End-to-end Uber reconciliation graph tests.
+//
+// All external dependencies (store-mapping, audit-store) are mocked.
+// Drivers are the in-memory Simulated implementations from the production
+// code — same fixtures as ship; same paths the live drivers will follow.
+// This proves the graph wiring + node logic + routers + recovery paths
+// without spinning up a browser or Mongo.
+
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+
+vi.mock('../src/reconciliation/uber-store-mapping.js', () => ({
+  lookupStoreTriple: vi.fn(),
+}));
+vi.mock('../src/reconciliation/uber-audit-store.js', () => ({
+  recordUberReconAttempt:        vi.fn(),
+  completeUberReconAttempt:      vi.fn(),
+  getRecentLocationResiduals:    vi.fn(),
+}));
+
+import {
+  runUberCommitGraph,
+  type UberCommitGraphInput,
+} from '../src/reconciliation/uber-commit-graph.js';
+import {
+  SimulatedUemDriver,
+  DEFAULT_UEM_FIXTURES,
+} from '../src/reconciliation/uber-uem-driver.js';
+import {
+  SimulatedR365BdDriver,
+  DEFAULT_R365_FIXTURES,
+} from '../src/reconciliation/uber-r365-bd-driver.js';
+import { lookupStoreTriple } from '../src/reconciliation/uber-store-mapping.js';
+import {
+  recordUberReconAttempt,
+  completeUberReconAttempt,
+  getRecentLocationResiduals,
+} from '../src/reconciliation/uber-audit-store.js';
+import type { NodeEvent, StoreTriple } from '../src/reconciliation/uber-commit-types.js';
+import type { ScreenshotSink } from '../src/reconciliation/vision-approve-agent.js';
+
+const NOOP_SINK: ScreenshotSink = {
+  async save() { return 'file:///dev/null'; },
+};
+
+const QUAIL_ROOST_TRIPLE: StoreTriple = {
+  uemStoreId:          'quail-roost-uem-id',
+  uemStoreName:        'CAO Bakery & Cafe (Quail Roost)',
+  r365Location:        '21 - Quail Roost',
+  r365CheckingAccount: '14033 - Quail Roost -1813',
+  lastVerifiedAt:      new Date('2026-05-01'),
+};
+
+function baseInput(overrides: Partial<UberCommitGraphInput> = {}): UberCommitGraphInput {
+  return {
+    runId:           'test-run-' + Math.random().toString(36).slice(2, 10),
+    locationCode:    '21 - Quail Roost',
+    payPeriodStart:  '2026-05-04',
+    payPeriodEnd:    '2026-05-10',
+    user:            { userId: 'op-1', userName: 'Test Op', userEmail: 'op@example.com' },
+    source:          'cron',
+    uemDriver:       new SimulatedUemDriver(),
+    r365Driver:      new SimulatedR365BdDriver(),
+    sink:            NOOP_SINK,
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  // Reset call counts between tests; reapply the default mock behaviours.
+  vi.mocked(lookupStoreTriple).mockReset()
+    .mockResolvedValue({ triple: QUAIL_ROOST_TRIPLE, status: 'fresh' });
+  vi.mocked(recordUberReconAttempt).mockReset()
+    .mockResolvedValue('audit-event-id');
+  vi.mocked(completeUberReconAttempt).mockReset()
+    .mockResolvedValue();
+  // Default: no historical residuals → sign-check skips with insufficient_history.
+  vi.mocked(getRecentLocationResiduals).mockReset().mockResolvedValue([]);
+  delete process.env.UBER_DIFF_SIGN_HISTORY_N;
+  delete process.env.UBER_DIFF_SIGN_MIN_MAGNITUDE;
+});
+
+// ─── Happy path ────────────────────────────────────────────────────────────
+
+describe('runUberCommitGraph — Quail Roost canonical happy path', () => {
+  it('approves the deposit and ties to Uber totalPayout', async () => {
+    const events: NodeEvent[] = [];
+    const result = await runUberCommitGraph(baseInput({
+      onNodeEvent: e => events.push(e),
+    }));
+    expect(result.outcome).toBe('approved');
+    expect(result.bdNumber).toBe('BD072305');
+    expect(result.diffAmount).toBe(-1.88);
+    expect(result.reasonCode).toBeNull();
+    expect(recordUberReconAttempt).toHaveBeenCalledOnce();
+    expect(completeUberReconAttempt).toHaveBeenCalledOnce();
+    const completeCall = vi.mocked(completeUberReconAttempt).mock.calls[0][1];
+    expect(completeCall.status).toBe('approved');
+    expect(completeCall.outcome).toBe('approved');
+    // Node trace — 15 nodes (soft cap dropped 2026-05-15; strict-zero on
+    // deposit total + sign-drift are the only gates).
+    const nodeIds = events.filter(e => e.eventType === 'started').map(e => e.nodeId);
+    expect(nodeIds).toEqual([
+      'resolve_triple',
+      'gate_period_boundary',
+      'fetch_uber_payout',
+      'open_bd_and_fetch_undeposited',
+      'compute_plan_estimate',
+      'gate_diff_sign_drift',
+      'audit_pending',
+      'bd_fill_basics',
+      'bd_enter_mapped_adjustments',
+      'bd_compute_and_enter_diff_live',
+      'bd_set_date_to_settlement',
+      'verify_total_pre_approve',
+      'drive_r365_approve',
+      'verify_post_approve',
+      'complete_audit',
+    ]);
+  });
+
+  it('leaves the BD in Approved state with the correct adjustments, date set LAST', async () => {
+    const driver = new SimulatedR365BdDriver();
+    // Hook setDate to record when in the sequence it was called.
+    const setDateCallOrder: number[] = [];
+    let callIndex = 0;
+    const originalSetDate    = driver.setDate.bind(driver);
+    const originalAddAdj     = driver.addAdjustment.bind(driver);
+    const originalTick       = driver.tickUndepositedRows.bind(driver);
+    const originalSetAccount = driver.setCheckingAccount.bind(driver);
+
+    driver.setCheckingAccount = async (args) => { callIndex += 1; return originalSetAccount(args); };
+    driver.tickUndepositedRows = async (args) => { callIndex += 1; return originalTick(args); };
+    driver.addAdjustment       = async (args) => { callIndex += 1; return originalAddAdj(args); };
+    driver.setDate             = async (args) => { callIndex += 1; setDateCallOrder.push(callIndex); return originalSetDate(args); };
+
+    await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    const state = driver.inspect()!;
+    expect(state.bd.status).toBe('Approved');
+    expect(state.checkingAccount).toBe('14033 - Quail Roost -1813');
+    expect(state.location).toBe('21 - Quail Roost');
+    expect(state.date).toBe('2026-05-12');
+    expect(state.tickedRowIds.size).toBe(7);
+    expect(state.adjustments).toHaveLength(5);
+    expect(state.adjustments.map(a => a.sourceLine)).toEqual(['marketing','uberFees','noeAdj','mktFacTax','diff']);
+    expect(state.bd.actualDepositTotal).toBeCloseTo(1718.87, 2);
+    // High-fidelity assertion: setDate is called AFTER all 5 adjustments.
+    // Carlos's SOP step 5: "Once the number ties to the net amount, change the date".
+    // Frame 0195 confirms (date field mid-edit at the same moment Approve dropdown opens).
+    expect(setDateCallOrder).toHaveLength(1);
+    expect(setDateCallOrder[0]).toBeGreaterThan(5);  // at least 1 ticking + 5 adjustments before setDate
+  });
+
+  it('captures liveTotalBeforeDiff in the audit row (proves live-read code path)', async () => {
+    // Direct proof that node 10 reads R365's running Deposit Total live
+    // (not the abstract sum): the audit row records liveTotalBeforeDiff,
+    // and only the live-read code path populates that field.
+    await runUberCommitGraph(baseInput());
+    const completeCall = vi.mocked(completeUberReconAttempt).mock.calls[0][1];
+    expect(completeCall.plan).toMatchObject({
+      diffAmount:          -1.88,
+      liveTotalBeforeDiff: 1720.75,
+    });
+    const planActual = completeCall.plan as { adjustments: Array<{ sourceLine: string; amount: number }> };
+    const diffRow = planActual.adjustments.find(a => a.sourceLine === 'diff');
+    expect(diffRow).toBeDefined();
+    expect(diffRow!.amount).toBe(-1.88);
+  });
+});
+
+// ─── Gates and refusals ────────────────────────────────────────────────────
+
+describe('runUberCommitGraph — pre-flight refusals (no R365 mutation)', () => {
+  it('refuses when the store mapping is missing', async () => {
+    vi.mocked(lookupStoreTriple).mockResolvedValue({ triple: null, status: 'missing' });
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('triple_missing');
+    expect(recordUberReconAttempt).not.toHaveBeenCalled();
+  });
+
+  it('refuses when the store mapping is stale', async () => {
+    vi.mocked(lookupStoreTriple).mockResolvedValue({ triple: null, status: 'stale' });
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('triple_missing');
+  });
+
+  it('refuses when payPeriodStart is not a Monday', async () => {
+    const result = await runUberCommitGraph(baseInput({
+      payPeriodStart: '2026-05-05',  // Tuesday
+      payPeriodEnd:   '2026-05-11',
+    }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('bad_pay_period');
+  });
+
+  it('refuses when payPeriodEnd is not a Sunday', async () => {
+    const result = await runUberCommitGraph(baseInput({
+      payPeriodStart: '2026-05-04',
+      payPeriodEnd:   '2026-05-11',  // Monday
+    }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('bad_pay_period');
+  });
+
+  it('refuses when UEM has no payout fixture for the requested period', async () => {
+    const result = await runUberCommitGraph(baseInput({
+      payPeriodStart: '2026-04-27',
+      payPeriodEnd:   '2026-05-03',
+    }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('uem_no_payout_for_period');
+  });
+});
+
+// (Soft-cap escalation tests removed 2026-05-15 — the /Diff magnitude cap
+//  was dropped. Strict-zero on the deposit total + gate_diff_sign_drift
+//  are the only gates on /Diff size now. See pattern_strict_zero_with_diff_residual.)
+
+// ─── Strict-zero recovery paths ────────────────────────────────────────────
+
+describe('runUberCommitGraph — strict-zero recovery', () => {
+  it('routes to auto_unapprove when pre-approve deposit total drifts', async () => {
+    // High-fidelity graph reads Deposit Total THREE times:
+    //   read 1 = node 10 (live mid before /Diff)
+    //   read 2 = node 12 (verify pre-approve, strict-zero gate #1)
+    //   read 3 = node 14 (verify post-approve, strict-zero gate #2)
+    // Drift only read #2 → catches the pre-approve gate.
+    let readCount = 0;
+    class WrongPreApproveDriver extends SimulatedR365BdDriver {
+      async readDepositTotal(): Promise<number> {
+        readCount += 1;
+        if (readCount === 2) return 999.99;     // pre-approve verify reads garbage
+        return super.readDepositTotal();
+      }
+    }
+    const driver = new WrongPreApproveDriver();
+    const result = await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('deposit_total_mismatch_pre_approve');
+    expect(driver.inspect()!.bd.status).toBe('Unapproved');
+  });
+
+  it('routes to auto_unapprove when post-approve drift detected', async () => {
+    // Simulate R365 silently mutating the row on approve (the 2026-05-07
+    // regression that motivated this gate). The status-conditional drift
+    // is more realistic than read-count drift: real R365 displays whatever
+    // its internal state actually says.
+    class PostApproveDriftDriver extends SimulatedR365BdDriver {
+      async readDepositTotal(): Promise<number> {
+        const state = this.inspect();
+        if (state?.bd.status === 'Approved') return 1700.00;
+        return super.readDepositTotal();
+      }
+    }
+    const driver = new PostApproveDriftDriver();
+    const result = await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('post_approve_drift');
+    expect(driver.inspect()!.bd.status).toBe('Unapproved');
+  });
+});
+
+// ─── Audit fail-closed ────────────────────────────────────────────────────
+
+describe('runUberCommitGraph — audit fail-closed (V2)', () => {
+  it('refuses before any R365 mutation if audit-pending insert fails', async () => {
+    vi.mocked(recordUberReconAttempt).mockRejectedValue(new Error('Mongo down'));
+    const driver = new SimulatedR365BdDriver();
+    const result = await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('audit_persist_failed_pending');
+    // R365 form may have been opened by node 4 (read side), but it must
+    // NEVER have been ticked or had adjustments added.
+    const state = driver.inspect();
+    if (state) {
+      expect(state.tickedRowIds.size).toBe(0);
+      expect(state.adjustments).toHaveLength(0);
+    }
+  });
+
+  it('downgrades outcome to refused if audit-complete persistently fails after approve', async () => {
+    vi.mocked(completeUberReconAttempt).mockRejectedValue(new Error('Mongo down'));
+    const result = await runUberCommitGraph(baseInput());
+    // V2: even though R365 may be Approved, we cannot prove it without
+    // the audit row, so we cannot claim success.
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('audit_persist_failed_complete');
+    expect(result.reason).toMatch(/may be Approved/);
+  });
+});
+
+// ─── R365 driver failures ─────────────────────────────────────────────────
+
+describe('runUberCommitGraph — R365 driver failures route to auto_unapprove', () => {
+  it('handles an adjustment-row insertion failure', async () => {
+    class FailOnAdjustmentDriver extends SimulatedR365BdDriver {
+      private calls = 0;
+      async addAdjustment(args: any): Promise<void> {
+        this.calls += 1;
+        if (this.calls === 3) throw new Error('Kendo froze');
+        return super.addAdjustment(args);
+      }
+    }
+    const result = await runUberCommitGraph(baseInput({ r365Driver: new FailOnAdjustmentDriver() }));
+    expect(result.outcome).toBe('refused');
+    // The error in this case bubbles as unexpected_error since the simulated
+    // adapter doesn't tag with a specific reasonCode for Kendo freezes.
+    expect(['unexpected_error', 'r365_adjustment_add_failed']).toContain(result.reasonCode);
+  });
+
+  it('handles approve rejection cleanly', async () => {
+    class RejectingDriver extends SimulatedR365BdDriver {
+      async approve(): Promise<void> { throw new Error('R365 rejected'); }
+    }
+    const driver = new RejectingDriver();
+    const result = await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('r365_approve_rejected');
+    // BD was not Approved → no unapprove needed but autopath still ran.
+    expect(driver.inspect()!.bd.status).toBe('Unapproved');
+  });
+});
+
+// ─── UEM daily-strip cross-check (high-fidelity refactor) ─────────────────
+
+describe('runUberCommitGraph — UEM daily-strip cross-check', () => {
+  it('refuses when UEM shows non-zero sales for a day R365 has no row for', async () => {
+    class MissingDayDriver extends SimulatedR365BdDriver {
+      async listUndepositedUberEats() {
+        const all = await super.listUndepositedUberEats();
+        return all.filter(r => r.date !== '2026-05-09');  // UEM has 5/9 = $539.03; R365 drops it
+      }
+    }
+    const result = await runUberCommitGraph(baseInput({ r365Driver: new MissingDayDriver() }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('r365_missing_in_period_days');
+    expect(result.reason).toContain('2026-05-09');
+  });
+
+  it('proceeds when R365 is missing a day that UEM also shows as zero (legit 0-sales day)', async () => {
+    class ZeroSalesDayUem extends SimulatedUemDriver {
+      async readPayBreakdown() {
+        const base = await super.readPayBreakdown();
+        // Force 5/9 to zero on UEM's side too.
+        if (base.dailyBreakdown) {
+          base.dailyBreakdown = base.dailyBreakdown.map(d =>
+            d.date === '2026-05-09' ? { ...d, sales: 0, totalPayout: 0 } : d,
+          );
+        }
+        // Adjust totalPayout + earnings to reflect the lost day so the
+        // breakdown self-check still passes ($539.03 sales removed,
+        // $366.76 payout removed).
+        base.earnings    -= 539.03;
+        base.totalPayout -= 366.76;
+        return base;
+      }
+    }
+    class MissingDayR365 extends SimulatedR365BdDriver {
+      async listUndepositedUberEats() {
+        const all = await super.listUndepositedUberEats();
+        return all.filter(r => r.date !== '2026-05-09');
+      }
+    }
+    const result = await runUberCommitGraph(baseInput({
+      uemDriver:  new ZeroSalesDayUem(),
+      r365Driver: new MissingDayR365(),
+    }));
+    // Cross-check passes (UEM also has 0 for 5/9). Plan won't tie because
+    // the abstract math no longer balances; a downstream gate fires.
+    // The point of THIS test: node 4's UEM cross-check was bypassed.
+    expect(result.reasonCode).not.toBe('r365_missing_in_period_days');
+  });
+
+  it('falls back to UBER_RECON_MIN_IN_PERIOD_DAYS when UEM daily strip is absent', async () => {
+    process.env.UBER_RECON_MIN_IN_PERIOD_DAYS = '6';
+    class NoDailyStripUem extends SimulatedUemDriver {
+      async readPayBreakdown() {
+        const base = await super.readPayBreakdown();
+        return { ...base, dailyBreakdown: null };
+      }
+    }
+    class SixDayDriver extends SimulatedR365BdDriver {
+      async listUndepositedUberEats() {
+        const all = await super.listUndepositedUberEats();
+        return all.filter(r => r.date !== '2026-05-09');
+      }
+    }
+    const result = await runUberCommitGraph(baseInput({
+      uemDriver:  new NoDailyStripUem(),
+      r365Driver: new SixDayDriver(),
+    }));
+    expect(result.reasonCode).not.toBe('r365_missing_in_period_days');
+    delete process.env.UBER_RECON_MIN_IN_PERIOD_DAYS;
+  });
+});
+
+// ─── Sign-drift gate (pattern_strict_zero_with_diff_residual gate #3) ─────
+
+describe('runUberCommitGraph — gate_diff_sign_drift', () => {
+  it('skips when there is insufficient history (<3 significant prior runs)', async () => {
+    vi.mocked(getRecentLocationResiduals).mockResolvedValue([-1.88, -2.10]);  // only 2 priors
+    const events: NodeEvent[] = [];
+    const result = await runUberCommitGraph(baseInput({ onNodeEvent: e => events.push(e) }));
+    expect(result.outcome).toBe('approved');
+    const signSkip = events.find(e => e.nodeId === 'gate_diff_sign_drift' && e.eventType === 'skipped');
+    expect(signSkip?.details).toMatchObject({ reason: 'insufficient_history' });
+  });
+
+  it('skips when current estimate magnitude is below noise threshold', async () => {
+    // Drive estimated /Diff to ~0 by shifting earnings (and thus totalPayout)
+    // so toast + mapped exactly equals payout. Earnings must move together
+    // with totalPayout to preserve fetch_uber_payout's Σ(parts) self-check.
+    class TidyUem extends SimulatedUemDriver {
+      async readPayBreakdown() {
+        const p = await super.readPayBreakdown();
+        const mappedSum    = -(214.57 + 635.33 + 24.45 + 177.46);     // -1051.81
+        const newTotal     = 2772.56 + mappedSum;                      //  1720.75
+        const totalDelta   = newTotal - p.totalPayout;                 //  + 1.88
+        p.totalPayout = newTotal;
+        p.earnings    = p.earnings + totalDelta;                       // keep Σ(parts) invariant
+        return p;
+      }
+    }
+    vi.mocked(getRecentLocationResiduals).mockResolvedValue([-1.88, -2.10, -1.95, -1.77]);
+    const events: NodeEvent[] = [];
+    await runUberCommitGraph(baseInput({ uemDriver: new TidyUem(), onNodeEvent: e => events.push(e) }));
+    const signSkip = events.find(e => e.nodeId === 'gate_diff_sign_drift' && e.eventType === 'skipped');
+    expect(signSkip?.details).toMatchObject({ reason: 'sub-noise-magnitude' });
+  });
+
+  it('escalates when current /Diff sign flips vs ≥75% of historical runs', async () => {
+    // Historical residuals all negative; current is negative too BUT we'll
+    // flip the simulated payout so the estimate goes positive.
+    vi.mocked(getRecentLocationResiduals).mockResolvedValue([-1.88, -2.10, -1.95, -1.77]);
+    class PositiveDiffUem extends SimulatedUemDriver {
+      async readPayBreakdown() {
+        const p = await super.readPayBreakdown();
+        // Make totalPayout HIGHER than toast - mapped, so /Diff goes positive.
+        p.totalPayout = 1722.00;  // mapped sum = -1051.81; toast = 2772.56; → diff = 1722 - (2772.56-1051.81) = +1.25
+        return p;
+      }
+    }
+    // Widen breakdown-consistency tolerance by adjusting sub-parts too.
+    class PositiveDiffUem2 extends PositiveDiffUem {
+      async readPayBreakdown() {
+        const p = await super.readPayBreakdown();
+        // Keep the Σ(parts) ≈ totalPayout invariant happy.
+        p.earnings = p.totalPayout - p.marketing - p.uberFees - p.netOrderErrorAdjustments - p.netTaxes;
+        return p;
+      }
+    }
+    const result = await runUberCommitGraph(baseInput({ uemDriver: new PositiveDiffUem2() }));
+    expect(result.outcome).toBe('escalated');
+    expect(result.reasonCode).toBe('diff_sign_drift');
+    expect(recordUberReconAttempt).not.toHaveBeenCalled();  // fired before audit_pending
+  });
+
+  it('passes when the current sign matches the historical pattern', async () => {
+    vi.mocked(getRecentLocationResiduals).mockResolvedValue([-1.88, -2.10, -1.95, -1.77]);  // all negative
+    const result = await runUberCommitGraph(baseInput());                                    // canonical /Diff = -1.88 (also negative)
+    expect(result.outcome).toBe('approved');
+    expect(result.reasonCode).toBeNull();
+  });
+});
+
+// ─── UEM consistency check ─────────────────────────────────────────────────
+
+describe('runUberCommitGraph — UEM breakdown self-check', () => {
+  it('refuses if Σ(parts) drifts more than $0.50 from totalPayout', async () => {
+    class InconsistentUem extends SimulatedUemDriver {
+      async readPayBreakdown() {
+        const p = { ...DEFAULT_UEM_FIXTURES[0].payout };
+        p.totalPayout += 100;  // Now sum-of-parts disagrees by $100.
+        return p;
+      }
+    }
+    const result = await runUberCommitGraph(baseInput({ uemDriver: new InconsistentUem() }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('uem_breakdown_inconsistent');
+    expect(recordUberReconAttempt).not.toHaveBeenCalled();
+  });
+});

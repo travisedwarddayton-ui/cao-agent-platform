@@ -96,6 +96,18 @@ const AGENTS = {
         greeting: null,
         autoBrief: null, // renderFinanceDashboard handles briefing
     },
+    'bakery-uber': {
+        name: 'Uber',
+        // Takeout box (U+1F961). Distinct from Email/Finance icons; signals
+        // 3rd-party-delivery domain at a glance.
+        icon: '\uD83E\uDD61',
+        hint: 'Bakery \u00b7 Weekly Uber Eats payout reconciliation \u2014 UEM \u2194 R365',
+        greeting: null,
+        // First-message brief: status snapshot across recent runs + any
+        // locations missing from the most recent pay period (silent fails).
+        // Mirrors the Sportsbook-Finance autoBrief pattern.
+        autoBrief: "Brief me. Show: 1) recent Uber reconciliation runs (last 7 days) grouped by status \u2014 approved / refused / escalated / pending. 2) Any reasonCode='audit_persist_failed_*' rows (those need manual reconciliation). 3) Locations in cao_store_mapping that have NOT been reconciled in the most recent pay period \u2014 silent failures. 4) /Diff distribution by location over the last 90 days, charted, with a callout for any location whose mean residual is trending away from zero. Lead with what matters; quote structured reasonCodes verbatim.",
+    },
     email: {
         name: 'Email',
         icon: '\u2709',
