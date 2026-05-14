@@ -63,6 +63,8 @@ from .citrix_client import (
     wallet_compliance_block,
 )
 from .config import Config, ConfigError
+from .vision_agent import VisionAgent, VisionAgentError, MaxStepsExceeded
+from .xvfb_page import XvfbPage, XvfbInputError
 
 log = logging.getLogger(__name__)
 
@@ -1474,6 +1476,333 @@ def ica_launch_test(
         wfica_pid=wfica_pid,
         xvfb_window_count=window_count,
         xvfb_screenshot=shot_b64,
+        wfica_stderr_tail=stderr_tail,
+        error=None,
+    )
+
+
+# ─── /iwcs-full-login — end-to-end Citrix + IWCS login via vision agent ────
+#
+# Chains everything proven by the earlier endpoints into one operation:
+#   1. StoreFront login          (cdevarona / Tori.5995)        — 1 SF auth
+#   2. PR-ST-IWCS tile → Open    (.ica download)
+#   3. Spawn wfica on Xvfb :99
+#   4. Auto-dismiss EULA dialog  (Return key on Citrix Workspace window)
+#   5. Wait for IWCS login page  ("Integrated Wallet :: Login - Google Chrome")
+#   6. Vision agent drives IWCS  (c.devarona / Natasha5995!)    — 1 IWCS auth
+#   7. Verify Customer search page appears
+#
+# AuthFailureLatch protects BOTH the SF and IWCS auth attempts. Any
+# failure trips it and disables the worker until winin-worker.service is
+# restarted. NEVER retry — c.devarona is a shared AD account; three
+# wrong attempts lock Carlos + ops out.
+#
+# The IWCS password is passed to the Anthropic API in the agent's goal
+# text. This is the inherent cost of vision-driven typing: the model
+# needs to know what to type. Mitigations:
+#   - The API conversation is TLS-encrypted to api.anthropic.com.
+#   - Anthropic does not train on API traffic by default.
+#   - AuthFailureLatch ensures the password is sent at most once per
+#     service restart.
+
+class IwcsFullLoginResponse(BaseModel):
+    storefront_login_ok: bool
+    ica_captured:        bool
+    wfica_spawned:       bool
+    iwcs_login_visible:  bool       # was the IWCS login form ever seen on Xvfb?
+    iwcs_logged_in:      bool       # did the vision agent reach Customer search?
+    iwcs_error:          Optional[str]
+    vision_steps:        int
+    vision_input_tokens:  int
+    vision_output_tokens: int
+    final_screenshot:    Optional[str]    # base64 PNG of Xvfb after the agent finished
+    xvfb_window_titles:  list[str]
+    wfica_stderr_tail:   Optional[str]
+    error:               Optional[str]
+
+
+_IWCS_LOGIN_RESULT_SCHEMA: dict = {
+    "type": "object",
+    "required": ["logged_in"],
+    "properties": {
+        "logged_in":   {"type": "boolean"},
+        "page":        {"type": "string"},
+        "error":       {"type": ["string", "null"]},
+        "observations":{"type": ["string", "null"]},
+    },
+    "additionalProperties": False,
+}
+
+
+def _iwcs_login_goal(username: str, password: str) -> str:
+    """Build the vision agent goal text. The IWCS form has Username,
+    Password, and Login button laid out vertically; the agent reads the
+    screenshot to find each one."""
+    return (
+        "GOAL: Log into the IGT Integrated Wallet shown on screen.\n"
+        "\n"
+        "The screen shows a Google Chrome window titled "
+        '"Integrated Wallet :: Login". Inside that window is a login form '
+        "with three controls laid out vertically:\n"
+        "  1. A 'Username:' text input field\n"
+        "  2. A 'Password:' text input field\n"
+        "  3. A 'Login' button below the password field\n"
+        "\n"
+        "Steps:\n"
+        f"  1. Click on the Username field. Type exactly: {username}\n"
+        f"  2. Click on the Password field. Type exactly: {password}\n"
+        "  3. Click the Login button.\n"
+        "  4. Wait ~3 seconds for the page to load.\n"
+        "  5. The Login page should be replaced by a 'Customer search' "
+        "page with top-nav items like Search | Profile | Wallet | Products "
+        "| Logs and a 'Logged in: c.devarona' indicator in the top-right.\n"
+        "\n"
+        "Stop conditions — call done() exactly once with:\n"
+        '  - SUCCESS: {"logged_in": true, "page": "customer_search", "error": null}\n'
+        '  - FAILURE: {"logged_in": false, "error": "<what the page shows>"}\n'
+        "\n"
+        "IMPORTANT — never retry the password. If the Login button click\n"
+        "produces ANY error banner (Invalid username, Account locked, etc),\n"
+        "call done() immediately with logged_in=false and the error text.\n"
+        "Do NOT clear the field and try again — the account will lock out.\n"
+        "\n"
+        "Click coordinates: use viewport pixels matching the screenshot.\n"
+        "If you cannot locate a field, wait_ms(1500) and screenshot again — "
+        "Citrix sessions sometimes render in stages."
+    )
+
+
+@app.post("/iwcs-full-login", response_model=IwcsFullLoginResponse)
+def iwcs_full_login(
+    authorization: Optional[str] = Header(default=None),
+) -> IwcsFullLoginResponse:
+    """ONE-SHOT end-to-end: StoreFront → wfica on Xvfb → IWCS login via vision."""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+    cfg = _get_config()
+
+    # IWCS credentials live in env (parallel to STOREFRONT_* but distinct).
+    iwcs_user = os.environ.get("IWCS_USERNAME") or ""
+    iwcs_pass = os.environ.get("IWCS_PASSWORD") or ""
+    if not iwcs_user or not iwcs_pass:
+        raise HTTPException(
+            status_code=503,
+            detail="IWCS_USERNAME / IWCS_PASSWORD env not set; cannot drive IWCS login",
+        )
+
+    target_url = f"{cfg.storefront_url}{cfg.storefront_store_path}/?clientDetection=false"
+
+    import os as _os
+    import subprocess
+    import base64
+    stage_dir = "/var/lib/winin-worker/ica"
+    _os.makedirs(stage_dir, exist_ok=True)
+    ica_path     = f"{stage_dir}/launch.ica"
+    wfica_stderr = f"{stage_dir}/wfica.stderr"
+    wfica_stdout = f"{stage_dir}/wfica.stdout"
+
+    # Fresh start: kill any old wfica + ancillaries
+    subprocess.run(["pkill", "-f", "wfica"], check=False, capture_output=True)
+    subprocess.run(["pkill", "-f", "AuthManagerDaemon"], check=False, capture_output=True)
+
+    # ── Phase 1: Playwright StoreFront login + .ica capture ──
+    def _do() -> dict:
+        from playwright.sync_api import sync_playwright
+        pw = sync_playwright().start()
+        try:
+            browser = pw.chromium.launch(headless=cfg.citrix_headless)
+            try:
+                context = browser.new_context(
+                    ignore_https_errors=cfg.storefront_insecure,
+                    user_agent=(
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                        "Version/17.0 Safari/605.1.15"
+                    ),
+                    accept_downloads=True,
+                )
+                context.add_cookies([
+                    {"name": "CtxsClientDetectionDone", "value": "true", "url": cfg.storefront_url},
+                    {"name": "CtxsHasUpgradeBeenShown", "value": "true", "url": cfg.storefront_url},
+                ])
+                page = context.new_page()
+                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+
+                page.wait_for_selector("input#username", state="visible", timeout=15_000)
+                page.fill("input#username", cfg.storefront_user)
+                page.fill("input#password", cfg.storefront_pass)
+                page.locator("text=Log On").first.click()
+
+                try:
+                    page.wait_for_function(
+                        "() => !document.querySelector('input#password') || !document.querySelector('input#password').offsetParent",
+                        timeout=15_000,
+                    )
+                except Exception:
+                    pass
+                try:
+                    not_now = page.locator("text=Not Now").first
+                    if not_now.is_visible(timeout=3_000):
+                        not_now.click()
+                        page.wait_for_timeout(2_000)
+                except Exception:
+                    pass
+
+                page.wait_for_selector("text=PR-ST-IWCS", state="visible", timeout=15_000)
+                page.locator("text=PR-ST-IWCS").first.click()
+                page.wait_for_selector("text=Open", state="visible", timeout=5_000)
+
+                ica_size = 0
+                try:
+                    with page.expect_download(timeout=20_000) as dl_info:
+                        page.locator("text=Open").first.click()
+                    dl = dl_info.value
+                    dl.save_as(ica_path)
+                    ica_size = _os.path.getsize(ica_path)
+                    log.info("iwcs-full-login: .ica saved %d bytes", ica_size)
+                except Exception as err:
+                    log.warning("iwcs-full-login: .ica download failed: %s", err)
+
+                return {"ica_size": ica_size}
+            finally:
+                browser.close()
+        finally:
+            pw.stop()
+
+    try:
+        sf_out = _pw_call(_do)
+    except Exception as err:
+        log.exception("iwcs-full-login: StoreFront phase failed")
+        AuthFailureLatch.trip("iwcs-full-login", f"StoreFront phase: {type(err).__name__}: {err}")
+        raise HTTPException(status_code=503, detail=f"StoreFront login failed: {err}") from err
+
+    ica_size = int(sf_out.get("ica_size") or 0)
+    if ica_size == 0:
+        return IwcsFullLoginResponse(
+            storefront_login_ok=True, ica_captured=False, wfica_spawned=False,
+            iwcs_login_visible=False, iwcs_logged_in=False, iwcs_error=None,
+            vision_steps=0, vision_input_tokens=0, vision_output_tokens=0,
+            final_screenshot=None, xvfb_window_titles=[],
+            wfica_stderr_tail=None,
+            error="StoreFront login succeeded but .ica download did not fire",
+        )
+
+    # ── Phase 2: spawn wfica under Xvfb :99 ──
+    env = _os.environ.copy()
+    env["DISPLAY"] = ":99"
+    env["ICAROOT"] = "/opt/Citrix/ICAClient"
+    env["HOME"]    = "/var/lib/winin-worker"
+    _os.makedirs("/var/lib/winin-worker/.ICAClient", exist_ok=True)
+    _os.makedirs("/var/lib/winin-worker/.cache", exist_ok=True)
+    try:
+        subprocess.Popen(
+            ["/opt/Citrix/ICAClient/wfica", ica_path],
+            env=env,
+            stdout=open(wfica_stdout, "wb"),
+            stderr=open(wfica_stderr, "wb"),
+            start_new_session=True,
+        )
+    except Exception as err:
+        log.exception("iwcs-full-login: wfica spawn failed")
+        raise HTTPException(status_code=500, detail=f"wfica spawn failed: {err}") from err
+
+    # ── Phase 3: dismiss EULA if present, wait for IWCS Chrome window ──
+    page = XvfbPage(display=":99", viewport=(1920, 1080))
+
+    iwcs_login_visible = False
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        titles = page.list_windows()
+        # If a EULA dialog is open, accept it (Return on Citrix Workspace)
+        eula_present = any("EULA" in t for t in titles) or any(
+            t == "Citrix Workspace" for t in titles
+        )
+        if eula_present and not any("Integrated Wallet" in t for t in titles):
+            # The default-focused button on the EULA dialog is "Accept";
+            # pressing Return activates it without needing to know coords.
+            # Note: this is a no-op if EULA was already accepted in a prior run.
+            try:
+                page.keyboard.press("Return")
+            except Exception:
+                pass
+        # IWCS login form has window title "Integrated Wallet :: Login - Google Chrome"
+        if any("Integrated Wallet" in t and "Login" in t for t in titles):
+            iwcs_login_visible = True
+            break
+        time.sleep(2)
+
+    final_titles = page.list_windows()
+    final_shot = base64.b64encode(page.screenshot()).decode("ascii")
+
+    # Read wfica stderr tail for diagnostics
+    stderr_tail = None
+    try:
+        with open(wfica_stderr, "rb") as f:
+            stderr_tail = f.read()[-2000:].decode("utf-8", errors="replace")
+    except Exception:
+        pass
+
+    if not iwcs_login_visible:
+        AuthFailureLatch.trip(
+            "iwcs-full-login",
+            f"IWCS login form never appeared on Xvfb within 60s. Windows: {final_titles}",
+        )
+        return IwcsFullLoginResponse(
+            storefront_login_ok=True, ica_captured=True, wfica_spawned=True,
+            iwcs_login_visible=False, iwcs_logged_in=False, iwcs_error=None,
+            vision_steps=0, vision_input_tokens=0, vision_output_tokens=0,
+            final_screenshot=final_shot, xvfb_window_titles=final_titles,
+            wfica_stderr_tail=stderr_tail,
+            error="IWCS login form did not appear in 60s; latch tripped",
+        )
+
+    # Settle a moment so the form is fully painted before the agent sees it.
+    page.wait_for_timeout(2_000)
+
+    # ── Phase 4: vision agent drives the IWCS login ──
+    try:
+        agent = VisionAgent(model="claude-opus-4-7", effort="high", max_steps=20)
+        result = agent.run(
+            page=page,
+            goal=_iwcs_login_goal(iwcs_user, iwcs_pass),
+            result_schema=_IWCS_LOGIN_RESULT_SCHEMA,
+            initial_screenshot=True,
+        )
+    except VisionAgentError as err:
+        AuthFailureLatch.trip("iwcs-full-login", f"VisionAgent: {err}")
+        log.exception("iwcs-full-login: vision agent failed")
+        post_shot = base64.b64encode(page.screenshot()).decode("ascii")
+        return IwcsFullLoginResponse(
+            storefront_login_ok=True, ica_captured=True, wfica_spawned=True,
+            iwcs_login_visible=True, iwcs_logged_in=False, iwcs_error=str(err),
+            vision_steps=0, vision_input_tokens=0, vision_output_tokens=0,
+            final_screenshot=post_shot, xvfb_window_titles=page.list_windows(),
+            wfica_stderr_tail=stderr_tail,
+            error=f"vision agent: {err}",
+        )
+
+    logged_in = bool(result.result.get("logged_in"))
+    error_msg = result.result.get("error")
+    post_shot = base64.b64encode(page.screenshot()).decode("ascii")
+
+    if not logged_in:
+        AuthFailureLatch.trip(
+            "iwcs-full-login",
+            f"IWCS login failed per vision agent: {error_msg or 'no error text'}",
+        )
+
+    return IwcsFullLoginResponse(
+        storefront_login_ok=True,
+        ica_captured=True,
+        wfica_spawned=True,
+        iwcs_login_visible=True,
+        iwcs_logged_in=logged_in,
+        iwcs_error=error_msg,
+        vision_steps=result.steps,
+        vision_input_tokens=result.input_tokens,
+        vision_output_tokens=result.output_tokens,
+        final_screenshot=post_shot,
+        xvfb_window_titles=page.list_windows(),
         wfica_stderr_tail=stderr_tail,
         error=None,
     )
