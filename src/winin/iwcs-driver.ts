@@ -113,6 +113,27 @@ export interface SidecarHealth {
   operatorNickname:  string;
 }
 
+/** Returned by iwcsFullLogin. Re-establishes the sidecar's persistent
+ *  Citrix session end-to-end: StoreFront login → wfica on Xvfb → IWCS
+ *  login via vision. Used by the self-healing wrapper when a verify or
+ *  execute call surfaces the "logged out" signature (Playwright timeout
+ *  waiting for the #username locator). Success is `iwcsLoggedIn: true`. */
+export interface IwcsFullLoginReceipt {
+  storefrontLoginOk:   boolean;
+  icaCaptured:         boolean;
+  wficaSpawned:        boolean;
+  iwcsLoginVisible:    boolean;
+  iwcsLoggedIn:        boolean;
+  iwcsError:           string | null;
+  visionSteps:         number;
+  visionInputTokens:   number;
+  visionOutputTokens:  number;
+  finalScreenshot:     string | null;
+  xvfbWindowTitles:    string[];
+  wficaStderrTail:     string | null;
+  error:               string | null;
+}
+
 // ─── Method arg shapes ────────────────────────────────────────────────────
 
 export interface ExecuteDepositArgs {
@@ -183,6 +204,13 @@ export interface IwcsDriver {
    *  IWCS operator can see Adjust Balance + Manage Vouchers on a known-
    *  good customer. Cached server-side. */
   roleCheck(testPhone: string): Promise<RoleCheckReceipt>;
+
+  /** Force a full re-login of the sidecar's persistent Citrix session.
+   *  No-args — credentials live in env on the sidecar (IWCS_USERNAME /
+   *  IWCS_PASSWORD). Triggered by the self-healing wrapper when verify
+   *  or execute surfaces the "logged out" signature; the wrapper calls
+   *  this and then retries the original op once. */
+  iwcsFullLogin(): Promise<IwcsFullLoginReceipt>;
 }
 
 // ─── The not-yet-implemented production default ────────────────────────────
@@ -243,6 +271,27 @@ export class NotImplementedDriver implements IwcsDriver {
       error:                    NOT_IMPLEMENTED_REASON,
     };
   }
+  async iwcsFullLogin(): Promise<IwcsFullLoginReceipt> {
+    // Refuse with the same structured shape so the self-healing wrapper
+    // sees `iwcsLoggedIn: false` and gives up gracefully. No throw — the
+    // caller already has an in-flight verify failure it would prefer to
+    // surface.
+    return {
+      storefrontLoginOk:   false,
+      icaCaptured:         false,
+      wficaSpawned:        false,
+      iwcsLoginVisible:    false,
+      iwcsLoggedIn:        false,
+      iwcsError:           NOT_IMPLEMENTED_REASON,
+      visionSteps:         0,
+      visionInputTokens:   0,
+      visionOutputTokens:  0,
+      finalScreenshot:     null,
+      xvfbWindowTitles:    [],
+      wficaStderrTail:     null,
+      error:               NOT_IMPLEMENTED_REASON,
+    };
+  }
 }
 
 // ─── Default resolver ──────────────────────────────────────────────────────
@@ -283,3 +332,62 @@ export const verifyCustomer  = (phone: string)             => resolveIwcsDriver(
 export const executeDeposit  = (args: ExecuteDepositArgs)  => resolveIwcsDriver().executeDeposit(args);
 export const issueVoucher    = (args: IssueVoucherArgs)    => resolveIwcsDriver().issueVoucher(args);
 export const roleCheck       = (testPhone: string)         => resolveIwcsDriver().roleCheck(testPhone);
+export const iwcsFullLogin   = ()                          => resolveIwcsDriver().iwcsFullLogin();
+
+// ─── Self-healing wrappers ─────────────────────────────────────────────────
+//
+// When the sidecar's persistent Citrix session is logged out, every IWCS
+// op surfaces a Playwright timeout waiting for the login-form locator
+// `#username`. The wrapper below detects that signature and triggers
+// /iwcs-full-login to re-establish the session, then retries the original
+// op ONCE. Bounded by design: a second logged-out failure surfaces the
+// original error and the caller falls through to its deferred path.
+//
+// Detection: Playwright's `waiting for locator("#username")` substring
+// is uniquely diagnostic — that selector only appears on the IWCS login
+// form, so the message can't be confused with a generic 500.
+
+const LOGGED_OUT_SIGNATURE = /waiting for locator\(["']#username["']\)|Page\.fill: Timeout.*#username/;
+
+/** Returns true iff the error's message indicates the sidecar's Citrix
+ *  session is stuck on the IWCS login form. Used by the self-healing
+ *  wrappers to decide whether to attempt a re-login or surface the failure. */
+export function isLoggedOutSignature(err: unknown): boolean {
+  const msg = String((err as any)?.message ?? err);
+  return LOGGED_OUT_SIGNATURE.test(msg);
+}
+
+/** Verify a customer with one automatic re-login attempt on the
+ *  "logged out" signature. Use this wrapper from the deposit-ingest
+ *  graph's verify_customer node so the autonomous flow self-heals
+ *  when Citrix sessions die overnight / on sidecar restarts.
+ *
+ *  Eager policy (per Travis 2026-05-14): every email pays the relogin
+ *  cost on the first logged-out failure, because the alternative
+ *  (lazy / once-per-sweep) means the first emails in the sweep wait
+ *  for the next tick.
+ *
+ *  `driver` is injectable for tests; production callers omit it and
+ *  the resolver's singleton is used. The default arg evaluates at
+ *  call time so a test-set process.env.WININ_LIVE flip still applies. */
+export async function verifyCustomerWithSelfHeal(
+  phone: string,
+  driver: IwcsDriver = resolveIwcsDriver(),
+): Promise<WalletReceipt> {
+  try {
+    return await driver.verifyCustomer(phone);
+  } catch (err) {
+    if (!isLoggedOutSignature(err)) throw err;
+    // Detected logged-out signature. Attempt one /iwcs-full-login.
+    let loginOk = false;
+    try {
+      const login = await driver.iwcsFullLogin();
+      loginOk = login.iwcsLoggedIn === true;
+    } catch (_loginErr) {
+      // Don't surface the re-login error; the caller cares about the
+      // verify failure.
+    }
+    if (!loginOk) throw err;
+    return await driver.verifyCustomer(phone);   // one bounded retry
+  }
+}

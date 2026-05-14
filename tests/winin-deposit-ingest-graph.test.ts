@@ -19,17 +19,22 @@ vi.mock('../src/winin/store.js', () => ({
   submitProposalAwaitingLookup:   vi.fn(),
 }));
 
-// The new verify_customer node calls into iwcs-driver. Mock it so the
+// The verify_customer node calls into iwcs-driver. Mock it so the
 // graph doesn't hit the real Citrix sidecar over HTTP during tests.
-// Default behavior is "lookup failed" — same wallet shape as the
-// pre-fix behavior, so existing tests keep their assertions valid.
+// We mock the self-healing wrapper directly (verifyCustomerWithSelfHeal)
+// because that's what the LangGraph imports; the underlying verifyCustomer
+// + iwcsFullLogin functions are still exported so tests that need to
+// exercise the un-wrapped behavior can reach for them.
 vi.mock('../src/winin/iwcs-driver.js', () => ({
-  verifyCustomer: vi.fn().mockRejectedValue(new Error('iwcs-driver not mocked for this test')),
+  verifyCustomer:               vi.fn().mockRejectedValue(new Error('iwcs-driver not mocked for this test')),
+  iwcsFullLogin:                vi.fn().mockResolvedValue({ iwcsLoggedIn: false, iwcsError: 'mock not configured' }),
+  verifyCustomerWithSelfHeal:   vi.fn().mockRejectedValue(new Error('verifyCustomerWithSelfHeal not mocked for this test')),
+  isLoggedOutSignature:         (err: any) => String(err?.message ?? err).includes('#username'),
 }));
 
 import { runDepositIngestGraph } from '../src/winin/deposit-ingest-graph.js';
 import { getProposal, submitProposal, submitProposalAwaitingLookup } from '../src/winin/store.js';
-import { verifyCustomer } from '../src/winin/iwcs-driver.js';
+import { verifyCustomerWithSelfHeal as verifyCustomer } from '../src/winin/iwcs-driver.js';
 
 function baseInput(over: Partial<Parameters<typeof runDepositIngestGraph>[0]> = {}) {
   return {
