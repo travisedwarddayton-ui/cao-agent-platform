@@ -19,7 +19,8 @@ import type { IwcsDepositRecord } from '../src/winin/iwcs-driver.js';
 // ─── Mocks ──────────────────────────────────────────────────────────────────
 
 vi.mock('../src/winin/iwcs-driver.js', () => ({
-  listRecentDeposits: vi.fn(),
+  listRecentDeposits:          vi.fn(),
+  isAuthLatchTrippedSignature: (err: any) => String(err?.message ?? err).includes('auth_failure_latch_tripped'),
 }));
 
 vi.mock('../src/winin/store.js', () => ({

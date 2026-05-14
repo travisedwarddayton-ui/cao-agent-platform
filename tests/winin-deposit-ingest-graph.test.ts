@@ -30,6 +30,8 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
   iwcsFullLogin:                vi.fn().mockResolvedValue({ iwcsLoggedIn: false, iwcsError: 'mock not configured' }),
   verifyCustomerWithSelfHeal:   vi.fn().mockRejectedValue(new Error('verifyCustomerWithSelfHeal not mocked for this test')),
   isLoggedOutSignature:         (err: any) => String(err?.message ?? err).includes('#username'),
+  isAuthLatchTrippedSignature:  (err: any) => String(err?.message ?? err).includes('auth_failure_latch_tripped'),
+  shouldRetryIwcsCall:          (err: any) => !String(err?.message ?? err).includes('auth_failure_latch_tripped'),
 }));
 
 import { runDepositIngestGraph } from '../src/winin/deposit-ingest-graph.js';

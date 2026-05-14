@@ -411,6 +411,7 @@ export const listRecentDeposits = (opts: { sinceDays: number }) => resolveIwcsDr
 // form, so the message can't be confused with a generic 500.
 
 const LOGGED_OUT_SIGNATURE = /waiting for locator\(["']#username["']\)|Page\.fill: Timeout.*#username/;
+const AUTH_LATCH_SIGNATURE = /auth_failure_latch_tripped/;
 
 /** Returns true iff the error's message indicates the sidecar's Citrix
  *  session is stuck on the IWCS login form. Used by the self-healing
@@ -418,6 +419,32 @@ const LOGGED_OUT_SIGNATURE = /waiting for locator\(["']#username["']\)|Page\.fil
 export function isLoggedOutSignature(err: unknown): boolean {
   const msg = String((err as any)?.message ?? err);
   return LOGGED_OUT_SIGNATURE.test(msg);
+}
+
+/** Returns true iff the sidecar surfaced its AuthFailureLatch — the
+ *  one-strike-and-disable safety mechanism that refuses every credentialed
+ *  endpoint with HTTP 503 until the sidecar process restarts.
+ *
+ *  When the latch is tripped:
+ *    • Retries are wasted (every attempt returns the same 503)
+ *    • /iwcs-full-login won't help (it ALSO surfaces the latched 503,
+ *      and is what likely tripped the latch in the first place)
+ *    • Only ops intervention (sidecar restart) can clear it
+ *
+ *  The TS LangGraph and retry layers use this to fast-fail and fall
+ *  through to deferred paths immediately, rather than burning 90s
+ *  per email on doomed 3× retries. */
+export function isAuthLatchTrippedSignature(err: unknown): boolean {
+  const msg = String((err as any)?.message ?? err);
+  return AUTH_LATCH_SIGNATURE.test(msg);
+}
+
+/** Predicate suitable for retryWithBackoff's `shouldRetry` option. Returns
+ *  false (= "don't retry, surface immediately") on the latch signature,
+ *  true otherwise. Used by every IWCS-touching retry call site so a tripped
+ *  latch fails fast across the entire stack. */
+export function shouldRetryIwcsCall(err: unknown): boolean {
+  return !isAuthLatchTrippedSignature(err);
 }
 
 /** Verify a customer with one automatic re-login attempt on the
@@ -440,15 +467,25 @@ export async function verifyCustomerWithSelfHeal(
   try {
     return await driver.verifyCustomer(phone);
   } catch (err) {
+    // Auth latch tripped — sidecar is refusing everything until restart.
+    // /iwcs-full-login would ALSO hit the latch (and probably tripped it
+    // in the first place). Surface immediately so the caller's outer
+    // retry layer can fast-fail on shouldRetry too.
+    if (isAuthLatchTrippedSignature(err)) throw err;
+    // Logged-out signature → try one /iwcs-full-login then retry.
     if (!isLoggedOutSignature(err)) throw err;
-    // Detected logged-out signature. Attempt one /iwcs-full-login.
     let loginOk = false;
     try {
       const login = await driver.iwcsFullLogin();
       loginOk = login.iwcsLoggedIn === true;
-    } catch (_loginErr) {
-      // Don't surface the re-login error; the caller cares about the
-      // verify failure.
+    } catch (loginErr) {
+      // If iwcsFullLogin trips the latch (likely cause of the current
+      // outage — Python asyncio bug in StoreFront phase), surface the
+      // LATCH error rather than the original verify error, because the
+      // latch is the actual operational state ops needs to see.
+      if (isAuthLatchTrippedSignature(loginErr)) throw loginErr;
+      // Don't surface other re-login errors; the caller cares about
+      // the verify failure.
     }
     if (!loginOk) throw err;
     return await driver.verifyCustomer(phone);   // one bounded retry
