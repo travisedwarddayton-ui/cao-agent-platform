@@ -113,6 +113,46 @@ export interface SidecarHealth {
   operatorNickname:  string;
 }
 
+/** One posted deposit as observed in IWCS by the reconcile pass. The
+ *  sidecar's /list-recent-deposits scrapes the IWCS Customer Logs /
+ *  Deposit History view; each row becomes one of these. The reconcile
+ *  LangGraph matches these against local pending proposals to compute
+ *  the TRUE backlog (= emails received − deposits actually in IWCS).
+ *
+ *  Two match keys:
+ *    • idempotencyKey — present in `operatorMemo` only on deposits WE
+ *      posted (`WININ-yyyymmdd-<sha12>` substring). Hard match.
+ *    • (phone, amountCents, postedAt) — soft match for manual posts
+ *      Carlos made by hand. Strict: phone digits-exact, amount cents-
+ *      exact, postedAt within ±2hr of the email's receivedAt. */
+export interface IwcsDepositRecord {
+  postedAt:        string;         // ISO timestamp (Puerto Rico local → ISO)
+  phone:           string;         // digits-only, 7-15 chars
+  amount:          number;         // dollars
+  ledgerRef:       string | null;  // IWCS internal journal id; null if not shown
+  operatorMemo:    string | null;  // the "Notes" field; carries idempotencyKey for our posts
+  idempotencyKey:  string | null;  // pre-extracted from operatorMemo by the sidecar for convenience
+}
+
+/** Returned by listRecentDeposits. Sidecar returns the page-scrape result
+ *  plus an `endpointImplemented` flag so degraded behavior (returns empty
+ *  list) is distinguishable from a real-empty-window. */
+export interface ListRecentDepositsReceipt {
+  /** False when the sidecar's vision goal hasn't been implemented yet;
+   *  callers should NOT treat empty deposits[] as authoritative when
+   *  this is false. */
+  endpointImplemented: boolean;
+  sinceDays:           number;
+  /** Window end — ISO. The sidecar's clock; receipts older than this
+   *  are not in the window. */
+  asOf:                string;
+  /** Deposits in chronological order (oldest first). */
+  deposits:            IwcsDepositRecord[];
+  /** Best-effort scrape diagnostics. */
+  visionSteps:         number;
+  error:               string | null;
+}
+
 /** Returned by iwcsFullLogin. Re-establishes the sidecar's persistent
  *  Citrix session end-to-end: StoreFront login → wfica on Xvfb → IWCS
  *  login via vision. Used by the self-healing wrapper when a verify or
@@ -211,6 +251,15 @@ export interface IwcsDriver {
    *  or execute surfaces the "logged out" signature; the wrapper calls
    *  this and then retries the original op once. */
   iwcsFullLogin(): Promise<IwcsFullLoginReceipt>;
+
+  /** List recently-posted deposits from IWCS for reconciliation. The
+   *  reconcile cron compares this against local pending proposals to
+   *  compute the true backlog. Read-only — no IWCS state mutates.
+   *
+   *  Returns up to ~200 deposits or the last `sinceDays` days, whichever
+   *  is smaller. The sidecar's vision agent navigates to IWCS's deposit
+   *  history view; this can take 10-30 seconds. */
+  listRecentDeposits(opts: { sinceDays: number }): Promise<ListRecentDepositsReceipt>;
 }
 
 // ─── The not-yet-implemented production default ────────────────────────────
@@ -292,6 +341,19 @@ export class NotImplementedDriver implements IwcsDriver {
       error:               NOT_IMPLEMENTED_REASON,
     };
   }
+  async listRecentDeposits(opts: { sinceDays: number }): Promise<ListRecentDepositsReceipt> {
+    // Degrade cleanly: empty list with the implemented=false flag tells
+    // the reconcile graph "no IWCS-side data available — leave the
+    // backlog as local-only inference and surface that in the UI."
+    return {
+      endpointImplemented: false,
+      sinceDays:           opts.sinceDays,
+      asOf:                new Date().toISOString(),
+      deposits:            [],
+      visionSteps:         0,
+      error:               NOT_IMPLEMENTED_REASON,
+    };
+  }
 }
 
 // ─── Default resolver ──────────────────────────────────────────────────────
@@ -333,6 +395,7 @@ export const executeDeposit  = (args: ExecuteDepositArgs)  => resolveIwcsDriver(
 export const issueVoucher    = (args: IssueVoucherArgs)    => resolveIwcsDriver().issueVoucher(args);
 export const roleCheck       = (testPhone: string)         => resolveIwcsDriver().roleCheck(testPhone);
 export const iwcsFullLogin   = ()                          => resolveIwcsDriver().iwcsFullLogin();
+export const listRecentDeposits = (opts: { sinceDays: number }) => resolveIwcsDriver().listRecentDeposits(opts);
 
 // ─── Self-healing wrappers ─────────────────────────────────────────────────
 //

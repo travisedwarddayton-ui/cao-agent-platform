@@ -29,6 +29,7 @@ import type {
   RoleCheckReceipt,
   SidecarHealth,
   IwcsFullLoginReceipt,
+  ListRecentDepositsReceipt,
   ExecuteDepositArgs,
   IssueVoucherArgs,
 } from './iwcs-driver.js';
@@ -224,6 +225,51 @@ export class CitrixSidecarDriver implements IwcsDriver {
 
   async roleCheck(testPhone: string): Promise<RoleCheckReceipt> {
     return this.request<RoleCheckReceipt>('POST', '/role-check', { testPhone });
+  }
+
+  async listRecentDeposits(opts: { sinceDays: number }): Promise<ListRecentDepositsReceipt> {
+    // Bigger timeout: scraping the IWCS deposit history list via vision
+    // agent involves navigation + table extraction, typically 15-45s.
+    const url = `${this.baseUrl}/list-recent-deposits`;
+    const headers: Record<string, string> = {
+      Accept:        'application/json',
+      'Content-Type':'application/json',
+      Authorization: `Bearer ${this.token}`,
+    };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120_000);
+    try {
+      const resp = await this.fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ since_days: opts.sinceDays }),
+        signal: controller.signal,
+      });
+      const text = await resp.text();
+      if (!resp.ok) throw new SidecarHttpError('/list-recent-deposits', resp.status, text);
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch (jsonErr) {
+        throw new SidecarTransportError('/list-recent-deposits',
+          new Error(`response was not JSON (status ${resp.status}): ${text.slice(0, 200)}`));
+      }
+      // Normalize the top-level keys, but the embedded `deposits[]` items
+      // come from the sidecar already in the right shape (the Python side
+      // builds them with snake_case keys mapped one-by-one).
+      const norm = normalizeKeys<ListRecentDepositsReceipt>(parsed);
+      // Deposits array members also need snake → camel.
+      const deposits = Array.isArray((norm as any).deposits)
+        ? (norm as any).deposits.map((d: any) => normalizeKeys(d))
+        : [];
+      return { ...norm, deposits } as ListRecentDepositsReceipt;
+    } catch (err) {
+      if (err instanceof SidecarHttpError) throw err;
+      if (err instanceof SidecarTransportError) throw err;
+      throw new SidecarTransportError('/list-recent-deposits', err);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async iwcsFullLogin(): Promise<IwcsFullLoginReceipt> {
