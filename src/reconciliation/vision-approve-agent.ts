@@ -299,7 +299,7 @@ CRITICAL RULES:
 // (each step recorded BEFORE execution, dryRun handling consistent) and
 // avoids the kind of silent drift that this whole refactor is fixing.
 
-interface VisionLoopOptions {
+export interface VisionLoopOptions {
   page:        Page;
   context:     { date: string; location: string };
   sink:        ScreenshotSink;
@@ -314,7 +314,7 @@ interface VisionLoopOptions {
   screenshotTag:     string;        // disambiguates filenames between concurrent runs on the same page
 }
 
-interface VisionLoopResult {
+export interface VisionLoopResult {
   status:          string;
   reason?:         string;
   steps:           VisionStep[];
@@ -324,7 +324,7 @@ interface VisionLoopResult {
   durationMs:      number;
 }
 
-async function runVisionLoop(opts: VisionLoopOptions): Promise<VisionLoopResult> {
+export async function runVisionLoop(opts: VisionLoopOptions): Promise<VisionLoopResult> {
   const startedAt   = Date.now();
   const steps:      VisionStep[]              = [];
   const messages:   Anthropic.MessageParam[]  = [];

@@ -38,6 +38,7 @@ import { runDSSWorkflow, r365Login, getDSSFormUrls, DssGridUnavailable } from '.
 import { withR365Lock } from './r365/lock.js';
 import { runDSSCommitGraph } from './reconciliation/dss-commit-graph.js';
 import { makeScreenshotSink } from './reconciliation/screenshot-sink.js';
+import { registerUberRoutes } from './reconciliation/uber-routes.js';
 import { chromium } from 'playwright';
 import {
   submitProposal as submitWininProposal,
@@ -508,6 +509,14 @@ function buildOrientationContext(agent: string): string {
         `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. ${dataAvailability} ` +
         `Start by calling get_r365_window (startDate="${d7iso}" endDate="${todayIso}") and get_reconciliation in parallel. ` +
         `Lead with reconciliation match rate and any cash anomalies. Generate charts where helpful.`;
+    case 'bakery-uber':
+      return `Today: ${todayIso}. Uber pays out every Tuesday for the prior Mon→Sun. ` +
+        `${dataAvailability} ` +
+        `On the user's FIRST message of a conversation, call search_uber_reconciliations (limit=50, no other filters) AND get_uber_location_mapping in parallel. ` +
+        `Lead with the headline: how many runs in the last 7 days by status (approved / refused / escalated), any \`audit_persist_failed_*\` rows (those require manual reconciliation), and any locations in the mapping table with no recent run (silent failures). ` +
+        `For any escalation/refusal, ALWAYS quote the structured reasonCode + the human-readable reason. Apply the reasonCode interpretation table from your system prompt. ` +
+        `If the user asks about /Diff drift or category mapping, call get_uber_diff_distribution (default 90-day window) and render a bar chart of per-location mean residual. ` +
+        `You never trigger reconciliations directly — point the user to the Uber Reconciliation dashboard button (POST /api/uber-reconciliation/run).`;
     case 'bakery':
       return `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
         `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. Last 28 days Toast: ${d28}–${today}. ${dataAvailability} ` +
@@ -4065,6 +4074,10 @@ app.post('/api/r365/level0', requireAuth, async (req, res) => {
   res.json({ status: 'level-0 sync started — this takes several minutes' });
   runLevel0Sync().catch(e => console.error('[r365-l0] error:', e.message));
 });
+
+// Uber Eats → R365 reconciliation routes (operator button + cron + SSE stream).
+// Mounted before the catch-all so the SPA fallback can't intercept them.
+registerUberRoutes(app, { requireSessionUser });
 
 // Catch-all
 app.get('*', (req, res) => {
