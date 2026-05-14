@@ -49,14 +49,21 @@ sudo apt-get install -y python3.11 python3.11-venv \
 # 2. Worker user + dirs
 sudo useradd --system --create-home --shell /bin/false winin
 sudo mkdir -p /opt/winin-worker /etc/winin-worker /var/log/winin-worker \
-              /var/lib/winin-worker/screenshots
+              /var/lib/winin-worker/screenshots \
+              /var/lib/winin-worker/playwright-browsers
 sudo chown -R winin:winin /opt/winin-worker /var/log/winin-worker /var/lib/winin-worker
 
 # 3. Install the worker into a venv (run as the winin user)
 sudo -u winin python3.11 -m venv /opt/winin-worker/.venv
 sudo -u winin /opt/winin-worker/.venv/bin/pip install --upgrade pip
 sudo -u winin /opt/winin-worker/.venv/bin/pip install -e /path/to/this/dir
-sudo -u winin /opt/winin-worker/.venv/bin/python -m playwright install chromium
+
+# 4. Install Chromium INTO /var/lib/winin-worker (NOT /home/winin/.cache,
+#    which is invisible to the service because of ProtectHome=true in the
+#    systemd unit). The service runs with PLAYWRIGHT_BROWSERS_PATH pinned
+#    to this directory.
+sudo -u winin PLAYWRIGHT_BROWSERS_PATH=/var/lib/winin-worker/playwright-browsers \
+  /opt/winin-worker/.venv/bin/python -m playwright install chromium
 ```
 
 ## Configure
@@ -167,3 +174,31 @@ Covers:
 
 No real Citrix is touched in unit tests — the integration tests use the
 bundled mock StoreFront under `tests/mock/`.
+
+## Operational gotchas (learned during 2026-05-14 first deploy)
+
+**Playwright thread affinity.** Playwright sync API is bound to the thread
+that called `sync_playwright().start()`. FastAPI sync route handlers run
+in a multi-thread pool, so a second request from a different thread
+trips "Playwright Sync API inside the asyncio loop." The sidecar
+mitigates this with a SINGLE dedicated worker thread (`_pw_thread`)
+that owns all Playwright operations; handlers push closures via a
+queue. See `_pw_call` in `http_server.py`.
+
+**ProtectHome=true blocks /home/winin/.cache.** The systemd unit
+hardening prevents the service from reading `/home/winin/`, even
+though it runs as that user. Playwright's default browser cache lives
+at `~/.cache/ms-playwright/`, which is invisible to the service. The
+unit sets `PLAYWRIGHT_BROWSERS_PATH=/var/lib/winin-worker/playwright-browsers`
+which IS listed under `ReadWritePaths`. Always install Chromium with
+this env var set, OR remove `ProtectHome=true` from the unit.
+
+**Probe end-to-end with the readiness script.** From your laptop, run:
+
+```bash
+WININ_WORKER_TOKEN=$(gcloud secrets versions access latest --secret=winin-worker-token) \
+  tsx scripts/winin-readiness-probe.ts
+```
+
+8 layers checked; exits 0 when fully wired (with expected D9 blockers
+still flagged) or 1 with operator-actionable next steps when broken.

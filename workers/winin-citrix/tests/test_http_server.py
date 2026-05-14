@@ -85,19 +85,20 @@ class _StubCitrixClient:
 
 @pytest.fixture
 def stub_client() -> _StubCitrixClient:
-    """Patch _get_client so tests get a stub. Reset the singleton before
-    AND after each test so cross-test state doesn't leak."""
+    """Patch _build_client_in_pw_thread so tests get a stub. The dedicated
+    Playwright worker thread still runs (it does nothing harmful with a
+    stub client), and _pw_call still goes through it — this exercises the
+    same code path production uses, just with Playwright replaced."""
     stub = _StubCitrixClient()
     http_server._client = None
     http_server._config = None
 
-    def _fake_get_client():
-        # Mirror the lazy-init behavior: set the singleton on first call.
+    def _fake_build():
         if http_server._client is None:
             http_server._client = stub  # type: ignore[assignment]
         return http_server._client
 
-    with patch.object(http_server, "_get_client", _fake_get_client):
+    with patch.object(http_server, "_build_client_in_pw_thread", _fake_build):
         yield stub
 
     http_server._client = None
