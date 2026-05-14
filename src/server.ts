@@ -46,6 +46,7 @@ import {
   recordExecution as recordWininExecution,
   listProposals as listWininProposals,
   getProposal as getWininProposal,
+  getProposalsByEmailIds as getWininProposalsByEmailIds,
   summarizeDay as summarizeWininDay,
   type WininDepositStatus,
   type WininProposalInput,
@@ -62,7 +63,7 @@ import {
 } from './winin/emails.js';
 import { routeDepositEmail } from './winin/source-router.js';
 import { runDepositIngestGraph } from './winin/deposit-ingest-graph.js';
-import { runDepositGraphForProposal, DepositMappingError, preflightCheck } from './winin/approve-and-execute.js';
+import { runDepositGraphForProposal, streamDepositGraphForProposal, DepositMappingError, preflightCheck } from './winin/approve-and-execute.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -1958,6 +1959,143 @@ app.post('/api/winin/deposits/:id/approve', requireSessionUser, async (req, res)
   }
 });
 
+// POST /api/winin/deposits/:id/approve-stream — SSE variant of /approve.
+//
+// Same end-state semantics as POST /approve (Mongo flip → LangGraph run →
+// terminal status), but streams one `event: node` per LangGraph node as
+// it executes, followed by `event: complete` with the final terminal state
+// (or `event: error` on a hard failure). The UI's Approve button uses this
+// endpoint so Carlos watches the deposit progress through
+//   record_audit_pending → citrix_connect → verify_customer →
+//   execute_deposit → balance_drift_check → complete_audit
+// in real time, with the "balances match" verdict surfacing the moment
+// balance_drift_check passes.
+//
+// Why POST + streamed body (not GET + EventSource): the kickoff is a state
+// mutation (Mongo flip to 'approved'), and we want the SSE to be a
+// single round-trip rather than POST-then-EventSource indirection. The
+// browser's fetch() supports streamed response bodies; the UI parses
+// SSE frames manually from the ReadableStream reader.
+app.post('/api/winin/deposits/:id/approve-stream', requireSessionUser, async (req, res) => {
+  const id = String(req.params.id);
+  const user = req.session.user!;
+
+  // Set SSE headers BEFORE any await — once the response starts streaming
+  // there's no going back to a JSON error response. Any failures after this
+  // point are surfaced as `event: error` frames.
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const send = (event: string, payload: unknown) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    if (typeof (res as any).flush === 'function') (res as any).flush();
+  };
+
+  // Cloud Run reaps idle SSE connections after ~60s; the deposit graph
+  // typically runs 20-40s but Citrix cold-starts can push it past 60s.
+  // Heartbeat every 15s keeps the connection alive.
+  const heartbeat = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
+
+  try {
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+
+    let approvedAmount: number | null = null;
+    if (Object.prototype.hasOwnProperty.call(body, 'amount')) {
+      const raw = body.amount;
+      if (raw === null) approvedAmount = null;
+      else {
+        const n = Number(raw);
+        if (!isFinite(n) || n <= 0) {
+          send('error', { error: `amount must be a positive number, got ${raw}` });
+          return;
+        }
+        approvedAmount = n;
+      }
+    }
+
+    let approvedNote: string | null = null;
+    if (Object.prototype.hasOwnProperty.call(body, 'note')) {
+      const raw = body.note;
+      if (raw === null || raw === undefined) approvedNote = null;
+      else if (typeof raw !== 'string') {
+        send('error', { error: `note must be a string, got ${typeof raw}` });
+        return;
+      } else approvedNote = raw;
+    }
+
+    // Pre-flight gate — mirror /approve. Refuse before the Mongo flip so
+    // an activation blocker doesn't leave a row stuck approved.
+    const proposalForCheck = await getWininProposal(id);
+    if (proposalForCheck) {
+      const pre = preflightCheck(proposalForCheck);
+      if (!pre.ok) {
+        send('error', {
+          error:       pre.reason,
+          reasonCode:  pre.reasonCode,
+          activationBlocker: true,
+          docId:       id,
+        });
+        return;
+      }
+    }
+
+    // Phase 1: approve in Mongo (flips status to 'approved'). Emit a
+    // marker so the UI can render the approval-captured state immediately,
+    // before the LangGraph nodes start ticking.
+    send('approved', { docId: id, by: user.userId, at: new Date().toISOString() });
+    const doc = await approveWininProposal(id, user.userId, approvedAmount, approvedNote);
+
+    // Phase 2: stream the deposit graph node-by-node.
+    let graphResult;
+    try {
+      const stream = streamDepositGraphForProposal(doc, {
+        userId: user.userId, name: user.name, email: user.email,
+      });
+      while (true) {
+        const next = await stream.next();
+        if (next.done) {
+          graphResult = next.value;
+          break;
+        }
+        // Each yielded event is one LangGraph node's outcome. The UI
+        // renders these as a progress checklist; the moment
+        // balance_drift_check passes, the "✓ balances match" indicator
+        // lights up.
+        send('node', next.value);
+      }
+    } catch (err: any) {
+      if (err instanceof DepositMappingError) {
+        send('error', {
+          docId: id,
+          error: `proposal approved but graph could not be built: ${err.message}`,
+        });
+        return;
+      }
+      send('error', {
+        docId: id,
+        error: `proposal approved but graph execution threw: ${err?.message ?? err}. ` +
+               `Retry with POST /api/winin/deposits/${id}/execute once the underlying issue is resolved.`,
+      });
+      return;
+    }
+
+    // Phase 3: terminal. Re-read the proposal so the UI gets the
+    // post-execution state (status='executed', execution.balanceBefore/After,
+    // execution.txId) — this is what the table will display once the
+    // user closes the streaming panel.
+    const finalDoc = await getWininProposal(id);
+    send('complete', { doc: finalDoc, graphResult });
+  } catch (err: any) {
+    console.error(`[/api/winin/deposits/${id}/approve-stream] Error:`, err.message);
+    send('error', { error: err.message });
+  } finally {
+    clearInterval(heartbeat);
+    res.end();
+  }
+});
+
 // POST /api/winin/deposits/:id/execute — re-run the deposit graph for
 // an already-approved-but-not-executed row.
 //
@@ -2335,7 +2473,75 @@ app.get('/api/winin/emails/preview', requireSessionUser, async (req, res) => {
       };
     });
 
-    res.json({ fetched: routed.length, address: src.address, routed });
+    // Cross-reference the inbox against the ledger so the operator can see at
+    // a glance which previewed emails have already been turned into deposit
+    // proposals and what stage of the lifecycle each one is at.
+    //
+    // Two layers join in here:
+    //   1. winin_customers.transactions[] — the proposal (status pill,
+    //      ledger-of-record for what the operator approved). Joined by
+    //      emailId == Gmail messageId.
+    //   2. winin_deposit_events — the durable WAL written by the deposit
+    //      LangGraph (Phase A+C). Joined by idempotencyKey, which is
+    //      embedded in the proposal once the graph short-circuits or
+    //      completes. Surfacing it here is what closes the loop on
+    //      "I don't see a status for if the email has been processed."
+    const messageIds = routed.map(r => r.messageId).filter(Boolean);
+    const proposalByEmail = await getWininProposalsByEmailIds(messageIds);
+    const idempotencyKeys: string[] = [];
+    for (const p of proposalByEmail.values()) {
+      const k = (p as any).idempotencyKey as string | undefined;
+      if (k) idempotencyKeys.push(k);
+    }
+    const ledgerByKey = new Map<string, { status: string; reasonCode: string | null; ledgerRef: string | null; balanceAfter: number | null; recoverySource: string | null }>();
+    if (idempotencyKeys.length > 0) {
+      try {
+        // audit_store exports `wininDepositsCol` (returns the
+        // winin_deposit_events WAL — name collision with store.ts is
+        // historical; imported with an alias here to avoid confusion).
+        const { wininDepositsCol: wininDepositEventsCol } = await import('./winin/audit_store.js');
+        const evCol = await wininDepositEventsCol();
+        const evs = await evCol.find({ idempotencyKey: { $in: idempotencyKeys } }).toArray();
+        for (const ev of evs as any[]) {
+          ledgerByKey.set(ev.idempotencyKey, {
+            status:          ev.status,
+            reasonCode:      ev.reasonCode ?? null,
+            ledgerRef:       ev.ledgerRef ?? null,
+            balanceAfter:    ev.balanceAfter ?? null,
+            recoverySource:  ev.recoverySource ?? null,
+          });
+        }
+      } catch (err: any) {
+        // Ledger-layer lookup is best-effort; if it fails, fall back to the
+        // proposal status alone rather than 500ing the whole preview.
+        console.warn('[/api/winin/emails/preview] ledger lookup failed:', err.message);
+      }
+    }
+
+    const enriched = routed.map(r => {
+      const p = proposalByEmail.get(r.messageId);
+      if (!p) return { ...r, processed: null };
+      const idempotencyKey = (p as any).idempotencyKey ?? null;
+      const ledger = idempotencyKey ? ledgerByKey.get(idempotencyKey) ?? null : null;
+      return {
+        ...r,
+        processed: {
+          proposalId:     p._id,
+          status:         p.status,                           // pending|approved|executed|failed|rejected
+          depositAmount:  p.approvedAmount ?? p.extracted?.amount ?? null,
+          txId:           p.execution?.txId ?? null,
+          balanceBefore:  p.execution?.balanceBefore ?? null,
+          balanceAfter:   p.execution?.balanceAfter ?? null,
+          executedAt:     p.execution?.executedAt ?? null,
+          executionError: p.execution?.error ?? null,
+          rejectionReason: p.rejectionReason ?? null,
+          idempotencyKey,
+          ledger,                                             // null if no WAL row yet
+        },
+      };
+    });
+
+    res.json({ fetched: enriched.length, address: src.address, routed: enriched });
   } catch (err: any) {
     console.error('[/api/winin/emails/preview]', err.message);
     if (/invalid_grant|invalid_credentials|unauthorized|token.*expired/i.test(err.message)) {

@@ -125,6 +125,13 @@ export interface WininDepositDoc {
 
   evidenceScreenshots:  string[];      // verification shots from the worker
 
+  // Cross-system idempotency key (`WININ-yyyymmdd-<sha12>`). Mirrored from
+  // the embedded transaction; null/undefined on legacy rows that ingested
+  // before Phase A+C. Surfaced to the inbox-preview UI so the operator can
+  // see at a glance which emails have hit the durable winin_deposit_events
+  // WAL.
+  idempotencyKey?: string | null;
+
   // Customer confirmation reply state (D-006). Set by src/winin/notify.ts
   // after recordExecution transitions a row to 'executed'. Decoupled
   // from execution itself so a failed reply never rolls back the
@@ -700,6 +707,33 @@ export async function getProposal(id: string): Promise<WininDepositDoc | null> {
   const customer = await getCustomerByTransactionId(id);
   const tx = pluckTransaction(customer, id);
   return tx ? txAsDeposit(tx) : null;
+}
+
+/** Bulk lookup: given a list of Gmail message IDs, return any proposals
+ *  whose `emailId` matches one of them. Used by the inbox-preview UI to
+ *  cross-reference unread messages against the ledger so the operator can
+ *  see at a glance which emails have already been processed.
+ *
+ *  Returns a Map keyed by emailId. Missing entries mean "no proposal yet"
+ *  (i.e. the deposit-ingest-graph hasn't ingested this email — typically
+ *  because the source-router quarantined it). One $match → $unwind →
+ *  $match aggregation; uses the existing multikey index. */
+export async function getProposalsByEmailIds(emailIds: string[]): Promise<Map<string, WininDepositDoc>> {
+  const out = new Map<string, WininDepositDoc>();
+  if (emailIds.length === 0) return out;
+  const col = await wininCustomersCol();
+  const pipeline: any[] = [
+    // The outer match is conservative — every emailId is also a transaction
+    // _id (`winin-<emailId>`), so we narrow customer docs by transaction
+    // membership before unwinding the array.
+    { $match: { 'transactions.emailId': { $in: emailIds } } },
+    { $unwind: '$transactions' },
+    { $match: { 'transactions.emailId': { $in: emailIds } } },
+    { $replaceRoot: { newRoot: '$transactions' } },
+  ];
+  const rows = (await col.aggregate(pipeline).toArray()) as unknown as WininDepositDoc[];
+  for (const r of rows) out.set(r.emailId, r);
+  return out;
 }
 
 /** Daily summary scoped to calendar day in the server's timezone.

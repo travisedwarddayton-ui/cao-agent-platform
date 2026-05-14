@@ -54,10 +54,15 @@ vi.mock('../src/winin/customer-store.js', () => ({
   getCustomerByTransactionId: vi.fn(),
   pluckTransaction: (customer: any, txId: string) =>
     customer?.transactions?.find((t: any) => t._id === txId) ?? null,
+  // recordAuditPending mirrors the WAL's idempotencyKey onto the embedded
+  // transaction (so the inbox-preview UI can join in one read). Mock the
+  // write so the test runs clean AND assertions can verify the linkage.
+  updateTransactionFields: vi.fn().mockResolvedValue(null),
 }));
 
 // Imports under test (resolved after mocks are registered).
-import { runWininDepositGraph } from '../src/winin/deposit-graph.js';
+import { runWininDepositGraph, streamWininDepositGraph } from '../src/winin/deposit-graph.js';
+import type { DepositGraphNodeEvent } from '../src/winin/deposit-graph.js';
 import type {
   DepositCandidate,
   WininDepositReason,
@@ -494,6 +499,42 @@ describe('Node 2 — recordAuditPending', () => {
     const result = await runHappyPath();
     expect(result.outcome).toBe('saved');
     expect(recordDepositAttempt).toHaveBeenCalledTimes(2);
+  });
+
+  it('mirrors the idempotencyKey onto the embedded transaction (WAL ↔ proposal link)', async () => {
+    // The inbox-preview UI joins Gmail messages → proposal → WAL by reading
+    // the proposal's idempotencyKey, so recordAuditPending must write the
+    // key onto the embedded transaction at the same moment it writes the
+    // WAL row. Without this, the operator sees "—" in the Processed column
+    // even after the deposit is durable.
+    const { updateTransactionFields } = await import('../src/winin/customer-store.js');
+    const updateFn = updateTransactionFields as unknown as Mock;
+    updateFn.mockClear();
+
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('saved');
+
+    // Called exactly once, with the proposal tx id and the computed key.
+    expect(updateFn).toHaveBeenCalledTimes(1);
+    const [txIdArg, patchArg] = updateFn.mock.calls[0];
+    expect(txIdArg).toBe('winin-msg-abc');
+    expect(patchArg).toEqual({ idempotencyKey: expect.stringMatching(/^WININ-\d{8}-[0-9a-f]{12}$/) });
+  });
+
+  it('still completes the deposit if the proposal-mirror write fails (best-effort)', async () => {
+    // The mirror is durability-of-display, not durability-of-money.
+    // A Mongo blip on the proposal patch must NOT roll back the WAL row
+    // or block the IWCS write.
+    const { updateTransactionFields } = await import('../src/winin/customer-store.js');
+    const updateFn = updateTransactionFields as unknown as Mock;
+    updateFn.mockRejectedValueOnce(new Error('proposal patch blip'));
+
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('saved');
+    expect(recordDepositAttempt).toHaveBeenCalled();
+    expect(executeDeposit).toHaveBeenCalled();
+
+    updateFn.mockResolvedValue(null);  // restore for subsequent tests
   });
 });
 
@@ -995,5 +1036,84 @@ describe('Audit row payload', () => {
       'audit-id-1', 'failed', 'customer_not_found', expect.stringContaining('no customer record'),
       expect.any(Object),
     );
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Streaming variant — used by the SSE Approve endpoint
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('streamWininDepositGraph — per-node event stream', () => {
+  const runStream = async () => {
+    const events: DepositGraphNodeEvent[] = [];
+    const gen = streamWininDepositGraph({
+      candidate:    validCandidate,
+      operatorMemo: validOperatorMemo,
+      user:         validUser,
+      reasonNote:   validReasonNote,
+    });
+    let result;
+    while (true) {
+      const next = await gen.next();
+      if (next.done) { result = next.value; break; }
+      events.push(next.value);
+    }
+    return { events, result };
+  };
+
+  it('yields one event per node touched on the happy path, ending with saved', async () => {
+    const { events, result } = await runStream();
+
+    // Terminal outcome matches the non-streaming variant.
+    expect(result.outcome).toBe('saved');
+    expect(result.balanceBefore).toBe(0);
+    expect(result.balanceAfter).toBe(4);
+
+    // Every node from the graph topology must appear in order. We assert
+    // the SET (not the strict order) because LangGraph may collapse some
+    // super-steps; what matters is the operator sees each phase.
+    const nodes = events.map(e => e.node);
+    expect(nodes).toContain('run_gate');
+    expect(nodes).toContain('record_audit_pending');
+    expect(nodes).toContain('citrix_connect');
+    expect(nodes).toContain('verify_customer');
+    expect(nodes).toContain('execute_deposit');
+    expect(nodes).toContain('balance_drift_check');
+    expect(nodes).toContain('complete_audit');
+
+    // The balance_drift_check event must have populated balanceBefore +
+    // balanceAfter (those are set upstream by verify_customer and
+    // execute_deposit). This is what the UI keys on for "≡ balances match".
+    const driftEvent = events.find(e => e.node === 'balance_drift_check')!;
+    expect(driftEvent).toBeDefined();
+    expect(driftEvent.balanceBefore).toBe(0);
+    expect(driftEvent.balanceAfter).toBe(4);
+    expect(driftEvent.outcome).not.toBe('failed');
+
+    // step monotonically increases.
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].step).toBeGreaterThan(events[i - 1].step);
+    }
+  });
+
+  it('emits a failed-outcome event on customer_not_found and stops cleanly', async () => {
+    (verifyCustomer as Mock).mockResolvedValue({
+      ...cleanWalletReceipt, customer: null, balance: null,
+    });
+    const { events, result } = await runStream();
+
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('customer_not_found');
+
+    // The verify_customer event marks the moment the graph realized the
+    // customer wasn't in IWCS — outcome flips to 'failed' on that event,
+    // which is what the UI uses to color the chip red.
+    const verifyEvent = events.find(e => e.node === 'verify_customer')!;
+    expect(verifyEvent).toBeDefined();
+    expect(verifyEvent.outcome).toBe('failed');
+    expect(verifyEvent.reasonCode).toBe('customer_not_found');
+
+    // execute_deposit must NOT appear — verifyCustomer aborted upstream.
+    expect(events.find(e => e.node === 'execute_deposit')).toBeUndefined();
   });
 });

@@ -341,6 +341,25 @@ async function recordAuditPending(s: State): Promise<Partial<State>> {
       }),
       { ...retryMongo(), label: `record_audit_pending ${s.candidate.transaction_ref}` },
     );
+
+    // Mirror the idempotencyKey onto the embedded transaction so the
+    // inbox-preview UI can join Gmail messages → proposal → winin_deposit_events
+    // WAL in one read. Best-effort — a failure here doesn't roll back the
+    // WAL write (the WAL is still the source of truth and the LangGraph
+    // will repeat the link on any subsequent touch).
+    //
+    // The proposal _id is "winin-<emailId>", which equals
+    // s.candidate.raw_email_id => "winin-<raw_email_id>".
+    try {
+      const { updateTransactionFields } = await import('./customer-store.js');
+      const txId = `winin-${s.candidate.raw_email_id}`;
+      await updateTransactionFields(txId, { idempotencyKey });
+    } catch (linkErr: any) {
+      console.warn(
+        `[deposit-graph] idempotencyKey mirror to proposal failed (non-fatal): ${linkErr?.message ?? linkErr}`,
+      );
+    }
+
     return { auditEventId: id, idempotencyKey };
   } catch (err: any) {
     return {
@@ -856,10 +875,8 @@ function buildGraph() {
     .addEdge('complete_audit',        END);
 }
 
-export async function runWininDepositGraph(input: DepositGraphInput): Promise<DepositGraphResult> {
-  if (!compiled) compiled = buildGraph().compile();
-
-  const initial: State = {
+function initialState(input: DepositGraphInput): State {
+  return {
     candidate:      input.candidate,
     operatorMemo:   input.operatorMemo,
     user:           input.user,
@@ -878,8 +895,37 @@ export async function runWininDepositGraph(input: DepositGraphInput): Promise<De
     reasonCode:     null,
     reason:         null,
   };
+}
 
-  const final = await compiled.invoke(initial);
+/** One per-node event emitted by the streaming variant. The SSE endpoint
+ *  forwards these to the UI verbatim (renamed to camelCase fields the
+ *  client expects). `outcome` is null for in-flight nodes; populated
+ *  only when the graph reaches a terminal state. */
+export interface DepositGraphNodeEvent {
+  /** Snake_case node name as registered in buildGraph() — e.g.
+   *  'record_audit_pending', 'execute_deposit', 'balance_drift_check'. */
+  node:            string;
+  /** Index in the sequence of nodes visited this run (0-based). */
+  step:            number;
+  /** Terminal outcome reached so far, if any. Non-null only on the final
+   *  node (complete_audit) or any node that short-circuits the graph. */
+  outcome:         'saved' | 'failed' | 'quarantined' | null;
+  reasonCode:      string | null;
+  /** Live balance state — populated incrementally:
+   *  • verify_customer sets balanceBefore
+   *  • execute_deposit sets balanceAfter
+   *  • balance_drift_check verifies they tie out (no mutation) */
+  balanceBefore:   number | null;
+  balanceAfter:    number | null;
+  ledgerRef:       string | null;
+  idempotencyKey:  string | null;
+  shortCircuit:    string | null;
+}
+
+export async function runWininDepositGraph(input: DepositGraphInput): Promise<DepositGraphResult> {
+  if (!compiled) compiled = buildGraph().compile();
+
+  const final = await compiled.invoke(initialState(input));
 
   const outcome: 'saved' | 'failed' | 'quarantined' =
     final.outcome === 'saved'        ? 'saved' :
@@ -895,5 +941,69 @@ export async function runWininDepositGraph(input: DepositGraphInput): Promise<De
     balanceBefore:  final.balanceBefore ?? undefined,
     balanceAfter:   final.balanceAfter  ?? undefined,
     screenshotUri:  final.screenshotUri ?? undefined,
+  };
+}
+
+/** Streaming variant — yields one DepositGraphNodeEvent per node touched
+ *  by the LangGraph, in the order they execute, then a final event with
+ *  the terminal outcome. Used by the SSE Approve endpoint so the operator
+ *  watches the deposit progress in real time instead of staring at a
+ *  spinner for 20-40 seconds.
+ *
+ *  Implementation: LangGraph's `.stream()` yields one update per super-step
+ *  (a Map keyed by node name → its partial state contribution). We
+ *  accumulate state across yields ourselves so each emitted event carries
+ *  the cumulative running state (not just the delta), which is what the
+ *  UI wants — Carlos shouldn't need to client-side merge to know the
+ *  current balance.
+ *
+ *  The final event's outcome is whatever complete_audit produces, mirroring
+ *  the non-streaming runWininDepositGraph's return shape. */
+export async function* streamWininDepositGraph(
+  input: DepositGraphInput,
+): AsyncGenerator<DepositGraphNodeEvent, DepositGraphResult, void> {
+  if (!compiled) compiled = buildGraph().compile();
+
+  let step = 0;
+  // Cumulative state across super-steps. LangGraph's `.stream()` yields
+  // each node's contribution; we keep the rolling merge so each emitted
+  // event includes the running balanceBefore/balanceAfter/etc.
+  let accum: Partial<State> = {};
+
+  const stream = await compiled.stream(initialState(input), { streamMode: 'updates' });
+
+  for await (const chunk of stream) {
+    // `chunk` is an object whose keys are the node names that just ran in
+    // this super-step. Values are their partial-state contributions.
+    for (const [nodeName, partial] of Object.entries(chunk as Record<string, Partial<State>>)) {
+      accum = { ...accum, ...partial };
+      yield {
+        node:           nodeName,
+        step:           step++,
+        outcome:        (accum.outcome ?? null) as 'saved' | 'failed' | 'quarantined' | null,
+        reasonCode:     accum.reasonCode ?? null,
+        balanceBefore:  accum.balanceBefore ?? null,
+        balanceAfter:   accum.balanceAfter  ?? null,
+        ledgerRef:      accum.ledgerRef     ?? null,
+        idempotencyKey: accum.idempotencyKey ?? null,
+        shortCircuit:   accum.shortCircuit   ?? null,
+      };
+    }
+  }
+
+  const outcome: 'saved' | 'failed' | 'quarantined' =
+    accum.outcome === 'saved'        ? 'saved' :
+    accum.outcome === 'quarantined'  ? 'quarantined' :
+                                       'failed';
+
+  return {
+    outcome,
+    reasonCode:     accum.reasonCode ?? (outcome === 'saved' ? 'saved' : 'audit_persist_failed'),
+    reason:         accum.reason     ?? (outcome === 'saved' ? 'committed' : 'unknown failure'),
+    auditEventId:   accum.auditEventId  ?? undefined,
+    ledgerRef:      accum.ledgerRef     ?? undefined,
+    balanceBefore:  accum.balanceBefore ?? undefined,
+    balanceAfter:   accum.balanceAfter  ?? undefined,
+    screenshotUri:  accum.screenshotUri ?? undefined,
   };
 }

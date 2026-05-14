@@ -3750,6 +3750,64 @@ async function forceWininSweep() {
 // /api/winin/emails/process-now endpoint, but the per-message result table
 // is gone (the live status chip + dashboard tiles communicate the outcome).
 
+/** Render the Processed cell for one inbox-preview row.
+ *
+ *  `processed` is either null (no proposal yet — the deposit-ingest-graph
+ *  hasn't ingested this email; usually means quarantined or never received)
+ *  or a struct whose `status` reflects the proposal lifecycle and whose
+ *  optional `ledger` block reflects the durable winin_deposit_events WAL
+ *  written by the deposit LangGraph. Showing both layers here is what
+ *  closes the loop on "I can see the email but not if it was processed." */
+function _renderProcessedCell(p) {
+    if (!p) {
+        return `<span style="color:rgba(255,255,255,0.35)">—</span>
+                <div style="font-size:0.62rem;opacity:0.35;margin-top:2px">no proposal</div>`;
+    }
+    const palette = {
+        pending:  { bg: 'rgba(240,165,0,0.15)',  fg: '#f0a500' },
+        approved: { bg: 'rgba(74,144,217,0.18)', fg: '#4a90d9' },
+        executed: { bg: 'rgba(0,184,148,0.18)',  fg: '#00b894' },
+        rejected: { bg: 'rgba(255,255,255,0.10)',fg: 'rgba(255,255,255,0.55)' },
+        failed:   { bg: 'rgba(255,107,107,0.18)',fg: '#ff6b6b' },
+    };
+    const c = palette[p.status] || palette.pending;
+    const icon = {
+        pending:  '⏳',
+        approved: '◷',
+        executed: '✓',
+        rejected: '↩',
+        failed:   '✗',
+    }[p.status] || '•';
+    const chip = `<span style="background:${c.bg};color:${c.fg};border-radius:5px;padding:2px 8px;font-size:0.66rem;font-weight:700;text-transform:uppercase;letter-spacing:0.05em">${icon} ${escapeHtml(p.status)}</span>`;
+
+    // Sub-line: most-useful detail given the status.
+    let detail = '';
+    if (p.status === 'executed') {
+        const before = (p.balanceBefore != null) ? formatMoney(p.balanceBefore) : '—';
+        const after  = (p.balanceAfter  != null) ? formatMoney(p.balanceAfter)  : '—';
+        const tx     = p.txId ? `tx ${String(p.txId).slice(0, 10)}` : 'ledger ✓';
+        detail = `<div style="font-size:0.62rem;color:#00b894;margin-top:3px;font-variant-numeric:tabular-nums">${before} → ${after}</div>
+                  <div style="font-size:0.58rem;opacity:0.55;margin-top:1px;font-family:ui-monospace,monospace">${escapeHtml(tx)}</div>`;
+    } else if (p.status === 'failed') {
+        const err = p.executionError || (p.ledger && p.ledger.reasonCode) || 'failed';
+        detail = `<div style="font-size:0.62rem;color:#ff6b6b;margin-top:3px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(err)}">${escapeHtml(err)}</div>`;
+    } else if (p.status === 'rejected') {
+        const reason = p.rejectionReason || 'no action';
+        detail = `<div style="font-size:0.62rem;opacity:0.55;margin-top:3px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(reason)}">${escapeHtml(reason)}</div>`;
+    } else if (p.status === 'pending' || p.status === 'approved') {
+        const amt = p.depositAmount != null ? formatMoney(p.depositAmount) : '';
+        detail = amt ? `<div style="font-size:0.62rem;opacity:0.6;margin-top:3px;font-variant-numeric:tabular-nums">${amt}</div>` : '';
+    }
+
+    // Idempotency key (WAL anchor) — small, monospace, last 12 hex of the
+    // sha that the deposit-graph writes to winin_deposit_events. Lets the
+    // operator grep the WAL by eye if they're cross-checking durability.
+    const key = p.idempotencyKey
+        ? `<div style="font-size:0.55rem;opacity:0.35;margin-top:2px;font-family:ui-monospace,monospace" title="ledger idempotency key">${escapeHtml(p.idempotencyKey)}</div>`
+        : '';
+    return `${chip}${detail}${key}`;
+}
+
 /** Pull the latest unread emails from the connected Winin inbox and show
  *  the source-router classification in a table. Read-only (no proposals,
  *  no Gmail label changes). Proves the OAuth connection is live and surfaces
@@ -3776,10 +3834,12 @@ async function previewWininInbox() {
                 ? `<span style="background:rgba(0,184,148,0.15);color:#00b894;border:1px solid rgba(0,184,148,0.3);border-radius:5px;padding:1px 8px;font-size:0.66rem;font-weight:700">${escapeHtml(x.source)}</span>`
                 : `<span style="background:rgba(240,165,0,0.12);color:#f0a500;border:1px solid rgba(240,165,0,0.3);border-radius:5px;padding:1px 8px;font-size:0.66rem;font-weight:700">${escapeHtml(x.quarantine || 'quarantine')}</span>`;
             const when = x.receivedAt ? new Date(x.receivedAt).toLocaleString() : '';
+            const processedCell = _renderProcessedCell(x.processed);
             return `<tr style="border-top:1px solid rgba(255,255,255,0.04)">
                 <td style="padding:6px 10px">${sourceBadge}</td>
-                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.85);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.from)}">${escapeHtml(x.from)}</td>
-                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.7);max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.subject)}">${escapeHtml(x.subject)}</td>
+                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.85);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.from)}">${escapeHtml(x.from)}</td>
+                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.7);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.subject)}">${escapeHtml(x.subject)}</td>
+                <td style="padding:6px 10px;font-size:0.72rem;white-space:nowrap;vertical-align:top">${processedCell}</td>
                 <td style="padding:6px 10px;font-size:0.72rem;color:rgba(255,255,255,0.5);white-space:nowrap">${escapeHtml(when)}</td>
             </tr>`;
         }).join('');
@@ -3808,6 +3868,7 @@ async function previewWininInbox() {
                                 <th style="padding:4px 10px;font-weight:700">Source</th>
                                 <th style="padding:4px 10px;font-weight:700">From</th>
                                 <th style="padding:4px 10px;font-weight:700">Subject</th>
+                                <th style="padding:4px 10px;font-weight:700">Processed</th>
                                 <th style="padding:4px 10px;font-weight:700">Received</th>
                             </tr>
                         </thead>
@@ -3902,7 +3963,7 @@ function renderWininTable(deposits) {
         <table style="width:100%;border-collapse:collapse;font-size:0.82rem">
             <thead>
                 <tr style="background:rgba(255,255,255,0.04);text-align:left">
-                    ${th('Email')}${th('Name')}${th('Value (email)')}${th('Sportsbook Value')}${th('Note')}${th('Status')}${th('Action / Audit')}
+                    ${th('Email')}${th('Name')}${th('Value (email)')}${th('Deposit ($)')}${th('Note')}${th('Status')}${th('Action / Audit')}
                 </tr>
             </thead>
             <tbody>${rows}</tbody>
@@ -3930,21 +3991,78 @@ function renderWininRow(d) {
     // re-running the name comparison here. Server uses token-subset matching
     // to tolerate middle names / suffixes; front-end must agree.
     const matchOverall = (d.match && d.match.overall) || (wallet.customer ? 'match' : 'mismatch');
+
+    // Balance delta line — answers "current IWCS balance → balance after this
+    // deposit posts." Pre-deposit balance comes from wallet.balance (read at
+    // ingest by the LangGraph's verifyCustomer node). Post-deposit balance is
+    // derived live: pending uses the editable input, approved/executed uses
+    // the captured execution.balanceAfter (truth-from-IWCS).
+    //
+    // Three states for the line:
+    //   • IWCS lookup failed (wallet.balance === null)        → "—" (muted)
+    //   • Pending / approved (no execution yet)               → "$X → $Y after"
+    //   • Executed (have execution.balanceAfter from IWCS)    → "$X → $Y ✓"
+    //
+    // Pending row also gets a stable id (`winin-bal-<id>`) so onWininAmountChange
+    // can recompute the projection live when Carlos types in the input.
+    const balLineFor = (() => {
+        if (wallet.balance == null || !isFinite(Number(wallet.balance))) {
+            return `<div style="font-size:0.7rem;opacity:0.4;margin-top:3px" id="winin-bal-${id}">—</div>`;
+        }
+        const before = Number(wallet.balance);
+
+        // Executed: compare projected (preBalance + approvedAmount) against
+        // the actual balanceAfter returned by IWCS. The LangGraph's
+        // balance_drift_check node already aborts on mismatch — so if
+        // status==='executed' we know they tied, but we surface the
+        // verification explicitly so Carlos doesn't have to trust the
+        // status pill alone.
+        if (d.status === 'executed' && execution && execution.balanceAfter != null) {
+            const after = Number(execution.balanceAfter);
+            const credited = d.approvedAmount != null ? Number(d.approvedAmount) : Number((email && email.amount) || 0);
+            const projected = before + credited;
+            // Strict-zero: half-cent epsilon for floating-point safety.
+            const tied = Math.abs(projected - after) < 0.005;
+            const trailing = tied
+                ? ' <span style="color:#00b894;font-weight:700" title="Projected matches IWCS-confirmed actual">≡ tied</span>'
+                : ` <span style="color:#ff6b6b;font-weight:700" title="Drift: projected ${formatMoney(projected)}">≠ DRIFT</span>`;
+            return `<div style="font-size:0.7rem;color:#cbd5e1;margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:${tied ? '#00b894' : '#ff6b6b'}">${formatMoney(after)}</span>${trailing}</div>`;
+        }
+
+        // Failed: surface the after-balance if IWCS reported one even
+        // though the graph aborted (e.g. balance_drift). Helps Carlos
+        // diagnose without leaving the row.
+        if (d.status === 'failed' && execution && execution.balanceAfter != null) {
+            const after = Number(execution.balanceAfter);
+            return `<div style="font-size:0.7rem;color:#cbd5e1;margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:#ff6b6b">${formatMoney(after)}</span> <span style="color:#ff6b6b;font-weight:700">✗ failed</span></div>`;
+        }
+
+        // Pending / approved / rejected: show the live projection. For
+        // pending rows this updates on input edit via onWininAmountChange.
+        const emailAmt = Number((email && email.amount) || 0);
+        const projectedAmt = (d.status === 'pending') ? emailAmt : (d.approvedAmount != null ? Number(d.approvedAmount) : emailAmt);
+        const after = before + projectedAmt;
+        return `<div style="font-size:0.7rem;color:#cbd5e1;margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:#00b894">${formatMoney(after)}</span> <span style="opacity:0.45">projected</span></div>`;
+    })();
+
     const nameCell =
         !wallet.customer
             ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#ff6b6b;margin-top:2px">⚠ phone not in IWCS</div>
-               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>`
+               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
+               ${balLineFor}`
         : matchOverall === 'match'
             ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#00b894;margin-top:2px">✓ matches IWCS${
                    email.customerName.toLowerCase() !== wallet.customer.toLowerCase()
                        ? ` (${escapeHtml(wallet.customer)})` : ''}</div>
-               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>`
+               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
+               ${balLineFor}`
         /* mismatch with a found customer */
             : `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#ff6b6b;margin-top:2px">⚠ IWCS: ${escapeHtml(wallet.customer)}</div>
-               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>`;
+               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
+               ${balLineFor}`;
 
     const valueCell = `
         <div style="font-weight:700;font-variant-numeric:tabular-nums">${formatMoney(email.amount)}</div>
@@ -3952,11 +4070,13 @@ function renderWininRow(d) {
         ${email.promoCode ? `<div style="font-size:0.68rem;opacity:0.6;margin-top:2px">promo ${escapeHtml(email.promoCode)}</div>` : ''}
     `;
 
-    // Sportsbook Value: editable deposit amount, auto-populated from the
-    // email. Carlos confirms the number (or overrides) before clicking
-    // Approve. On submit the current input value is sent to /approve as
-    // `amount`. Once the row is approved/executed the input is frozen and
-    // shows the captured amount.
+    // Deposit ($): the amount that will be CREDITED to the player's IWCS
+    // wallet on Approve — NOT the current balance (current balance is shown
+    // in the Name cell's balance-delta line above). Editable while pending;
+    // pre-filled from the email amount. Carlos confirms (or overrides)
+    // before clicking Approve. On submit the current input value is sent
+    // to /approve as `amount`. Once the row is approved/executed the input
+    // is frozen and shows the captured amount.
     const emailAmount    = Number(email.amount) || 0;
     const approvedAmount = d.approvedAmount ?? null;
     const sportsbookCell = (() => {
@@ -4125,6 +4245,72 @@ function updateWininFooter(count) {
     `;
 }
 
+// LangGraph node → human-readable label + ordering for the progress chip.
+// Order matches the graph topology in src/winin/deposit-graph.ts; nodes
+// that don't run (e.g. recover_open_attempts short-circuits to
+// complete_audit on a recovered-saved hit) are simply skipped in the UI.
+const _WININ_GRAPH_NODE_LABELS = {
+    run_gate:              { label: 'Gate check',           hint: 'WININ_LIVE flag + activation gates' },
+    recover_open_attempts: { label: 'Recovery probe',       hint: 'WAL idempotency lookup' },
+    record_audit_pending:  { label: 'Pending audit row',    hint: 'WAL: pre-write before IWCS' },
+    acquire_lock:          { label: 'Customer lock',        hint: 'per-phone Mongo mutex' },
+    citrix_connect:        { label: 'Citrix sidecar',       hint: '/healthz on the VPN VM' },
+    verify_customer:       { label: 'IWCS customer lookup', hint: 'pull current balance + compliance' },
+    execute_deposit:       { label: 'POST deposit to IWCS', hint: 'vision agent types the form' },
+    balance_drift_check:   { label: 'Balances tie out',     hint: 'strict-zero: before + amount == after' },
+    write_customer_audit:  { label: 'Customer audit',       hint: 'embedded transaction transition' },
+    verify_customer_audit: { label: 'Verify customer audit',hint: 're-read coherence check' },
+    complete_audit:        { label: 'WAL: terminal flip',   hint: 'pending → saved | failed' },
+};
+
+/** Render the LangGraph progress chip for one node event coming over SSE. */
+function _renderGraphNodeChip(ev) {
+    const meta = _WININ_GRAPH_NODE_LABELS[ev.node] || { label: ev.node, hint: '' };
+    // Color: failed (red) on any node that produced outcome='failed';
+    // tie-out highlight (deeper green) specifically on balance_drift_check
+    // when it passes — that's the user-visible "balances match" moment.
+    let color = '#4a90d9';
+    let icon  = '✓';
+    if (ev.outcome === 'failed') { color = '#ff6b6b'; icon = '✗'; }
+    else if (ev.node === 'balance_drift_check' && ev.outcome !== 'failed') {
+        color = '#00b894'; icon = '≡';  // ≡ = "is equivalent to" — pre + amt == post
+    }
+    return `
+        <div style="display:flex;align-items:center;gap:8px;padding:3px 0;font-size:0.74rem">
+            <span style="color:${color};font-weight:700">${icon}</span>
+            <span style="color:#e2e8f0">${escapeHtml(meta.label)}</span>
+            <span style="color:rgba(255,255,255,0.4);font-size:0.66rem">${escapeHtml(meta.hint)}</span>
+        </div>`;
+}
+
+/** Parse a chunk of SSE text into discrete events. Returns the list of
+ *  fully-parsed events found in (carryover + newText) and the remaining
+ *  unterminated tail (caller passes it as carryover next call). */
+function _parseSseFrames(carryover, newText) {
+    const buffer = carryover + newText;
+    const frames = buffer.split('\n\n');
+    const tail = frames.pop() || '';  // last fragment may be incomplete
+    const events = [];
+    for (const frame of frames) {
+        if (!frame.trim()) continue;
+        let event = 'message';
+        const dataLines = [];
+        for (const line of frame.split('\n')) {
+            if (line.startsWith(':')) continue;  // comment / keep-alive
+            if (line.startsWith('event:')) event = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) continue;
+        try {
+            const data = JSON.parse(dataLines.join('\n'));
+            events.push({ event, data });
+        } catch (err) {
+            console.warn('[winin SSE] dropped malformed frame', dataLines, err);
+        }
+    }
+    return { events, tail };
+}
+
 async function approveWininDeposit(encodedId) {
     const id = decodeURIComponent(encodedId);
     if (_wininInFlight[id]) return;
@@ -4151,23 +4337,176 @@ async function approveWininDeposit(encodedId) {
         body.note = noteVal;
     }
 
+    // Find the action cell so we can render the LangGraph progress feed
+    // in place. The row's id is the proposal _id and the cell is the last
+    // <td> inside <tr id="winin-row-<id>"> — but the existing renderer
+    // doesn't tag rows with IDs, so we render into a floating progress
+    // overlay docked to the bottom-right and tied to this row by id.
+    _ensureWininGraphOverlay();
+    _showWininGraphRun(id, body.amount, body.note);
+
     _wininInFlight[id] = true;
+    let sseEvents = [];
+    let lastNodeEvent = null;
+    let completeEvent = null;
+    let errorEvent = null;
     try {
-        const resp = await fetch(`/api/winin/deposits/${encodeURIComponent(id)}/approve`, {
+        const resp = await fetch(`/api/winin/deposits/${encodeURIComponent(id)}/approve-stream`, {
             method:  'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
             body:    JSON.stringify(body),
         });
-        if (!resp.ok) {
+        if (!resp.ok || !resp.body) {
+            // The server may have responded with a JSON error before
+            // headers were flushed (4xx pre-flight). Surface that path.
             const err = await resp.json().catch(() => ({}));
-            alert(`Approve failed: ${err.error || resp.status}`);
+            errorEvent = { error: err.error || `HTTP ${resp.status}` };
+            _appendWininGraphError(id, errorEvent.error);
+        } else {
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            let carryover = '';
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                const text = decoder.decode(value, { stream: true });
+                const { events, tail } = _parseSseFrames(carryover, text);
+                carryover = tail;
+                for (const ev of events) {
+                    sseEvents.push(ev);
+                    if (ev.event === 'node') {
+                        lastNodeEvent = ev.data;
+                        _appendWininGraphNode(id, ev.data);
+                    } else if (ev.event === 'approved') {
+                        _appendWininGraphMarker(id, 'Approved in Mongo', '#4a90d9');
+                    } else if (ev.event === 'complete') {
+                        completeEvent = ev.data;
+                    } else if (ev.event === 'error') {
+                        errorEvent = ev.data;
+                        _appendWininGraphError(id, ev.data.error || 'unknown error');
+                    }
+                }
+            }
+        }
+
+        if (completeEvent) {
+            _finalizeWininGraphRun(id, completeEvent);
+        } else if (errorEvent) {
+            // Already appended; nothing more to do.
+        } else {
+            _appendWininGraphError(id, 'connection closed before completion');
         }
     } catch (err) {
-        alert(`Approve failed: ${err.message || err}`);
+        _appendWininGraphError(id, err.message || String(err));
     } finally {
         _wininInFlight[id] = false;
+        // Refresh the ledger table so the new status + balance lands.
         await loadWininLedger();
     }
+}
+
+// ─── LangGraph progress overlay ──────────────────────────────────────────
+//
+// A docked, dismissible panel that surfaces the per-node deposit-graph
+// progress while the operator's Approve click is in flight. Lives outside
+// the table because the row's row-height shouldn't jump every time a
+// node ticks. Tied to the row by id so re-approving a different proposal
+// while one is still running keeps both visible.
+
+function _ensureWininGraphOverlay() {
+    if (document.getElementById('winin-graph-overlay')) return;
+    const el = document.createElement('div');
+    el.id = 'winin-graph-overlay';
+    el.style.cssText = 'position:fixed;bottom:20px;right:20px;width:420px;max-height:60vh;overflow-y:auto;background:rgba(15,23,42,0.97);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:14px;box-shadow:0 12px 32px rgba(0,0,0,0.6);z-index:9999;font-family:inherit';
+    el.innerHTML = '<div id="winin-graph-overlay-inner"></div>';
+    document.body.appendChild(el);
+}
+
+function _wininGraphCardId(id)  { return 'winin-graph-card-' + id; }
+function _wininGraphFeedId(id)  { return 'winin-graph-feed-' + id; }
+
+function _showWininGraphRun(id, amount, note) {
+    const host = document.getElementById('winin-graph-overlay-inner');
+    if (!host) return;
+    const cardId = _wininGraphCardId(id);
+    if (document.getElementById(cardId)) return;  // already running
+    const amtLine = amount != null
+        ? `<div style="font-size:0.74rem;color:#cbd5e1;font-variant-numeric:tabular-nums">crediting <b>${formatMoney(amount)}</b></div>`
+        : '';
+    const noteLine = note
+        ? `<div style="font-size:0.66rem;color:rgba(255,255,255,0.5);font-family:ui-monospace,monospace;margin-top:2px;word-break:break-all">note: ${escapeHtml(note)}</div>`
+        : '';
+    const card = document.createElement('div');
+    card.id = cardId;
+    card.style.cssText = 'background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:10px 12px;margin-bottom:10px';
+    card.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+            <div>
+                <div style="font-size:0.78rem;font-weight:700;color:#f1f5f9">LangGraph run · <span style="opacity:0.55;font-family:ui-monospace,monospace;font-weight:400">${escapeHtml(id)}</span></div>
+                ${amtLine}
+                ${noteLine}
+            </div>
+            <button onclick="_dismissWininGraphRun('${encodeURIComponent(id)}')" style="background:transparent;border:none;color:rgba(255,255,255,0.4);cursor:pointer;font-size:1rem;padding:0 4px" title="Dismiss">×</button>
+        </div>
+        <div id="${_wininGraphFeedId(id)}"></div>
+    `;
+    host.insertBefore(card, host.firstChild);
+}
+
+function _appendWininGraphNode(id, ev) {
+    const feed = document.getElementById(_wininGraphFeedId(id));
+    if (!feed) return;
+    feed.insertAdjacentHTML('beforeend', _renderGraphNodeChip(ev));
+    // Auto-scroll into view if the overlay overflows.
+    feed.parentElement.scrollTop = feed.parentElement.scrollHeight;
+}
+
+function _appendWininGraphMarker(id, label, color) {
+    const feed = document.getElementById(_wininGraphFeedId(id));
+    if (!feed) return;
+    feed.insertAdjacentHTML('beforeend', `
+        <div style="display:flex;align-items:center;gap:8px;padding:3px 0;font-size:0.74rem">
+            <span style="color:${color || '#4a90d9'};font-weight:700">●</span>
+            <span style="color:#e2e8f0">${escapeHtml(label)}</span>
+        </div>`);
+}
+
+function _appendWininGraphError(id, msg) {
+    const feed = document.getElementById(_wininGraphFeedId(id));
+    if (!feed) return;
+    feed.insertAdjacentHTML('beforeend', `
+        <div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(255,107,107,0.10);border:1px solid rgba(255,107,107,0.30);color:#ff8a8a;font-size:0.72rem">
+            <b>Error:</b> ${escapeHtml(msg)}
+        </div>`);
+}
+
+function _finalizeWininGraphRun(id, complete) {
+    const feed = document.getElementById(_wininGraphFeedId(id));
+    if (!feed) return;
+    const gr = complete.graphResult || {};
+    const doc = complete.doc || {};
+    const ok = gr.outcome === 'saved';
+    const before = gr.balanceBefore;
+    const after  = gr.balanceAfter;
+    const tied = (typeof before === 'number' && typeof after === 'number');
+    const banner = ok
+        ? `<div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(0,184,148,0.10);border:1px solid rgba(0,184,148,0.35);color:#34d399;font-size:0.78rem;font-weight:700">
+              ✓ Deposit ledgered — balances match
+              ${tied ? `<div style="font-weight:400;font-size:0.72rem;color:#a7f3d0;margin-top:4px;font-variant-numeric:tabular-nums">${formatMoney(before)} → <b>${formatMoney(after)}</b> (IWCS confirmed)</div>` : ''}
+              ${gr.ledgerRef ? `<div style="font-weight:400;font-size:0.66rem;color:rgba(167,243,208,0.7);margin-top:2px;font-family:ui-monospace,monospace">ledger ${escapeHtml(gr.ledgerRef)}</div>` : ''}
+              ${gr.auditEventId ? `<div style="font-weight:400;font-size:0.66rem;color:rgba(167,243,208,0.5);margin-top:2px;font-family:ui-monospace,monospace">WAL ${escapeHtml(gr.auditEventId)}</div>` : ''}
+           </div>`
+        : `<div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(255,107,107,0.10);border:1px solid rgba(255,107,107,0.30);color:#ff8a8a;font-size:0.78rem;font-weight:700">
+              ✗ Deposit failed — ${escapeHtml(gr.reasonCode || 'unknown')}
+              <div style="font-weight:400;font-size:0.72rem;color:#fca5a5;margin-top:4px">${escapeHtml(gr.reason || '')}</div>
+           </div>`;
+    feed.insertAdjacentHTML('beforeend', banner);
+}
+
+function _dismissWininGraphRun(encodedId) {
+    const id = decodeURIComponent(encodedId);
+    const card = document.getElementById(_wininGraphCardId(id));
+    if (card) card.remove();
 }
 
 // Visual hint when the deposit-amount input diverges from the email's amount
@@ -4188,6 +4527,19 @@ function onWininAmountChange(encodedId) {
         hint.style.color = '';
     } else {
         hint.innerHTML = `<span style="color:#f0a500">⚠ overrides email ($${email.toFixed(2)})</span>`;
+    }
+
+    // Recompute the balance delta line in the Name cell. The pre-balance
+    // (data-balance-before) was captured at render time from wallet.balance;
+    // the post-balance is just before + current input. Updates live so Carlos
+    // can preview the wallet impact while typing.
+    const balLine = document.getElementById('winin-bal-' + id);
+    if (balLine && balLine.dataset.balanceBefore !== undefined) {
+        const before = parseFloat(balLine.dataset.balanceBefore);
+        if (!isNaN(before)) {
+            const after = before + current;
+            balLine.innerHTML = `${formatMoney(before)} → <span style="font-weight:700;color:#00b894">${formatMoney(after)}</span> <span style="opacity:0.45">after</span>`;
+        }
     }
 }
 

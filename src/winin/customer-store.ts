@@ -109,6 +109,15 @@ export interface WininTransaction {
 
   evidenceScreenshots:  string[];
 
+  /** Cross-system idempotency key (format `WININ-yyyymmdd-<sha12>`) computed
+   *  from (source, transaction_ref, amount_cents, customer_phone) and written
+   *  into the IWCS deposit note. The deposit LangGraph's recoverOpenAttempts
+   *  node uses this to short-circuit re-runs against the winin_deposit_events
+   *  WAL. Persisted on the proposal itself so the UI can join inbox →
+   *  proposal → WAL in one read. Absent on rows whose ingest predates Phase
+   *  A+C; the deposit-graph backfills it on first re-touch. */
+  idempotencyKey?: string | null;
+
   /** Append-only per-state-transition trail. Lives on the transaction itself
    *  so the customer doc is self-describing — no join to winin_deposit_events
    *  required to see the full lifecycle of one deposit. Populated by every
@@ -269,6 +278,7 @@ export function depositToTransaction(d: WininDepositDoc): WininTransaction {
       },
     ],
     ...(d.confirmationEmail ? { confirmationEmail: d.confirmationEmail } : {}),
+    ...(d.idempotencyKey ? { idempotencyKey: d.idempotencyKey } : {}),
   };
 }
 
@@ -394,7 +404,7 @@ export async function updateTransactionFields(
     | 'status' | 'approvedAt' | 'approvedBy' | 'approvedAmount' | 'approvedNote'
     | 'rejectedAt' | 'rejectedBy' | 'rejectionReason'
     | 'execution' | 'updatedAt' | 'confirmationEmail' | 'evidenceScreenshots'
-    | 'wallet' | 'match' | 'extracted'>>,
+    | 'wallet' | 'match' | 'extracted' | 'idempotencyKey'>>,
   opts?: {
     requireStatus?: WininDepositStatus | WininDepositStatus[];
     /** Append an audit entry in the SAME atomic update. Use this whenever the
