@@ -36,6 +36,7 @@ import {
   acquireCustomerLock,
   acquireOrConfirmOwnership,
   releaseCustomerLock,
+  findEventByIdempotencyKey,
 } from './audit_store.js';
 import { computeIdempotencyKey, formatNoteWithIdempotencyKey } from './idempotency.js';
 import {
@@ -92,6 +93,11 @@ const DepositState = Annotation.Root({
    *  IWCS-side notes without recomputing. Set in executeDepositNode
    *  just before the sidecar call. */
   iwcsNoteTyped:  Annotation<string | null>(),
+  /** Set by recoverOpenAttempts when it detects a prior 'saved' attempt
+   *  with the same idempotencyKey. Tells completeAudit to skip the
+   *  mongo update — the prior row already carries the terminal state;
+   *  this graph run is just returning the cached outcome. */
+  shortCircuit:   Annotation<'recovered_saved' | null>(),
   /** Unique id used as the lock-holder for the per-customer Mongo lock.
    *  Set in acquireLock, cleared in completeAudit after release. */
   runId:          Annotation<string | null>(),
@@ -159,23 +165,56 @@ async function runGate(s: State): Promise<Partial<State>> {
   return {};   // pass-through
 }
 
-// ─── Node 2 — recordAuditPending ────────────────────────────────────────────
+// ─── Node 1.5 — recoverOpenAttempts (Phase B durability gate) ──────────────
 //
-// Pre-write a 'pending' row to winin_deposit_events. If Mongo is down,
-// abort BEFORE touching Citrix. V2 (CAO 4cba771) pattern: no IWCS write
-// without a corresponding audit trail.
+// Runs BEFORE recordAuditPending. Computes the cross-system idempotency
+// key from the candidate's identity tuple and looks up any existing
+// ledger row by that key. The outcome determines the graph's next move:
+//
+//   no prior row              → continue to recordAuditPending (new run)
+//   prior row, status='saved' → short-circuit: return the cached outcome,
+//                                no new ledger row, no IWCS call. This
+//                                is the load-bearing protection against
+//                                operator-panic re-clicks of /approve.
+//   prior row, status='failed', reasonCode in SAFE_RETRY_REASONS
+//                             → continue (the prior attempt never
+//                                touched IWCS, so a new attempt is
+//                                safe; a new ledger row will be added
+//                                with attemptNumber=N+1)
+//   prior row, status='failed', reasonCode otherwise
+//                             → refuse: prior failure may have left
+//                                IWCS in an unknown state; manual
+//                                reconciliation required.
+//   prior row, status='pending'
+//                             → refuse: prior graph crashed mid-flight;
+//                                we cannot determine IWCS state without
+//                                /find-deposit (Phase B sidecar work).
+//                                Manual reconciliation required.
+//
+// SAFE_RETRY_REASONS: failures that provably occurred BEFORE any IWCS
+// write. The taxonomy is intentionally conservative — any reason that
+// could imply an IWCS-side write is excluded (iwcs_execute_failed,
+// balance_drift, customer_audit_*). Better to require human review
+// than to risk a double-credit.
 
-async function recordAuditPending(s: State): Promise<Partial<State>> {
-  // Compute the deterministic idempotency key BEFORE the Mongo write —
-  // it gets persisted alongside the pending row as the cross-system
-  // anchor. Two graph runs for the same payment compute the same key,
-  // so the unique partial index on idempotencyKey will reject a
-  // duplicate insert (caught by the audit_pending_failed error path
-  // and translated to a clean refusal upstream).
-  //
-  // `received_at` should always be set by mapDocToCandidate(); the
-  // fallback to startedAt-now exists for synthetic/test candidates
-  // that predate the ledger work.
+const SAFE_RETRY_REASONS: ReadonlySet<string> = new Set([
+  // Pre-IWCS configuration / gate failures
+  'operator_memo_unset',
+  'amount_over_cap',
+  'audit_pending_failed',
+  'concurrent_customer_run',
+  // Sidecar connectivity layer never reached IWCS
+  'citrix_connect_failed',
+  // Read-only customer verification failures
+  'customer_not_found',
+  'compliance_refused',
+  'name_mismatch',
+]);
+
+async function recoverOpenAttempts(s: State): Promise<Partial<State>> {
+  // Compute the key once, BEFORE the lookup. Both this node and
+  // recordAuditPending need it — pass it forward via state to avoid
+  // recomputation drift.
   const idempotencyKey = computeIdempotencyKey({
     source:          s.candidate.source,
     transaction_ref: s.candidate.transaction_ref,
@@ -183,6 +222,107 @@ async function recordAuditPending(s: State): Promise<Partial<State>> {
     customer_phone:  s.candidate.customer_phone,
     received_at:     s.candidate.received_at ?? new Date(),
   });
+
+  let prior: Awaited<ReturnType<typeof findEventByIdempotencyKey>>;
+  try {
+    prior = await findEventByIdempotencyKey(idempotencyKey);
+  } catch (err: any) {
+    // Mongo read failure — fail closed. We'd rather refuse than risk a
+    // double-credit by skipping the recovery check.
+    return {
+      idempotencyKey,
+      outcome:    'failed',
+      reasonCode: 'audit_pending_failed',
+      reason:     `ledger lookup by idempotencyKey ${idempotencyKey} failed: ${err?.message ?? err}. ` +
+                  `Cannot safely proceed without verifying whether a prior attempt exists.`,
+    };
+  }
+
+  if (!prior) {
+    // First attempt — proceed normally with the computed key
+    return { idempotencyKey };
+  }
+
+  if (prior.status === 'saved') {
+    // Cache-hit recovery. Return the prior outcome without touching
+    // IWCS or creating a new ledger row. The /approve handler's
+    // response carries the original ledgerRef + balances, so the UI
+    // sees a successful completion (idempotent retry of /approve).
+    // shortCircuit=recovered_saved tells completeAudit to NOT update
+    // the prior row's terminal fields (they're already correct).
+    return {
+      idempotencyKey,
+      outcome:        'saved',
+      reasonCode:     'saved',
+      reason:         `recovery: prior attempt #${prior.attemptNumber} (audit ${prior._id}) ` +
+                      `already saved at ${prior.completedAt?.toISOString() ?? '<unknown>'} ` +
+                      `with ledgerRef=${prior.ledgerRef}. Skipping IWCS re-write.`,
+      ledgerRef:      prior.ledgerRef,
+      balanceBefore:  prior.balanceBefore,
+      balanceAfter:   prior.balanceAfter,
+      auditEventId:   prior._id,
+      iwcsCustomer:   null,    // not re-read; recovery path
+      screenshotUri:  prior.screenshotUri,
+      shortCircuit:   'recovered_saved',
+    };
+  }
+
+  if (prior.status === 'failed') {
+    const code = prior.reasonCode ?? '';
+    if (SAFE_RETRY_REASONS.has(code)) {
+      // Prior failure occurred before any IWCS write — safe to attempt
+      // again. The new attempt's recordAuditPending will insert a new
+      // row with attemptNumber = priorCount + 1.
+      return { idempotencyKey };
+    }
+    // Prior failure may have left IWCS in an unknown state.
+    return {
+      idempotencyKey,
+      outcome:    'failed',
+      reasonCode: 'iwcs_execute_failed',
+      reason:     `prior attempt #${prior.attemptNumber} (audit ${prior._id}) failed with ` +
+                  `reasonCode="${code}", which may have left IWCS in an unknown state. ` +
+                  `Cannot safely retry without verifying IWCS-side reality (Phase B /find-deposit). ` +
+                  `Manual reconciliation required before re-approving.`,
+    };
+  }
+
+  // status === 'pending' — prior graph crashed between recordAuditPending
+  // and completeAudit. The terminal state is unknown until we can ask
+  // IWCS (Phase B will wire this to the sidecar's /find-deposit).
+  return {
+    idempotencyKey,
+    outcome:    'failed',
+    reasonCode: 'audit_pending_failed',
+    reason:     `prior attempt #${prior.attemptNumber} (audit ${prior._id}) is still 'pending' ` +
+                `(started ${prior.startedAt.toISOString()}, never completed). Graph likely crashed mid-flight. ` +
+                `Cannot determine IWCS state without /find-deposit (Phase B sidecar). ` +
+                `Manual reconciliation required.`,
+  };
+}
+
+// ─── Node 2 — recordAuditPending ────────────────────────────────────────────
+//
+// Pre-write a 'pending' row to winin_deposit_events. If Mongo is down,
+// abort BEFORE touching Citrix. V2 (CAO 4cba771) pattern: no IWCS write
+// without a corresponding audit trail.
+
+async function recordAuditPending(s: State): Promise<Partial<State>> {
+  // Phase B: the idempotencyKey was computed and verified-not-already-
+  // completed by recoverOpenAttempts. Use it as-is from state. Fall back
+  // to recomputation only for the legacy case where the graph was
+  // invoked without going through recoverOpenAttempts (which shouldn't
+  // happen in production but keeps unit tests that bypass the new node
+  // working).
+  const idempotencyKey =
+    s.idempotencyKey ??
+    computeIdempotencyKey({
+      source:          s.candidate.source,
+      transaction_ref: s.candidate.transaction_ref,
+      amount_cents:    s.candidate.amount_cents,
+      customer_phone:  s.candidate.customer_phone,
+      received_at:     s.candidate.received_at ?? new Date(),
+    });
 
   try {
     const id = await retryWithBackoff(
@@ -609,6 +749,17 @@ async function completeAudit(s: State): Promise<Partial<State>> {
     }
   }
   if (s.auditEventId == null) return {};
+
+  // Phase B: when recoverOpenAttempts short-circuited because a prior
+  // 'saved' row exists for this idempotencyKey, the auditEventId in
+  // state points at THE PRIOR ROW. Updating it would overwrite its
+  // historical completedAt + ledgerRef + balances with the current run's
+  // values — harmless in the happy case (the values match), but a lie
+  // about the timeline. Skip the update entirely. The caller still
+  // gets s.auditEventId in the response for UI display.
+  if (s.shortCircuit === 'recovered_saved') {
+    return {};
+  }
   const status:      'saved' | 'failed' = s.outcome === 'saved' ? 'saved' : 'failed';
   const reasonCode   = s.reasonCode ?? (status === 'saved' ? 'saved' : 'audit_persist_failed');
   const errorMessage = status === 'failed' ? (s.reason ?? null) : null;
@@ -657,6 +808,19 @@ function continueOrAbort(next: string) {
   return (s: State) => (s.outcome === 'failed' ? 'complete_audit' : next);
 }
 
+/** Like continueOrAbort but also routes the 'saved' terminal outcome
+ *  to complete_audit. Used after recoverOpenAttempts because that node
+ *  can short-circuit with outcome='saved' (cached recovery) — we still
+ *  need to flow into complete_audit so the lock cleanup runs and the
+ *  graph result is returned. continueOrAbort would (incorrectly) send
+ *  the saved-shortcut to record_audit_pending. */
+function continueOrCompleteIfTerminal(next: string) {
+  return (s: State) =>
+    s.outcome === 'failed' || s.outcome === 'saved'
+      ? 'complete_audit'
+      : next;
+}
+
 // ─── Compile + run ─────────────────────────────────────────────────────────
 
 let compiled: ReturnType<ReturnType<typeof buildGraph>['compile']> | null = null;
@@ -664,6 +828,7 @@ let compiled: ReturnType<ReturnType<typeof buildGraph>['compile']> | null = null
 function buildGraph() {
   return new StateGraph(DepositState)
     .addNode('run_gate',              runGate)
+    .addNode('recover_open_attempts', recoverOpenAttempts)
     .addNode('record_audit_pending',  recordAuditPending)
     .addNode('acquire_lock',          acquireLock)
     .addNode('citrix_connect',        citrixConnectNode)
@@ -674,7 +839,12 @@ function buildGraph() {
     .addNode('verify_customer_audit', verifyCustomerAuditNode)
     .addNode('complete_audit',        completeAudit)
     .addEdge(START, 'run_gate')
-    .addConditionalEdges('run_gate',              continueOrAbort('record_audit_pending'),   ['record_audit_pending',   'complete_audit'])
+    .addConditionalEdges('run_gate',              continueOrAbort('recover_open_attempts'),  ['recover_open_attempts',  'complete_audit'])
+    // Phase B: recoverOpenAttempts may short-circuit with outcome='saved'
+    // (cached) OR outcome='failed' (refuse unsafe-retry / pending crash).
+    // Both go to complete_audit. Otherwise continue to record the new
+    // pending attempt.
+    .addConditionalEdges('recover_open_attempts', continueOrCompleteIfTerminal('record_audit_pending'), ['record_audit_pending', 'complete_audit'])
     .addConditionalEdges('record_audit_pending',  continueOrAbort('acquire_lock'),           ['acquire_lock',           'complete_audit'])
     .addConditionalEdges('acquire_lock',          continueOrAbort('citrix_connect'),         ['citrix_connect',         'complete_audit'])
     .addConditionalEdges('citrix_connect',        continueOrAbort('verify_customer'),        ['verify_customer',        'complete_audit'])
@@ -695,6 +865,9 @@ export async function runWininDepositGraph(input: DepositGraphInput): Promise<De
     user:           input.user,
     reasonNote:     input.reasonNote ?? null,
     auditEventId:   null,
+    idempotencyKey: null,
+    iwcsNoteTyped:  null,
+    shortCircuit:   null,
     runId:          null,
     iwcsCustomer:   null,
     balanceBefore:  null,

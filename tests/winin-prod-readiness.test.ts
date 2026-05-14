@@ -41,6 +41,10 @@ vi.mock('../src/winin/audit_store.js', () => ({
   acquireCustomerLock:        vi.fn(),
   acquireOrConfirmOwnership:  vi.fn(),
   releaseCustomerLock:        vi.fn(),
+  // Phase B: recoverOpenAttempts queries this before recordAuditPending.
+  // Default to "no prior row" so existing scenarios keep their happy
+  // paths. Recovery-specific tests below override per-test.
+  findEventByIdempotencyKey:  vi.fn(),
 }));
 
 vi.mock('../src/winin/store.js', () => ({
@@ -59,6 +63,7 @@ import {
   completeDepositAttempt,
   acquireOrConfirmOwnership,
   releaseCustomerLock,
+  findEventByIdempotencyKey,
 } from '../src/winin/audit_store.js';
 import { recordExecution } from '../src/winin/store.js';
 import { getCustomerByTransactionId } from '../src/winin/customer-store.js';
@@ -134,6 +139,9 @@ beforeEach(() => {
   (completeDepositAttempt as Mock).mockResolvedValue(undefined);
   (acquireOrConfirmOwnership as Mock).mockResolvedValue('acquired');
   (releaseCustomerLock as Mock).mockResolvedValue(undefined);
+  // Phase B default: no prior ledger row → recoverOpenAttempts passes
+  // through to the normal flow. Recovery scenarios override per-test.
+  (findEventByIdempotencyKey as Mock).mockResolvedValue(null);
 
   // Dynamic customer-store mock — re-read mirrors recordExecution writes.
   let lastWrite: { id: string; result: any; actor: string } | null = null;
