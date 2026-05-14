@@ -48,6 +48,8 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -1606,71 +1608,58 @@ def iwcs_full_login(
     subprocess.run(["pkill", "-f", "AuthManagerDaemon"], check=False, capture_output=True)
 
     # ── Phase 1: Playwright StoreFront login + .ica capture ──
-    def _do() -> dict:
-        from playwright.sync_api import sync_playwright
-        pw = sync_playwright().start()
-        try:
-            browser = pw.chromium.launch(headless=cfg.citrix_headless)
-            try:
-                context = browser.new_context(
-                    ignore_https_errors=cfg.storefront_insecure,
-                    user_agent=(
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-                        "Version/17.0 Safari/605.1.15"
-                    ),
-                    accept_downloads=True,
-                )
-                context.add_cookies([
-                    {"name": "CtxsClientDetectionDone", "value": "true", "url": cfg.storefront_url},
-                    {"name": "CtxsHasUpgradeBeenShown", "value": "true", "url": cfg.storefront_url},
-                ])
-                page = context.new_page()
-                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
-
-                page.wait_for_selector("input#username", state="visible", timeout=15_000)
-                page.fill("input#username", cfg.storefront_user)
-                page.fill("input#password", cfg.storefront_pass)
-                page.locator("text=Log On").first.click()
-
-                try:
-                    page.wait_for_function(
-                        "() => !document.querySelector('input#password') || !document.querySelector('input#password').offsetParent",
-                        timeout=15_000,
-                    )
-                except Exception:
-                    pass
-                try:
-                    not_now = page.locator("text=Not Now").first
-                    if not_now.is_visible(timeout=3_000):
-                        not_now.click()
-                        page.wait_for_timeout(2_000)
-                except Exception:
-                    pass
-
-                page.wait_for_selector("text=PR-ST-IWCS", state="visible", timeout=15_000)
-                page.locator("text=PR-ST-IWCS").first.click()
-                page.wait_for_selector("text=Open", state="visible", timeout=5_000)
-
-                ica_size = 0
-                try:
-                    with page.expect_download(timeout=20_000) as dl_info:
-                        page.locator("text=Open").first.click()
-                    dl = dl_info.value
-                    dl.save_as(ica_path)
-                    ica_size = _os.path.getsize(ica_path)
-                    log.info("iwcs-full-login: .ica saved %d bytes", ica_size)
-                except Exception as err:
-                    log.warning("iwcs-full-login: .ica download failed: %s", err)
-
-                return {"ica_size": ica_size}
-            finally:
-                browser.close()
-        finally:
-            pw.stop()
-
+    #
+    # 2026-05-14: this phase used to run inline in `_do` and be dispatched
+    # through `_pw_call` to the shared `_pw_thread`. That tripped the
+    # AuthFailureLatch on every call with "Playwright Sync API inside the
+    # asyncio loop" because the FIRST sync_playwright in `_pw_thread`
+    # (CitrixClient.open during /verify warm-up) leaves residual asyncio
+    # loop + greenlet state that the SECOND sync_playwright (here) sees
+    # as a "running loop." See workers/winin-citrix/src/winin_worker/
+    # storefront_login.py for the full explanation.
+    #
+    # Fix: subprocess isolation. The StoreFront login runs in a fresh
+    # Python process via storefront_login.py — guaranteed-clean asyncio
+    # state every time. ~500ms-1s startup penalty per call, paid once
+    # per IWCS session re-establishment (every 20+ min in steady state).
+    import json as _json
+    _venv_python = sys.executable   # the winin-worker venv's interpreter
+    _runner_script = _os.path.join(_os.path.dirname(__file__), "storefront_login.py")
+    _sf_env = _os.environ.copy()
+    _sf_env["STOREFRONT_TARGET_URL"] = target_url
+    _sf_env["STOREFRONT_USER"]       = cfg.storefront_user
+    _sf_env["STOREFRONT_PASS"]       = cfg.storefront_pass
+    _sf_env["STOREFRONT_URL"]        = cfg.storefront_url
+    _sf_env["STOREFRONT_INSECURE"]   = "true" if cfg.storefront_insecure else "false"
+    _sf_env["CITRIX_HEADLESS"]       = "true" if cfg.citrix_headless else "false"
+    _sf_env["ICA_OUTPUT_PATH"]       = ica_path
     try:
-        sf_out = _pw_call(_do)
+        proc = subprocess.run(
+            [_venv_python, _runner_script],
+            env=_sf_env,
+            capture_output=True,
+            timeout=90,
+            text=True,
+        )
+        if proc.stderr:
+            # Forward subprocess stderr lines to our log so they show up in
+            # the journal alongside our own log lines.
+            for line in proc.stderr.splitlines():
+                log.info("storefront_login: %s", line)
+        try:
+            sf_out = _json.loads(proc.stdout)
+        except Exception as parse_err:
+            raise RuntimeError(
+                f"storefront_login subprocess returned non-JSON stdout "
+                f"(rc={proc.returncode}): {proc.stdout[:400]!r}; stderr: {proc.stderr[:200]!r}"
+            ) from parse_err
+        if not sf_out.get("ok"):
+            raise RuntimeError(sf_out.get("error") or f"storefront_login failed (rc={proc.returncode})")
+        log.info("iwcs-full-login: .ica saved %d bytes", int(sf_out.get("ica_size") or 0))
+    except subprocess.TimeoutExpired as err:
+        log.exception("iwcs-full-login: StoreFront subprocess timed out")
+        AuthFailureLatch.trip("iwcs-full-login", f"StoreFront phase: subprocess timeout after 90s")
+        raise HTTPException(status_code=503, detail="StoreFront login subprocess timeout") from err
     except Exception as err:
         log.exception("iwcs-full-login: StoreFront phase failed")
         AuthFailureLatch.trip("iwcs-full-login", f"StoreFront phase: {type(err).__name__}: {err}")
