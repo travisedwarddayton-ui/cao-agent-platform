@@ -36,6 +36,12 @@ export interface DepositCandidate {
   amount_cents:    number;       // integer cents — never floats for money
   transaction_ref: string;       // auditable ref from the payment source
   raw_email_id:    string;       // back-reference to DepositEmail.message_id
+  /** UTC timestamp the deposit notification email was received. Used as
+   *  the human-readable date prefix in the idempotencyKey ("WININ-
+   *  20260514-..."). Optional for backward compat with code paths that
+   *  predate the ledger work; missing means "compute key with today's
+   *  date". Production callers (mapDocToCandidate) should always set it. */
+  received_at?:    Date;
 }
 
 /** Quarantine reasons emitted by component B (router) and C1/C2 (parsers)
@@ -131,18 +137,63 @@ export interface DepositGraphResult {
 
 export type WininAuditStatus = 'pending' | 'saved' | 'failed';
 
+/** Source of a ledger row's recovery state. Tracks WHO populated this
+ *  attempt's terminal fields:
+ *   - 'in_flight':       the graph run that originated the attempt
+ *                        wrote it (normal happy path).
+ *   - 'crash_recovery':  the same graph run resumed mid-flight (e.g.
+ *                        on retry of an /approve) and discovered the
+ *                        IWCS write had completed; recovery node
+ *                        populated the terminal fields by querying
+ *                        the sidecar's /find-deposit.
+ *   - 'cron_reconcile':  the reconcile cron found an IWCS row whose
+ *                        idempotencyKey matched a ledger row stuck
+ *                        in 'pending'; healed by populating the
+ *                        terminal fields.
+ *   - 'carlos_manual':   the reconcile cron found an IWCS row from
+ *                        a non-bot operator (e.g. carlos.devarona)
+ *                        that corresponds to a known proposal;
+ *                        recorded for audit only — bot will not
+ *                        re-attempt. */
+export type RecoverySource =
+  | 'in_flight'
+  | 'crash_recovery'
+  | 'cron_reconcile'
+  | 'carlos_manual';
+
 /** Schema for one row in the `winin_deposit_events` Mongo collection.
  *  Pre-written at 'pending' on entry to the graph; mutated to terminal
- *  state by completeDepositAttempt. Mirrors DSSApprovalEventDoc shape. */
+ *  state by completeDepositAttempt. Mirrors DSSApprovalEventDoc shape.
+ *
+ *  This collection IS the ledger — the canonical record of every
+ *  IWCS-write attempt with both pre-call and post-call facts. The
+ *  recovery semantics in deposit-graph rely on it being durable BEFORE
+ *  any IWCS network call (architecturally a write-ahead log). */
 export interface WininDepositEventDoc {
   _id:              string;       // UUID — one per attempt
   startedAt:        Date;
   completedAt:      Date | null;
 
   // Reference to the source email
-  transaction_ref:  string;       // (source, transaction_ref) is the idempotency key
+  transaction_ref:  string;       // (source, transaction_ref) is the legacy dedup key
   source:           DepositSource;
   raw_email_id:     string;
+
+  /** Cross-system deterministic key — sha256(source|ref|amount|phone),
+   *  format `WININ-yyyymmdd-h12`. Stable across resends. Typed into
+   *  the IWCS Note/external_ref field so the reconcile cron can match
+   *  an IWCS row back to this ledger row. See idempotency.ts. Optional
+   *  in the type to support pre-ledger rows; required in new writes. */
+  idempotencyKey?:  string;
+
+  /** What the bot actually typed into IWCS as the Note prefix. In
+   *  practice equals operatorMemo + idempotencyKey + reasonNote; kept
+   *  separately so reconcile can do a literal substring match against
+   *  IWCS-side notes. Set after a successful executeDeposit. */
+  iwcsNoteTyped?:   string;
+
+  /** Provenance of this row's terminal state. See RecoverySource. */
+  recoverySource?:  RecoverySource;
 
   // Customer + amount the attempt was for
   customer_phone:   string;

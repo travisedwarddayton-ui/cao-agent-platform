@@ -90,6 +90,9 @@ describe('mapDocToCandidate', () => {
       amount_cents:    5000,
       transaction_ref: 'msg-abc',
       raw_email_id:    'msg-abc',
+      // 2026-05-14 — ledger work: receivedAt is propagated so that
+      // computeIdempotencyKey can build its human-readable date prefix.
+      received_at:     new Date('2026-04-22T17:00:00.000Z'),
     });
   });
 

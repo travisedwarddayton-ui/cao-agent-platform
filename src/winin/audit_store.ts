@@ -33,6 +33,7 @@ import type {
   WininDepositEventDoc,
   WininAuditStatus,
   DepositSource,
+  RecoverySource,
 } from './types.js';
 
 const COLLECTION = 'winin_deposit_events';
@@ -48,6 +49,13 @@ export async function ensureWininDepositIndexes(): Promise<void> {
   // could resend"). Unique constraint enforced at the Mongo level so a
   // race between the idempotency gate and the queue cannot duplicate.
   await col.createIndex({ source: 1, transaction_ref: 1 }, { unique: true });
+  // Cross-system idempotency key — the format-stable string typed into
+  // IWCS Notes for cron reconcile to find. Unique constraint is partial
+  // so existing rows without the field aren't rejected.
+  await col.createIndex(
+    { idempotencyKey: 1 },
+    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } },
+  );
   // Per-customer history — answers "what deposits did this phone get this week".
   await col.createIndex({ customer_phone: 1, startedAt: -1 });
   // Per-operator (bot) audit — answers "what did the bot credit this hour".
@@ -70,6 +78,12 @@ export interface RecordDepositInput {
   approvedByName:   string;
   approvedByEmail:  string;
   operatorMemo:     string;
+  /** Cross-system deterministic key — computed via computeIdempotencyKey
+   *  from the candidate. Typed into IWCS Notes by the executeDeposit
+   *  node so the cron reconciler can match IWCS rows back to ledger
+   *  rows. Required for ledger-aware callers; optional for transitional
+   *  callers that haven't been updated yet. */
+  idempotencyKey?:  string;
 }
 
 /** Insert a 'pending' deposit event. Returns the event id (used by
@@ -88,6 +102,7 @@ export async function recordDepositAttempt(input: RecordDepositInput): Promise<s
     transaction_ref:      input.transaction_ref,
     source:               input.source,
     raw_email_id:         input.raw_email_id,
+    idempotencyKey:       input.idempotencyKey,
     customer_phone:       input.customer_phone,
     customer_name_email:  input.customer_name_email,
     customer_name_iwcs:   undefined,
@@ -109,12 +124,30 @@ export async function recordDepositAttempt(input: RecordDepositInput): Promise<s
   return doc._id;
 }
 
+/** Look up a single ledger row by its idempotency key. Used by the
+ *  recovery node (deposit-graph.ts) to detect "is there already a
+ *  pending attempt for this candidate, and if so what's its state?".
+ *  Returns null if no row exists. */
+export async function findEventByIdempotencyKey(
+  key: string,
+): Promise<WininDepositEventDoc | null> {
+  const col = await wininDepositsCol();
+  return col.findOne({ idempotencyKey: key });
+}
+
 export interface CompleteDepositPayload {
   customer_name_iwcs?: string;
   ledgerRef?:          string | null;
   balanceBefore?:      number | null;
   balanceAfter?:       number | null;
   screenshotUri?:      string | null;
+  /** The literal Note string the bot typed into IWCS at submit time.
+   *  Persisted so the reconcile cron can match IWCS-side notes by
+   *  substring without needing to recompute. */
+  iwcsNoteTyped?:      string;
+  /** Provenance — defaults to 'in_flight' for happy-path completions.
+   *  Recovery + reconcile flows set it to their respective values. */
+  recoverySource?:     RecoverySource;
 }
 
 /** Flip a pending event to its terminal state. Same V1 (reasonCode
@@ -142,6 +175,8 @@ export async function completeDepositAttempt(
   if (payload.balanceBefore      !== undefined) $set.balanceBefore      = payload.balanceBefore;
   if (payload.balanceAfter       !== undefined) $set.balanceAfter       = payload.balanceAfter;
   if (payload.screenshotUri      !== undefined) $set.screenshotUri      = payload.screenshotUri;
+  if (payload.iwcsNoteTyped      !== undefined) $set.iwcsNoteTyped      = payload.iwcsNoteTyped;
+  if (payload.recoverySource     !== undefined) $set.recoverySource     = payload.recoverySource;
   await col.updateOne({ _id: eventId }, { $set });
 }
 

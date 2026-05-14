@@ -157,6 +157,9 @@ export function mapDocToCandidate(doc: WininDepositDoc): DepositCandidate {
     throw new DepositMappingError(`proposal ${doc._id} has empty extracted.customerName — cannot deposit without a name to match`);
   }
 
+  const received_at =
+    doc.receivedAt instanceof Date ? doc.receivedAt : new Date(doc.receivedAt);
+
   return {
     customer_name:   doc.extracted.customerName,
     customer_phone:  doc.extracted.phone,
@@ -172,6 +175,9 @@ export function mapDocToCandidate(doc: WininDepositDoc): DepositCandidate {
     // deduplication semantics the audit collection was designed for.
     transaction_ref: doc.emailId,
     raw_email_id:    doc.emailId,
+    // Propagated into computeIdempotencyKey for the human-readable
+    // date prefix. The hash itself is date-independent.
+    received_at,
   };
 }
 

@@ -37,6 +37,7 @@ import {
   acquireOrConfirmOwnership,
   releaseCustomerLock,
 } from './audit_store.js';
+import { computeIdempotencyKey } from './idempotency.js';
 import {
   healthz,
   verifyCustomer,
@@ -81,6 +82,10 @@ const DepositState = Annotation.Root({
 
   // Computed
   auditEventId:   Annotation<string | null>(),
+  /** Cross-system deterministic key — computed in recordAuditPending and
+   *  threaded forward to executeDeposit so the sidecar types it into the
+   *  IWCS Note. See idempotency.ts (`computeIdempotencyKey`). */
+  idempotencyKey: Annotation<string | null>(),
   /** Unique id used as the lock-holder for the per-customer Mongo lock.
    *  Set in acquireLock, cleared in completeAudit after release. */
   runId:          Annotation<string | null>(),
@@ -155,6 +160,24 @@ async function runGate(s: State): Promise<Partial<State>> {
 // without a corresponding audit trail.
 
 async function recordAuditPending(s: State): Promise<Partial<State>> {
+  // Compute the deterministic idempotency key BEFORE the Mongo write —
+  // it gets persisted alongside the pending row as the cross-system
+  // anchor. Two graph runs for the same payment compute the same key,
+  // so the unique partial index on idempotencyKey will reject a
+  // duplicate insert (caught by the audit_pending_failed error path
+  // and translated to a clean refusal upstream).
+  //
+  // `received_at` should always be set by mapDocToCandidate(); the
+  // fallback to startedAt-now exists for synthetic/test candidates
+  // that predate the ledger work.
+  const idempotencyKey = computeIdempotencyKey({
+    source:          s.candidate.source,
+    transaction_ref: s.candidate.transaction_ref,
+    amount_cents:    s.candidate.amount_cents,
+    customer_phone:  s.candidate.customer_phone,
+    received_at:     s.candidate.received_at ?? new Date(),
+  });
+
   try {
     const id = await retryWithBackoff(
       () => recordDepositAttempt({
@@ -168,10 +191,11 @@ async function recordAuditPending(s: State): Promise<Partial<State>> {
         approvedByName:       s.user.name,
         approvedByEmail:      s.user.email,
         operatorMemo:         s.operatorMemo,
+        idempotencyKey,
       }),
       { ...retryMongo(), label: `record_audit_pending ${s.candidate.transaction_ref}` },
     );
-    return { auditEventId: id };
+    return { auditEventId: id, idempotencyKey };
   } catch (err: any) {
     return {
       outcome:    'failed',

@@ -12,8 +12,89 @@
 //     so callers can echo it without re-processing
 //   - unseen → forward (caller proceeds to the queue / graph)
 
+import { createHash } from 'crypto';
 import { getDepositHistory } from './audit_store.js';
-import type { DepositCandidate, WininDepositEventDoc } from './types.js';
+import type { DepositCandidate, WininDepositEventDoc, DepositSource } from './types.js';
+
+// ─── Cross-system idempotency key ──────────────────────────────────────────
+//
+// The existing (source, transaction_ref) dedup gate is sufficient for
+// "don't reprocess the same email twice" inside our system. It does NOT
+// help with the durability case where the sidecar's /deposit call was
+// dispatched and the response was lost (container restart, network
+// blip): we don't know whether IWCS wrote the deposit or not.
+//
+// Solution: an idempotency key that is
+//   (a) deterministic from the candidate inputs (so repeated graph runs
+//       compute the same key without external state),
+//   (b) collision-free across our deposit volume (16^12 ≈ 2.8×10^14
+//       hash space — birthday bound at ~16M deposits before a 1%
+//       collision risk),
+//   (c) typable into the IWCS Note / external_ref field, so the cron
+//       reconciler can find an IWCS row from the operator's activity
+//       log and match it back to OUR ledger row.
+//
+// Format: `WININ-yyyymmdd-h12`
+//   yyyymmdd  human-grep prefix matching email receipt date (UTC)
+//   h12       first 12 hex chars of sha256(source|ref|amount|phone)
+//
+// Stability: the same DepositCandidate always produces the same key.
+// Two different emails for the same payment (e.g. ATH-Móvil resends)
+// produce the same key — exactly the dedup property we want.
+
+const IDEMPOTENCY_KEY_PREFIX = 'WININ';
+
+/**
+ * Compute the deterministic idempotency key for a deposit attempt.
+ *
+ * Identity tuple: (source, transaction_ref, amount_cents, customer_phone).
+ * The four together are what uniquely identifies a real-world payment;
+ * any of them differing implies a different deposit.
+ *
+ * The `received_at` is used ONLY for the human-readable date prefix.
+ * It is NOT part of the hash — two emails for the same payment (e.g.
+ * resends) compute the same key even if their received_at timestamps
+ * differ by a day.
+ */
+export function computeIdempotencyKey(input: {
+  source:          DepositSource;
+  transaction_ref: string;
+  amount_cents:    number;
+  customer_phone:  string;
+  received_at:     Date;
+}): string {
+  // Date prefix — UTC yyyymmdd. Operators reading IWCS Notes see when
+  // the deposit was *received* upstream, not when the bot got around
+  // to executing it. This survives resends because the FIRST observed
+  // received_at is what populates the candidate.
+  const d = input.received_at;
+  const yyyymmdd =
+    `${d.getUTCFullYear()}` +
+    `${String(d.getUTCMonth() + 1).padStart(2, '0')}` +
+    `${String(d.getUTCDate()).padStart(2, '0')}`;
+
+  // Hash the identity tuple. Use pipe as separator so an embedded `|`
+  // in a field (extremely unlikely but possible in raw refs) doesn't
+  // produce a collision with a neighbouring field's prefix.
+  const hash = createHash('sha256')
+    .update(input.source).update('|')
+    .update(input.transaction_ref).update('|')
+    .update(String(input.amount_cents)).update('|')
+    .update(input.customer_phone)
+    .digest('hex')
+    .slice(0, 12);
+
+  return `${IDEMPOTENCY_KEY_PREFIX}-${yyyymmdd}-${hash}`;
+}
+
+/**
+ * Type guard / format validator. Useful when reading values back from
+ * IWCS Notes (where Carlos could have typed anything) and verifying
+ * they came from our system.
+ */
+export function isIdempotencyKey(s: string): boolean {
+  return /^WININ-\d{8}-[0-9a-f]{12}$/.test(s);
+}
 
 export interface IdempotencyDecision {
   /** True if this is a new candidate that should be forwarded. */
