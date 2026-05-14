@@ -414,42 +414,106 @@ def verify(
     """Phone-only customer lookup. Returns the wallet banner fields AND
     the precomputed compliance refusal reason (or null if the customer
     is clear to deposit). The TS graph consumes ``compliance_block`` as
-    a fast-fail: any non-null value short-circuits the deposit flow."""
+    a fast-fail: any non-null value short-circuits the deposit flow.
+
+    2026-05-14 rewrite: delegates to the XvfbPage + VisionAgent path
+    (same as /iwcs-customer-lookup) rather than CitrixClient. The
+    CitrixClient model assumed IWCS launches as an in-browser web app,
+    but THIS deployment of IWCS launches as a Citrix Workspace .ica
+    file (downloaded → wfica → Xvfb). Clicking the IWCS tile in the
+    CitrixClient browser triggers a download, never an in-browser
+    navigation — so CitrixClient.launch_iwcs's expect_navigation
+    timed out on every call.
+
+    The Xvfb session managed by /iwcs-full-login is the source of
+    truth for IWCS state. Reading customer wallet fields from there
+    via the vision agent is the only path that actually works for
+    this deployment.
+    """
     _check_auth(authorization)
     AuthFailureLatch.check()
 
-    def _do() -> object:
-        client = _build_client_in_pw_thread()
-        shot = f"verify_{req.phone}.png" if client.screenshots_dir else None
-        return client.verify_customer(req.phone, screenshot=shot)
+    import base64
 
+    # Sanity-clean the phone (digits only) — mirror /iwcs-customer-lookup.
+    phone = "".join(ch for ch in req.phone if ch.isdigit())
+    if len(phone) < 7:
+        raise HTTPException(status_code=400, detail=f"phone too short: {req.phone!r}")
+
+    page = XvfbPage(display=":99", viewport=(1920, 1080))
+
+    # Verify the IWCS session is warm. /iwcs-full-login is the only path
+    # that can establish it; the TS self-healing wrapper triggers that
+    # endpoint on the logged-out signature, so we surface a clean
+    # error here and let the TS layer drive recovery.
+    titles = page.list_windows()
+    iwcs_visible = any("Integrated Wallet" in t for t in titles)
+    if not iwcs_visible:
+        log.warning("verify: IWCS not visible on Xvfb (windows=%s)", titles)
+        raise HTTPException(
+            status_code=503,
+            detail="IWCS session not warm — call /iwcs-full-login first (windows=%s)" % titles,
+        )
+
+    # Run the vision agent on the SAME goal as /iwcs-customer-lookup.
     try:
-        wallet = _pw_call(_do)   # type: ignore[assignment]
-    except CitrixLoginError as err:
-        AuthFailureLatch.trip("verify", str(err))
-        raise HTTPException(status_code=503, detail=f"auth failure on /verify; worker disabled until restart: {err}") from err
-    except CitrixError as err:
-        log.warning("verify: CitrixError for phone=%s: %s", req.phone, err)
-        raise HTTPException(status_code=502, detail=f"citrix error: {err}") from err
+        agent = VisionAgent(model="claude-opus-4-7", effort="high", max_steps=25)
+        result = agent.run(
+            page=page,
+            goal=_customer_lookup_goal(phone),
+            result_schema=_CUSTOMER_LOOKUP_RESULT_SCHEMA,
+            read_only=True,
+            initial_screenshot=True,
+        )
+    except VisionAgentError as err:
+        log.exception("verify: vision agent failed for phone=%s", phone)
+        raise HTTPException(status_code=502, detail=f"vision agent: {err}") from err
     except Exception as err:
-        log.exception("verify: unexpected error for phone=%s: %s", req.phone, err)
+        log.exception("verify: unexpected error for phone=%s", phone)
         raise HTTPException(status_code=500, detail=f"internal error: {err}") from err
 
-    # Compute compliance block on the server side — both endpoints (this
-    # and /deposit) consult the same gate function, so behavior is
-    # consistent. ``compliance_block`` is None on a clear customer.
-    block = wallet_compliance_block(wallet) if wallet.customer is not None else None
+    r = result.result
+    customer_name      = r.get("customer_name")
+    trading_balance    = r.get("trading_balance_usd")
+    account_status     = r.get("account_status")
+    can_log_on         = r.get("can_log_on")
+    excluded_areas     = r.get("excluded_areas")
+    suspension         = r.get("suspension")
+    verification_state = r.get("verification_state")
+
+    # Construct a minimal Wallet shape for the compliance computation.
+    # The legacy CitrixClient.verify_customer returned a richer object;
+    # we mirror the fields the compliance gate needs.
+    class _Wallet:
+        pass
+    wallet = _Wallet()
+    wallet.phone              = phone
+    wallet.customer           = customer_name
+    wallet.balance            = trading_balance
+    wallet.account_status     = account_status
+    wallet.can_log_on         = can_log_on
+    wallet.excluded_areas     = excluded_areas
+    wallet.suspension         = suspension
+    wallet.failed_clawbacks   = None     # /iwcs-customer-lookup doesn't scrape this; null is safe (compliance gate treats None as "no data")
+    wallet.verification_state = verification_state
+    wallet.language           = None
+
+    # Same server-side compliance computation as before — both /verify
+    # and /deposit consult wallet_compliance_block so behavior is
+    # consistent across the two surfaces.
+    block = wallet_compliance_block(wallet) if customer_name is not None else None
+
     return WalletResponse(
-        phone=wallet.phone,
-        customer=wallet.customer,
-        balance=wallet.balance,
-        account_status=wallet.account_status,
-        can_log_on=wallet.can_log_on,
-        excluded_areas=wallet.excluded_areas,
-        suspension=wallet.suspension,
-        failed_clawbacks=wallet.failed_clawbacks,
-        verification_state=wallet.verification_state,
-        language=wallet.language,
+        phone=phone,
+        customer=customer_name,
+        balance=trading_balance,
+        account_status=account_status,
+        can_log_on=can_log_on,
+        excluded_areas=excluded_areas,
+        suspension=suspension,
+        failed_clawbacks=None,
+        verification_state=verification_state,
+        language=None,
         compliance_block=block,
     )
 
