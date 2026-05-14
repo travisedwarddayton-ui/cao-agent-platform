@@ -55,6 +55,9 @@ vi.mock('../src/winin/customer-store.js', () => ({
   getCustomerByTransactionId: vi.fn(),
   pluckTransaction: (customer: any, txId: string) =>
     customer?.transactions?.find((t: any) => t._id === txId) ?? null,
+  // recordAuditPending mirrors idempotencyKey onto the embedded transaction;
+  // mocked here so the prod-readiness suite stays clean.
+  updateTransactionFields: vi.fn().mockResolvedValue(null),
 }));
 
 import { runWininDepositGraph } from '../src/winin/deposit-graph.js';

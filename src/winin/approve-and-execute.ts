@@ -32,7 +32,8 @@
 // re-runs the graph against it (idempotent because the per-customer
 // lock + recordExecution's requireStatus guard).
 
-import { runWininDepositGraph } from './deposit-graph.js';
+import { runWininDepositGraph, streamWininDepositGraph } from './deposit-graph.js';
+import type { DepositGraphNodeEvent } from './deposit-graph.js';
 import { routeDepositEmail } from './source-router.js';
 import type {
   WininDepositDoc,
@@ -212,4 +213,19 @@ export async function runDepositGraphForProposal(
 ): Promise<DepositGraphResult> {
   const input = buildGraphInput(doc, user);
   return runWininDepositGraph(input);
+}
+
+/** Streaming variant of runDepositGraphForProposal. Yields one event per
+ *  LangGraph node as it executes, then returns the terminal result. The
+ *  approve SSE endpoint forwards each yielded event to the UI verbatim,
+ *  so Carlos sees the deposit progress through citrix_connect →
+ *  verify_customer → execute_deposit → balance_drift_check →
+ *  complete_audit in real time instead of waiting on a single 20-40s
+ *  request that gives no feedback. */
+export async function* streamDepositGraphForProposal(
+  doc:  WininDepositDoc,
+  user: GraphRunUser,
+): AsyncGenerator<DepositGraphNodeEvent, DepositGraphResult, void> {
+  const input = buildGraphInput(doc, user);
+  return yield* streamWininDepositGraph(input);
 }
