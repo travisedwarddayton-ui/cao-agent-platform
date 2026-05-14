@@ -15,8 +15,10 @@ import { chromium, type Page } from 'playwright';
 import Anthropic from '@anthropic-ai/sdk';
 import { getR365RowsInRange } from '../r365/store.js';
 import { runScrapeAndStore } from '../r365/scraper.js';
+import { withR365Lock, acquireR365Lock } from '../r365/lock.js';
 import { RESTAURANTS, fetchOrders, fetchCashEntries } from '../toast/client.js';
 import { dateToBusinessDate } from '../toast/ingest.js';
+import { aggregateToast, coherenceVariance } from './toast-aggregate.js';
 
 const R365_URL        = 'https://caobakerycafe.restaurant365.com';
 const LEGACY_DSS_URL  = `${R365_URL}/react/sales-and-forecasting/legacy/DailySalesSummary`;
@@ -68,6 +70,16 @@ export interface DSSEntry {
   journalBalanced: boolean | null;
   status:          DSSStatus;
   flags:           string[];
+  /** Toast self-balance numbers (the gate's `coherence_variance` check).
+   *  collected = Σ payment.amount net of refunds + Σ payment.tipAmount.
+   *  billed    = Σ check.totalAmount (excluding voided/deleted checks).
+   *  variance  = collected − billed (strict-zero: any non-zero refuses).
+   *  Surfaced on the dashboard so operators see this BEFORE clicking Post —
+   *  the gate refuses on any non-zero variance, and we don't want the card
+   *  to look green when the gate will say "Refused: coherence_variance". */
+  toastCollected:           number | null;
+  toastBilled:              number | null;
+  toastSelfBalanceVariance: number | null;
 }
 
 export type DSSStatus = 'clean' | 'net_mismatch' | 'journal_unbalanced' | 'cash_shortage' | 'needs_review';
@@ -409,8 +421,35 @@ async function runAutonomousBrowserTask(
 
 // ─── Intercept R365 API to get form GUIDs ────────────────────────────────────
 // The DSS list table is rendered in shadow DOM / iframe and can't be clicked.
-// Instead we intercept the API response that loads the list data — it contains
+// Instead we observe the API response that loads the list data — it contains
 // the record GUIDs — and navigate directly to each form URL.
+
+/**
+ * Thrown when getDSSFormUrls cannot load the DSS grid at all — i.e. no
+ * GridSourceRequest responses arrived within the deadline. Distinct from
+ * "grid loaded but the target date has no row" (which returns an empty Map).
+ *
+ * Callers should map this to reasonCode='dss_grid_unavailable' and treat it
+ * as an infrastructure flake (safe to retry). Do NOT map it to 'no_dss_row'
+ * — that hides a real reliability issue behind a data-shaped reason code.
+ *
+ * Origin: 2026-05-13 16:40 UTC Islamorada incident. The old route-based
+ * capture race-lost to page.unroute() and silently returned an empty Map,
+ * causing the click to refuse with `no_dss_row` when R365 actually had the
+ * row. Three layers of audit (events table, R365 modifiedOn, preview body)
+ * confirmed nothing was mutated — the fetch itself flaked. This error type
+ * makes the same failure mode loud the next time it happens.
+ */
+export class DssGridUnavailable extends Error {
+  readonly gridLoadCount: number;
+  readonly deadlineMs:    number;
+  constructor(message: string, gridLoadCount: number, deadlineMs: number) {
+    super(message);
+    this.name          = 'DssGridUnavailable';
+    this.gridLoadCount = gridLoadCount;
+    this.deadlineMs    = deadlineMs;
+  }
+}
 
 export async function getDSSFormUrls(
   page:       Page,
@@ -469,36 +508,62 @@ export async function getDSSFormUrls(
     }
   }
 
-  // ── Strategy 1: page.route() intercept on GridSourceRequest ──────────────
-  // Uses route interception — guaranteed to see the body before page JS does.
-  // See fetchDSSStatusMap below for the same defensive pattern: route.fulfill
-  // and route.continue both throw "Route is already handled!" if the same
-  // route is double-invoked (which happens when the same page runs many
-  // preview→commit pairs back-to-back). Tolerate already-handled routes;
-  // the captured body is what we actually need.
-  let gridBodies: string[] = [];
-  const gridRouteHandler = async (route: any) => {
-    let captured: string | null = null;
-    try {
-      const resp = await route.fetch();
-      const text: string = await resp.text();
-      captured = text;
-      const uuids = [...new Set(text.match(uuidRe) || [])];
-      console.log(`[r365-grid] status=${resp.status()} len=${text.length} uuids=${uuids.length} preview=${text.slice(0, 500).replace(/\s+/g, ' ')}`);
-      try {
-        await route.fulfill({ response: resp });
-      } catch {
-        // Route already handled by a concurrent / stale invocation. Body captured.
-      }
-    } catch (e: any) {
-      console.log(`[r365-grid-err] ${e.message}`);
-      try { await route.continue(); } catch { /* already handled */ }
-    }
-    if (captured !== null) gridBodies.push(captured);
-  };
-  await page.route('**/ServiceStack/GridSourceRequest', gridRouteHandler);
+  // ── Strategy 1: passive response observer on GridSourceRequest ───────────
+  //
+  // 2026-05-13 — rewritten from page.route() interception to page.on('response')
+  // observation. Reason: the old route-based capture raced against
+  // page.unroute(). On a slow grid load the GridSourceRequest response would
+  // arrive after the waitForResponse(20s) deadline had already pushed past
+  // the unroute() call, so the handler that owned `gridBodies.push(...)` was
+  // detached before it could run. The function then returned an empty Map
+  // silently, and callers refused with reasonCode='no_dss_row' even though
+  // R365 actually had the row (confirmed by the audit collection + R365's
+  // own modifiedOn timestamp on the row showing no write). See the
+  // DssGridUnavailable docblock for the full incident reference.
+  //
+  // Event-driven completion: targetReadyPromise resolves the instant a body
+  // populates guidMap. A single 45s outer deadline races against it. No
+  // fixed-sleep "buffer" — completion is the signal, not a clock tick.
+  //
+  // page.on('response') is purely observational — no interception, no
+  // fulfill/continue race, fires for both top-level and iframe responses.
+  // The page receives the response from R365 unchanged.
+  let   gridLoadCount = 0;
+  const gridBodies: string[] = [];
+  let   resolveTargetReady: (() => void) | null = null;
+  const targetReadyPromise = new Promise<void>((resolve) => {
+    resolveTargetReady = resolve;
+  });
 
-  // Log all non-static requests
+  const responseHandler = async (resp: any) => {
+    const url = resp.url();
+    if (!url.includes('/ServiceStack/GridSourceRequest')) return;
+    let text: string;
+    try {
+      text = await resp.text();
+    } catch (e: any) {
+      console.warn(`[r365-grid] body read failed: ${(e?.message ?? '').slice(0, 120)}`);
+      return;
+    }
+    gridLoadCount += 1;
+    gridBodies.push(text);
+    const uuids = (text.match(uuidRe) || []).length;
+    console.log(`[r365-grid] status=${resp.status()} len=${text.length} uuids=${uuids} (load#${gridLoadCount})`);
+    try {
+      extractFromBody(JSON.parse(text), 'GridSourceRequest');
+    } catch (e: any) {
+      // Loud — silent JSON failures are how the 2026-05-09 deposit_line_missing
+      // bug hid. If R365 returns a body we can't parse we want to know.
+      console.warn(`[r365-grid] body parse failed (len=${text.length}): ${(e?.message ?? '').slice(0, 120)}`);
+    }
+    if (guidMap.size > 0 && resolveTargetReady) {
+      resolveTargetReady();
+      resolveTargetReady = null;          // resolve at most once
+    }
+  };
+  page.on('response', responseHandler);
+
+  // Log all non-static requests for debug visibility
   const reqListener = (req: any) => {
     const url: string = req.url();
     if (/\.(js|css|png|svg|woff|ico|gif)(\?|$)/.test(url)) return;
@@ -506,27 +571,21 @@ export async function getDSSFormUrls(
   };
   page.on('request', reqListener);
 
-  try {
-    // Set up response waiter BEFORE navigation so we don't miss a fast GridSourceRequest
-    const gridResponsePromise = page.waitForResponse(
-      (resp: any) => resp.url().includes('GridSourceRequest'),
-      { timeout: 20_000 },
-    ).catch(() => null); // resolves null on timeout — we'll fall through to Strategy 2
+  const GRID_DEADLINE_MS = 45_000;
 
+  try {
     await page.goto(LEGACY_DSS_URL, { waitUntil: 'commit', timeout: 60_000 });
 
-    // Wait for GridSourceRequest to complete (up to 20s) instead of a fixed 8s cut-off.
-    // The iframe + grid can take 8-12s to load from Cloud Run — the old timeout was too tight.
-    await gridResponsePromise;
-    await page.waitForTimeout(500); // small buffer for the route handler to finish
+    // Event-driven wait: resolves the instant a DSS-shaped body produces a
+    // target-date row, OR the deadline fires. No fixed-sleep "buffer."
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const resolution = await Promise.race([
+      targetReadyPromise.then(() => 'ready' as const),
+      new Promise<'timeout'>(r => { deadlineTimer = setTimeout(() => r('timeout'), GRID_DEADLINE_MS); }),
+    ]);
+    if (deadlineTimer) clearTimeout(deadlineTimer);
 
-    await page.unroute('**/ServiceStack/GridSourceRequest', gridRouteHandler);
-
-    // Parse captured grid bodies for GUIDs
-    for (const text of gridBodies) {
-      try { extractFromBody(JSON.parse(text), 'GridSourceRequest'); } catch {}
-    }
-    console.log(`[dss-workflow] Strategy1: gridBodies=${gridBodies.length} guidMap=${guidMap.size}`);
+    console.log(`[dss-workflow] Strategy1: gridBodies=${gridBodies.length} guidMap=${guidMap.size} resolution=${resolution}`);
 
     // ── Strategy 2: Kendo Grid jQuery + full field dump (iframe) ─────────────
     if (guidMap.size === 0) {
@@ -537,6 +596,24 @@ export async function getDSSFormUrls(
       console.log(`[dss-workflow] frames: total=${allFrames.length} dss=${iframeFrames.length} urls=${iframeFrames.map(f => f.url().replace(/^https?:\/\/[^/]+/, '').slice(0, 80)).join(' | ')}`);
 
       for (const frame of iframeFrames) {
+        // Wait for Kendo's data source to actually have rows before reading.
+        // The old code sampled immediately and the evaluate threw
+        // "data is not iterable" when called before the source was populated.
+        // That exception was swallowed into the diagnostics string and the
+        // function returned an empty Map — same silent-flake mode as
+        // Strategy 1 pre-rewrite. Now we wait up to 30s for at least one
+        // row to materialize, then sample.
+        const dataReady = await frame.waitForFunction(() => {
+          const jq = (window as any).$ || (window as any).jQuery;
+          if (!jq) return false;
+          const grid = jq('.k-grid').first().data('kendoGrid');
+          try {
+            return !!(grid?.dataSource?.data?.()?.length);
+          } catch { return false; }
+        }, undefined, { timeout: 30_000 }).then(() => true).catch(() => false);
+        console.log(`[dss-workflow] iframe waitForData: ${dataReady}`);
+        if (!dataReady) continue;
+
         const result = await frame.evaluate((targetDate: string) => {
           const uuidFullRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
           const rows: Array<{ loc: string; guid: string }> = [];
@@ -664,10 +741,33 @@ export async function getDSSFormUrls(
     }
   } finally {
     page.off('request', reqListener);
-    await page.unroute('**/ServiceStack/GridSourceRequest', gridRouteHandler).catch(() => {});
+    page.off('response', responseHandler);
   }
 
-  console.log(`[dss-workflow] getDSSFormUrls done: ${guidMap.size} URLs found`);
+  console.log(`[dss-workflow] getDSSFormUrls done: ${guidMap.size} URLs found (grid responses observed: ${gridLoadCount})`);
+
+  // Infrastructure failure vs. data outcome.
+  //
+  // gridLoadCount === 0 means the page never even produced a GridSourceRequest
+  // response — the grid never loaded. This is the failure mode of the
+  // 2026-05-13 Islamorada incident. It is NOT the same as "R365 has no row
+  // for this date" (which would produce >=1 GridSourceRequest response with
+  // an empty results array). We throw a typed error so callers map it to a
+  // distinct reasonCode and the operator sees an actionable infra failure
+  // instead of a misleading data-shaped message.
+  //
+  // The empty-Map return is reserved for the legitimate case: grid loaded
+  // (gridLoadCount > 0), parsed cleanly, no row matched the target date.
+  if (guidMap.size === 0 && gridLoadCount === 0) {
+    throw new DssGridUnavailable(
+      `DSS grid never produced a GridSourceRequest response within ${GRID_DEADLINE_MS}ms for date ${targetDate}. ` +
+      `Strategies 1+2+3 all sampled an empty grid. Likely an R365 session race ` +
+      `(another Playwright session in this process is concurrently driving R365) ` +
+      `or a slow page load. Safe to retry the click.`,
+      gridLoadCount,
+      GRID_DEADLINE_MS,
+    );
+  }
   return guidMap;
 }
 
@@ -849,6 +949,7 @@ export async function captureApproveAPI(
 
   log(`=== START capture: ${location} ${date} deposit=${deposit} ===`);
 
+  return withR365Lock(`captureApproveAPI ${date} ${location}`, async () => {
   const browser = await chromium.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
@@ -1007,6 +1108,7 @@ export async function captureApproveAPI(
   }
 
   return { requests, clickResult, logPath };
+  }); // withR365Lock
 }
 
 // ─── Probe: dump deposit-relevant fields from each location's form GET ──────
@@ -1017,6 +1119,7 @@ export async function probeDepositEditable(
   date:      string,
   locations: string[],
 ): Promise<Record<string, any>> {
+  return withR365Lock(`probeDepositEditable ${date} [${locations.join(',')}]`, async () => {
   const browser = await chromium.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
@@ -1075,6 +1178,7 @@ export async function probeDepositEditable(
     await browser.close();
   }
   return out;
+  }); // withR365Lock
 }
 
 // ─── Probe: capture XHRs fired by R365's "Save and Close" button ────────────
@@ -1100,6 +1204,7 @@ export async function captureSaveAPI(
 
   log(`=== CAPTURE SaveAndClose: ${location} ${date} depositOverride=${depositOverride ?? 'none'} ===`);
 
+  return withR365Lock(`captureSaveAPI ${date} ${location}`, async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
   const page = await ctx.newPage();
@@ -1201,6 +1306,7 @@ export async function captureSaveAPI(
     fs.writeFileSync(logPath, lines.join('\n'));
     fs.writeFileSync('/tmp/r365-save-requests.json', JSON.stringify(requests, null, 2));
   }
+  }); // withR365Lock
 }
 
 // ─── Probe: inspect R365's Angular form logic (READ-ONLY, no writes) ───────
@@ -1209,6 +1315,7 @@ export async function captureSaveAPI(
 // pre-conditions. This lets us read R365's actual approval logic instead of
 // reverse-engineering by trial-and-error against production rows.
 export async function probeFormLogic(date: string, location: string): Promise<any> {
+  return withR365Lock(`probeFormLogic ${date} ${location}`, async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
   const page = await ctx.newPage();
@@ -1321,6 +1428,7 @@ export async function probeFormLogic(date: string, location: string): Promise<an
       return out;
     });
   } finally { await browser.close(); }
+  }); // withR365Lock
 }
 
 // ─── Probe: try to re-heal a broken DSS form by re-saving its transaction ───
@@ -1337,6 +1445,7 @@ export async function probeRehealForm(
   knownTxId:   string,
   dryRun:      boolean = true,
 ): Promise<any> {
+  return withR365Lock(`probeRehealForm ${date} ${location} dryRun=${dryRun}`, async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
   const page = await ctx.newPage();
@@ -1435,10 +1544,12 @@ export async function probeRehealForm(
 
     return { formId, knownTxId, dryRun, getTransaction: tx, getTransactionDetails: det, saveTransaction: saveTxResult, formAfter };
   } finally { await browser.close(); }
+  }); // withR365Lock
 }
 
 // ─── Probe: read DSS grid (the report's source) for given locations ─────────
 export async function probeGridStatus(date: string, locations: string[]): Promise<any> {
+  return withR365Lock(`probeGridStatus ${date} [${locations.join(',')}]`, async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
   const page = await ctx.newPage();
@@ -1449,10 +1560,12 @@ export async function probeGridStatus(date: string, locations: string[]): Promis
     for (const loc of locations) out[loc] = map.get(loc) || { error: 'not in grid' };
     return out;
   } finally { await browser.close(); }
+  }); // withR365Lock
 }
 
 // ─── Probe: dump full form-GET model so we can find a field's source ────────
 export async function probeDumpForm(date: string, location: string): Promise<any> {
+  return withR365Lock(`probeDumpForm ${date} ${location}`, async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage'] });
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }});
   const page = await ctx.newPage();
@@ -1491,10 +1604,12 @@ export async function probeDumpForm(date: string, location: string): Promise<any
   } finally {
     await browser.close();
   }
+  }); // withR365Lock
 }
 
 // ─── Probe: un-approve a DSS row via API (for end-to-end testing) ───────────
 export async function probeUnapprove(date: string, location: string): Promise<any> {
+  return withR365Lock(`probeUnapprove ${date} ${location}`, async () => {
   const browser = await chromium.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
@@ -1583,6 +1698,7 @@ export async function probeUnapprove(date: string, location: string): Promise<an
   } finally {
     await browser.close();
   }
+  }); // withR365Lock
 }
 
 // ─── Probe: try writing Deposit1 to a single form and read it back ──────────
@@ -1594,6 +1710,7 @@ export async function probeDepositWrite(
   location: string,
   amount:   number,
 ): Promise<any> {
+  return withR365Lock(`probeDepositWrite ${date} ${location} amount=${amount}`, async () => {
   const browser = await chromium.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
@@ -1677,6 +1794,7 @@ export async function probeDepositWrite(
   } finally {
     await browser.close();
   }
+  }); // withR365Lock
 }
 
 // ─── Playwright: Save (approve) DSS entries ───────────────────────────────────
@@ -2083,7 +2201,9 @@ export async function* runDSSWorkflow(
   const toastNetMap  = new Map<string, number>();           // location → Toast net sales
   const depositMap   = new Map<string, number>();           // location → expected deposit (Receipt)
   const nonCashMap   = new Map<string, number>();           // location → non-cash tenders (pre-tax)
-  const coherenceMap = new Map<string, boolean>();          // location → net ≈ deposit + non-cash
+  const coherenceMap = new Map<string, boolean>();          // location → net ≈ deposit + non-cash (lenient)
+  const toastSelfBalanceMap = new Map<string, { collected: number; billed: number; variance: number }>();
+  // ↑ location → Toast-internal strict self-balance (gate's `coherence_variance` precondition).
 
   for (const row of inProgress) {
     const loc  = row.location;
@@ -2193,6 +2313,27 @@ export async function* runDSSWorkflow(
         value: `Net $${net.toFixed(2)} = Dep $${fullDayDeposit.toFixed(2)} + Non-cash $${nonCashNet.toFixed(2)} (var ${varFmt}, tol $${coherenceTol.toFixed(0)})`,
         flag: coherenceOk ? 'ok' : 'warn' };
 
+      // Gate-parity Toast self-balance check (strict zero).
+      //
+      // The "Coherence" line above is the LENIENT cross-tender check
+      // (net ≈ deposit + non-cash, tolerance $20 or 8%). It can pass while
+      // the GATE's strict Toast-internal balance check refuses with
+      // reasonCode='coherence_variance' — that disagreement was the
+      // 2026-05-13 Islamorada 5/5 UX bug. Surface the strict number here
+      // so the operator sees what the gate will see.
+      //
+      // Uses the canonical aggregator from toast-aggregate.ts — same
+      // function the gate calls. Single source of truth, no drift risk.
+      const agg = aggregateToast(orders as any, cashEntries as any);
+      const collected = Math.round((agg.totalPayments + agg.totalTips) * 100) / 100;
+      const billed    = agg.totalAmount;
+      const selfBal   = coherenceVariance(agg);
+      toastSelfBalanceMap.set(loc, { collected, billed, variance: selfBal });
+      const selfBalFmt = selfBal === 0 ? '$0.00' : (selfBal > 0 ? `+$${selfBal.toFixed(2)}` : `-$${Math.abs(selfBal).toFixed(2)}`);
+      yield { type: 'check_line', location: loc, label: 'Toast Self-Balance',
+        value: `collected $${collected.toFixed(2)} vs billed $${billed.toFixed(2)} (Δ ${selfBalFmt})`,
+        flag: selfBal === 0 ? 'ok' : 'warn' };
+
     } catch (err: any) {
       yield { type: 'check_line', location: loc, label: 'Toast Net Sales',  value: 'API error', flag: 'warn' };
       yield { type: 'check_line', location: loc, label: 'Cash Sales', value: 'API error', flag: 'warn' };
@@ -2204,10 +2345,20 @@ export async function* runDSSWorkflow(
 
   const journalMap = new Map<string, JournalResult>();
 
+  // R365 mutex — manual acquire/release because this is an async generator
+  // and we yield to the SSE caller while holding the lock. See
+  // src/r365/lock.ts (acquireR365Lock).
+  const releaseR365Lock = await acquireR365Lock(`runDSSWorkflow ${targetDate}`);
+
   const browser = await chromium.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
-  }).catch(() => null);
+  }).catch((err: any) => {
+    // Surface the failure — the old silent .catch(() => null) hid disk/OOM
+    // issues behind a confusing "Browser unavailable" message downstream.
+    console.error(`[runDSSWorkflow] chromium.launch failed: ${err?.message ?? err}`);
+    return null;
+  });
 
   if (browser) {
     const bCtx  = await browser.newContext({
@@ -2260,8 +2411,12 @@ export async function* runDSSWorkflow(
       }
     } finally {
       await browser.close();
+      releaseR365Lock();
     }
   } else {
+    // Browser launch failed — release the lock immediately so the next
+    // R365 caller isn't blocked forever by our failure.
+    releaseR365Lock();
     yield { type: 'progress', message: 'Browser unavailable — proceeding without Journal Entry check', step: 3, total: TOTAL_STEPS };
     for (const row of inProgress) {
       journalMap.set(row.location, { balanced: null, debit: null, credit: null, error: 'Browser unavailable' });
@@ -2304,6 +2459,7 @@ export async function* runDSSWorkflow(
 
     yield { type: 'check_line', location: loc, label: 'status', value: status, flag: status === 'clean' ? 'ok' : 'warn' };
 
+    const selfBal = toastSelfBalanceMap.get(loc) ?? null;
     const entry: DSSEntry = {
       location:        loc,
       date:            row.date,
@@ -2320,6 +2476,9 @@ export async function* runDSSWorkflow(
       journalBalanced: journal.balanced,
       status,
       flags,
+      toastCollected:           selfBal?.collected           ?? null,
+      toastBilled:              selfBal?.billed              ?? null,
+      toastSelfBalanceVariance: selfBal?.variance            ?? null,
     };
     entries.push(entry);
     yield { type: 'entry', entry };

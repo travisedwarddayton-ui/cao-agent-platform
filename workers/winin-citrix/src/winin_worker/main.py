@@ -1,21 +1,23 @@
 """CLI entry point for the Winin worker.
 
 Usage:
-    winin-worker ingest
-    winin-worker execute
-    winin-worker run              # supervisor (default in systemd)
+    winin-worker serve [--host 0.0.0.0] [--port 8080] [--workers 1]
 
-Config is read from environment variables (see .env.example for the full set).
+The legacy ``ingest``/``execute``/``run`` modes (polling supervisor that
+talked to the CAO ledger via HTTP) were removed 2026-05-14 — the TS
+LangGraph at src/winin/deposit-graph.ts is now the orchestrator. This
+worker only exposes its CitrixClient over HTTP.
+
+Config is read from environment variables (see .env.example for the full
+set). The ``WININ_SIDECAR_TOKEN`` env var must be set on both this server
+and the TS service; requests without a matching ``Authorization: Bearer
+<token>`` header are rejected.
 """
 from __future__ import annotations
 
 import argparse
 import logging
 import sys
-from pathlib import Path
-
-from .config       import Config, ConfigError
-from .orchestrator import run_ingest_once, run_execute_once, run_supervisor
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -28,48 +30,41 @@ def _setup_logging(verbose: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="winin-worker",
-                                     description="Winin deposit reconciliation worker")
-    parser.add_argument("mode", choices=["ingest", "execute", "run"],
-                        help="ingest=one pass of email→proposal, "
-                             "execute=one pass of approved→IWCS, "
-                             "run=alternate both forever (supervisor)")
-    parser.add_argument("--screenshots-dir", type=Path, default=None,
-                        help="write verification + execution screenshots here")
-    parser.add_argument("--max-cycles", type=int, default=None,
-                        help="(supervisor only) stop after this many cycles; default: forever")
-    parser.add_argument("-v", "--verbose", action="store_true", help="DEBUG-level logs")
+    parser = argparse.ArgumentParser(
+        prog="winin-worker",
+        description="Winin Citrix sidecar — HTTP API for the TS deposit graph.",
+    )
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    serve = sub.add_parser("serve", help="Run the FastAPI sidecar (uvicorn).")
+    serve.add_argument("--host",    default="127.0.0.1",
+                       help="bind host (default: 127.0.0.1 — VPC private only)")
+    serve.add_argument("--port",    type=int, default=8080)
+    serve.add_argument("--workers", type=int, default=1,
+                       help="uvicorn workers; MUST be 1 (Playwright session is "
+                            "single-process; multiple workers would each open "
+                            "their own Citrix session, multiplying licenses)")
+    serve.add_argument("-v", "--verbose", action="store_true")
+
     args = parser.parse_args(argv)
+    _setup_logging(getattr(args, "verbose", False))
 
-    _setup_logging(args.verbose)
-
-    try:
-        cfg = Config.from_env()
-    except ConfigError as err:
-        print(f"config error: {err}", file=sys.stderr)
-        return 2
-
-    try:
-        if args.mode == "ingest":
-            stats = run_ingest_once(cfg, screenshots_dir=args.screenshots_dir)
-            print(f"ingest: seen={stats.emails_seen} sent={stats.proposals_sent} "
-                  f"parse_errors={stats.parse_errors} citrix_errors={stats.citrix_errors} "
-                  f"api_errors={stats.api_errors}")
-            return 0 if stats.parse_errors + stats.citrix_errors + stats.api_errors == 0 else 1
-
-        if args.mode == "execute":
-            stats = run_execute_once(cfg, screenshots_dir=args.screenshots_dir)
-            print(f"execute: seen={stats.approved_seen} success={stats.executed_success} "
-                  f"failed={stats.executed_failed} citrix_errors={stats.citrix_errors} "
-                  f"api_errors={stats.api_errors}")
-            return 0 if stats.citrix_errors + stats.api_errors == 0 else 1
-
-        if args.mode == "run":
-            run_supervisor(cfg, screenshots_dir=args.screenshots_dir,
-                           max_cycles=args.max_cycles)
-            return 0
-    except KeyboardInterrupt:
-        return 130
+    if args.mode == "serve":
+        if args.workers != 1:
+            print("error: --workers must be 1 (Playwright sync API + single Citrix "
+                  "session); a future async port could lift this.", file=sys.stderr)
+            return 2
+        # Import here so the parse-args path stays fast and so that uvicorn /
+        # FastAPI failures surface within main() rather than at module load.
+        import uvicorn
+        uvicorn.run(
+            "winin_worker.http_server:app",
+            host=args.host,
+            port=args.port,
+            workers=1,
+            log_level="info" if not args.verbose else "debug",
+        )
+        return 0
 
     raise AssertionError(f"unreachable mode: {args.mode}")
 

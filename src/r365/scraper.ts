@@ -3,6 +3,7 @@
 // Level-0 sync: backfills all historical data; incremental: latest page only
 
 import { chromium, type Page } from 'playwright';
+import { withR365Lock } from './lock.js';
 import { parse as parseCsv } from 'csv-parse/sync';
 import type { R365DailySalesResult, R365DailySalesRow } from './types.js';
 import { saveR365Result, getLatestR365Result, appendR365Rows } from './store.js';
@@ -122,6 +123,12 @@ async function scrapeCSV(allHistory = false): Promise<R365DailySalesResult> {
 }
 
 async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult> {
+  // R365 mutex: serialize against /approve, preview/commit, probes, and
+  // any other R365 Playwright session in this process. The 2026-05-13
+  // Islamorada flake was this poller's CSV export racing against an
+  // /approve call — both authenticated as the same R365 user, both
+  // driving the legacy DSS grid. See src/r365/lock.ts.
+  return withR365Lock(`scrape-csv${allHistory ? '-allHistory' : ''}`, async () => {
   const errors: string[] = [];
   let rows: R365DailySalesRow[] = [];
   const reportDate = todayIsoEt();
@@ -264,6 +271,7 @@ async function _scrapeCSVCore(allHistory = false): Promise<R365DailySalesResult>
     totalRows:  rows.length,
     errors,
   };
+  }); // withR365Lock
 }
 
 function parseNum(s: string | undefined): number {

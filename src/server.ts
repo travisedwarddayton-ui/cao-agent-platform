@@ -34,7 +34,8 @@ import { searchR365 } from './r365/embeddings.js';
 import { getLatestSales, runScrapeAndStore, runLevel0Sync, toastDateToIso } from './r365/scraper.js';
 import { getRecentR365Rows, getR365RowsInRange } from './r365/store.js';
 import { runReconciliation } from './reconciliation/engine.js';
-import { runDSSWorkflow, r365Login, getDSSFormUrls } from './reconciliation/dss-workflow.js';
+import { runDSSWorkflow, r365Login, getDSSFormUrls, DssGridUnavailable } from './reconciliation/dss-workflow.js';
+import { withR365Lock } from './r365/lock.js';
 import { runDSSCommitGraph } from './reconciliation/dss-commit-graph.js';
 import { makeScreenshotSink } from './reconciliation/screenshot-sink.js';
 import { chromium } from 'playwright';
@@ -59,6 +60,9 @@ import {
   fetchWorkerDepositEmails,
   markGmailMessageRead,
 } from './winin/emails.js';
+import { routeDepositEmail } from './winin/source-router.js';
+import { runDepositIngestGraph } from './winin/deposit-ingest-graph.js';
+import { runDepositGraphForProposal, DepositMappingError } from './winin/approve-and-execute.js';
 
 // Extend express-session with our user data
 declare module 'express-session' {
@@ -134,6 +138,7 @@ app.use(express.static(join(__dirname, '..', 'public'), {
 import { getDb, ensureIndexes, snapshotSet, snapshotWarmAll, getUserAccountsMongo } from './db/mongo.js';
 import { startPoller as startCompliancePoller, runOnce as runCompliancePollOnce, getPollerStatus as getCompliancePollerStatus } from './compliance/poller.js';
 import { startBakeryPoller, runToastDeltaOnce, runToastBackfillOnce, runR365SyncOnce, getBakeryPollerStatus } from './bakery/poller.js';
+import { startWininPoller, runDepositIngestSweepOnce, getWininPollerStatus } from './winin/poller.js';
 import { startTokenRefresher, getTokenRefresherStatus, runTokenRefresherOnce } from './email/refresher.js';
 import { listItems as listComplianceItems, getItem as getComplianceItem, listUpcomingDeadlines as listComplianceDeadlines, getLatestDigest as getLatestComplianceDigest, lastFetchPerSource as complianceLastFetches } from './compliance/store.js';
 import { COMPLIANCE_SOURCES } from './compliance/sources.js';
@@ -159,6 +164,11 @@ Promise.all([
   // Pollers depend on schemas + indexes being in place.
   startCompliancePoller();
   startBakeryPoller();
+  // Winin deposit-ingest poller — autonomously drives the LangGraph in
+  // src/winin/deposit-ingest-graph.ts every WININ_POLL_INTERVAL_MS (default
+  // 180s). The Sportsbook Finance dashboard is just a live view of the
+  // resulting state; no operator button-clicks needed.
+  startWininPoller();
   startTokenRefresher();
 });
 
@@ -206,17 +216,42 @@ app.get('/api/winin/health', async (_req, res) => {
       driverError = err?.message ?? String(err);
     }
 
+    // 3. Sidecar handshake (live mode only). Calls GET /healthz on the
+    //    Python sidecar so the operator console can distinguish
+    //    "TS service thinks the driver is wired" from "TS service can
+    //    actually reach the sidecar over the VPC connector." Failures
+    //    are NOT propagated to the response status — they appear in
+    //    `sidecarHealth.error` so the rest of the report is still useful.
+    let sidecarHealth: { ok: boolean; sessionState?: string; executeEnabled?: boolean; operatorNickname?: string; error?: string } | null = null;
+    if (driverMode === 'live') {
+      try {
+        const { healthz } = await import('./winin/iwcs-driver.js');
+        const h = await healthz();
+        sidecarHealth = {
+          ok:                h.ok,
+          sessionState:      h.sessionState,
+          executeEnabled:    h.executeEnabled,
+          operatorNickname:  h.operatorNickname,
+        };
+      } catch (err: any) {
+        sidecarHealth = { ok: false, error: err?.message ?? String(err) };
+      }
+    }
+
     res.json({
       status: 'ok',
       auditCollection:    'winin_deposit_events',
       auditRowCount,
       driverMode,
       driverError,
+      sidecarHealth,
       operatorMemoSet:    Boolean(process.env.WININ_OPERATOR_MEMO),
       wininLive:          process.env.WININ_LIVE === 'true',
       activationBlockers: [
         process.env.WININ_OPERATOR_MEMO  ? null : 'WININ_OPERATOR_MEMO env not set (Carlos must assign bot nickname)',
         driverMode === 'not-implemented' ? 'IWCS driver not yet implemented (Citrix sandbox + creds required)' : null,
+        sidecarHealth && !sidecarHealth.ok ? `Sidecar unreachable: ${sidecarHealth.error ?? 'sidecar reported ok=false'}` : null,
+        sidecarHealth && sidecarHealth.ok && !sidecarHealth.executeEnabled ? 'Sidecar reachable but WININ_EXECUTE_ENABLED=false (kill switch on)' : null,
       ].filter(Boolean),
     });
   } catch (err: any) {
@@ -1226,6 +1261,16 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   const bulkBatchId = source === 'bulk' ? randomUUID() : null;
 
   const sink = makeScreenshotSink();
+
+  const saved:   string[] = [];
+  const failed:  string[] = [];
+  const reasons: Record<string, string> = {};
+  const reasonCodes: Record<string, string> = {};
+
+  // Serialize against every other R365 Playwright session in this process
+  // (poller CSV export, preview, probes, other approves). Removes the race
+  // that produced the 2026-05-13 Islamorada flake. See src/r365/lock.ts.
+  await withR365Lock(`approve ${targetDate} [${locations.join(',')}]`, async () => {
   const browser = await chromium.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
@@ -1236,22 +1281,41 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   });
   const page = await context.newPage();
 
-  const saved:   string[] = [];
-  const failed:  string[] = [];
-  const reasons: Record<string, string> = {};
-  const reasonCodes: Record<string, string> = {};
-
   try {
     await r365Login(page);
     console.log(`[approve] logged in for date=${targetDate}`);
 
-    const formUrls = await getDSSFormUrls(page, targetDate);
+    // getDSSFormUrls now distinguishes "grid never loaded" (throws
+    // DssGridUnavailable — infra flake, safe to retry) from "grid loaded
+    // but target date had no row for this location" (returns Map with the
+    // location missing — data condition). The old code coalesced both into
+    // reasonCode='no_dss_row', which hid the 2026-05-13 Islamorada flake
+    // behind a data-shaped message.
+    let formUrls: Map<string, string>;
+    try {
+      formUrls = await getDSSFormUrls(page, targetDate);
+    } catch (gridErr: any) {
+      if (gridErr instanceof DssGridUnavailable) {
+        console.error(`[approve] DSS grid unavailable for date=${targetDate}: ${gridErr.message}`);
+        for (const location of locations) {
+          failed.push(location);
+          reasons[location]     = `DSS grid did not load (infrastructure flake, safe to retry): ${gridErr.message}`;
+          reasonCodes[location] = 'dss_grid_unavailable';
+        }
+        res.status(503).json({ saved, failed, reasons, reasonCodes, bulkBatchId });
+        return;
+      }
+      throw gridErr;     // unknown error — fall through to the outer handler
+    }
 
     for (const location of locations) {
       const formUrl = formUrls.get(location);
       if (!formUrl) {
+        // Grid loaded successfully but this location's row is genuinely
+        // absent from the target date. That's a data condition, not a
+        // flake — operator should re-check date or whether R365 has the row.
         failed.push(location);
-        reasons[location] = `no DSS row found for ${targetDate} in R365 grid`;
+        reasons[location]     = `no DSS row found for ${targetDate} in R365 grid (grid loaded; row not present)`;
         reasonCodes[location] = 'no_dss_row';
         continue;
       }
@@ -1302,6 +1366,7 @@ app.post('/api/reconciliation/workflow/approve', requireSessionUser, async (req,
   } finally {
     await browser.close().catch(() => {});
   }
+  }); // withR365Lock
 });
 
 // ─── Vision-driven approval — preview + commit (two-phase) ──────────────────
@@ -1717,6 +1782,25 @@ app.get('/api/winin/deposits', async (req, res) => {
   }
 });
 
+// GET /api/winin/cfo/dashboard — single-shot aggregation for the CFO-grade
+// Sportsbook Finance dashboard. Pure read; ~300ms on production volume;
+// dashboard auto-refreshes against this every 10s. See src/winin/cfo-aggregate.ts
+// for the contract — Tier 2/3 (IWCS balances + P&L) are exposed as null
+// hooks until the Citrix worker writes the underlying collections.
+app.get('/api/winin/cfo/dashboard', async (req, res) => {
+  try {
+    const windowDays = Math.min(180, Math.max(1, Number(req.query.days) || 30));
+    const { buildCfoDashboard } = await import('./winin/cfo-aggregate.js');
+    const { wininCustomersCol } = await import('./winin/customer-store.js');
+    const col = await wininCustomersCol();
+    const data = await buildCfoDashboard(col, windowDays);
+    res.json(data);
+  } catch (err: any) {
+    console.error('[/api/winin/cfo/dashboard]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // GET /api/winin/deposits/summary — daily summary aggregation for the
 // Sportsbook Finance orient context and the ledger's dashboard banner.
 app.get('/api/winin/deposits/summary', async (req, res) => {
@@ -1793,7 +1877,54 @@ app.post('/api/winin/deposits/:id/approve', requireSessionUser, async (req, res)
     }
 
     const doc = await approveWininProposal(id, user.userId, approvedAmount, approvedNote);
-    res.json(doc);
+
+    // 2026-05-14: run the deposit graph synchronously after the Mongo
+    // flip. The vision agent typically takes 20-40s and Cloud Run's
+    // default request timeout is 5 min, so the UI gets a single
+    // round-trip with both the approval AND the IWCS outcome. If a
+    // run is interrupted (server restart mid-graph), the row stays
+    // at 'approved' status and POST /api/winin/deposits/:id/execute
+    // re-runs the graph (recordExecution's requireStatus guard keeps
+    // this idempotent).
+    //
+    // WININ_LIVE unset → the NotImplementedDriver refuses cleanly with
+    // citrix_connect_failed, which surfaces in graphResult and the row
+    // ends up status='failed' in the customer-store. That's the
+    // expected D9 behavior until all 5 activation gates clear.
+    let graphResult;
+    try {
+      graphResult = await runDepositGraphForProposal(doc, {
+        userId: user.userId, name: user.name, email: user.email,
+      });
+    } catch (err: any) {
+      if (err instanceof DepositMappingError) {
+        // The doc itself is malformed — refuse cleanly so the operator
+        // can fix the row. The proposal IS already approved in Mongo,
+        // which is fine; /execute can be called once the data is fixed.
+        console.error(`[/api/winin/deposits/${id}/approve] mapping error: ${err.message}`);
+        res.status(422).json({
+          approve: 'ok',
+          docId:   id,
+          error:   `proposal approved but graph could not be built: ${err.message}`,
+        });
+        return;
+      }
+      // Uncaught graph exception. The row may be stuck at 'approved'.
+      // Surface as 500 with a recovery hint.
+      console.error(`[/api/winin/deposits/${id}/approve] graph threw: ${err?.message ?? err}`);
+      res.status(500).json({
+        approve: 'ok',
+        docId:   id,
+        error:   `proposal approved but graph execution threw: ${err?.message ?? err}. ` +
+                 `Retry with POST /api/winin/deposits/${id}/execute once the underlying issue is resolved.`,
+      });
+      return;
+    }
+
+    // Happy path: return the approved doc AND the graph's terminal
+    // outcome. The UI can render both pieces (approval timestamp,
+    // who approved, plus the IWCS ledger ref + balance change).
+    res.json({ ...doc, graphResult });
   } catch (err: any) {
     console.error(`[/api/winin/deposits/${id}/approve] Error:`, err.message);
     const code = /not found/.test(err.message) ? 404
@@ -1801,6 +1932,61 @@ app.post('/api/winin/deposits/:id/approve', requireSessionUser, async (req, res)
                : /must be a positive|exceeds \d+ char/.test(err.message) ? 400
                : 500;
     res.status(code).json({ error: err.message });
+  }
+});
+
+// POST /api/winin/deposits/:id/execute — re-run the deposit graph for
+// an already-approved-but-not-executed row.
+//
+// Recovery endpoint for the (rare) case where /approve completed the
+// Mongo flip but the graph couldn't run to completion — e.g. the server
+// crashed mid-flight, or a transient sidecar outage caused a hard
+// failure before write_customer_audit landed. The graph is naturally
+// idempotent against an 'approved' row (recordExecution's requireStatus
+// guard, plus the per-customer Mongo lock), so calling /execute on a
+// row that already executed is safe — it'll surface either the existing
+// terminal status or a fresh attempt.
+//
+// Session auth required so the audit row names the human who triggered
+// the retry.
+app.post('/api/winin/deposits/:id/execute', requireSessionUser, async (req, res) => {
+  const id = String(req.params.id);
+  try {
+    const user = req.session.user!;
+    const doc = await getWininProposal(id);
+    if (!doc) {
+      res.status(404).json({ error: `Deposit ${id} not found` });
+      return;
+    }
+    if (doc.status !== 'approved') {
+      res.status(409).json({
+        error:  `cannot execute: status is "${doc.status}", expected "approved"`,
+        status: doc.status,
+      });
+      return;
+    }
+
+    let graphResult;
+    try {
+      graphResult = await runDepositGraphForProposal(doc, {
+        userId: user.userId, name: user.name, email: user.email,
+      });
+    } catch (err: any) {
+      if (err instanceof DepositMappingError) {
+        res.status(422).json({ error: err.message });
+        return;
+      }
+      console.error(`[/api/winin/deposits/${id}/execute] graph threw: ${err?.message ?? err}`);
+      res.status(500).json({
+        error: `graph execution threw: ${err?.message ?? err}. ` +
+               `Row is still at 'approved' — retry once the underlying issue is resolved.`,
+      });
+      return;
+    }
+    res.json({ id, graphResult });
+  } catch (err: any) {
+    console.error(`[/api/winin/deposits/${id}/execute] Error: ${err.message}`);
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1821,9 +2007,33 @@ app.post('/api/winin/deposits/:id/reject', requireSessionUser, async (req, res) 
   }
 });
 
-// POST /api/winin/deposits/:id/executed — worker reports execution outcome.
+// POST /api/winin/deposits/:id/executed — DEPRECATED 2026-05-14.
+//
+// Travis design decision: the deposit-graph is now the single writer of the
+// customer profile's execution state. The graph's write_customer_audit node
+// (see src/winin/deposit-graph.ts) calls recordExecution() directly, then
+// verify_customer_audit re-reads the customer doc and asserts coherence with
+// the IWCS receipt. Two writers on the same field is the split-brain pattern
+// we removed earlier in this session, so this HTTP route is now closed.
+//
+// A graph-side node for post-execute customer confirmation reply (D-006) is
+// a follow-up — until then, confirmation emails fire only when this route
+// (now deprecated) is invoked. Production runs fail-closed (NotImplementedDriver)
+// so no execution attempts reach this code path today.
 app.post('/api/winin/deposits/:id/executed', async (req, res) => {
   const id = String(req.params.id);
+  res.status(410).json({
+    error: 'deprecated',
+    detail:
+      `POST /api/winin/deposits/:id/executed has been replaced by the deposit-graph's ` +
+      `write_customer_audit + verify_customer_audit nodes. The graph runs in-process ` +
+      `and writes the customer profile directly. If you reached this endpoint, your ` +
+      `call path predates the 2026-05-14 approval-flow review — update to invoke ` +
+      `runWininDepositGraph() instead.`,
+    transactionId: id,
+  });
+  return;
+  // ─── legacy implementation preserved below for reference only ────────────
   try {
     const body = req.body as Omit<WininExecutionResult, 'executedAt'> & { executedAt?: string | Date };
     if (!body || typeof body !== 'object') {
@@ -1836,17 +2046,7 @@ app.post('/api/winin/deposits/:id/executed', async (req, res) => {
     }
     const doc = await recordWininExecution(id, body);
     res.json(doc);
-
-    // ── D-006: post-execute customer confirmation reply ─────────────────
-    // Fire-and-forget. Decoupled from execute success so a failed reply
-    // does NOT roll back the posted deposit. The notify module persists
-    // a `confirmationEmail` field on the doc with sent/error state so
-    // the operator can see (and manually resend) any failures.
-    // Only fire on the success path — execution.error means the deposit
-    // didn't actually post.
     if (doc.status === 'executed' && !doc.execution?.error && !doc.confirmationEmail?.sent) {
-      // Async import keeps the module surface lean and avoids loading
-      // googleapis when the executed endpoint is never hit.
       void import('./winin/notify.js')
         .then(({ sendAndRecordConfirmation }) => sendAndRecordConfirmation(doc))
         .catch(err => console.error(`[winin-notify] dynamic import failed for ${id}:`, err?.message ?? err));
@@ -2033,6 +2233,191 @@ app.get('/api/winin/emails/unprocessed', async (req, res) => {
       res.status(401).json({ error: err.message });
       return;
     }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** GET /api/winin/emails/preview — read-only preview of the latest unread emails
+ *  from the connected Winin inbox, classified by the source router. Does NOT
+ *  mark messages read, does NOT create proposals, does NOT call Citrix.
+ *  Purpose: confirm the OAuth connection works and surface the routing verdict
+ *  on real production data before wiring up the full email→proposal pipeline.
+ *
+ *  Auth: session (operator-triggered from the dashboard). Returns:
+ *    { fetched, routed: [{ source|null, quarantine|null, from, subject, receivedAt, messageId }] }
+ */
+app.get('/api/winin/emails/preview', requireSessionUser, async (req, res) => {
+  try {
+    const src = await getWininDepositSource();
+    if (!src) {
+      res.status(404).json({ error: 'No deposit inbox configured. Connect one first.' });
+      return;
+    }
+    if (!(await hasToken(src.userId, src.accountId))) {
+      res.status(401).json({ error: `OAuth token missing for ${src.address} — reconnect required.` });
+      return;
+    }
+    const limit = req.query.limit ? Math.min(100, Math.max(1, Number(req.query.limit) || 25)) : 25;
+
+    const accounts = await getUserAccountsMongo(src.userId);
+    const account  = accounts.find(a => a._id === src.accountId);
+    if (!account) {
+      res.status(500).json({ error: `deposit source account ${src.accountId} no longer registered — reconfigure.` });
+      return;
+    }
+
+    const emails = await fetchWorkerDepositEmails(src.userId, {
+      id:           account._id,
+      email:        account.address,
+      label:        account.label,
+      businessLine: account.businessLine,
+      active:       true,
+      provider:     account.provider,
+    }, limit);
+
+    // Pure routing pass. routeDepositEmail never throws and always returns a
+    // verdict; we surface { source, quarantine } so the operator can see at
+    // a glance which emails would flow into ATH-Móvil / Cash App parsers and
+    // which would be quarantined as unknown_sender etc.
+    const routed = emails.map(e => {
+      const verdict = routeDepositEmail({
+        message_id:  e.id,
+        thread_id:   '',                  // not used by router
+        from:        e.from,
+        subject:     e.subject,
+        raw_eml:     '',
+        received_at: e.receivedAt,
+      } as any);
+      return {
+        messageId:  e.id,
+        from:       e.from,
+        subject:    e.subject,
+        receivedAt: e.receivedAt,
+        source:     verdict.source,
+        quarantine: verdict.quarantine,
+      };
+    });
+
+    res.json({ fetched: routed.length, address: src.address, routed });
+  } catch (err: any) {
+    console.error('[/api/winin/emails/preview]', err.message);
+    if (/invalid_grant|invalid_credentials|unauthorized|token.*expired/i.test(err.message)) {
+      res.status(401).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** GET /api/winin/poller/status — diagnostic. Surfaced under the dashboard so
+ *  the operator can see the autonomous poller's health + last-tick result. */
+app.get('/api/winin/poller/status', requireSessionUser, async (_req, res) => {
+  res.json(getWininPollerStatus());
+});
+
+/** POST /api/winin/emails/process-now — force an immediate sweep (bypasses the
+ *  poller's cadence). The deposit-ingest LangGraph runs the same as the
+ *  scheduled tick; single-flight protection prevents overlap with a tick that
+ *  may have just started. Operator-initiated; rarely needed in normal
+ *  operation (the poller runs every 180s by default). */
+app.post('/api/winin/emails/process-now', requireSessionUser, async (_req, res) => {
+  try {
+    const r = await runDepositIngestSweepOnce();
+    res.json({
+      fetched:      r.fetched,
+      created:      r.byOutcome.created,
+      updated:      r.byOutcome.updated,
+      savedUnread:  r.byOutcome.saved_unread,
+      quarantined:  r.byOutcome.quarantined,
+      parseFailed:  r.byOutcome.parse_failed,
+      duplicate:    r.byOutcome.duplicate,
+      submitFailed: r.byOutcome.submit_failed,
+      skipped:      r.skipped,
+      errorMessage: r.errorMessage,
+    });
+  } catch (err: any) {
+    console.error('[/api/winin/emails/process-now]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/winin/admin/backfill-inbox — one-shot historical backfill.
+ *
+ * Walks every message in the configured Winin inbox matching known
+ * deposit-sender domains (paginated, hard-capped at 5000), runs the
+ * deposit-ingest graph for each with a NO-OP markRead callback (historical
+ * emails do not have their Gmail labels touched), and reports aggregate
+ * counts. Idempotent — the graph's check_idempotency short-circuits
+ * already-ingested messages by transaction id.
+ *
+ * Intended to be invoked once after the parser/router fixes ship, to
+ * populate `winin_customers` from inbox history. The autonomous poller
+ * continues to process new unread emails going forward.
+ */
+app.post('/api/winin/admin/backfill-inbox', requireSessionUser, async (req, res) => {
+  try {
+    const hardCap = Math.max(1, Math.min(5000, Number(req.query.cap ?? 5000)));
+    const src = await getWininDepositSource();
+    if (!src) { res.status(404).json({ error: 'no winin deposit source configured' }); return; }
+    if (!(await hasToken(src.userId, src.accountId))) {
+      res.status(401).json({ error: 'OAuth token missing/revoked for the deposit inbox' });
+      return;
+    }
+    const accounts = await getUserAccountsMongo(src.userId);
+    const account  = accounts.find(a => a._id === src.accountId);
+    if (!account) { res.status(404).json({ error: `account ${src.accountId} not in user_accounts` }); return; }
+
+    const { fetchAllInboxDepositEmails } = await import('./winin/emails.js');
+    const { runDepositIngestGraph } = await import('./winin/deposit-ingest-graph.js');
+
+    const startedAt = new Date();
+    const emails = await fetchAllInboxDepositEmails(src.userId, {
+      id:           account._id,
+      email:        account.address,
+      label:        account.label,
+      businessLine: account.businessLine,
+      active:       true,
+      provider:     account.provider,
+    }, hardCap);
+
+    // Process sequentially — the graph's writes hit Mongo, sequential keeps
+    // the load predictable and the log line readable. Concurrency could be
+    // added later if 5000 messages takes too long; ATH-Móvil cadence makes
+    // it unlikely to need.
+    const counts: Record<string, number> = {
+      created: 0, updated: 0, saved_unread: 0, quarantined: 0,
+      parse_failed: 0, duplicate: 0, submit_failed: 0, refund_recognized: 0,
+    };
+    const noopMarkRead = async (_: string) => {};   // historical: do NOT touch Gmail labels
+
+    for (const e of emails) {
+      const r = await runDepositIngestGraph({
+        messageId:  e.id,
+        from:       e.from,
+        subject:    e.subject,
+        body:       e.body ?? '',
+        receivedAt: e.receivedAt,
+        markRead:   noopMarkRead,
+      });
+      counts[r.outcome] = (counts[r.outcome] ?? 0) + 1;
+    }
+
+    const finishedAt = new Date();
+    console.log(
+      `[winin-backfill] done in ${(finishedAt.getTime() - startedAt.getTime()) / 1000}s; ` +
+      `fetched=${emails.length} ${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(' ')}`,
+    );
+    res.json({
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationSec: Math.round((finishedAt.getTime() - startedAt.getTime()) / 1000),
+      fetched: emails.length,
+      hardCap,
+      counts,
+    });
+  } catch (err: any) {
+    console.error('[/api/winin/admin/backfill-inbox]', err.message);
     res.status(500).json({ error: err.message });
   }
 });

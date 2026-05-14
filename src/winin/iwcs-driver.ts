@@ -1,245 +1,275 @@
 // IWCS driver interface — the only seam between the deposit graph and
 // the concrete Citrix/IWCS runtime.
 //
-// The graph (deposit-graph.ts) never imports a concrete driver. It
-// receives one via DepositGraphInput.driver, or resolves the default
-// at runtime via `resolveIwcsDriver()` below. This isolation is the
-// reason the graph can be fully tested today against a mock driver
-// while the real Citrix driver is blocked on:
+// 2026-05-14 refactor: collapsed from a 12-method fine-grained contract
+// (connectVpn/launchCitrix/launchIwcs/findCustomerByPhone/readCustomerBalance/
+// navigateAdjustFunds/openTopUpForm/currentScreenTitle/fillTopUpForm/
+// submitTopUp/readLedgerRef/captureScreenshot) down to 4 coarse methods.
 //
-//   1. Citrix Workspace credentials (NEW secrets: winin-citrix-username,
-//      winin-citrix-password — architecture.md §4.2)
-//   2. IWCS application credentials (NEW: winin-iwcs-username,
-//      winin-iwcs-password)
-//   3. Access to an IWCS sandbox to capture DOM samples
-//   4. A real test customer phone (G-4) for synthetic probes
+// Why coarsen: the production implementation (workers/winin-citrix/) drives
+// the IWCS canvas with a vision agent, which is fundamentally atomic — you
+// cannot pause a vision-agent goal mid-canvas to do side work and resume.
+// The fine-grained methods were designed for a hypothetical selector-driven
+// driver that never materialized. The vision-agent paradigm makes
+// `executeDeposit` one indivisible call by construction.
 //
-// Until all four land, the production default is `NotImplementedDriver`,
-// which throws clearly with the exact unblock steps. NO best-guess
+// The graph orchestration stays granular (audit, lock, balance-drift verify,
+// customer-profile coherence verify); only the IWCS interaction layer
+// collapses. See src/winin/deposit-graph.ts for the new 10-node shape.
+//
+// Activation requires all FIVE:
+//   1. WININ_LIVE=true env var set on Cloud Run (TS service)
+//   2. WININ_SIDECAR_URL pointing at the Python sidecar on the VPN VM
+//   3. WININ_SIDECAR_TOKEN set on BOTH the TS service and the sidecar
+//   4. Citrix + IWCS credentials configured on the sidecar's environment
+//   5. WININ_OPERATOR_MEMO set on the TS service (bot nickname Carlos assigns)
+//
+// Until then, the production default is `NotImplementedDriver`, which
+// returns refusal responses with the exact unblock steps. NO best-guess
 // selectors. NO partial implementation.
 
-import type { IwcsCustomerRecord } from './types.js';
+// Static import of the production driver. Module import is essentially
+// free; the constructor (which validates env) only runs inside
+// resolveIwcsDriver() when WININ_LIVE=true. ESM packages cannot use
+// require() for lazy loading — the original lazy-require pattern threw
+// "require is not defined" on Cloud Run revision 00051-jdh.
+import { CitrixSidecarDriver } from './iwcs-driver-citrix.js';
 
-// ─── Method-result shapes ──────────────────────────────────────────────────
-
-/** A neutral "could the thing happen" return — pairs cleanly with
- *  the graph's run-or-refuse routers. */
-export type OkResult<T = unknown> =
-  | { ok: true;  data?: T }
-  | { ok: false; error: string };
-
-// ─── The interface ────────────────────────────────────────────────────────
+// ─── Coarse method-result shapes ──────────────────────────────────────────
 //
-// Every method is async. The graph's 12 nodes call exactly these.
-// Whether the implementation is a real Citrix HDX session, a mocked
-// in-memory state machine (tests), or a vision-agent over a Citrix
-// viewport (future), the contract is the same.
+// Each method returns a strongly-typed receipt. Semantic failures live in
+// the `error` field (string | null); transport / network / server failures
+// are thrown by the implementation. The graph node interprets `error` as
+// a fast-fail signal, NOT as a reason to retry — the underlying Citrix
+// session has already mutated state when `error` is set.
 
-export interface IwcsDriver {
-  // F.1 — connectivity
-  connectVpn():    Promise<OkResult>;
-  launchCitrix():  Promise<OkResult<{ session: string }>>;
-  launchIwcs():    Promise<OkResult<{ page: string }>>;
-
-  // F.2 — phone-only lookup (never by name; architecture.md §4.6.2).
-  // Returns the FULL list of matches. The graph refuses on length > 1
-  // (`multiple_matches`) rather than picking one — preventing the
-  // shared-phone / family-account edge from crediting the wrong customer.
-  findCustomerByPhone(page: string, phone: string): Promise<IwcsCustomerRecord[]>;
-  readCustomerBalance(page: string, phone: string): Promise<number>;
-
-  // F.4 — navigation guardrail (architecture.md §4.6.1: never Manage Payments)
-  navigateAdjustFunds(page: string): Promise<OkResult>;
-  openTopUpForm(page: string):       Promise<OkResult>;
-  /** Reads the current screen title for the wrong_screen guardrail. */
-  currentScreenTitle(page: string):  Promise<string>;
-
-  // F.5–F.7 — form fill + submit + capture
-  fillTopUpForm(page: string, fields: TopUpFormFields): Promise<OkResult>;
-  submitTopUp(page: string): Promise<OkResult>;
-  readLedgerRef(page: string): Promise<string | null>;
-  captureScreenshot(page: string): Promise<string>;
+/** Returned by verifyCustomer. Mirrors the WalletRecord the Python sidecar
+ *  builds from the IWCS customer banner, plus a pre-computed compliance
+ *  refusal reason (G-6). When `complianceBlock` is non-null, the customer
+ *  cannot be credited and the graph short-circuits to a refusal audit row
+ *  WITHOUT touching IWCS further. */
+export interface WalletReceipt {
+  phone:              string;
+  customer:           string | null;       // null = phone not enrolled / multiple matches
+  balance:            number | null;       // dollars
+  accountStatus:      string | null;       // 'Open' etc.
+  canLogOn:           boolean | null;
+  excludedAreas:      string | null;       // '' = no exclusions; non-empty = self-exclusion
+  suspension:         string | null;
+  failedClawbacks:    string | null;       // 'N/N' format
+  verificationState:  string | null;
+  language:           string | null;
+  /** Non-null = refuse this customer (G-6 compliance). Null = clear. */
+  complianceBlock:    string | null;
 }
 
-export interface TopUpFormFields {
-  amount:        number;            // dollars, not cents — IWCS form is in dollars
-  source:        string;            // exact IWCS dropdown literal
-  date:          string;            // IWCS-expected date format (TBD on first run)
-  time:          string;            // IWCS-expected time format (TBD on first run)
-  operatorMemo:  string;            // bot's assigned nickname, verbatim
+/** Returned by executeDeposit. The Python side already enforces the internal
+ *  strict-zero check (balance_after - balance_before vs the asked amount);
+ *  the TS graph layers a SECOND strict-zero against the email-stated amount
+ *  to catch operator-override drift. */
+export interface DepositReceipt {
+  phone:           string;
+  amount:          number;                 // dollars; the value the sidecar wrote
+  balanceBefore:   number | null;          // pre-write balance the sidecar saw
+  balanceAfter:    number | null;          // post-write balance the sidecar read
+  ledgerRef:       string | null;          // IWCS journal entry number; null if not shown
+  evidencePath:    string | null;          // screenshot URI on the worker VM, if captured
+  /** Null = success. Non-null = ambiguous; manual reconciliation needed. */
+  error:           string | null;
+}
+
+/** Returned by issueVoucher. Voucher issuance follows deposit; a voucher
+ *  failure NEVER rolls back a successful deposit (separate IWCS form). */
+export interface VoucherReceipt {
+  phone:             string;
+  voucherType:       string;
+  amount:            number;
+  submitted:         boolean;              // true iff the Save button was clicked
+  confirmationText:  string | null;        // verbatim success banner if any
+  evidencePath:      string | null;
+  error:             string | null;
+}
+
+/** Returned by roleCheck. The G-4 startup-health probe. Result is cached
+ *  on the sidecar's CitrixClient instance for the process lifetime when
+ *  ok=true; failures are NOT cached. */
+export interface RoleCheckReceipt {
+  ok:                       boolean;
+  adjustBalanceVisible:     boolean;
+  manageVouchersVisible:    boolean;
+  notes:                    string;
+  error:                    string | null;
+}
+
+/** Returned by healthz. The TS graph's connect() node consults this so
+ *  the graph fails fast on a dead sidecar BEFORE writing the audit-pending
+ *  row, avoiding orphaned attempts when connectivity is the problem. */
+export interface SidecarHealth {
+  ok:                boolean;
+  sessionState:      'warm' | 'cold';
+  uptimeSeconds:     number;
+  executeEnabled:    boolean;
+  storePath:         string;
+  operatorNickname:  string;
+}
+
+// ─── Method arg shapes ────────────────────────────────────────────────────
+
+export interface ExecuteDepositArgs {
+  phone:        string;
+  /** Amount in DOLLARS (not cents) — the IWCS form is dollar-denominated. */
+  amount:       number;
+  /** Free-text Reason field. Already-formatted canonical string from the
+   *  TS-side reason builder (e.g. "ATH Movil 4/22/2026 821am Devo").
+   *  Empty / null skips the Reason step in the vision goal. */
+  note:         string | null;
+  /** External reference field — the originating Gmail messageId so an
+   *  IWCS auditor can backlink to the source email (G-8). */
+  externalRef:  string | null;
+  /** Optional per-call cap override. Default uses the sidecar's
+   *  WININ_MAX_DEPOSIT_AMOUNT. */
+  maxAmount?:   number;
+  /** Optional screenshot filename hint (written under the sidecar's
+   *  WININ_SCREENSHOTS_DIR if set). */
+  screenshot?:  string;
+}
+
+export interface IssueVoucherArgs {
+  phone:         string;
+  voucherType:   string;                   // exact IWCS dropdown literal
+  amount:        number;
+  description?:  string;
+  note?:         string | null;
+  screenshot?:   string;
+}
+
+// ─── The interface ────────────────────────────────────────────────────────
+
+export interface IwcsDriver {
+  /** Liveness probe. Returns the sidecar's session/health state; throws on
+   *  network/auth failure. The graph's first IWCS-touching node calls this
+   *  before any audit write so we never open an audit-pending row on a
+   *  driver that is clearly down. */
+  healthz(): Promise<SidecarHealth>;
+
+  /** Phone-only customer lookup + compliance reads. The wallet receipt
+   *  carries everything the graph needs to either refuse the deposit
+   *  (complianceBlock non-null, customer null) or proceed (compliance
+   *  clear, balance populated). NO writes performed. */
+  verifyCustomer(phone: string): Promise<WalletReceipt>;
+
+  /** The single irreversible write. Drives the IWCS Adjust Balance form
+   *  end-to-end: navigate, fill (Transaction class / type / amount /
+   *  reason / external ref), submit, then read back balance_after +
+   *  ledger ref. Pattern B on the graph side — NEVER retried. */
+  executeDeposit(args: ExecuteDepositArgs): Promise<DepositReceipt>;
+
+  /** Post-deposit voucher issuance (Manage Vouchers → Add new). Errors
+   *  here do NOT roll back a successful deposit; the graph records the
+   *  outcome alongside the deposit audit row. */
+  issueVoucher(args: IssueVoucherArgs): Promise<VoucherReceipt>;
+
+  /** G-4 operator-role startup probe. Read-only — confirms the bot's
+   *  IWCS operator can see Adjust Balance + Manage Vouchers on a known-
+   *  good customer. Cached server-side. */
+  roleCheck(testPhone: string): Promise<RoleCheckReceipt>;
 }
 
 // ─── The not-yet-implemented production default ────────────────────────────
 //
 // This is NOT a stub. It's a real implementation of the interface that
-// refuses every call with a precise error message naming the exact
-// unblock. The deposit graph's error handling treats these refusals as
-// connectivity failures and routes them to the operator console.
-//
-// Why a real refusing implementation instead of throwing at import:
-//   - Tests for the graph's failure paths can exercise this driver to
-//     verify the graph itself doesn't crash when the driver refuses.
-//   - The graph can be deployed and the audit collection populated
-//     today; the only thing missing is the IWCS write capability.
-//   - When the real driver lands, swapping it in is a one-line change
-//     in `resolveIwcsDriver()`.
+// refuses every write call cleanly. The deposit graph's error handling
+// treats these refusals as connectivity failures and routes them to the
+// operator console with the unblock steps.
 
 const NOT_IMPLEMENTED_REASON = [
-  'IWCS driver is intentionally not implemented in this release.',
-  'To activate live deposit processing, all four must be true:',
-  '  1. WININ_LIVE=true env var set on Cloud Run',
-  '  2. Citrix creds in Secret Manager (winin-citrix-username, winin-citrix-password)',
-  '  3. IWCS creds in Secret Manager (winin-iwcs-username, winin-iwcs-password)',
-  '  4. WININ_OPERATOR_MEMO env set to the bot nickname Carlos assigns',
-  'Until then, every deposit refuses at the connectivity stage —',
+  'IWCS sidecar driver is intentionally not wired in this deployment.',
+  'To activate live deposit processing, all five must be true:',
+  '  1. WININ_LIVE=true env var set on the TS Cloud Run service',
+  '  2. WININ_SIDECAR_URL pointing at the Python sidecar on the VPN VM',
+  '     (e.g. http://10.x.x.x:8080)',
+  '  3. WININ_SIDECAR_TOKEN matching the value set on the sidecar',
+  '  4. Citrix + IWCS creds + WININ_EXECUTE_ENABLED=true on the sidecar',
+  '  5. WININ_OPERATOR_MEMO env on the TS service (bot nickname from Carlos)',
+  'Until then, every deposit refuses at the connect stage —',
   'NO IWCS state is touched and NO customer balance can change.',
 ].join(' ');
 
 export class NotImplementedDriver implements IwcsDriver {
-  private refuse<T>(method: string): Promise<OkResult<T>> {
-    return Promise.resolve({ ok: false, error: `${method}: ${NOT_IMPLEMENTED_REASON}` });
+  async healthz(): Promise<SidecarHealth> {
+    throw new Error(`healthz: ${NOT_IMPLEMENTED_REASON}`);
   }
-  connectVpn()    { return this.refuse<unknown>('connectVpn'); }
-  launchCitrix()  { return this.refuse<{ session: string }>('launchCitrix'); }
-  launchIwcs()    { return this.refuse<{ page: string }>('launchIwcs'); }
-
-  // Lookup / read methods throw rather than return [] / 0, because the
-  // graph would interpret those as domain answers (customer_not_found /
-  // valid balance) — not connectivity refusals. These should never be
-  // reached if the graph correctly aborts on the connectVpn refusal above.
-  findCustomerByPhone(): Promise<IwcsCustomerRecord[]> {
-    throw new Error(`findCustomerByPhone called: ${NOT_IMPLEMENTED_REASON}`);
+  async verifyCustomer(): Promise<WalletReceipt> {
+    throw new Error(`verifyCustomer: ${NOT_IMPLEMENTED_REASON}`);
   }
-  readCustomerBalance(): Promise<number> {
-    throw new Error(`readCustomerBalance called: ${NOT_IMPLEMENTED_REASON}`);
+  async executeDeposit(args: ExecuteDepositArgs): Promise<DepositReceipt> {
+    return {
+      phone:          args.phone,
+      amount:         args.amount,
+      balanceBefore:  null,
+      balanceAfter:   null,
+      ledgerRef:      null,
+      evidencePath:   null,
+      error:          NOT_IMPLEMENTED_REASON,
+    };
   }
-  navigateAdjustFunds() { return this.refuse('navigateAdjustFunds'); }
-  openTopUpForm()       { return this.refuse('openTopUpForm'); }
-  currentScreenTitle(): Promise<string> {
-    throw new Error(`currentScreenTitle called: ${NOT_IMPLEMENTED_REASON}`);
+  async issueVoucher(args: IssueVoucherArgs): Promise<VoucherReceipt> {
+    return {
+      phone:             args.phone,
+      voucherType:       args.voucherType,
+      amount:            args.amount,
+      submitted:         false,
+      confirmationText:  null,
+      evidencePath:      null,
+      error:             NOT_IMPLEMENTED_REASON,
+    };
   }
-  fillTopUpForm() { return this.refuse('fillTopUpForm'); }
-  submitTopUp()   { return this.refuse('submitTopUp'); }
-  readLedgerRef(): Promise<string | null> {
-    throw new Error(`readLedgerRef called: ${NOT_IMPLEMENTED_REASON}`);
-  }
-  captureScreenshot(): Promise<string> {
-    throw new Error(`captureScreenshot called: ${NOT_IMPLEMENTED_REASON}`);
+  async roleCheck(): Promise<RoleCheckReceipt> {
+    return {
+      ok:                       false,
+      adjustBalanceVisible:     false,
+      manageVouchersVisible:    false,
+      notes:                    '',
+      error:                    NOT_IMPLEMENTED_REASON,
+    };
   }
 }
 
 // ─── Default resolver ──────────────────────────────────────────────────────
 //
 // Production callers MUST NOT instantiate a driver directly. They call
-// `resolveIwcsDriver()`, which honors the WININ_LIVE flag. This is the
-// single switch that flips live deposit processing on.
+// `resolveIwcsDriver()`, which honors the WININ_LIVE flag.
 
 let _cachedDriver: IwcsDriver | null = null;
 
 export function resolveIwcsDriver(): IwcsDriver {
   if (_cachedDriver) return _cachedDriver;
   if (process.env.WININ_LIVE === 'true') {
-    // When the real driver ships, this becomes:
-    //   _cachedDriver = new CitrixHdxIwcsDriver({ ... });
-    // For now: explicitly refuse to claim "live" without an implementation.
-    throw new Error(
-      'WININ_LIVE=true is set but no real IWCS driver is wired in this release. ' +
-      'Either (a) ship src/winin/iwcs-driver-citrix.ts and update resolveIwcsDriver(), ' +
-      'or (b) unset WININ_LIVE.',
-    );
+    // Static import (top of file) — ESM packages cannot use require() for
+    // lazy loading. The class constructor validates env synchronously and
+    // throws if WININ_SIDECAR_URL / WININ_SIDECAR_TOKEN is missing, so
+    // flipping WININ_LIVE without the rest of the env produces a loud,
+    // immediate failure rather than a deposit that silently uses the
+    // NotImplementedDriver.
+    _cachedDriver = new CitrixSidecarDriver();
+    return _cachedDriver;
   }
   _cachedDriver = new NotImplementedDriver();
   return _cachedDriver;
 }
 
+/** Test-only — reset the singleton between tests that mutate WININ_LIVE. */
+export function resetIwcsDriverCache(): void {
+  _cachedDriver = null;
+}
+
 // ─── Module-level free-function exports ────────────────────────────────────
 //
-// The graph imports these. Tests vi.mock() the module to replace them
-// with vi.fn() stubs. Production calls flow through to the resolved
-// driver (NotImplementedDriver by default), which refuses cleanly.
-//
-// This is the same pattern dss-commit-graph.ts uses with
-// runVisionApprove/runVisionTypeDeposit — free functions are simpler
-// to mock than method dispatch, and the tests already assume this shape.
+// The graph imports these. Tests vi.mock() the module to replace them with
+// vi.fn() stubs. Production calls flow through to the resolved driver.
 
-export const connectVpn   = () => resolveIwcsDriver().connectVpn();
-export const launchCitrix = () => resolveIwcsDriver().launchCitrix();
-export const launchIwcs   = () => resolveIwcsDriver().launchIwcs();
-export const findCustomerByPhone = (page: string, phone: string) =>
-  resolveIwcsDriver().findCustomerByPhone(page, phone);
-export const readCustomerBalance = (page: string, phone: string) =>
-  resolveIwcsDriver().readCustomerBalance(page, phone);
-export const navigateAdjustFunds = (page: string) =>
-  resolveIwcsDriver().navigateAdjustFunds(page);
-export const openTopUpForm  = (page: string) => resolveIwcsDriver().openTopUpForm(page);
-export const currentScreenTitle = (page: string) => resolveIwcsDriver().currentScreenTitle(page);
-export const fillTopUpForm  = (page: string, fields: TopUpFormFields) =>
-  resolveIwcsDriver().fillTopUpForm(page, fields);
-export const submitTopUp    = (page: string) => resolveIwcsDriver().submitTopUp(page);
-export const readLedgerRef  = (page: string) => resolveIwcsDriver().readLedgerRef(page);
-export const captureScreenshot = (page: string) =>
-  resolveIwcsDriver().captureScreenshot(page);
-
-// ─── Mitigation 3 — stable balance read ────────────────────────────────────
-//
-// A SINGLE balance read can be stale (DOM caching, async refresh from a
-// websocket update, etc.). If `balanceBefore` reads stale and
-// `balanceAfter` reads fresh, the computed delta is wrong — `balance_drift`
-// fires falsely AND the audit row reports a customer balance that doesn't
-// match reality.
-//
-// Mitigation: read twice with a configurable gap. Require the two reads
-// to MATCH within the strict-zero epsilon. If they disagree, the caller
-// refuses with `balance_read_unstable` rather than reporting a delta
-// computed from inconsistent reads.
-//
-// Env knobs (defaults sized to be invisible at activation time but
-// tunable if the real IWCS DOM proves noisier than expected):
-//   WININ_BALANCE_READ_RETRIES   = 2      (number of reads required to agree)
-//   WININ_BALANCE_READ_DELAY_MS  = 500    (gap between reads)
-//   WININ_BALANCE_READ_EPSILON   = 0.005  (max delta between reads — strict-zero)
-
-export interface StableBalanceResult {
-  /** Numerical balance when the reads agreed. Null when they disagreed. */
-  balance: number | null;
-  /** Every read taken — useful for the operator console on instability. */
-  reads:   number[];
-}
-
-export async function readBalanceStable(page: string, phone: string): Promise<StableBalanceResult> {
-  const retries  = Math.max(2, parseInt(process.env.WININ_BALANCE_READ_RETRIES ?? '2', 10));
-  const delayMs  = Math.max(0, parseInt(process.env.WININ_BALANCE_READ_DELAY_MS ?? '500', 10));
-  const epsilon  = Number(process.env.WININ_BALANCE_READ_EPSILON ?? '0.005');
-
-  const reads: number[] = [];
-  for (let i = 0; i < retries; i++) {
-    if (i > 0 && delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
-    reads.push(await readCustomerBalance(page, phone));
-  }
-  // All reads must agree within epsilon. min/max compare is sufficient
-  // because if min and max agree, every value in between does too.
-  const min = Math.min(...reads);
-  const max = Math.max(...reads);
-  if (max - min > epsilon) return { balance: null, reads };
-  return { balance: reads[reads.length - 1], reads };
-}
-
-// ─── Mitigation 5 — env-driven IWCS literals ───────────────────────────────
-//
-// Hardcoded "Adjust Funds" / source dropdown strings will likely false-
-// refuse on the real IWCS DOM (whisper rendered "ATH-Móvil" as "actual
-// movies" — the real label is some specific Unicode string we haven't
-// seen). Defaults are the values from the canonical memo; operator can
-// override without redeploy when the real DOM is observed.
-
-export const IWCS_LITERALS = {
-  screenAdjustFunds: () => process.env.WININ_SCREEN_ADJUST_FUNDS    ?? 'Adjust Funds',
-  screenManagePayments: () => process.env.WININ_SCREEN_MANAGE_PAYMENTS ?? 'Manage Payments',
-  /** Map a typed DepositSource to the exact IWCS dropdown label.
-   *  Defaults to the source string verbatim. Override via env when the
-   *  real IWCS dropdown literals are observed on first activation. */
-  sourceDropdown: (source: 'ATH-Móvil' | 'Cash App'): string => {
-    if (source === 'ATH-Móvil') return process.env.WININ_SOURCE_DROPDOWN_ATH_MOVIL ?? 'ATH-Móvil';
-    return process.env.WININ_SOURCE_DROPDOWN_CASH_APP ?? 'Cash App';
-  },
-};
+export const healthz         = ()                          => resolveIwcsDriver().healthz();
+export const verifyCustomer  = (phone: string)             => resolveIwcsDriver().verifyCustomer(phone);
+export const executeDeposit  = (args: ExecuteDepositArgs)  => resolveIwcsDriver().executeDeposit(args);
+export const issueVoucher    = (args: IssueVoucherArgs)    => resolveIwcsDriver().issueVoucher(args);
+export const roleCheck       = (testPhone: string)         => resolveIwcsDriver().roleCheck(testPhone);

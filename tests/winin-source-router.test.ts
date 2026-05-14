@@ -45,6 +45,26 @@ describe('routeDepositEmail', () => {
     expect(r.source).toBe('ATH-Móvil');
   });
 
+  // VERIFIED 2026-05-13: real production header is
+  // `ATH Movil <info@notifications.evertecinc.com>`. The old `@evertec.com`
+  // pattern missed both the subdomain AND the slightly different parent
+  // (`evertecinc.com`). This test pins the real pattern.
+  it('routes the real production sender info@notifications.evertecinc.com to ATH-Móvil', () => {
+    const r = routeDepositEmail(email('info@notifications.evertecinc.com'));
+    expect(r.source).toBe('ATH-Móvil');
+    expect(r.quarantine).toBeNull();
+  });
+
+  it('routes display-name-wrapped real-production sender correctly', () => {
+    const r = routeDepositEmail(email('"ATH Móvil" <info@notifications.evertecinc.com>'));
+    expect(r.source).toBe('ATH-Móvil');
+  });
+
+  it('routes the bare parent evertecinc.com to ATH-Móvil', () => {
+    const r = routeDepositEmail(email('alerts@evertecinc.com'));
+    expect(r.source).toBe('ATH-Móvil');
+  });
+
   it('routes @cash.app to Cash App', () => {
     const r = routeDepositEmail(email('noreply@cash.app'));
     expect(r.source).toBe('Cash App');
@@ -78,6 +98,13 @@ describe('routeDepositEmail', () => {
   // Phishing defense: a domain that LOOKS like ATH but isn't.
   it('does NOT route athmovil.com.evil-phisher.ru to ATH-Móvil', () => {
     const r = routeDepositEmail(email('attacker@athmovil.com.evil-phisher.ru'));
+    expect(r.source).toBeNull();
+    expect(r.quarantine).toBe('unknown_sender');
+  });
+
+  // Same phishing defense for the new subdomain pattern.
+  it('does NOT route notifications.evertecinc.com.evil-phisher.ru to ATH-Móvil', () => {
+    const r = routeDepositEmail(email('a@notifications.evertecinc.com.evil-phisher.ru'));
     expect(r.source).toBeNull();
     expect(r.quarantine).toBe('unknown_sender');
   });

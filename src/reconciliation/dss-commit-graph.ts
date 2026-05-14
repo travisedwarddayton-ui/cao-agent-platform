@@ -84,6 +84,7 @@ import {
   completeApprovalAttempt,
   type DSSApprovalSource,
 } from './audit_store.js';
+import { r365Col } from '../bakery/r365_store.js';
 
 // ─── Public types ───────────────────────────────────────────────────────────
 
@@ -141,7 +142,16 @@ export type CommitFailReason =
    *  post-approve. The change broke double-entry OR the typed amount
    *  didn't materialise in the journal. Routed to auto_unapprove. */
   | 'invariant_violation'
-  | 'snapshot_failed';
+  | 'snapshot_failed'
+  /** Precondition check at snapshot_pre: R365 grid shows this row as
+   *  already Approved before we typed anything. Causes:
+   *    (a) double-click race in the dashboard
+   *    (b) another operator approved the same row in a parallel session
+   *    (c) the bakery poller scraped a stale "In Progress" status that
+   *        had already flipped on R365's side
+   *  All three resolve the same way: refuse the commit without mutation.
+   *  No auto_unapprove (we didn't change anything). */
+  | 'already_approved';
 
 // ─── State ──────────────────────────────────────────────────────────────────
 //
@@ -409,6 +419,34 @@ async function snapshotPre(s: State): Promise<Partial<State>> {
   try {
     const map = await fetchDSSStatusMap(s.page, s.date);
     const row = map.get(s.location);
+
+    // ── Precondition: the row must STILL be Unapproved at this point ────────
+    // R365 is the source of truth. If between run_gate (~seconds ago) and now
+    // the row flipped to Approved — another operator's parallel session, a
+    // dashboard double-click race, or a stale Mongo read that hid an already-
+    // approved state — we must refuse BEFORE mutating. Typing into an
+    // already-approved row triggers undefined R365 behavior (the form may
+    // accept the keystrokes but silently discard them, OR re-fire the journal
+    // posting, OR produce a phantom shortage).
+    //
+    // No auto_unapprove follow-up: nothing was changed, nothing to walk back.
+    // The audit row records `already_approved` so the dashboard shows the
+    // legitimate refusal reason.
+    const grid_approvalStatus = (row?.approvalStatus ?? '').toLowerCase();
+    if (grid_approvalStatus === 'approved') {
+      return {
+        finalApprovalStatus: row?.approvalStatus,
+        postGridState:       {
+          approvalStatus: row?.approvalStatus ?? 'Approved',
+          totalDeposit:   row?.totalDeposit ?? null,
+          overShort:      row?.overShort ?? null,
+        },
+        outcome:    'failed',
+        reasonCode: 'already_approved',
+        reason:     `R365 already shows this row Approved at snapshot_pre (precondition check). totalDeposit=$${(row?.totalDeposit ?? 0).toFixed(2)} overShort=$${(row?.overShort ?? 0).toFixed(2)}. No mutation performed; safe to refresh dashboard.`,
+      };
+    }
+
     const journal = await captureJournalLines(s.page, s.formUrl);
     if (journal.error) {
       // Soft-fail: pre-snapshot is informational. If we can't capture
@@ -562,6 +600,44 @@ async function autoUnapprove(s: State): Promise<Partial<State>> {
   }
 }
 
+/**
+ * Write through the just-approved row state to the per-bakery R365 snapshot
+ * collection. Called only on `outcome=saved` from `completeAudit`.
+ *
+ * Writes ONLY the fields the dashboard reads (status, totalDeposit, overShort)
+ * plus `updatedAt` so the read path's freshness check sees a recent value.
+ * Audit-trail fields (approvedBy, approvedOn from R365's own clock) are left
+ * to the next poller scrape — we don't fabricate R365 timestamps.
+ *
+ * Best-effort: any error here is logged and swallowed. The audit row already
+ * records the source-of-truth outcome; the mirror is purely a UX win.
+ */
+async function mirrorApprovedToBakeryR365(s: State): Promise<void> {
+  if (!s.postGridState) return;
+  try {
+    const col = await r365Col(s.location);
+    const _id = `${s.location}__${s.date}`;
+    const res = await col.updateOne(
+      { _id },
+      {
+        $set: {
+          status:        'Approved',           // dashboard filter reads this
+          totalDeposit:  s.postGridState.totalDeposit ?? 0,
+          overShort:     s.postGridState.overShort    ?? 0,
+          updatedAt:     new Date(),
+        },
+      },
+    );
+    if (res.matchedCount === 0) {
+      console.warn(`[commit-graph] ${s.location} ${s.date}: mirror miss (no doc with _id=${_id} — poller probably hasn't seen this row yet)`);
+    } else {
+      console.log(`[commit-graph] ${s.location} ${s.date}: mirrored Approved/totalDeposit=$${(s.postGridState.totalDeposit ?? 0).toFixed(2)}/overShort=$${(s.postGridState.overShort ?? 0).toFixed(2)} into bakery_${s.location.toLowerCase().replace(/\s+/g, '_')}_r365`);
+    }
+  } catch (err: any) {
+    console.warn(`[commit-graph] ${s.location} ${s.date}: bakery-r365 mirror failed (audit is canonical, this is a UX-only write): ${err?.message ?? err}`);
+  }
+}
+
 async function completeAudit(s: State): Promise<Partial<State>> {
   if (s.auditEventId == null) return {};   // graph aborted before audit was opened
   const status:       'saved' | 'failed' = s.outcome === 'saved' ? 'saved' : 'failed';
@@ -575,6 +651,21 @@ async function completeAudit(s: State): Promise<Partial<State>> {
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       await completeApprovalAttempt(s.auditEventId, status, reasonCode, errorMessage);
+      // Eager mirror — on a successful save, propagate the post-approve grid
+      // state into the per-bakery R365 snapshot so the dashboard's next
+      // /workflow/stream call doesn't show this row as "In Progress" again.
+      //
+      // Background: the dashboard reads bakery_<slug>_r365 (refreshed by the
+      // poller every 60 min) and filters on `status.toLowerCase().includes
+      // ('progress')`. R365 itself flips to Approved synchronously when the
+      // vision agent saves the form, but Mongo lags by up to 60 min. Without
+      // this write-through, the operator sees their just-approved row
+      // immediately re-listed and has to wait an hour for it to disappear.
+      //
+      // Best-effort: a failure here does NOT fail the commit (the audit row
+      // already records the outcome of record). It just means the operator
+      // sees the lag they would have seen before this fix.
+      if (status === 'saved' && s.postGridState) await mirrorApprovedToBakeryR365(s);
       return {};   // audit persisted; outcome unchanged
     } catch (err: any) {
       lastErr = err;

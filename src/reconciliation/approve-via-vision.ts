@@ -19,7 +19,8 @@
 
 import { chromium, type Page } from 'playwright';
 
-import { r365Login, getDSSFormUrls, dismissBlockingModals } from './dss-workflow.js';
+import { r365Login, getDSSFormUrls, dismissBlockingModals, DssGridUnavailable } from './dss-workflow.js';
+import { withR365Lock } from '../r365/lock.js';
 import { runDSSCommitGraph } from './dss-commit-graph.js';
 import { runVisionApprove, type VisionApproveResult } from './vision-approve-agent.js';
 import { makeScreenshotSink } from './screenshot-sink.js';
@@ -102,15 +103,6 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
   }
 
   const sink = makeScreenshotSink();
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
-  });
-  const context = await browser.newContext({
-    viewport:  { width: 1440, height: 900 },
-    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  });
-  const page = await context.newPage();
 
   const result: ApproveViaVisionResult = {
     mode:      input.mode,
@@ -122,17 +114,49 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
 
   const perLocationRuns: PreviewedLocation[] = [];
 
+  // Process-level R365 mutex — see src/r365/lock.ts. Serializes against the
+  // approve endpoint, poller, and probes so we don't race on the shared
+  // R365 session cookies (the 2026-05-13 Islamorada flake mechanism).
+  return await withR365Lock(`${input.mode} ${input.date} [${input.locations.join(',')}]`, async () => {
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  });
+  const context = await browser.newContext({
+    viewport:  { width: 1440, height: 900 },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  });
+  const page = await context.newPage();
+
   try {
     await r365Login(page);
     console.log(`[approve-via-vision] logged in for mode=${input.mode} date=${input.date}`);
 
-    const formUrls = await getDSSFormUrls(page, input.date);
+    // getDSSFormUrls now throws DssGridUnavailable when the grid never
+    // loaded (infrastructure flake), distinct from a Map entry simply
+    // missing (the row legitimately doesn't exist for this date). Map all
+    // locations to a clear infra reason in the flake case so the operator
+    // doesn't get a misleading "no DSS row found" message.
+    let formUrls: Map<string, string>;
+    try {
+      formUrls = await getDSSFormUrls(page, input.date);
+    } catch (gridErr: any) {
+      if (gridErr instanceof DssGridUnavailable) {
+        console.error(`[approve-via-vision] DSS grid unavailable for ${input.mode} date=${input.date}: ${gridErr.message}`);
+        for (const location of input.locations) {
+          result.failed.push(location);
+          result.reasons[location] = `DSS grid did not load (safe to retry): ${gridErr.message}`;
+        }
+        return result;
+      }
+      throw gridErr;
+    }
 
     for (const location of input.locations) {
       const formUrl = formUrls.get(location);
       if (!formUrl) {
         result.failed.push(location);
-        result.reasons[location] = `no DSS row found for ${input.date} in R365 grid`;
+        result.reasons[location] = `no DSS row found for ${input.date} in R365 grid (grid loaded; row not present)`;
         continue;
       }
 
@@ -298,4 +322,5 @@ export async function approveViaVision(input: ApproveViaVisionInput): Promise<Ap
   } finally {
     await browser.close().catch(() => {});
   }
+  }); // withR365Lock
 }

@@ -8,19 +8,26 @@ license         = { text = "Proprietary" }
 
 dependencies = [
     "playwright>=1.50",
-    "requests>=2.32",
     "python-dotenv>=1.0",
     # anthropic SDK — used by vision_agent for the Claude vision loop
     # that drives IWCS canvas interaction. Surfaced as a missing-module
     # import error on a clean VM install 2026-05-09 (was implicit on
     # dev machines via system-wide install).
     "anthropic>=0.50",
+    # HTTP sidecar (winin_worker.http_server). The TS LangGraph at
+    # src/winin/deposit-graph.ts is the orchestrator; this worker now
+    # only exposes its CitrixClient over HTTP. The legacy polling
+    # supervisor + cao_client.py were removed 2026-05-14.
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "pydantic>=2.5",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
-    "flask>=3",       # for the mock StoreFront used in tests
+    "httpx>=0.27",    # FastAPI TestClient backend; mock StoreFront uses it too
+    "flask>=3",       # legacy: mock StoreFront under tests/mock/
 ]
 
 [project.scripts]

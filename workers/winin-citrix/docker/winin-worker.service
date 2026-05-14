@@ -1,5 +1,5 @@
 [Unit]
-Description=Winin deposit reconciliation worker (Sportsbook Finance)
+Description=Winin Citrix sidecar — HTTP API for the TS deposit graph
 After=network-online.target winin-vpn.service
 Wants=network-online.target
 Requires=winin-vpn.service
@@ -10,7 +10,12 @@ User=winin
 Group=winin
 WorkingDirectory=/opt/winin-worker
 EnvironmentFile=/etc/winin-worker/env
-ExecStart=/opt/winin-worker/.venv/bin/winin-worker run
+# Bind to the VPC-private interface only (do not expose the sidecar on the
+# public IP). The TS Cloud Run service reaches this via Serverless VPC
+# Access; everything else on the VM should NOT be able to call /deposit.
+# If the VM has multiple interfaces, replace 0.0.0.0 with the specific
+# private IP (e.g. 10.128.0.5).
+ExecStart=/opt/winin-worker/.venv/bin/winin-worker serve --host 0.0.0.0 --port 8080
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal
@@ -22,7 +27,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/spool/winin-emails /var/log/winin-worker
+ReadWritePaths=/var/log/winin-worker /var/lib/winin-worker
 
 [Install]
 WantedBy=multi-user.target

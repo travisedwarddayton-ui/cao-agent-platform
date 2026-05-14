@@ -1,19 +1,32 @@
 // Winin deposit graph — LangGraph state machine for the IWCS Top-Up Agent.
 //
-// This is the only novel-logic component in the Winin pipeline (everything
-// else — inbox listener, source router, parsers, idempotency, queue,
-// confirmation replier, operator console — is plumbing).
+// 2026-05-14 refactor: collapsed from 14 nodes to 10. The IWCS interaction
+// layer (8 fine-grained nodes: connect_vpn / launch_citrix / launch_iwcs /
+// lookup_customer / verify_name / navigate_to_topup / submit_topup /
+// read_ledger_ref / verify_balance_delta) collapses to 3 coarse nodes
+// (citrix_connect / verify_customer / execute_deposit) plus the unchanged
+// balance_drift_check. The collapse mirrors the way the Python sidecar
+// drives IWCS: vision-agent goals are atomic and can't be paused mid-canvas,
+// so the only honest node decomposition is per-goal.
 //
-// Twelve typed nodes. One router per node. One terminal edge to END.
-// No back-edges, no loops, no shared mutable state between locations.
+// The orchestration layer (run_gate, record_audit_pending, acquire_lock,
+// write_customer_audit, verify_customer_audit, complete_audit) stays
+// granular — those nodes are Mongo writes + lock management + coherence
+// verification, all of which DO admit fine-grained decomposition.
+//
+// Pattern reminders:
+//   • Pattern A (auto-retry): Mongo writes/reads, network calls. 3 attempts
+//     with backoff via retryWithBackoff.
+//   • Pattern B (no retry; post-condition verify): execute_deposit — the
+//     irreversible IWCS write. A retry could double-credit. Failure
+//     surfaces via the DepositReceipt.error field; the graph fails the row.
+//   • Pattern C (semantic fast-fail): name_mismatch, balance_drift,
+//     compliance_refused, customer_audit_mismatch — retrying the same
+//     state produces the same answer.
 //
 // Mirrors `src/reconciliation/dss-commit-graph.ts` for CAO. Inherits the
 // V1 (structured reasonCode persisted to audit log) and V2 (3-retry +
 // audit_persist_failed escalation) semantics shipped today.
-//
-// Evidence anchors live in `docs/winin-deposit-graph.md` and in the test
-// comments at `tests/winin-deposit-graph.test.ts`. Do not change a
-// guardrail's behavior without updating both.
 
 import { Annotation, StateGraph, START, END } from '@langchain/langgraph';
 import { randomUUID } from 'crypto';
@@ -21,29 +34,37 @@ import {
   recordDepositAttempt,
   completeDepositAttempt,
   acquireCustomerLock,
+  acquireOrConfirmOwnership,
   releaseCustomerLock,
 } from './audit_store.js';
 import {
-  connectVpn,
-  launchCitrix,
-  launchIwcs,
-  findCustomerByPhone,
-  navigateAdjustFunds,
-  openTopUpForm,
-  currentScreenTitle,
-  fillTopUpForm,
-  submitTopUp,
-  readLedgerRef,
-  readBalanceStable,
-  IWCS_LITERALS,
+  healthz,
+  verifyCustomer,
+  executeDeposit,
 } from './iwcs-driver.js';
+import { recordExecution } from './store.js';
+import { getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
+import { retryWithBackoff } from './retry.js';
 import type {
   DepositCandidate,
   DepositGraphInput,
   DepositGraphResult,
-  IwcsCustomerRecord,
   WininDepositReason,
 } from './types.js';
+import type { WalletReceipt, DepositReceipt } from './iwcs-driver.js';
+
+// Pattern A retry config — longer backoff for network/Citrix nodes (sessions
+// are expensive to establish) than for Mongo (cheap). 3 attempts everywhere.
+// Read env per-call (not at module load) so tests can override AFTER import.
+// Tests set WININ_RETRY_*_BACKOFF_MS=0 to keep the unit-test budget under the
+// default vitest 5s timeout without changing production timing.
+const envInt = (name: string, fallback: number): number => {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v >= 0 ? v : fallback;
+};
+const retryMongo   = () => ({ attempts: 3, backoffMs: envInt('WININ_RETRY_MONGO_BACKOFF_MS',   200),  backoffFactor: 3 });
+const retryNetwork = () => ({ attempts: 3, backoffMs: envInt('WININ_RETRY_NETWORK_BACKOFF_MS', 2000), backoffFactor: 2.5 });
+const retryIwcsRead = () => ({ attempts: 3, backoffMs: envInt('WININ_RETRY_IWCS_BACKOFF_MS',    500),  backoffFactor: 3 });
 
 // ─── State annotation ──────────────────────────────────────────────────────
 
@@ -52,15 +73,18 @@ const DepositState = Annotation.Root({
   candidate:    Annotation<DepositCandidate>(),
   operatorMemo: Annotation<string>(),
   user:         Annotation<{ userId: string; name: string; email: string }>(),
+  /** Pre-formatted canonical Reason string the Python sidecar types into
+   *  the IWCS Adjust Balance form. Built by the caller (the approve
+   *  handler) from extracted-deposit + receivedAt + operator nickname.
+   *  Null skips the Reason step in the sidecar's vision goal. */
+  reasonNote:   Annotation<string | null>(),
 
   // Computed
   auditEventId:   Annotation<string | null>(),
   /** Unique id used as the lock-holder for the per-customer Mongo lock.
    *  Set in acquireLock, cleared in completeAudit after release. */
   runId:          Annotation<string | null>(),
-  citrixSession:  Annotation<string | null>(),
-  iwcsPage:       Annotation<string | null>(),
-  iwcsCustomer:   Annotation<IwcsCustomerRecord | null>(),
+  iwcsCustomer:   Annotation<WalletReceipt | null>(),
   balanceBefore:  Annotation<number | null>(),
   balanceAfter:   Annotation<number | null>(),
   ledgerRef:      Annotation<string | null>(),
@@ -132,24 +156,27 @@ async function runGate(s: State): Promise<Partial<State>> {
 
 async function recordAuditPending(s: State): Promise<Partial<State>> {
   try {
-    const id = await recordDepositAttempt({
-      transaction_ref:      s.candidate.transaction_ref,
-      source:               s.candidate.source,
-      raw_email_id:         s.candidate.raw_email_id,
-      customer_phone:       s.candidate.customer_phone,
-      customer_name_email:  s.candidate.customer_name,
-      amount_cents:         s.candidate.amount_cents,
-      approvedBy:           s.user.userId,
-      approvedByName:       s.user.name,
-      approvedByEmail:      s.user.email,
-      operatorMemo:         s.operatorMemo,
-    });
+    const id = await retryWithBackoff(
+      () => recordDepositAttempt({
+        transaction_ref:      s.candidate.transaction_ref,
+        source:               s.candidate.source,
+        raw_email_id:         s.candidate.raw_email_id,
+        customer_phone:       s.candidate.customer_phone,
+        customer_name_email:  s.candidate.customer_name,
+        amount_cents:         s.candidate.amount_cents,
+        approvedBy:           s.user.userId,
+        approvedByName:       s.user.name,
+        approvedByEmail:      s.user.email,
+        operatorMemo:         s.operatorMemo,
+      }),
+      { ...retryMongo(), label: `record_audit_pending ${s.candidate.transaction_ref}` },
+    );
     return { auditEventId: id };
   } catch (err: any) {
     return {
       outcome:    'failed',
       reasonCode: 'audit_pending_failed',
-      reason:     `failed to record pending audit event: ${err?.message ?? err}`,
+      reason:     `failed to record pending audit event after retries: ${err?.message ?? err}`,
     };
   }
 }
@@ -159,25 +186,25 @@ async function recordAuditPending(s: State): Promise<Partial<State>> {
 // Prevents two concurrent graphs for the same customer_phone from racing
 // the balance read/submit. The lock document's _id is the phone, so
 // Mongo's unique-key constraint enforces mutual exclusion atomically.
-// On collision, we refuse with `concurrent_customer_run` and the audit
-// row carries that reason — the queue will retry after the in-flight
-// run completes (or after the TTL expires the orphaned lock).
 
 async function acquireLock(s: State): Promise<Partial<State>> {
   const runId = randomUUID();
-  const ttlMs = parseInt(process.env.WININ_LOCK_TTL_MS ?? '300000', 10);   // 5 min
-  let acquired: boolean;
+  const ttlMs = parseInt(process.env.WININ_LOCK_TTL_MS ?? '300000', 10);
+
+  let outcome: 'acquired' | 'already-mine' | 'contended';
   try {
-    acquired = await acquireCustomerLock(s.candidate.customer_phone, runId, ttlMs);
+    outcome = await retryWithBackoff(
+      () => acquireOrConfirmOwnership(s.candidate.customer_phone, runId, ttlMs),
+      { ...retryMongo(), label: `acquire_lock ${s.candidate.customer_phone}` },
+    );
   } catch (err: any) {
-    // Mongo error (not a contention loss) — fail hard with the truth.
     return {
       outcome:    'failed',
       reasonCode: 'audit_pending_failed',
-      reason:     `failed to acquire per-customer lock: ${err?.message ?? err}`,
+      reason:     `failed to acquire per-customer lock after retries: ${err?.message ?? err}`,
     };
   }
-  if (!acquired) {
+  if (outcome === 'contended') {
     return {
       outcome:    'failed',
       reasonCode: 'concurrent_customer_run',
@@ -187,290 +214,347 @@ async function acquireLock(s: State): Promise<Partial<State>> {
   return { runId };
 }
 
-// ─── Nodes 3-5 — connectivity layer ────────────────────────────────────────
+// Retained for tests and legacy callers; new graph code uses
+// acquireOrConfirmOwnership via Pattern A retry instead.
+void acquireCustomerLock;
 
-async function vpnNode(_s: State): Promise<Partial<State>> {
-  const r = await connectVpn();
-  if (!r.ok) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'vpn_failed',
-      reason:     `VPN connection failed: ${r.error}`,
-    };
-  }
-  return {};
-}
-
-async function citrixNode(_s: State): Promise<Partial<State>> {
-  const r = await launchCitrix();
-  if (!r.ok) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'citrix_failed',
-      reason:     `Citrix Workspace launch failed: ${r.error}`,
-    };
-  }
-  return { citrixSession: r.data?.session ?? null };
-}
-
-async function iwcsNode(_s: State): Promise<Partial<State>> {
-  const r = await launchIwcs();
-  if (!r.ok) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'iwcs_launch_failed',
-      reason:     `IWCS application launch failed: ${r.error}`,
-    };
-  }
-  return { iwcsPage: r.data?.page ?? null };
-}
-
-// ─── Node 6 — lookupCustomer (phone-only) ──────────────────────────────────
+// ─── Node 4 — citrixConnect (collapsed: VPN + Citrix + IWCS launch) ────────
 //
-// Anti-requirement §4.6.2: never look up by name. Always
-// candidate.customer_phone. Also reads balance for the post-submit
-// strict-zero delta check.
+// The Python sidecar owns the warm session. This node only needs to
+// confirm the sidecar is reachable and reports ok — opening the session
+// itself happens lazily on the sidecar's first /verify or /deposit.
+//
+// Pattern A retry: network failures are the textbook transient class.
 
-async function lookupCustomerNode(s: State): Promise<Partial<State>> {
-  const page = s.iwcsPage ?? '';
-
-  // Mitigation 4 — driver returns FULL list of phone matches. Length 0
-  // means no enrollment; length >1 means we cannot disambiguate
-  // (shared phone, family account). Refuse on >1 rather than picking.
-  const matches = await findCustomerByPhone(page, s.candidate.customer_phone);
-  if (matches.length === 0) {
+async function citrixConnectNode(_s: State): Promise<Partial<State>> {
+  try {
+    const h = await retryWithBackoff(
+      () => healthz(),
+      { ...retryNetwork(), label: 'citrix_connect' },
+    );
+    if (!h.ok) {
+      return {
+        outcome:    'failed',
+        reasonCode: 'citrix_connect_failed',
+        reason:     `sidecar /healthz returned ok=false (session=${h.sessionState}, execute_enabled=${h.executeEnabled}). Verify the sidecar process is healthy and execute is enabled.`,
+      };
+    }
+    if (!h.executeEnabled) {
+      return {
+        outcome:    'failed',
+        reasonCode: 'citrix_connect_failed',
+        reason:     `sidecar reports execute_enabled=false. Set WININ_EXECUTE_ENABLED=true on the sidecar and restart it before deposits can post.`,
+      };
+    }
+    return {};
+  } catch (err: any) {
     return {
       outcome:    'failed',
-      reasonCode: 'customer_not_found',
-      reason:     `IWCS has no customer record for phone ${s.candidate.customer_phone}. Possibly a new customer — operator must enroll.`,
+      reasonCode: 'citrix_connect_failed',
+      reason:     `Citrix sidecar unreachable after retries: ${err?.message ?? err}`,
     };
   }
-  if (matches.length > 1) {
-    const names = matches.map(m => m.name).join(', ');
-    return {
-      outcome:    'failed',
-      reasonCode: 'multiple_matches',
-      reason:     `IWCS returned ${matches.length} customer records for phone ${s.candidate.customer_phone} (${names}). Refusing to auto-pick — operator must disambiguate manually.`,
-    };
-  }
-  const customer = matches[0];
-
-  // Mitigation 3 — two-read stable balance. A single DOM read can be
-  // stale; require two consecutive reads to agree within epsilon.
-  const stable = await readBalanceStable(page, s.candidate.customer_phone);
-  if (stable.balance === null) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'balance_read_unstable',
-      reason:     `Customer balance reads disagreed during lookup (${stable.reads.map(r => '$' + r.toFixed(2)).join(' vs ')}). IWCS DOM may be lagging; refusing rather than reporting a wrong delta.`,
-    };
-  }
-  return { iwcsCustomer: customer, balanceBefore: stable.balance };
 }
 
-// ─── Node 7 — verifyName (exact match after normalization) ─────────────────
+// ─── Node 5 — verifyCustomer (collapsed: lookup + compliance + name check) ──
 //
-// Anti-requirement §4.6.3: never credit on name mismatch. Normalize
-// both sides (trim, collapse whitespace, lowercase) then require
-// strict equality. No fuzzy match, no Levenshtein.
+// Single sidecar call returns: customer name, balance, all compliance
+// fields, AND a pre-computed compliance refusal reason (G-6). The graph
+// then layers a name-match check on top.
+//
+// Pattern A retry: the IWCS DOM read can be transient (e.g. canvas not
+// yet rendered, vision agent re-attempts). Semantic outcomes (customer
+// not found, compliance block, name mismatch) are NOT retried — they
+// won't change on a repeat read of the same state.
 
 function normalizeName(s: string): string {
   return s.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-async function verifyNameNode(s: State): Promise<Partial<State>> {
-  if (!s.iwcsCustomer) {
+async function verifyCustomerNode(s: State): Promise<Partial<State>> {
+  let wallet: WalletReceipt;
+  try {
+    wallet = await retryWithBackoff(
+      () => verifyCustomer(s.candidate.customer_phone),
+      { ...retryIwcsRead(), label: `verify_customer ${s.candidate.customer_phone}` },
+    );
+  } catch (err: any) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'citrix_connect_failed',
+      reason:     `sidecar /verify failed after retries for phone ${s.candidate.customer_phone}: ${err?.message ?? err}`,
+    };
+  }
+
+  if (wallet.customer === null) {
     return {
       outcome:    'failed',
       reasonCode: 'customer_not_found',
-      reason:     'verifyName reached without an iwcsCustomer in state — programmer error',
+      reason:     `IWCS has no customer record for phone ${s.candidate.customer_phone} (or the lookup returned multiple matches and refused to disambiguate). Operator must enroll / disambiguate.`,
     };
   }
+
+  // G-6 compliance gate — server-computed in the sidecar so both sides
+  // can't drift on what counts as a refusal. Non-null = refuse.
+  if (wallet.complianceBlock) {
+    return {
+      iwcsCustomer: wallet,
+      balanceBefore: wallet.balance,
+      outcome:    'failed',
+      reasonCode: 'compliance_refused',
+      reason:     `${wallet.complianceBlock} (customer ${wallet.customer}, phone ${s.candidate.customer_phone})`,
+    };
+  }
+
+  // Email-vs-IWCS name strict equality. Normalized: trim, collapse
+  // whitespace, lowercase. No fuzzy match — anti-requirement §4.6.3.
   const emailName = normalizeName(s.candidate.customer_name);
-  const iwcsName  = normalizeName(s.iwcsCustomer.name);
+  const iwcsName  = normalizeName(wallet.customer);
   if (emailName !== iwcsName) {
     return {
+      iwcsCustomer: wallet,
+      balanceBefore: wallet.balance,
       outcome:    'failed',
       reasonCode: 'name_mismatch',
-      reason:     `Name on IWCS record "${s.iwcsCustomer.name}" does not match name in email "${s.candidate.customer_name}". Refusing to credit — operator must verify identity.`,
+      reason:     `Name on IWCS record "${wallet.customer}" does not match name in email "${s.candidate.customer_name}". Refusing to credit — operator must verify identity.`,
     };
   }
-  return {};
+
+  if (wallet.balance === null) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'citrix_connect_failed',
+      reason:     `verify returned a customer name "${wallet.customer}" but balance=null — sidecar could not read the pre-deposit balance, refusing to post without one.`,
+    };
+  }
+  return { iwcsCustomer: wallet, balanceBefore: wallet.balance };
 }
 
-// ─── Node 8 — navigateToTopUp (THE canonical guardrail) ────────────────────
+// ─── Node 6 — executeDeposit (the irreversible IWCS write) ─────────────────
 //
-// Memo 20260318 182145:85-87 is the SOURCE of anti-requirement §4.6.1.
-// Carlos's literal self-correction:
-//   85: "I will go to manage payments."
-//   86: "No, I'm sorry."
-//   87: "I will go to adjust fans." (whisper: "Adjust Funds")
+// THE single non-retryable node. The Python sidecar's CitrixClient.deposit
+// drives the whole Adjust Balance flow via the vision agent: navigates,
+// fills Transaction class / type / amount / reason / external ref, submits,
+// and reads back balance_after + ledger ref. Internal strict-zero check
+// inside deposit() compares against the asked amount; the next node
+// (balanceDriftCheck) layers a SECOND strict-zero against the email amount
+// to catch operator-override drift.
 //
-// After navigation, assert the current screen is "Adjust Funds" and
-// nothing else. If we landed on Manage Payments, refuse hard.
+// Pattern B: NEVER retry. A retry of this node could double-credit the
+// customer because there's no IWCS un-top-up API and the sidecar's
+// post-condition verify is done internally before returning. If
+// executeDeposit's HTTP layer throws (timeout, etc.), we cannot know
+// whether the write happened, and we fail the row with that ambiguity in
+// the audit trail rather than retrying blindly.
 
-async function navigateToTopUpNode(s: State): Promise<Partial<State>> {
-  const page = s.iwcsPage ?? '';
-  const navRes = await navigateAdjustFunds(page);
-  if (!navRes.ok) {
+async function executeDepositNode(s: State): Promise<Partial<State>> {
+  // Pattern B — single attempt, NO retry wrapper here. The transport-level
+  // timeout is the only "give up after N ms" signal; any HTTP error means
+  // we surface the ambiguity in the audit trail.
+  let receipt: DepositReceipt;
+  try {
+    receipt = await executeDeposit({
+      phone:        s.candidate.customer_phone,
+      amount:       s.candidate.amount_cents / 100,
+      note:         s.reasonNote,
+      externalRef:  s.candidate.raw_email_id,
+      screenshot:   `exec_${s.candidate.raw_email_id}.png`,
+    });
+  } catch (err: any) {
     return {
       outcome:    'failed',
-      reasonCode: 'wrong_screen',
-      reason:     `Could not navigate to Adjust Funds: ${navRes.error}`,
+      reasonCode: 'iwcs_execute_failed',
+      reason:     `sidecar /deposit threw before producing a receipt — DO NOT retry. ` +
+                  `IWCS state is unknown (the write may or may not have landed). ` +
+                  `Operator must verify the customer balance in IWCS before any retry. ` +
+                  `Underlying error: ${err?.message ?? err}`,
     };
   }
-  // Hard guardrail — read the actual screen title and assert against
-  // the env-configurable expected literal (Mitigation 5). The exact
-  // string the real IWCS displays can be tuned at activation without a
-  // redeploy.
-  const expectedTitle = IWCS_LITERALS.screenAdjustFunds();
-  const title = await currentScreenTitle(page);
-  if (title !== expectedTitle) {
+
+  // Persist the captured artifacts regardless of outcome — they're useful
+  // for forensic reconstruction even when error is set.
+  const captured: Partial<State> = {
+    balanceBefore: receipt.balanceBefore,
+    balanceAfter:  receipt.balanceAfter,
+    ledgerRef:     receipt.ledgerRef,
+    screenshotUri: receipt.evidencePath,
+  };
+
+  if (receipt.error) {
     return {
+      ...captured,
       outcome:    'failed',
-      reasonCode: 'wrong_screen',
-      reason:     `Expected screen "${expectedTitle}" but got "${title}". Refusing to proceed — anti-requirement §4.6.1 (memo 20260318 182145:85-87).`,
+      reasonCode: 'iwcs_execute_failed',
+      reason:     `sidecar /deposit returned with error: ${receipt.error}`,
     };
   }
-  // Open the Top Up of credit account form.
-  const formRes = await openTopUpForm(page);
-  if (!formRes.ok) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'form_load_failed',
-      reason:     `Top up of credit account form failed to open: ${formRes.error}`,
-    };
-  }
-  return {};
+  return captured;
 }
 
-// ─── Node 9 — submitTopUp (fill + click) ───────────────────────────────────
+// ─── Node 7 — balanceDriftCheck (TS-side strict-zero against email amount) ──
 //
-// Memo lines 90-99 enumerate the five fields. Format details TBD until
-// first live run (whisper rendered "ATH-Móvil" as "actual movies" —
-// dropdown literal will be confirmed by driver against the real DOM).
-
-function prDateToday(): string {
-  // YYYY-MM-DD in America/Puerto_Rico (UTC-4, no DST). IWCS-expected
-  // format will be confirmed on first run; this returns ISO for now.
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Puerto_Rico',
-    year: 'numeric', month: '2-digit', day: '2-digit',
-  });
-  return fmt.format(new Date());
-}
-
-function prTimeNow(): string {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Puerto_Rico',
-    hour: 'numeric', minute: '2-digit', hour12: true,
-  });
-  return fmt.format(new Date());
-}
-
-async function submitTopUpNode(s: State): Promise<Partial<State>> {
-  const page = s.iwcsPage ?? '';
-  // Mitigation 5 — map typed source to exact IWCS dropdown literal via
-  // env override. Default is the source string verbatim.
-  const fillRes = await fillTopUpForm(page, {
-    amount:       s.candidate.amount_cents / 100,    // dollars
-    source:       IWCS_LITERALS.sourceDropdown(s.candidate.source),
-    date:         prDateToday(),
-    time:         prTimeNow(),
-    operatorMemo: s.operatorMemo,
-  });
-  if (!fillRes.ok) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'form_load_failed',
-      reason:     `Form fill failed: ${fillRes.error}`,
-    };
-  }
-  const submitRes = await submitTopUp(page);
-  if (!submitRes.ok) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'submit_failed',
-      reason:     `Submit click did not register: ${submitRes.error}`,
-    };
-  }
-  return {};
-}
-
-// ─── Node 10 — readLedgerRef ───────────────────────────────────────────────
-
-async function readLedgerRefNode(s: State): Promise<Partial<State>> {
-  const page = s.iwcsPage ?? '';
-  const ref = await readLedgerRef(page);
-  if (!ref) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'ledger_ref_missing',
-      reason:     'Top-up submitted but no ledger reference number could be read back from IWCS. IWCS state is uncertain — operator must verify.',
-    };
-  }
-  return { ledgerRef: ref };
-}
-
-// ─── Node 11 — verifyBalanceDelta (strict-zero, no auto-rollback) ──────────
+// The sidecar's CitrixClient.deposit already validates that the wallet
+// moved by exactly the amount it asked for. This node adds a SECOND
+// strict-zero check: did the wallet move by exactly the EMAIL-stated
+// amount? Catches operator-override drift (where approvedAmount diverges
+// from extracted.amount).
 //
-// Architecture.md §3.F idempotency check + §1 strict-zero. Re-read
-// balance, compare delta to amount within $0.005. If drift, write
-// failed audit with operator alert. NO auto-rollback (IWCS has no
-// un-top-up API).
+// Pattern C — semantic fast-fail. Reading the same state twice produces
+// the same answer, so no retry. No auto-rollback (IWCS has no un-top-up
+// operation) — the audit row tells the operator to reconcile manually.
 
-async function verifyBalanceDeltaNode(s: State): Promise<Partial<State>> {
-  const page = s.iwcsPage ?? '';
-
-  // Mitigation 3 — same stable two-read used at lookup. If the
-  // post-submit reads disagree, we don't trust either to compute the
-  // delta; refuse with balance_read_unstable. Operator inspects IWCS
-  // directly to reconcile.
-  const stable = await readBalanceStable(page, s.candidate.customer_phone);
-  if (stable.balance === null) {
-    return {
-      outcome:    'failed',
-      reasonCode: 'balance_read_unstable',
-      reason:     `Post-submit balance reads disagreed (${stable.reads.map(r => '$' + r.toFixed(2)).join(' vs ')}). IWCS state is uncertain — operator must verify the customer balance directly. Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
-    };
-  }
-  const balanceAfter = stable.balance;
+async function balanceDriftCheck(s: State): Promise<Partial<State>> {
   const expected = s.candidate.amount_cents / 100;
   const before   = s.balanceBefore ?? 0;
-  const observed = balanceAfter - before;
+  const after    = s.balanceAfter ?? 0;
+  const observed = after - before;
   const drift    = observed - expected;
+  const epsilon  = strictZeroEpsilon();
 
-  // Mitigation 7 — strict-zero epsilon read from env at call time.
-  const epsilon = strictZeroEpsilon();
   if (Math.abs(drift) > epsilon) {
     return {
-      balanceAfter,
       outcome:    'failed',
       reasonCode: 'balance_drift',
-      reason:     `Post-submit balance delta $${observed.toFixed(2)} differs from requested amount $${expected.toFixed(2)} by $${drift.toFixed(2)} (epsilon $${epsilon.toFixed(3)}). IWCS has no un-top-up operation — the customer balance is now wrong and requires manual operator reconciliation. Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
+      reason:     `Post-submit balance delta $${observed.toFixed(2)} differs from email-stated amount $${expected.toFixed(2)} by $${drift.toFixed(2)} (epsilon $${epsilon.toFixed(3)}). IWCS has no un-top-up operation — the customer balance is now wrong and requires manual operator reconciliation. Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
+    };
+  }
+  return {};
+}
+
+// ─── Node 8 — writeCustomerAudit ───────────────────────────────────────────
+//
+// Travis 2026-05-14 directive: "the audit trail in the customer profile
+// should be updated recording the state." This node is the single writer
+// of the customer profile's execution result — recordExecution() flips the
+// transaction's status from 'approved' to 'executed' AND atomically pushes
+// an audit row onto transactions.$.audit[] in the same Mongo op.
+
+async function writeCustomerAuditNode(s: State): Promise<Partial<State>> {
+  const transactionId = `winin-${s.candidate.raw_email_id}`;
+  const actor = s.runId ? `graph:${s.runId}` : 'graph:unknown';
+
+  // Pattern A retry: Mongo write. recordExecution is idempotent via its
+  // requireStatus:'approved' guard — a successful first attempt that we
+  // didn't see (response lost) followed by a retry would see status=
+  // 'executed' and throw the "cannot record execution" sentinel. Fast-fail
+  // on that signal — the first write actually landed.
+  const isSemanticAlreadyTerminal = (err: any) => {
+    const msg = String(err?.message ?? err);
+    return /cannot record execution — status is "(executed|failed)"/.test(msg);
+  };
+  try {
+    await retryWithBackoff(
+      () => recordExecution(
+        transactionId,
+        {
+          txId:                s.ledgerRef ?? `iwcs-${randomUUID()}`,
+          balanceBefore:       s.balanceBefore,
+          balanceAfter:        s.balanceAfter,
+          voucherApplied:      null,   // FTDM voucher handling — separate node, future work
+          executedAt:          new Date(),
+          evidenceScreenshot:  s.screenshotUri ?? null,
+          error:               null,
+        },
+        actor,
+      ),
+      {
+        ...retryMongo(),
+        label: `write_customer_audit ${transactionId}`,
+        shouldRetry: (err) => !isSemanticAlreadyTerminal(err),
+      },
+    );
+    return {};
+  } catch (err: any) {
+    if (isSemanticAlreadyTerminal(err)) {
+      console.warn(`[winin-graph] write_customer_audit: ${transactionId} already in terminal state on retry — proceeding to verify`);
+      return {};
+    }
+    return {
+      outcome:    'failed',
+      reasonCode: 'customer_audit_write_failed',
+      reason:     `Customer profile write failed for ${transactionId} after retries: ${err?.message ?? err}. ` +
+                  `IWCS balance change already happened (passed balance_drift_check) — ` +
+                  `customer profile is now out of sync with IWCS truth. Operator must reconcile manually. ` +
+                  `Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
+    };
+  }
+}
+
+// ─── Node 9 — verifyCustomerAudit (Mongo ↔ IWCS strict-zero coherence) ─────
+//
+// Reads back winin_customers.transactions[i] and asserts that what we just
+// wrote agrees with the IWCS receipt the graph captured. Only after this
+// passes do we set outcome='saved'.
+
+async function verifyCustomerAuditNode(s: State): Promise<Partial<State>> {
+  const transactionId = `winin-${s.candidate.raw_email_id}`;
+  const expectedAmount = s.candidate.amount_cents / 100;
+  const expectedLedger = s.ledgerRef;
+  const epsilon = strictZeroEpsilon();
+
+  const customer = await retryWithBackoff(
+    () => getCustomerByTransactionId(transactionId),
+    { ...retryMongo(), label: `verify_customer_audit ${transactionId}` },
+  );
+  const tx = pluckTransaction(customer, transactionId);
+  if (!tx) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'customer_audit_mismatch',
+      reason:     `Customer profile re-read failed: transaction ${transactionId} not found after write. IWCS balance already credited; manual reconciliation required.`,
     };
   }
 
-  // Strict-zero passes.
+  const mismatches: string[] = [];
+  if (tx.status !== 'executed') {
+    mismatches.push(`status="${tx.status}" (expected "executed")`);
+  }
+  if (!tx.execution) {
+    mismatches.push('execution=null (expected execution result populated)');
+  } else {
+    if (tx.execution.txId !== expectedLedger) {
+      mismatches.push(`execution.txId="${tx.execution.txId}" (expected "${expectedLedger}")`);
+    }
+    if (tx.execution.balanceBefore !== s.balanceBefore) {
+      mismatches.push(`execution.balanceBefore=${tx.execution.balanceBefore} (graph state: ${s.balanceBefore})`);
+    }
+    if (tx.execution.balanceAfter !== s.balanceAfter) {
+      mismatches.push(`execution.balanceAfter=${tx.execution.balanceAfter} (graph state: ${s.balanceAfter})`);
+    }
+    const observed = (tx.execution.balanceAfter ?? 0) - (tx.execution.balanceBefore ?? 0);
+    if (Math.abs(observed - expectedAmount) > epsilon) {
+      mismatches.push(`execution delta $${observed.toFixed(2)} differs from expected $${expectedAmount.toFixed(2)} by more than $${epsilon}`);
+    }
+    if (!tx.execution.executedAt) {
+      mismatches.push('execution.executedAt is null');
+    }
+  }
+  const lastAudit = tx.audit?.[tx.audit.length - 1];
+  if (!lastAudit) {
+    mismatches.push('audit[] is empty (expected at least the iwcs_execution_saved row)');
+  } else if (lastAudit.toStatus !== 'executed' || lastAudit.reasonCode !== 'iwcs_execution_saved') {
+    mismatches.push(`audit[last] = { toStatus: "${lastAudit.toStatus}", reasonCode: "${lastAudit.reasonCode}" } (expected toStatus="executed", reasonCode="iwcs_execution_saved")`);
+  }
+
+  if (mismatches.length > 0) {
+    return {
+      outcome:    'failed',
+      reasonCode: 'customer_audit_mismatch',
+      reason:     `Customer profile re-read disagrees with IWCS receipt for ${transactionId}: ${mismatches.join('; ')}. ` +
+                  `IWCS balance is correct (passed balance_drift_check); the discrepancy is in our records. Manual reconciliation required.`,
+    };
+  }
   return {
-    balanceAfter,
     outcome:    'saved',
     reasonCode: 'saved',
-    reason:     `IWCS credit of $${expected.toFixed(2)} confirmed (balance ${before.toFixed(2)} → ${balanceAfter.toFixed(2)}, delta $${observed.toFixed(2)}, ledger ${s.ledgerRef}).`,
+    reason:     `IWCS credit $${expectedAmount.toFixed(2)} confirmed (balance ${(s.balanceBefore ?? 0).toFixed(2)} → ${(s.balanceAfter ?? 0).toFixed(2)}, ledger ${s.ledgerRef}). ` +
+                `Customer profile transactions[${transactionId}] re-read and verified consistent.`,
   };
 }
 
-// ─── Node 12 — completeAudit (V1 reasonCode + V2 retry-and-escalate) ───────
-//
-// Mirrors the CAO 4cba771 pattern verbatim: 3 retries with backoff;
-// on permanent failure, flip outcome to failed with
-// reasonCode='audit_persist_failed' so the platform never lies about
-// chain-of-custody.
+// ─── Node 10 — completeAudit (V1 reasonCode + V2 retry-and-escalate) ───────
 
 async function completeAudit(s: State): Promise<Partial<State>> {
-  // Mitigation 2 — release the per-customer lock unconditionally
-  // before returning, regardless of outcome. Best-effort: TTL covers
-  // the rare case where this throws (lock auto-expires).
   if (s.runId) {
     try {
       await releaseCustomerLock(s.candidate.customer_phone, s.runId);
@@ -478,12 +562,12 @@ async function completeAudit(s: State): Promise<Partial<State>> {
       console.error(`[winin-graph] failed to release customer lock (TTL will clean up): ${err?.message ?? err}`);
     }
   }
-  if (s.auditEventId == null) return {};   // gate refused before audit opened
+  if (s.auditEventId == null) return {};
   const status:      'saved' | 'failed' = s.outcome === 'saved' ? 'saved' : 'failed';
   const reasonCode   = s.reasonCode ?? (status === 'saved' ? 'saved' : 'audit_persist_failed');
   const errorMessage = status === 'failed' ? (s.reason ?? null) : null;
   const payload = {
-    customer_name_iwcs: s.iwcsCustomer?.name,
+    customer_name_iwcs: s.iwcsCustomer?.customer ?? undefined,
     ledgerRef:          s.ledgerRef,
     balanceBefore:      s.balanceBefore,
     balanceAfter:       s.balanceAfter,
@@ -494,7 +578,7 @@ async function completeAudit(s: State): Promise<Partial<State>> {
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       await completeDepositAttempt(s.auditEventId, status, reasonCode, errorMessage, payload);
-      return {};   // persisted; outcome unchanged
+      return {};
     } catch (err: any) {
       lastErr = err;
       console.error(`[winin-graph] audit persist attempt ${attempt}/3 failed: ${err?.message ?? err}`);
@@ -528,30 +612,24 @@ function buildGraph() {
     .addNode('run_gate',              runGate)
     .addNode('record_audit_pending',  recordAuditPending)
     .addNode('acquire_lock',          acquireLock)
-    .addNode('connect_vpn',           vpnNode)
-    .addNode('launch_citrix',         citrixNode)
-    .addNode('launch_iwcs',           iwcsNode)
-    .addNode('lookup_customer',       lookupCustomerNode)
-    .addNode('verify_name',           verifyNameNode)
-    .addNode('navigate_to_topup',     navigateToTopUpNode)
-    .addNode('submit_topup',          submitTopUpNode)
-    .addNode('read_ledger_ref',       readLedgerRefNode)
-    .addNode('verify_balance_delta',  verifyBalanceDeltaNode)
+    .addNode('citrix_connect',        citrixConnectNode)
+    .addNode('verify_customer',       verifyCustomerNode)
+    .addNode('execute_deposit',       executeDepositNode)
+    .addNode('balance_drift_check',   balanceDriftCheck)
+    .addNode('write_customer_audit',  writeCustomerAuditNode)
+    .addNode('verify_customer_audit', verifyCustomerAuditNode)
     .addNode('complete_audit',        completeAudit)
     .addEdge(START, 'run_gate')
-    .addConditionalEdges('run_gate',             continueOrAbort('record_audit_pending'), ['record_audit_pending', 'complete_audit'])
-    .addConditionalEdges('record_audit_pending', continueOrAbort('acquire_lock'),         ['acquire_lock', 'complete_audit'])
-    .addConditionalEdges('acquire_lock',         continueOrAbort('connect_vpn'),          ['connect_vpn', 'complete_audit'])
-    .addConditionalEdges('connect_vpn',          continueOrAbort('launch_citrix'),        ['launch_citrix', 'complete_audit'])
-    .addConditionalEdges('launch_citrix',        continueOrAbort('launch_iwcs'),          ['launch_iwcs', 'complete_audit'])
-    .addConditionalEdges('launch_iwcs',          continueOrAbort('lookup_customer'),      ['lookup_customer', 'complete_audit'])
-    .addConditionalEdges('lookup_customer',      continueOrAbort('verify_name'),          ['verify_name', 'complete_audit'])
-    .addConditionalEdges('verify_name',          continueOrAbort('navigate_to_topup'),    ['navigate_to_topup', 'complete_audit'])
-    .addConditionalEdges('navigate_to_topup',    continueOrAbort('submit_topup'),         ['submit_topup', 'complete_audit'])
-    .addConditionalEdges('submit_topup',         continueOrAbort('read_ledger_ref'),      ['read_ledger_ref', 'complete_audit'])
-    .addConditionalEdges('read_ledger_ref',      continueOrAbort('verify_balance_delta'), ['verify_balance_delta', 'complete_audit'])
-    .addEdge('verify_balance_delta', 'complete_audit')
-    .addEdge('complete_audit',       END);
+    .addConditionalEdges('run_gate',              continueOrAbort('record_audit_pending'),   ['record_audit_pending',   'complete_audit'])
+    .addConditionalEdges('record_audit_pending',  continueOrAbort('acquire_lock'),           ['acquire_lock',           'complete_audit'])
+    .addConditionalEdges('acquire_lock',          continueOrAbort('citrix_connect'),         ['citrix_connect',         'complete_audit'])
+    .addConditionalEdges('citrix_connect',        continueOrAbort('verify_customer'),        ['verify_customer',        'complete_audit'])
+    .addConditionalEdges('verify_customer',       continueOrAbort('execute_deposit'),        ['execute_deposit',        'complete_audit'])
+    .addConditionalEdges('execute_deposit',       continueOrAbort('balance_drift_check'),    ['balance_drift_check',    'complete_audit'])
+    .addConditionalEdges('balance_drift_check',   continueOrAbort('write_customer_audit'),   ['write_customer_audit',   'complete_audit'])
+    .addConditionalEdges('write_customer_audit',  continueOrAbort('verify_customer_audit'),  ['verify_customer_audit',  'complete_audit'])
+    .addEdge('verify_customer_audit', 'complete_audit')
+    .addEdge('complete_audit',        END);
 }
 
 export async function runWininDepositGraph(input: DepositGraphInput): Promise<DepositGraphResult> {
@@ -561,10 +639,9 @@ export async function runWininDepositGraph(input: DepositGraphInput): Promise<De
     candidate:      input.candidate,
     operatorMemo:   input.operatorMemo,
     user:           input.user,
+    reasonNote:     input.reasonNote ?? null,
     auditEventId:   null,
     runId:          null,
-    citrixSession:  null,
-    iwcsPage:       null,
     iwcsCustomer:   null,
     balanceBefore:  null,
     balanceAfter:   null,

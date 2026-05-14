@@ -1,0 +1,328 @@
+// Per-email deposit-ingest LangGraph.
+//
+// Rule (Travis 2026-05-13): every deterministic Winin procedure runs as a
+// LangGraph state machine, not an imperative loop. This file is the
+// EMAIL → PROPOSAL pipeline. The outer poller in `src/winin/poller.ts` runs
+// one graph instance per email; this graph is the procedure.
+//
+// Sister to:
+//   • src/reconciliation/dss-commit-graph.ts — DSS approval commit
+//   • src/winin/deposit-graph.ts             — Winin IWCS execution
+//
+// ── Topology ───────────────────────────────────────────────────────────────
+//
+//                        ┌─ outcome=quarantined ─┐
+//                        │                       │
+//                  route_email                   │
+//                        │                       │
+//                        ▼                       │
+//                  parse_email ── outcome=parse_failed ─┐
+//                        │                              │
+//                        ▼                              │
+//                check_idempotency ── outcome=duplicate ┤
+//                        │                              │
+//                        ▼                              │
+//                 submit_proposal ── outcome=submit_failed ┤
+//                        │                              │
+//                        ▼                              │
+//                 mark_email_read (best-effort)         │
+//                        │                              │
+//                        └────────────►  complete  ◄────┘
+//                                       (terminal)
+//
+// Every non-terminal node has exactly ONE failure transition: straight to
+// `complete` with a typed outcome. complete is the single point of truth
+// for the graph's verdict — same shape as the DSS commit graph.
+//
+// All side effects are scoped to one node each:
+//   • submit_proposal     — writes to winin_deposits
+//   • mark_email_read     — modifies Gmail labels (best-effort; failure does
+//                           NOT change the deposit-ingest outcome because
+//                           the proposal is already durably stored)
+//
+// mark_email_read failure is intentional: if we couldn't update the Gmail
+// label but the proposal write succeeded, the system is in a consistent
+// state — the next process-now click would re-pull this email, hit
+// check_idempotency, and short-circuit to `duplicate` without doing
+// anything destructive. So the outcome is recorded as `saved_unread`
+// (success with a warning) rather than `submit_failed`.
+
+import { StateGraph, Annotation, START, END } from '@langchain/langgraph';
+import { routeDepositEmail } from './source-router.js';
+import { parseDepositEmail } from './parser.js';
+import { getProposal, submitProposalAwaitingLookup } from './store.js';
+import { retryWithBackoff } from './retry.js';
+import type { ParseResult } from './parser.js';
+import type { DepositSource } from './types.js';
+
+// ─── Public types ───────────────────────────────────────────────────────────
+
+export type IngestOutcome =
+  | 'created'              // new proposal written, email marked read
+  | 'updated'              // existing pending proposal updated, email marked read
+  | 'saved_unread'         // proposal written but Gmail mark-read failed; safe — idempotency catches the re-pull
+  | 'quarantined'          // sender domain unknown — Gmail label NOT changed (preserve for ops review)
+  | 'parse_failed'         // routed but parser couldn't extract structured fields
+  | 'duplicate'            // already exists in terminal state — skip
+  | 'submit_failed'        // proposal write threw
+  | 'refund_recognized';   // outgoing refund subject parsed; no customer attribution attempted yet
+                            // (refunds carry no phone in the subject — see parser.ts).
+                            // Email is marked read so it doesn't reappear next sweep.
+
+export interface IngestInput {
+  /** Stable Gmail message-ID (UUID-shaped, RFC 5322). Idempotency key. */
+  messageId:  string;
+  /** Sender header, unmodified. Drives source routing. */
+  from:       string;
+  /** Subject line, unmodified. Drives parsing. */
+  subject:    string;
+  /** Email body. Stored verbatim on the proposal for audit. */
+  body:       string;
+  /** ISO timestamp the email was received. Sets receivedAt on the proposal. */
+  receivedAt: string;
+  /** Callback the mark_email_read node invokes. Async; throws on failure.
+   *  Injected because the graph is unit-testable without Gmail. */
+  markRead:   (messageId: string) => Promise<void>;
+}
+
+export interface IngestResult {
+  outcome:    IngestOutcome;
+  reason:     string;          // human-readable; lands in the dashboard's outcomes table
+  source?:    DepositSource;   // set once routed (regardless of later outcome)
+  proposalId?: string;         // set once a proposal exists (created/updated/duplicate/saved_unread)
+}
+
+// ─── State ──────────────────────────────────────────────────────────────────
+
+const IngestState = Annotation.Root({
+  // Inputs (immutable for the run)
+  input: Annotation<IngestInput>(),
+
+  // Computed by route_email
+  source:        Annotation<DepositSource | null>(),
+  routeReason:   Annotation<string | null>(),
+
+  // Computed by parse_email
+  parsed:        Annotation<ParseResult | null>(),
+
+  // Computed by submit_proposal
+  proposalId:    Annotation<string | null>(),
+  wasUpdate:     Annotation<boolean>(),
+
+  // Mark-read result (warning, not failure)
+  markReadError: Annotation<string | null>(),
+
+  // Outcome (terminal — set by exactly one node)
+  outcome: Annotation<IngestOutcome | null>(),
+  reason:  Annotation<string | null>(),
+});
+
+type State = typeof IngestState.State;
+
+// ─── Nodes ──────────────────────────────────────────────────────────────────
+
+async function routeEmail(s: State): Promise<Partial<State>> {
+  const v = routeDepositEmail({
+    message_id:  s.input.messageId,
+    thread_id:   '',
+    from:        s.input.from,
+    subject:     s.input.subject,
+    raw_eml:     '',
+    received_at: s.input.receivedAt,
+  } as any);
+  if (!v.source) {
+    return {
+      source:      null,
+      routeReason: v.quarantine ?? 'unknown_sender',
+      outcome:     'quarantined',
+      reason:      `sender did not match any known deposit source (quarantine: ${v.quarantine ?? 'unknown_sender'})`,
+    };
+  }
+  return { source: v.source, routeReason: null };
+}
+
+async function parseEmail(s: State): Promise<Partial<State>> {
+  if (!s.source) {
+    // Should never happen — router guarded this; defensive belt.
+    return { outcome: 'parse_failed', reason: 'parse_email reached with no source (router-state bug)' };
+  }
+  const r = parseDepositEmail({
+    source:     s.source,
+    subject:    s.input.subject,
+    body:       s.input.body,
+    receivedAt: s.input.receivedAt,
+  });
+  if (!r.ok) {
+    return {
+      parsed:  r,
+      outcome: 'parse_failed',
+      reason:  `${r.reason}: ${r.detail}`,
+    };
+  }
+  // Refund branch: the email is recognized + parsed but it's outgoing money,
+  // not an incoming deposit. No phone in the subject means we can't FK to a
+  // customer without a name-match step (deferred — see corresponding task).
+  // For now: mark the email read so it doesn't re-process, emit a typed
+  // outcome so the dashboard counts refunds separately from real failures.
+  if (r.type === 'refund') {
+    try {
+      await s.input.markRead(s.input.messageId);
+    } catch (err: any) {
+      // Best-effort; on failure the email re-appears next sweep but the
+      // outcome is still informationally `refund_recognized`.
+      return {
+        parsed:        r,
+        markReadError: err?.message ?? String(err),
+        outcome:       'refund_recognized',
+        reason:        `refund recognized ("${s.input.subject.slice(0, 80)}"); customer-attribution deferred. Gmail mark-read failed: ${err?.message ?? err}`,
+      };
+    }
+    return {
+      parsed:  r,
+      outcome: 'refund_recognized',
+      reason:  `refund recognized ("${s.input.subject.slice(0, 80)}"); customer-attribution deferred. Email marked read.`,
+    };
+  }
+  return { parsed: r };
+}
+
+async function checkIdempotency(s: State): Promise<Partial<State>> {
+  // Idempotency: a proposal already exists with _id = "winin-<messageId>".
+  // Terminal states (approved/executed/rejected/failed) MUST short-circuit
+  // here — re-processing would either replay an already-approved row or
+  // overwrite a deliberate rejection. Pending rows are safe to overwrite
+  // (submit_proposal will update in place).
+  //
+  // Pattern A retry: Mongo read is fully idempotent; transient connection
+  // blips retry 3× with backoff before surfacing as a graph failure.
+  const existing = await retryWithBackoff(
+    () => getProposal(`winin-${s.input.messageId}`),
+    { label: `check_idempotency ${s.input.messageId}` },
+  );
+  if (existing && existing.status !== 'pending') {
+    return {
+      proposalId: existing._id,
+      outcome:    'duplicate',
+      reason:     `proposal ${existing._id} already exists in terminal state "${existing.status}"; skipping`,
+    };
+  }
+  return {};   // either non-existent (will create) or pending (will update)
+}
+
+async function submitProposal(s: State): Promise<Partial<State>> {
+  if (!s.parsed || !s.parsed.ok) {
+    return { outcome: 'submit_failed', reason: 'submit_proposal reached without parsed fields (state-machine bug)' };
+  }
+  // Pattern A retry on both reads — both Mongo, both idempotent.
+  // submitProposalAwaitingLookup is an upsert keyed on a stable _id, so
+  // re-running it on a transient blip produces the same final state.
+  // The shouldRetry predicate fast-fails on validation errors (e.g.
+  // phone-doesn't-match) because retrying won't change the input.
+  const isValidationError = (err: any) => {
+    const msg = String(err?.message ?? err);
+    return /required|must be|exceeds|Invalid date|wallet\.phone must match/.test(msg);
+  };
+  // Capture parsed locally so TypeScript can narrow within the retry closure.
+  const parsed = s.parsed;
+  try {
+    const before = await retryWithBackoff(
+      () => getProposal(`winin-${s.input.messageId}`),
+      { label: `submit_proposal read ${s.input.messageId}` },
+    );
+    const doc = await retryWithBackoff(
+      () => submitProposalAwaitingLookup({
+        emailId:      s.input.messageId,
+        emailFrom:    s.input.from,
+        emailSubject: s.input.subject,
+        receivedAt:   s.input.receivedAt,
+        extracted:    parsed.extracted,
+        // wallet.phone must equal extracted.phone (validateProposal enforces).
+        // customer/balance null = "lookup not attempted yet".
+        wallet: { phone: parsed.extracted.phone, customer: null, balance: null },
+      }),
+      { label: `submit_proposal write ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },
+    );
+    return {
+      proposalId: doc._id,
+      wasUpdate:  Boolean(before),
+    };
+  } catch (err: any) {
+    return {
+      outcome: 'submit_failed',
+      reason:  `submitProposalAwaitingLookup threw after retries: ${err?.message ?? err}`,
+    };
+  }
+}
+
+async function markEmailRead(s: State): Promise<Partial<State>> {
+  // Pattern A retry on the Gmail API call: removing the UNREAD label is
+  // idempotent (a second call is a no-op), so transient 429/503 retries
+  // 3× before surfacing. Note: graceful degradation to `saved_unread` is
+  // preserved — if all 3 retries exhaust, the proposal is already durably
+  // stored and the next poll cycle will short-circuit via check_idempotency.
+  try {
+    await retryWithBackoff(
+      () => s.input.markRead(s.input.messageId),
+      { label: `mark_email_read ${s.input.messageId}` },
+    );
+    return {
+      outcome: s.wasUpdate ? 'updated' : 'created',
+      reason:  s.wasUpdate ? 'pending proposal updated in place' : 'new pending proposal created',
+    };
+  } catch (err: any) {
+    return {
+      markReadError: err?.message ?? String(err),
+      outcome:       'saved_unread',
+      reason:        `proposal saved but Gmail mark-read failed after retries: ${err?.message ?? err}. Next process-now will short-circuit via idempotency.`,
+    };
+  }
+}
+
+// ─── Routers ────────────────────────────────────────────────────────────────
+
+function continueOrEnd(next: string): (s: State) => string {
+  return (s: State) => (s.outcome != null ? END : next);
+}
+
+// ─── Graph builder ──────────────────────────────────────────────────────────
+
+export function buildIngestGraph() {
+  return new StateGraph(IngestState)
+    .addNode('route_email',       routeEmail)
+    .addNode('parse_email',       parseEmail)
+    .addNode('check_idempotency', checkIdempotency)
+    .addNode('submit_proposal',   submitProposal)
+    .addNode('mark_email_read',   markEmailRead)
+    .addEdge(START, 'route_email')
+    .addConditionalEdges('route_email',       continueOrEnd('parse_email'),       ['parse_email',       END])
+    .addConditionalEdges('parse_email',       continueOrEnd('check_idempotency'), ['check_idempotency', END])
+    .addConditionalEdges('check_idempotency', continueOrEnd('submit_proposal'),   ['submit_proposal',   END])
+    .addConditionalEdges('submit_proposal',   continueOrEnd('mark_email_read'),   ['mark_email_read',   END])
+    .addEdge('mark_email_read', END);
+}
+
+// ─── Public entry ──────────────────────────────────────────────────────────
+
+let _compiled: ReturnType<ReturnType<typeof buildIngestGraph>['compile']> | null = null;
+function getCompiledGraph() {
+  if (!_compiled) _compiled = buildIngestGraph().compile();
+  return _compiled;
+}
+
+/**
+ * Run the ingest graph for one email. Returns the terminal outcome.
+ *
+ * Safe to call concurrently — each invocation gets its own state. The Mongo
+ * writes use the emailId as the idempotency key so two concurrent ingests of
+ * the same message produce the same final state (one wins the race, the
+ * other hits `duplicate` or upserts identical fields).
+ */
+export async function runDepositIngestGraph(input: IngestInput): Promise<IngestResult> {
+  const final = await getCompiledGraph().invoke({ input });
+  return {
+    outcome:    final.outcome ?? 'submit_failed',         // terminal-state guard
+    reason:     final.reason  ?? 'no terminal reason set (graph bug)',
+    source:     final.source  ?? undefined,
+    proposalId: final.proposalId ?? undefined,
+  };
+}

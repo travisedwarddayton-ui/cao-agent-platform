@@ -1011,6 +1011,12 @@ body {
     50%      { opacity: 0.35; }
 }
 
+/* Winin poller status dot — pulses while a sweep is in flight. */
+@keyframes wininPollerPulse {
+    0%, 100% { transform: scale(1);   opacity: 1; }
+    50%      { transform: scale(1.6); opacity: 0.4; }
+}
+
 .msg-thoughts {
     margin-bottom: 0.4rem;
     font-size: 0.82rem;

@@ -1,15 +1,29 @@
-// Winin deposit ledger — MongoDB-backed store for deposit reconciliation proposals.
+// Winin deposit ledger — thin API over the customer-centric source of truth
+// (`winin_customers` collection; deposits live as `transactions[]` inside the
+// customer doc). See src/winin/customer-store.ts for the schema.
 //
-// A "deposit proposal" is the unit of work: one customer-facing deposit email →
-// one ledger row. The Winin worker agent (Python, on a dedicated VM) submits
-// proposals via POST; Carlos reviews in the Sportsbook Finance tile; on approval
-// the worker executes the deposit in IWCS via Citrix and records the result.
+// History (2026-05-13): this module used to own its own `winin_deposits`
+// collection. Per Travis's directive, we collapsed to ONE collection with
+// deposits embedded as transactions. Production `winin_deposits` was empty
+// (verified 0 rows), so we skipped the dual-write/migrate path entirely and
+// inverted the writes directly. This file now adapts the old API surface
+// (submitProposal / approveProposal / listProposals / etc.) onto
+// customer-store calls so callers (server.ts routes, the deposit-ingest
+// graph, the Python worker) don't change.
 //
-// All lifecycle transitions are recorded on the document itself — the ledger
-// doubles as the audit trail. No separate event log collection is needed.
+// `WininDepositDoc` and `WininTransaction` are structurally identical — the
+// store functions return transactions as deposit docs without copying.
 
-import type { Collection, Filter } from 'mongodb';
 import { getDb } from '../db/mongo.js';
+import {
+  wininCustomersCol,
+  upsertCustomerWithTransaction,
+  updateTransactionFields,
+  getCustomerByTransactionId,
+  pluckTransaction,
+} from './customer-store.js';
+import type { WininTransaction } from './customer-store.js';
+import type { DepositSource } from './types.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -151,11 +165,18 @@ export interface WininDailySummary {
 }
 
 // ─── Collection accessor ─────────────────────────────────────────────────────
+//
+// `wininDepositsCol` is retained for backwards-compat with callers that still
+// import it (e.g. the legacy CFO-aggregate path before its refactor). It now
+// returns the `winin_customers` collection — readers that aggregate over it
+// must $unwind transactions[]. Direct .find({ status: ... }) patterns from
+// before the refactor no longer work and have been migrated to the
+// listProposals() helper.
 
-export const WININ_DEPOSITS_COLLECTION = 'winin_deposits';
+export const WININ_CUSTOMERS_COLLECTION = 'winin_customers';
 
-export async function wininDepositsCol(): Promise<Collection<WininDepositDoc>> {
-  return (await getDb()).collection<WininDepositDoc>(WININ_DEPOSITS_COLLECTION);
+export async function wininDepositsCol() {
+  return wininCustomersCol();
 }
 
 // ─── Match computation ───────────────────────────────────────────────────────
@@ -232,27 +253,48 @@ function validateProposal(input: WininProposalInput): void {
   }
 }
 
+
+// ─── Source-label inference ──────────────────────────────────────────────────
+//
+// Convert the heterogeneous "source" signals on an inbound proposal
+// (`extracted.source` literal from the parser, or `emailFrom` domain) into the
+// canonical DepositSource label used by the customer-store. Centralized so
+// the parser, the legacy worker path, and the dashboard agree on labels.
+
+function inferDepositSourceFromInput(input: WininProposalInput): DepositSource | null {
+  const s = (input.extracted as any).source as string | undefined;
+  if (s === 'ATH Movil' || s === 'ATH-Móvil') return 'ATH-Móvil';
+  if (s === 'Cash App') return 'Cash App';
+  const from = (input.emailFrom ?? '').toLowerCase();
+  if (from.includes('athmovil'))   return 'ATH-Móvil';
+  if (from.includes('cash.app') || from.includes('square.com')) return 'Cash App';
+  return null;
+}
+
+/** Project a WininTransaction (the embedded form inside a customer doc) back
+ *  into the legacy WininDepositDoc shape callers expect. The two are
+ *  structurally identical — this is a typed cast. */
+function txAsDeposit(t: WininTransaction): WininDepositDoc {
+  return t as unknown as WininDepositDoc;
+}
+
+// ─── Write: submitProposal (autonomous, with IWCS lookup) ────────────────────
+
 /**
  * Submit a new proposal or update an existing one (idempotent on emailId).
- * Returns the full stored document.
  *
- * Re-submitting a proposal for the same emailId while it is already approved/executed/rejected
- * is rejected to prevent accidental re-work. The worker must explicitly reset status first
- * (not supported in API — manual DB op). pending rows can be safely updated.
+ * Re-submitting for the same emailId while it is already executed/failed/
+ * rejected is refused — those states represent completed lifecycle decisions.
+ * pending and approved rows can be re-submitted (the latter happens when an
+ * autonomous re-ingest beats the worker to the execute queue).
  */
 export async function submitProposal(input: WininProposalInput): Promise<WininDepositDoc> {
   validateProposal(input);
 
-  const col = await wininDepositsCol();
   const _id = `winin-${input.emailId}`;
   const now = new Date();
 
-  const existing = await col.findOne({ _id });
-  // In autonomous mode, a fresh ingest can land on an existing 'approved'
-  // row that hasn't been executed yet (the same email re-fetched before
-  // the worker drained the execute queue). Update in place. Terminal
-  // states (executed / failed / rejected) still refuse re-submit so the
-  // audit trail of completed actions is immutable.
+  const existing = pluckTransaction(await getCustomerByTransactionId(_id), _id);
   const RESUBMITTABLE: WininDepositStatus[] = ['pending', 'approved'];
   if (existing && !RESUBMITTABLE.includes(existing.status)) {
     throw new Error(
@@ -268,10 +310,6 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
     promoCode:       input.extracted.promoCode ? input.extracted.promoCode.toUpperCase() : null,
     isFirstDeposit:  Boolean(input.extracted.isFirstDeposit),
     rawMessage:      input.extracted.rawMessage ?? '',
-    // D-005: forward the worker's source label and pre-rendered canonical
-    // Reason verbatim. The UI prefills the editable Note input from
-    // defaultReason; the bot ultimately types whatever ends up in
-    // approvedNote (D3 human-in-the-loop).
     ...(input.extracted.source        ? { source:        input.extracted.source        } : {}),
     ...(input.extracted.defaultReason ? { defaultReason: input.extracted.defaultReason } : {}),
   };
@@ -285,13 +323,10 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
 
   const match = computeMatch(extracted, wallet);
 
-  // Autonomous-mode disposition (per 2026-05-09 architectural directive).
-  // The bot's job is mechanical: copy email amount → paste into IWCS. No
-  // human-in-the-loop on the deposit path; Carlos's surface for the
-  // system is the chat agent. Match → auto-approve; mismatch → auto-
-  // reject. The strict-zero coherence gate (post-deposit, in the worker)
-  // catches any divergence between email_amount and the actual IWCS
-  // balance change, flipping the row to 'failed' if books don't close.
+  // Autonomous-mode disposition (per 2026-05-09 directive). Match →
+  // auto-approve; mismatch → auto-reject; unverified → pending (chat-agent
+  // surface). The strict-zero coherence gate runs post-execute in the
+  // worker, flipping the row to 'failed' if books don't close.
   let status:           WininDepositStatus;
   let approvedAt:       Date | null = null;
   let approvedBy:       string | null = null;
@@ -306,10 +341,6 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
     approvedAt     = now;
     approvedBy     = 'auto';
     approvedAmount = extracted.amount;
-    // Worker pre-renders the canonical Reason in extracted.defaultReason
-    // (D-005). Use it verbatim when present; null otherwise so the
-    // executor falls through to the agent's note-empty branch (which
-    // skips the Reason step rather than typing the wrong string).
     approvedNote   = extracted.defaultReason ?? null;
   } else if (match.overall === 'mismatch') {
     status          = 'rejected';
@@ -317,54 +348,160 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
     rejectedBy      = 'auto';
     rejectionReason = match.notes ?? 'auto: name/phone mismatch';
   } else {
-    // 'unverified' — defensive branch; computeMatch does not currently
-    // produce this, but the type allows it. Treat as pending: leave the
-    // row visible for chat-agent inspection rather than auto-rejecting.
     status = 'pending';
   }
 
-  const doc: WininDepositDoc = existing
-    ? {
-        ...existing,
-        extracted,
-        wallet,
-        match,
-        // A re-submit may flip a previously-pending row to approved or
-        // rejected (e.g. the first ingest landed before IWCS had the
-        // customer; the re-ingest finds them). Update lifecycle fields
-        // so the new disposition takes effect.
-        status,
-        approvedAt, approvedBy, approvedAmount, approvedNote,
-        rejectedAt, rejectedBy, rejectionReason,
-        evidenceScreenshots: input.evidenceScreenshots ?? existing.evidenceScreenshots,
-        updatedAt: now,
-      }
-    : {
-        _id,
-        emailId:              input.emailId,
-        emailFrom:            input.emailFrom,
-        emailSubject:         input.emailSubject ?? '',
-        receivedAt:           coerceDate(input.receivedAt),
-        extracted,
-        wallet,
-        match,
-        status,
-        createdAt:            now,
-        updatedAt:            now,
-        approvedAt,
-        approvedBy,
-        approvedAmount,
-        approvedNote,
-        rejectedAt,
-        rejectedBy,
-        rejectionReason,
-        execution:            null,
-        evidenceScreenshots:  input.evidenceScreenshots ?? [],
-      };
+  // Build the transaction shape. createdAt is preserved on re-submit so the
+  // audit trail's "first seen" is stable; updatedAt advances every write.
+  const transaction: WininTransaction = {
+    _id,
+    emailId:              input.emailId,
+    emailFrom:            input.emailFrom,
+    emailSubject:         input.emailSubject ?? '',
+    receivedAt:           coerceDate(input.receivedAt),
+    extracted,
+    wallet,
+    match,
+    status,
+    createdAt:            existing?.createdAt ?? now,
+    updatedAt:            now,
+    approvedAt:           approvedAt   ?? existing?.approvedAt   ?? null,
+    approvedBy:           approvedBy   ?? existing?.approvedBy   ?? null,
+    approvedAmount:       approvedAmount ?? existing?.approvedAmount ?? null,
+    approvedNote:         approvedNote ?? existing?.approvedNote ?? null,
+    rejectedAt:           rejectedAt   ?? existing?.rejectedAt   ?? null,
+    rejectedBy:           rejectedBy   ?? existing?.rejectedBy   ?? null,
+    rejectionReason:      rejectionReason ?? existing?.rejectionReason ?? null,
+    execution:            existing?.execution ?? null,
+    evidenceScreenshots:  input.evidenceScreenshots ?? existing?.evidenceScreenshots ?? [],
+    // Audit: preserve any existing trail and append the new state transition.
+    // On a fresh insert, this is the first entry. On a re-submit (existing
+    // row in pending/approved), the trail captures the autonomous re-decision.
+    audit: [
+      ...(existing?.audit ?? []),
+      {
+        at:         now,
+        by:         'system',
+        fromStatus: existing?.status ?? null,
+        toStatus:   status,
+        reasonCode: match.overall === 'match'    ? 'autonomous_match_approved'
+                   : match.overall === 'mismatch' ? 'autonomous_mismatch_rejected'
+                   :                                'ingested',
+        note:       match.overall === 'mismatch' ? rejectionReason : approvedNote,
+      },
+    ],
+    ...(existing?.confirmationEmail ? { confirmationEmail: existing.confirmationEmail } : {}),
+  };
 
-  await col.replaceOne({ _id }, doc, { upsert: true });
-  return doc;
+  const source = inferDepositSourceFromInput(input);
+  if (!source) {
+    throw new Error(`submitProposal: cannot infer DepositSource from input (extracted.source=${(input.extracted as any).source}, from=${input.emailFrom})`);
+  }
+  await upsertCustomerWithTransaction({
+    phone:        extracted.phone,
+    customerName: extracted.customerName,
+    source,
+    transaction,
+  });
+
+  return txAsDeposit(transaction);
 }
+
+// ─── Write: submitProposalAwaitingLookup (deferred-lookup, from email parser) ─
+
+/**
+ * Land a proposal whose IWCS wallet lookup hasn't been performed yet.
+ * Status is always 'pending'; match.overall='unverified'. Re-submitting a
+ * pending row updates extracted/wallet/match in place. Refuses any other
+ * status — those states have a real lifecycle decision recorded.
+ */
+export async function submitProposalAwaitingLookup(input: WininProposalInput): Promise<WininDepositDoc> {
+  validateProposal(input);
+
+  const _id = `winin-${input.emailId}`;
+  const now = new Date();
+
+  const existing = pluckTransaction(await getCustomerByTransactionId(_id), _id);
+  if (existing && existing.status !== 'pending') {
+    throw new Error(
+      `Cannot re-submit awaiting-lookup proposal ${_id}: it is already in status "${existing.status}". ` +
+      `Use submitProposal (with a real wallet lookup) instead.`,
+    );
+  }
+
+  const extracted: WininExtractedFields = {
+    customerName:    input.extracted.customerName.trim(),
+    phone:           input.extracted.phone,
+    amount:          round2(input.extracted.amount),
+    promoCode:       input.extracted.promoCode ? input.extracted.promoCode.toUpperCase() : null,
+    isFirstDeposit:  Boolean(input.extracted.isFirstDeposit),
+    rawMessage:      input.extracted.rawMessage ?? '',
+    ...(input.extracted.source        ? { source:        input.extracted.source        } : {}),
+    ...(input.extracted.defaultReason ? { defaultReason: input.extracted.defaultReason } : {}),
+  };
+
+  const wallet: WininWalletLookup = {
+    phone:       input.extracted.phone,
+    customer:    null,
+    balance:     null,
+    lookedUpAt:  now,
+  };
+  const match: WininMatch = {
+    overall:    'unverified',
+    nameMatch:  false,
+    phoneFound: false,
+    notes:      'IWCS lookup deferred — proposal awaiting human review or Citrix-worker activation',
+  };
+
+  const transaction: WininTransaction = {
+    _id,
+    emailId:              input.emailId,
+    emailFrom:            input.emailFrom,
+    emailSubject:         input.emailSubject ?? '',
+    receivedAt:           coerceDate(input.receivedAt),
+    extracted,
+    wallet,
+    match,
+    status:               'pending',
+    createdAt:            existing?.createdAt ?? now,
+    updatedAt:            now,
+    approvedAt:           null,
+    approvedBy:           null,
+    approvedAmount:       null,
+    approvedNote:         null,
+    rejectedAt:           null,
+    rejectedBy:           null,
+    rejectionReason:      null,
+    execution:            null,
+    evidenceScreenshots:  input.evidenceScreenshots ?? existing?.evidenceScreenshots ?? [],
+    audit: [
+      ...(existing?.audit ?? []),
+      {
+        at:         now,
+        by:         'system',
+        fromStatus: existing?.status ?? null,
+        toStatus:   'pending',
+        reasonCode: 'ingested_awaiting_lookup',
+        note:       'IWCS lookup deferred — awaiting human review or Citrix worker',
+      },
+    ],
+  };
+
+  const source = inferDepositSourceFromInput(input);
+  if (!source) {
+    throw new Error(`submitProposalAwaitingLookup: cannot infer DepositSource (extracted.source=${(input.extracted as any).source}, from=${input.emailFrom})`);
+  }
+  await upsertCustomerWithTransaction({
+    phone:        extracted.phone,
+    customerName: extracted.customerName,
+    source,
+    transaction,
+  });
+
+  return txAsDeposit(transaction);
+}
+
+// ─── Lifecycle transitions ───────────────────────────────────────────────────
 
 export async function approveProposal(
   id: string,
@@ -372,17 +509,12 @@ export async function approveProposal(
   approvedAmount: number | null = null,
   approvedNote:   string | null = null,
 ): Promise<WininDepositDoc> {
-  // approvedAmount === null means "use extracted.amount as-is" (the happy path).
-  // A non-null value means Carlos overrode the deposit amount in the ledger UI
-  // before clicking Approve — the worker must use this on execute.
   if (approvedAmount !== null) {
     if (!isFinite(approvedAmount) || approvedAmount <= 0) {
       throw new Error(`approvedAmount must be a positive finite number, got ${approvedAmount}`);
     }
     approvedAmount = round2(approvedAmount);
   }
-  // approvedNote is the text Carlos will have pasted into IWCS's deposit-note
-  // field. Free text; trim whitespace. Empty string → treat as null.
   if (approvedNote !== null) {
     approvedNote = approvedNote.trim();
     if (approvedNote.length === 0) approvedNote = null;
@@ -390,26 +522,34 @@ export async function approveProposal(
       throw new Error(`approvedNote exceeds 500 char limit (got ${approvedNote.length})`);
     }
   }
-  const col = await wininDepositsCol();
   const now = new Date();
-  const result = await col.findOneAndUpdate(
-    { _id: id, status: 'pending' },
-    { $set: {
-        status:         'approved',
-        approvedAt:     now,
-        approvedBy,
-        approvedAmount,
-        approvedNote,
-        updatedAt:      now,
-      } },
-    { returnDocument: 'after' },
+  // Atomic precondition: only approve if status is pending. The audit row
+  // is pushed in the SAME atomic update — no observer window where the
+  // transaction is 'approved' without its matching audit entry.
+  const customer = await updateTransactionFields(
+    id,
+    { status: 'approved', approvedAt: now, approvedBy, approvedAmount, approvedNote, updatedAt: now },
+    {
+      requireStatus: 'pending',
+      audit: {
+        at:         now,
+        by:         approvedBy,
+        fromStatus: 'pending',
+        toStatus:   'approved',
+        reasonCode: 'approved_by_operator',
+        note:       approvedNote,
+      },
+    },
   );
-  if (!result) {
-    const existing = await col.findOne({ _id: id });
-    if (!existing) throw new Error(`Deposit ${id} not found`);
-    throw new Error(`Deposit ${id} cannot be approved — status is "${existing.status}"`);
+  if (!customer) {
+    // Disambiguate: not-found vs wrong-status.
+    const c = await getCustomerByTransactionId(id);
+    const tx = pluckTransaction(c, id);
+    if (!tx) throw new Error(`Deposit ${id} not found`);
+    throw new Error(`Deposit ${id} cannot be approved — status is "${tx.status}"`);
   }
-  return result;
+  const tx = pluckTransaction(customer, id);
+  return txAsDeposit(tx!);
 }
 
 export async function rejectProposal(
@@ -417,29 +557,49 @@ export async function rejectProposal(
   rejectedBy: string,
   reason: string | null = null,
 ): Promise<WininDepositDoc> {
-  const col = await wininDepositsCol();
   const now = new Date();
-  const result = await col.findOneAndUpdate(
-    { _id: id, status: { $in: ['pending', 'approved'] } },   // allow rejecting a mistakenly-approved row before execution
-    { $set: { status: 'rejected', rejectedAt: now, rejectedBy, rejectionReason: reason, updatedAt: now } },
-    { returnDocument: 'after' },
+  // Read the current status so the audit row's fromStatus is accurate.
+  // updateTransactionFields permits both pending and approved → rejected.
+  const before = pluckTransaction(await getCustomerByTransactionId(id), id);
+  const customer = await updateTransactionFields(
+    id,
+    { status: 'rejected', rejectedAt: now, rejectedBy, rejectionReason: reason, updatedAt: now },
+    {
+      requireStatus: ['pending', 'approved'],
+      audit: {
+        at:         now,
+        by:         rejectedBy,
+        fromStatus: before?.status ?? null,
+        toStatus:   'rejected',
+        reasonCode: 'rejected_by_operator',
+        note:       reason,
+      },
+    },
   );
-  if (!result) {
-    const existing = await col.findOne({ _id: id });
-    if (!existing) throw new Error(`Deposit ${id} not found`);
-    throw new Error(`Deposit ${id} cannot be rejected — status is "${existing.status}"`);
+  if (!customer) {
+    const c = await getCustomerByTransactionId(id);
+    const tx = pluckTransaction(c, id);
+    if (!tx) throw new Error(`Deposit ${id} not found`);
+    throw new Error(`Deposit ${id} cannot be rejected — status is "${tx.status}"`);
   }
-  return result;
+  const tx = pluckTransaction(customer, id);
+  return txAsDeposit(tx!);
 }
 
-/** Record the worker's execution result. Transitions approved → executed (or failed). */
+/** Record the worker's execution result. Transitions approved → executed
+ *  (or failed, except voucher-only failures which stay executed because the
+ *  customer's cash did land — see the existing comments below).
+ *
+ *  `actor` defaults to 'system' for the legacy HTTP-callback path; the new
+ *  deposit-graph `write_customer_audit` node passes `'graph:<runId>'` so
+ *  the audit trail names the actual writer. */
 export async function recordExecution(
   id: string,
   result: Omit<WininExecutionResult, 'executedAt'> & { executedAt?: Date | string },
+  actor: string = 'system',
 ): Promise<WininDepositDoc> {
   if (!result.txId) throw new Error('execution.txId is required');
 
-  const col = await wininDepositsCol();
   const now = new Date();
   const execution: WininExecutionResult = {
     txId:                result.txId,
@@ -450,29 +610,38 @@ export async function recordExecution(
     evidenceScreenshot:  result.evidenceScreenshot ?? null,
     error:               result.error ?? null,
   };
-  // A deposit that POSTED but had its voucher fail is NOT a failed
-  // deposit — the customer's cash landed in their wallet; only the
-  // FTDM voucher needs manual issuance. The orchestrator surfaces
-  // this case by prefixing the error with "[voucher]". Treat such
-  // rows as 'executed' so the operator's source-of-truth matches
-  // the financial reality (customer was funded). Anything else with
-  // a non-empty error is a real deposit failure.
+  // Voucher-only failures: customer's cash landed; only the FTDM voucher
+  // needs manual issuance. Still 'executed' from a money-movement perspective.
   const isVoucherOnlyError =
     typeof execution.error === 'string' && execution.error.startsWith('[voucher]');
   const finalStatus: WininDepositStatus =
     execution.error && !isVoucherOnlyError ? 'failed' : 'executed';
 
-  const updated = await col.findOneAndUpdate(
-    { _id: id, status: 'approved' },
-    { $set: { status: finalStatus, execution, updatedAt: now } },
-    { returnDocument: 'after' },
+  const customer = await updateTransactionFields(
+    id,
+    { status: finalStatus, execution, updatedAt: now },
+    {
+      requireStatus: 'approved',
+      audit: {
+        at:            now,
+        by:            actor,
+        fromStatus:    'approved',
+        toStatus:      finalStatus,
+        reasonCode:    finalStatus === 'failed' ? 'iwcs_execution_failed' : 'iwcs_execution_saved',
+        ledgerRef:     execution.txId,
+        screenshotUri: execution.evidenceScreenshot,
+        note:          execution.error,
+      },
+    },
   );
-  if (!updated) {
-    const existing = await col.findOne({ _id: id });
-    if (!existing) throw new Error(`Deposit ${id} not found`);
-    throw new Error(`Deposit ${id} cannot record execution — status is "${existing.status}", must be "approved"`);
+  if (!customer) {
+    const c = await getCustomerByTransactionId(id);
+    const tx = pluckTransaction(c, id);
+    if (!tx) throw new Error(`Deposit ${id} not found`);
+    throw new Error(`Deposit ${id} cannot record execution — status is "${tx.status}", must be "approved"`);
   }
-  return updated;
+  const tx = pluckTransaction(customer, id);
+  return txAsDeposit(tx!);
 }
 
 // ─── Read operations ─────────────────────────────────────────────────────────
@@ -480,42 +649,62 @@ export async function recordExecution(
 export interface ListProposalsOpts {
   status?:     WininDepositStatus | WininDepositStatus[];
   limit?:      number;
-  sinceDate?:  Date;       // filter by createdAt >= sinceDate
-  untilDate?:  Date;       // filter by createdAt < untilDate
+  sinceDate?:  Date;       // filter by transaction createdAt >= sinceDate
+  untilDate?:  Date;       // filter by transaction createdAt < untilDate
   minAmount?:  number;
   phone?:      string;     // exact digits match
 }
 
+/** List transactions across all customers, projected as legacy deposit docs.
+ *  Uses an aggregation pipeline: $unwind transactions → $match → $sort →
+ *  $limit. The per-customer index on identity.phone covers the phone filter;
+ *  the multikey index on transactions.status + updatedAt covers the rest. */
 export async function listProposals(opts: ListProposalsOpts = {}): Promise<WininDepositDoc[]> {
-  const col = await wininDepositsCol();
-  const filter: Filter<WininDepositDoc> = {};
+  const col = await wininCustomersCol();
+
+  // Outer $match narrows by customer-doc fields BEFORE unwinding — keeps the
+  // pipeline cheap when filtering by phone.
+  const outerMatch: any = {};
+  if (opts.phone) outerMatch['identity.phone'] = opts.phone;
+
+  // Inner $match narrows by transaction-level fields AFTER unwinding.
+  const innerMatch: any = {};
   if (opts.status) {
-    filter.status = Array.isArray(opts.status) ? { $in: opts.status } : opts.status;
+    innerMatch['transactions.status'] = Array.isArray(opts.status) ? { $in: opts.status } : opts.status;
   }
   if (opts.sinceDate || opts.untilDate) {
-    filter.createdAt = {};
-    if (opts.sinceDate) (filter.createdAt as any).$gte = opts.sinceDate;
-    if (opts.untilDate) (filter.createdAt as any).$lt = opts.untilDate;
+    innerMatch['transactions.createdAt'] = {};
+    if (opts.sinceDate) innerMatch['transactions.createdAt'].$gte = opts.sinceDate;
+    if (opts.untilDate) innerMatch['transactions.createdAt'].$lt  = opts.untilDate;
   }
   if (opts.minAmount !== undefined) {
-    filter['extracted.amount'] = { $gte: opts.minAmount } as any;
+    innerMatch['transactions.extracted.amount'] = { $gte: opts.minAmount };
   }
   if (opts.phone) {
-    filter['extracted.phone'] = opts.phone as any;
+    innerMatch['transactions.extracted.phone'] = opts.phone;
   }
-  return col.find(filter).sort({ createdAt: -1 }).limit(opts.limit ?? 200).toArray();
+
+  const pipeline: any[] = [];
+  if (Object.keys(outerMatch).length) pipeline.push({ $match: outerMatch });
+  pipeline.push({ $unwind: '$transactions' });
+  if (Object.keys(innerMatch).length) pipeline.push({ $match: innerMatch });
+  pipeline.push({ $replaceRoot: { newRoot: '$transactions' } });
+  pipeline.push({ $sort: { createdAt: -1 } });
+  pipeline.push({ $limit: opts.limit ?? 200 });
+
+  const rows = await col.aggregate(pipeline).toArray();
+  return rows as unknown as WininDepositDoc[];
 }
 
 export async function getProposal(id: string): Promise<WininDepositDoc | null> {
-  const col = await wininDepositsCol();
-  return col.findOne({ _id: id });
+  const customer = await getCustomerByTransactionId(id);
+  const tx = pluckTransaction(customer, id);
+  return tx ? txAsDeposit(tx) : null;
 }
 
-/**
- * Daily summary scoped to calendar day in the server's timezone.
- * Used by the Finance agent's orient context so the first message lands with
- * a populated ledger snapshot instead of requiring a tool call round-trip.
- */
+/** Daily summary scoped to calendar day in the server's timezone.
+ *  Used by the Finance agent's orient context so the first message lands
+ *  with a populated ledger snapshot. */
 export async function summarizeDay(day: Date = new Date()): Promise<WininDailySummary> {
   const startOfDay = new Date(day);
   startOfDay.setHours(0, 0, 0, 0);

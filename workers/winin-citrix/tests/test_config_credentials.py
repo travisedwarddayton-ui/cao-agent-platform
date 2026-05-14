@@ -14,12 +14,9 @@ from winin_worker.config import Config, ConfigError
 
 
 _BASE_ENV = {
-    "CAO_BASE_URL":       "https://cao.example.com",
-    "WININ_WORKER_TOKEN": "secret",
-    "STOREFRONT_URL":     "http://10.101.116.41",
+    "STOREFRONT_URL":      "http://10.101.116.41",
     "STOREFRONT_USERNAME": "iwcs_bot",
     "STOREFRONT_PASSWORD": "iwcs_pass",
-    "WININ_EMAIL_SOURCE": "http",
 }
 
 

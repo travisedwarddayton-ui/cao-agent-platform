@@ -40,19 +40,31 @@ export interface RouteResult {
 const ROUTES: Array<{ source: DepositSource; match: (from: string) => boolean }> = [
   {
     source: 'ATH-Móvil',
-    // ATH-Móvil sender addresses observed from Carlos's description in
-    // findings.md (G-5 unverified — actual .eml samples will tighten
-    // this regex). Evertec operates the ATH network.
+    // VERIFIED 2026-05-13 against live `accounting@wininpr.com` inbox:
+    //   `ATH Movil <info@notifications.evertecinc.com>`
+    //   `"ATH Móvil" <info@notifications.evertecinc.com>`
+    // The earlier `@evertec.com` regex was inferred from voice-memo
+    // description and missed the real `notifications.evertecinc.com`
+    // subdomain on the slightly different parent `evertecinc.com`.
+    // We accept any `*.evertecinc.com` or `evertecinc.com` plus the
+    // legacy `athmovil.com` / `evertec.com` patterns for safety.
+    // Anchored on `$` (after normalizeFrom strips the display name)
+    // so the phishing class `evertecinc.com.evil-phisher.ru` does NOT
+    // match.
     match: (from) =>
-      /@athmovil\.com$/i.test(from) || /@evertec\.com$/i.test(from),
+         /@athmovil\.com$/i.test(from)
+      || /@(?:[\w-]+\.)*evertecinc\.com$/i.test(from)
+      || /@(?:[\w-]+\.)*evertec\.com$/i.test(from),
   },
   {
     source: 'Cash App',
-    // Cash App is operated by Block / Square. Senders observed in the
-    // wild are `cash@square.com`, `noreply@cash.app`. Same G-5 caveat
-    // applies — tighten on real samples.
+    // Cash App / Block / Square — no real-header verification yet
+    // (no Cash App fixture in the inbox as of 2026-05-13). Same defensive
+    // anchoring as ATH-Móvil.
     match: (from) =>
-      /@cash\.app$/i.test(from) || /@square\.com$/i.test(from),
+         /@(?:[\w-]+\.)*cash\.app$/i.test(from)
+      || /@(?:[\w-]+\.)*square\.com$/i.test(from)
+      || /@(?:[\w-]+\.)*squareup\.com$/i.test(from),
   },
 ];
 
@@ -82,6 +94,6 @@ export function routeDepositEmail(email: DepositEmail): RouteResult {
   return {
     source:     null,
     quarantine: 'unknown_sender',
-    reason:     `From: "${from}" matched no known payment source (expected @athmovil.com / @evertec.* / @cash.app / @square.com)`,
+    reason:     `From: "${from}" matched no known payment source (expected *.evertecinc.com / *.athmovil.com / *.cash.app / *.square[up].com)`,
   };
 }
