@@ -1228,6 +1228,257 @@ def iwcs_tile_probe(
     return IwcsTileProbeResponse(**out)
 
 
+# ─── /ica-launch-test — full Citrix Workspace handoff under Xvfb ────────────
+#
+# StoreFront serves an application/x-ica file when the Open action fires.
+# Headless Chromium can't consume that natively. The Linux Citrix Workspace
+# App (installed at /opt/Citrix/ICAClient/) IS the consumer — it speaks the
+# ICA protocol to the Citrix server's port 1494/2598 and renders the
+# published Chrome into an X display. We run Xvfb on :99 for that display
+# so the whole thing is headless on the VM.
+#
+# Flow:
+#   1. StoreFront login (proven by /dispatcher-login)
+#   2. Intercept the /Resources/LaunchIca/*.ica response body, save it
+#      to /tmp/winin-worker/launch.ica
+#   3. Spawn `DISPLAY=:99 wfica /tmp/.../launch.ica` as a subprocess
+#   4. Poll Xvfb screenshots until a Chrome window appears (or timeout)
+#   5. Return the final Xvfb screenshot + wfica stderr/stdout snippets
+#
+# IWCS credentials (c.devarona/Natasha5995!) are NOT typed here — that's
+# the next endpoint's job. This endpoint just proves the .ica handoff.
+
+class IcaLaunchTestResponse(BaseModel):
+    ica_captured:       bool
+    ica_size_bytes:     int
+    wfica_spawned:      bool
+    wfica_pid:          Optional[int]
+    xvfb_window_count:  int            # how many X windows wfica + children produced
+    xvfb_screenshot:    Optional[str]  # base64 PNG of :99 after wait
+    wfica_stderr_tail:  Optional[str]  # last few lines of wfica stderr (diagnostic)
+    error:              Optional[str]
+
+
+@app.post("/ica-launch-test", response_model=IcaLaunchTestResponse)
+def ica_launch_test(
+    authorization: Optional[str] = Header(default=None),
+) -> IcaLaunchTestResponse:
+    """End-to-end test: StoreFront login → capture .ica → spawn wfica
+    on Xvfb :99 → screenshot the rendered Citrix session.
+
+    Does NOT type IWCS credentials. That's a separate endpoint. This is
+    purely the architecture proof: does the Linux Workspace App actually
+    consume Winin's .ica and render the published Chrome on our display?"""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+    cfg = _get_config()
+    target_url = f"{cfg.storefront_url}{cfg.storefront_store_path}/?clientDetection=false"
+
+    # Stage area for the .ica + wfica logs
+    import os as _os
+    import subprocess
+    import base64
+    stage_dir = "/var/lib/winin-worker/ica"
+    _os.makedirs(stage_dir, exist_ok=True)
+    ica_path     = f"{stage_dir}/launch.ica"
+    wfica_stderr = f"{stage_dir}/wfica.stderr"
+    wfica_stdout = f"{stage_dir}/wfica.stdout"
+
+    # Kill any previous wfica so we start clean. Each /ica-launch-test
+    # call should produce a fresh window for inspection.
+    subprocess.run(["pkill", "-f", "wfica"], check=False, capture_output=True)
+    # Also wipe AuthManagerDaemon / ServiceRecord state that wfica may
+    # have stale-cached from a prior test.
+    subprocess.run(["pkill", "-f", "AuthManagerDaemon"], check=False, capture_output=True)
+
+    def _do() -> dict:
+        from playwright.sync_api import sync_playwright
+        pw = sync_playwright().start()
+        try:
+            browser = pw.chromium.launch(headless=cfg.citrix_headless)
+            try:
+                context = browser.new_context(
+                    ignore_https_errors=cfg.storefront_insecure,
+                    user_agent=(
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                        "Version/17.0 Safari/605.1.15"
+                    ),
+                    accept_downloads=True,
+                )
+                context.add_cookies([
+                    {"name": "CtxsClientDetectionDone", "value": "true", "url": cfg.storefront_url},
+                    {"name": "CtxsHasUpgradeBeenShown", "value": "true", "url": cfg.storefront_url},
+                ])
+
+                page = context.new_page()
+                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+
+                # ── StoreFront login (one-shot) ──
+                page.wait_for_selector("input#username", state="visible", timeout=15_000)
+                page.fill("input#username", cfg.storefront_user)
+                page.fill("input#password", cfg.storefront_pass)
+                page.locator("text=Log On").first.click()
+
+                try:
+                    page.wait_for_function(
+                        "() => !document.querySelector('input#password') || !document.querySelector('input#password').offsetParent",
+                        timeout=15_000,
+                    )
+                except Exception:
+                    pass
+                try:
+                    not_now = page.locator("text=Not Now").first
+                    if not_now.is_visible(timeout=3_000):
+                        not_now.click()
+                        page.wait_for_timeout(2_000)
+                except Exception:
+                    pass
+
+                # ── Click PR-ST-IWCS → expand the panel ──
+                page.wait_for_selector("text=PR-ST-IWCS", state="visible", timeout=15_000)
+                page.locator("text=PR-ST-IWCS").first.click()
+                page.wait_for_selector("text=Open", state="visible", timeout=5_000)
+
+                # ── The .ica response has Content-Type application/x-ica, which
+                # Chromium treats as a *download* — the body is streamed to the
+                # download manager rather than being retained on the network
+                # response, so resp.body() fails with "No resource with given
+                # identifier found". Use the download event instead.
+                ica_path_tmp = "/var/lib/winin-worker/ica/launch.ica"
+                _os.makedirs(_os.path.dirname(ica_path_tmp), exist_ok=True)
+                ica_url: Optional[str] = None
+                ica_size: int = 0
+                try:
+                    with page.expect_download(timeout=20_000) as dl_info:
+                        page.locator("text=Open").first.click()
+                    dl = dl_info.value
+                    ica_url = dl.url
+                    # save_as moves the temp file to the requested path. This
+                    # blocks until the download is complete.
+                    dl.save_as(ica_path_tmp)
+                    ica_size = _os.path.getsize(ica_path_tmp)
+                    log.info("ica-launch-test: download saved %s (%d bytes) from %s",
+                             ica_path_tmp, ica_size, ica_url[:120])
+                except Exception as err:
+                    log.warning("ica-launch-test: expect_download failed: %s", err)
+
+                return {
+                    "ica_path": ica_path_tmp if ica_size > 0 else None,
+                    "ica_url":  ica_url,
+                    "ica_size": ica_size,
+                }
+            finally:
+                browser.close()
+        finally:
+            pw.stop()
+
+    try:
+        out = _pw_call(_do)
+    except Exception as err:
+        log.exception("ica-launch-test: capture phase failed")
+        raise HTTPException(status_code=500, detail=f"capture failure: {err}") from err
+
+    ica_path_dl = out.get("ica_path")
+    ica_size    = int(out.get("ica_size") or 0)
+    if not ica_path_dl or ica_size == 0:
+        return IcaLaunchTestResponse(
+            ica_captured=False, ica_size_bytes=0,
+            wfica_spawned=False, wfica_pid=None,
+            xvfb_window_count=0, xvfb_screenshot=None,
+            wfica_stderr_tail=None,
+            error="StoreFront fired the .ica response but Playwright captured no download (check expect_download timeout / accept_downloads)",
+        )
+    # If the download landed at a different path than ica_path, copy it over.
+    if ica_path_dl != ica_path:
+        try:
+            import shutil
+            shutil.copyfile(ica_path_dl, ica_path)
+        except Exception as err:
+            log.warning("ica-launch-test: copy %s -> %s failed: %s", ica_path_dl, ica_path, err)
+
+    # ── Spawn wfica under DISPLAY=:99 (detached so it survives the request) ──
+    # systemd's ProtectHome=true hides /home/winin from us, so we redirect
+    # wfica's HOME to /var/lib/winin-worker (which is in ReadWritePaths).
+    # Otherwise wfica fails trying to create ~/.ICAClient and ~/.cache.
+    env = _os.environ.copy()
+    env["DISPLAY"] = ":99"
+    env["ICAROOT"] = "/opt/Citrix/ICAClient"
+    env["HOME"]    = "/var/lib/winin-worker"
+    _os.makedirs("/var/lib/winin-worker/.ICAClient", exist_ok=True)
+    _os.makedirs("/var/lib/winin-worker/.cache", exist_ok=True)
+    try:
+        proc = subprocess.Popen(
+            ["/opt/Citrix/ICAClient/wfica", ica_path],
+            env=env,
+            stdout=open(wfica_stdout, "wb"),
+            stderr=open(wfica_stderr, "wb"),
+            start_new_session=True,
+        )
+        wfica_pid = proc.pid
+    except Exception as err:
+        return IcaLaunchTestResponse(
+            ica_captured=True, ica_size_bytes=ica_size,
+            wfica_spawned=False, wfica_pid=None,
+            xvfb_window_count=0, xvfb_screenshot=None,
+            wfica_stderr_tail=None,
+            error=f"wfica spawn failed: {err}",
+        )
+
+    # ── Poll for Chrome window appearance, up to 45s ──
+    import time as _time
+    deadline = _time.time() + 45
+    window_count = 0
+    while _time.time() < deadline:
+        try:
+            # xwininfo -tree -root | grep "0x" lists every window. After
+            # wfica connects and the published Chrome opens, we expect
+            # several non-Xvfb-root windows to appear.
+            r = subprocess.run(
+                ["xwininfo", "-display", ":99", "-tree", "-root"],
+                capture_output=True, text=True, timeout=5,
+            )
+            window_count = r.stdout.count(": (\"")  # each named window has `: ("name" "class")`
+            if window_count >= 1:
+                break
+        except Exception:
+            pass
+        _time.sleep(2)
+
+    # Take the Xvfb screenshot
+    shot_path = f"{stage_dir}/xvfb.png"
+    try:
+        subprocess.run(
+            ["import", "-display", ":99", "-window", "root", shot_path],
+            check=True, timeout=10,
+        )
+        with open(shot_path, "rb") as f:
+            shot_b64 = base64.b64encode(f.read()).decode("ascii")
+    except Exception as err:
+        shot_b64 = None
+        log.warning("ica-launch-test: screenshot failed: %s", err)
+
+    # Tail of wfica stderr (most likely place to see ICA protocol errors)
+    stderr_tail = None
+    try:
+        with open(wfica_stderr, "rb") as f:
+            data = f.read()[-2000:]
+            stderr_tail = data.decode("utf-8", errors="replace")
+    except Exception:
+        pass
+
+    return IcaLaunchTestResponse(
+        ica_captured=True,
+        ica_size_bytes=ica_size,
+        wfica_spawned=True,
+        wfica_pid=wfica_pid,
+        xvfb_window_count=window_count,
+        xvfb_screenshot=shot_b64,
+        wfica_stderr_tail=stderr_tail,
+        error=None,
+    )
+
+
 # ─── ConfigError surfacing ───────────────────────────────────────────────────
 
 @app.exception_handler(ConfigError)
