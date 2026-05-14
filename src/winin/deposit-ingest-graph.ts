@@ -61,7 +61,7 @@ import { routeDepositEmail } from './source-router.js';
 import { parseDepositEmail } from './parser.js';
 import { getProposal, submitProposal, submitProposalAwaitingLookup } from './store.js';
 import { retryWithBackoff } from './retry.js';
-import { verifyCustomerWithSelfHeal } from './iwcs-driver.js';
+import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall, isAuthLatchTrippedSignature } from './iwcs-driver.js';
 import type { ParseResult } from './parser.js';
 import type { DepositSource } from './types.js';
 import type { WalletReceipt } from './iwcs-driver.js';
@@ -263,18 +263,35 @@ async function verifyCustomerAtIngest(s: State): Promise<Partial<State>> {
     // (Playwright timeout on the IWCS #username locator), it auto-triggers
     // /iwcs-full-login and retries the verify ONCE. Other failure modes
     // (network, generic 500) flow through to the existing 3× backoff retry.
+    //
+    // Fast-fail on the AuthFailureLatch — the sidecar's one-strike-and-
+    // disable safety mechanism. When tripped, every retry returns the
+    // same 503; retrying 3× wastes ~90s per email and stalls the
+    // poller. shouldRetryIwcsCall returns false on that signature so
+    // we surface immediately.
     const receipt = await retryWithBackoff(
       () => verifyCustomerWithSelfHeal(phone),
-      { attempts: 3, backoffMs: 500, backoffFactor: 2.5, label: `verify_customer_at_ingest ${phone}` },
+      {
+        attempts:     3,
+        backoffMs:    500,
+        backoffFactor:2.5,
+        label:        `verify_customer_at_ingest ${phone}`,
+        shouldRetry:  shouldRetryIwcsCall,
+      },
     );
     return { walletLookup: receipt, walletLookupError: null };
   } catch (err: any) {
     // Sidecar unreachable, NotImplementedDriver, timeout, etc. Don't fail
     // the graph — the proposal still gets created with wallet=null and
     // the Approve flow's own verify_customer node will retry the lookup.
+    //
+    // Tag latch state explicitly so the dashboard can surface it
+    // distinctly from generic sidecar failures.
+    const msg = err?.message ?? String(err);
+    const prefix = isAuthLatchTrippedSignature(err) ? '[AUTH_LATCH_TRIPPED] ' : '';
     return {
       walletLookup:      null,
-      walletLookupError: err?.message ?? String(err),
+      walletLookupError: `${prefix}${msg}`,
     };
   }
 }

@@ -42,7 +42,7 @@
 //     postedAt) so a wrong match can be diagnosed and rolled back.
 
 import { Annotation, StateGraph, START, END } from '@langchain/langgraph';
-import { listRecentDeposits } from './iwcs-driver.js';
+import { listRecentDeposits, isAuthLatchTrippedSignature } from './iwcs-driver.js';
 import type { IwcsDepositRecord } from './iwcs-driver.js';
 import { listProposals } from './store.js';
 import { updateTransactionFields, getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
@@ -168,14 +168,18 @@ async function pullIwcsState(s: State): Promise<Partial<State>> {
       asOf:                receipt.asOf,
     };
   } catch (err: any) {
-    // Sidecar unreachable / logged out / 5xx. Treat as no-data and
-    // emit a clean summary with the error stashed so the dashboard
-    // can surface "reconciliation skipped: <reason>" instead of a
-    // silent failure.
+    // Sidecar unreachable / logged out / latch tripped / 5xx. Treat as
+    // no-data and emit a clean summary with the error stashed.
+    //
+    // Tag latch state explicitly so the dashboard's reconcile-status
+    // subtitle can surface "auth latch tripped — sidecar restart needed"
+    // distinct from generic sidecar errors.
+    const msg = err?.message ?? String(err);
+    const prefix = isAuthLatchTrippedSignature(err) ? '[AUTH_LATCH_TRIPPED] ' : '';
     return {
       iwcsDeposits:        [],
       endpointImplemented: false,
-      sidecarError:        err?.message ?? String(err),
+      sidecarError:        `${prefix}${msg}`,
       asOf:                new Date().toISOString(),
     };
   }

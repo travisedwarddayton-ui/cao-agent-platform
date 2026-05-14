@@ -14,7 +14,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { IwcsDriver, WalletReceipt, IwcsFullLoginReceipt } from '../src/winin/iwcs-driver.js';
-import { verifyCustomerWithSelfHeal, isLoggedOutSignature } from '../src/winin/iwcs-driver.js';
+import { verifyCustomerWithSelfHeal, isLoggedOutSignature, isAuthLatchTrippedSignature, shouldRetryIwcsCall } from '../src/winin/iwcs-driver.js';
 
 // The wrapper accepts an injected driver (default = resolveIwcsDriver())
 // so we don't need vi.mock acrobatics — just hand in a fake.
@@ -65,6 +65,10 @@ const loggedOutError = new Error(
 
 const genericError = new Error('ECONNREFUSED 10.128.0.2:8080');
 
+const authLatchError = new Error(
+  'sidecar /verify: HTTP 503 {"detail":"auth_failure_latch_tripped at 2026-05-14T19:18:15Z: iwcs-full-login: StoreFront phase: Error: It looks like you are using Playwright Sync API inside the asyncio loop."}',
+);
+
 beforeEach(() => {
   vi.mocked(mockDriver.verifyCustomer).mockReset();
   vi.mocked(mockDriver.iwcsFullLogin).mockReset();
@@ -94,6 +98,39 @@ describe('isLoggedOutSignature', () => {
   it('does NOT match undefined / null', () => {
     expect(isLoggedOutSignature(undefined)).toBe(false);
     expect(isLoggedOutSignature(null)).toBe(false);
+  });
+});
+
+// ─── isAuthLatchTrippedSignature ──────────────────────────────────────────
+
+describe('isAuthLatchTrippedSignature', () => {
+  it('matches the sidecar 503 with the latch substring', () => {
+    expect(isAuthLatchTrippedSignature(authLatchError)).toBe(true);
+  });
+
+  it('does NOT match the logged-out signature (different recovery action)', () => {
+    expect(isAuthLatchTrippedSignature(loggedOutError)).toBe(false);
+  });
+
+  it('does NOT match a generic network error', () => {
+    expect(isAuthLatchTrippedSignature(genericError)).toBe(false);
+  });
+
+  it('does NOT match undefined / null', () => {
+    expect(isAuthLatchTrippedSignature(undefined)).toBe(false);
+    expect(isAuthLatchTrippedSignature(null)).toBe(false);
+  });
+});
+
+describe('shouldRetryIwcsCall', () => {
+  it('returns false on the latch signature (= "do not retry")', () => {
+    expect(shouldRetryIwcsCall(authLatchError)).toBe(false);
+  });
+
+  it('returns true for retryable errors (logged-out, network, generic)', () => {
+    expect(shouldRetryIwcsCall(loggedOutError)).toBe(true);
+    expect(shouldRetryIwcsCall(genericError)).toBe(true);
+    expect(shouldRetryIwcsCall(new Error('whatever'))).toBe(true);
   });
 });
 
@@ -158,6 +195,20 @@ describe('verifyCustomerWithSelfHeal', () => {
 
     expect(mockDriver.verifyCustomer).toHaveBeenCalledTimes(1);
     expect(mockDriver.iwcsFullLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it('fast-fails on AuthFailureLatch signature WITHOUT calling iwcsFullLogin (latch would refuse it anyway)', async () => {
+    // Critical for not stalling the poller: when the sidecar's latch is
+    // tripped, every endpoint returns 503 with that signature. Retrying
+    // /iwcs-full-login is wasted (it would ALSO 503 — and was probably
+    // what tripped the latch). Surface the latch error immediately so
+    // the outer retry layer can fast-fail too.
+    vi.mocked(mockDriver.verifyCustomer).mockRejectedValueOnce(authLatchError);
+
+    await expect(verifyHeal('7875551234')).rejects.toThrow(authLatchError);
+
+    expect(mockDriver.verifyCustomer).toHaveBeenCalledTimes(1);
+    expect(mockDriver.iwcsFullLogin).not.toHaveBeenCalled();
   });
 
   it('does NOT recurse on a second logged-out failure — relogin is bounded to one attempt', async () => {

@@ -3358,6 +3358,12 @@ function _reconcileSubtitle() {
         ageMin < 1 ? 'just now' :
         ageMin === 1 ? '1 min ago' :
         `${ageMin} min ago`;
+    // Latch-tripped — sidecar is refusing every credentialed endpoint
+    // with HTTP 503 until restart. Highest-priority signal; outranks
+    // endpointImplemented because both will be false in this state.
+    if (r.sidecarError && r.sidecarError.includes('[AUTH_LATCH_TRIPPED]')) {
+        return `⚠ sidecar auth latch tripped · needs restart (${ageLabel})`;
+    }
     if (!r.endpointImplemented) {
         // Reconcile ran but the sidecar /list-recent-deposits stub isn't
         // wired against real IWCS yet. The backlog count is local-only —
