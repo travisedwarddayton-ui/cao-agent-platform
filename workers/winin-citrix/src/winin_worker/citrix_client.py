@@ -266,16 +266,36 @@ class CitrixClient:
         p = self._require_page()
         log.info("StoreFront login at %s%s", self.base_url, self.store_path)
         p.goto(f"{self.base_url}{self.store_path}/", wait_until="domcontentloaded")
-        p.fill(self.selectors.username_input, self.username)
-        p.fill(self.selectors.password_input, self.password)
+
+        # If StoreFront's session cookie is still valid (e.g. /iwcs-full-login
+        # ran recently and left a valid auth ticket in this browser context,
+        # OR the prior verify_customer left us mid-flow on a logged-in page),
+        # the goto above redirects past the login form. In that case there's
+        # no #username field to fill — skip credential typing and proceed
+        # directly to launch_iwcs.
+        #
+        # Pre-fix this hung 30s on p.fill("#username", ...) every /verify
+        # call when the cookie was valid, returning HTTP 500 to the caller
+        # and silently keeping the system broken.
         try:
-            with p.expect_navigation(wait_until="domcontentloaded", timeout=15_000):
-                p.click(self.selectors.login_button)
-        except PwTimeout as err:
-            raise CitrixLoginError(
-                f"StoreFront login did not navigate after submit (url={p.url}). "
-                "Check credentials or DOM selectors for this deployment."
-            ) from err
+            p.wait_for_selector(self.selectors.username_input, state="visible", timeout=3_000)
+            login_form_present = True
+        except PwTimeout:
+            login_form_present = False
+            log.info("StoreFront login skipped — session already valid (url=%s)", p.url)
+
+        if login_form_present:
+            p.fill(self.selectors.username_input, self.username)
+            p.fill(self.selectors.password_input, self.password)
+            try:
+                with p.expect_navigation(wait_until="domcontentloaded", timeout=15_000):
+                    p.click(self.selectors.login_button)
+            except PwTimeout as err:
+                raise CitrixLoginError(
+                    f"StoreFront login did not navigate after submit (url={p.url}). "
+                    "Check credentials or DOM selectors for this deployment."
+                ) from err
+
         # Post-login URL must still be inside the configured store.
         if self.store_path.lstrip("/") not in p.url:
             raise CitrixLoginError(f"StoreFront login failed — post-submit url is {p.url}")
