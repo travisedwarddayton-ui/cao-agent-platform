@@ -3336,6 +3336,40 @@ function maybeFireFinBrief(_data) {
 let _wininRefreshTimer = null;   // setInterval handle for auto-refresh
 let _wininInFlight     = {};     // { proposalId: true } while a button action is pending
 let _wininLastLoadedAt = null;   // timestamp of last successful fetch
+// Latest /api/winin/reconcile/status payload. Drives the BACKLOG tile's
+// subtitle ("last reconcile X min ago · Y matched") so the operator can
+// see whether the displayed backlog is IWCS-reconciled or local-only.
+let _wininReconcileStatus = null;
+
+/** Build the BACKLOG tile subtitle from the latest reconcile status.
+ *  Three states:
+ *    • reconcile never ran (boot, refresh failed) → "pending + approved"
+ *      (matches legacy semantics — local pending+approved, IWCS unknown)
+ *    • reconcile ran but sidecar endpoint not implemented → mark explicitly
+ *    • reconcile ran successfully → "X min ago · Y matched (Z reconciled $)"
+ */
+function _reconcileSubtitle() {
+    const s = _wininReconcileStatus;
+    if (!s || !s.result) return 'pending + approved';
+    const r = s.result;
+    const startedAt = s.startedAt ? new Date(s.startedAt) : null;
+    const ageMin = startedAt ? Math.floor((Date.now() - startedAt.getTime()) / 60_000) : null;
+    const ageLabel = ageMin == null ? '' :
+        ageMin < 1 ? 'just now' :
+        ageMin === 1 ? '1 min ago' :
+        `${ageMin} min ago`;
+    if (!r.endpointImplemented) {
+        // Reconcile ran but the sidecar /list-recent-deposits stub isn't
+        // wired against real IWCS yet. The backlog count is local-only —
+        // an upper bound. Surface that explicitly.
+        return `local upper bound · IWCS query not wired (${ageLabel})`;
+    }
+    const matched = (r.matches || []).length;
+    if (matched === 0) {
+        return `IWCS-reconciled · ${ageLabel} · 0 matched`;
+    }
+    return `IWCS-reconciled · ${ageLabel} · ${matched} matched in window`;
+}
 
 function stopWininRefresh() {
     if (_wininRefreshTimer) {
@@ -3430,7 +3464,16 @@ async function loadWininLedger() {
         // Tier 2/3 (IWCS balances + P&L) render as "—" placeholders until
         // the Citrix worker writes the underlying Mongo collections.
         try {
-            const cfoResp = await fetch('/api/winin/cfo/dashboard?days=30');
+            // Fetch CFO dashboard + reconcile status in parallel so the
+            // BACKLOG tile's subtitle ("last reconcile X min ago · Y matched")
+            // is consistent with the count it sits under.
+            const [cfoResp, recResp] = await Promise.all([
+                fetch('/api/winin/cfo/dashboard?days=30'),
+                fetch('/api/winin/reconcile/status').catch(() => null),
+            ]);
+            if (recResp && recResp.ok) {
+                try { _wininReconcileStatus = await recResp.json(); } catch { _wininReconcileStatus = null; }
+            }
             if (cfoResp.ok) {
                 renderWininCfoDashboard(await cfoResp.json());
             } else {
@@ -3514,7 +3557,7 @@ function renderWininCfoDashboard(d) {
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
             ${tile('RECEIVED TODAY',     `${fmt$(d.today.received.totalCents)} <span style="font-size:0.74rem;opacity:0.55">· ${fmtN(d.today.received.count)}</span>`, null, 'Deposits proposed (any status) today, Puerto Rico local time.')}
             ${tile('POSTED TODAY',       `${fmt$(d.today.posted.totalCents)} <span style="font-size:0.74rem;opacity:0.55">· ${fmtN(d.today.posted.count)}</span>`, null, 'Deposits executed in IWCS today.')}
-            ${tile('BACKLOG',            `${fmt$(d.today.backlog.totalCents)} <span style="font-size:0.74rem;opacity:0.55">· ${fmtN(d.today.backlog.count)}</span>`, 'pending + approved', 'Proposals not yet executed — pending operator approval OR queued for the Citrix worker.')}
+            ${tile('BACKLOG',            `${fmt$(d.today.backlog.totalCents)} <span style="font-size:0.74rem;opacity:0.55">· ${fmtN(d.today.backlog.count)}</span>`, _reconcileSubtitle(), 'TRUE backlog after reconciliation = emails received − deposits actually in IWCS. The reconcile poller runs every 10 min; matches (idempotencyKey hard-match OR phone+amount+±2hr soft-match) flip rows to executed. If the sidecar /list-recent-deposits endpoint is not reachable, this falls back to local pending+approved count and the subtitle marks that explicitly.')}
             ${tile('SLA (p50 → p95)',    `${fmtSla(d.today.sla.p50Ms)} <span style="font-size:0.74rem;opacity:0.55">→ ${fmtSla(d.today.sla.p95Ms)}</span>`, `n=${d.today.sla.n}`, 'receivedAt → executedAt for today\'s posted deposits.')}
         </div>
 

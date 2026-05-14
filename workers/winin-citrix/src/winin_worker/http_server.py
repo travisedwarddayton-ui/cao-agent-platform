@@ -2047,6 +2047,216 @@ def iwcs_customer_lookup(
     )
 
 
+# ─── /list-recent-deposits — IWCS-truth backlog reconciliation ──────────────
+#
+# Travis 2026-05-14: "Backlog implies that it is not processed. The workflow
+# should be pulling what is there already and comparing that to what is in
+# the ledger, the gap is the backlog."
+#
+# This endpoint scrapes the IWCS deposit history view via the vision agent
+# and returns structured records the TS reconcile cron uses to flip locally-
+# pending proposals to executed once they're confirmed posted in IWCS.
+#
+# Read-only by design — no IWCS state mutates. The vision agent is run in
+# read_only mode (forbids click on Save/Submit/Adjust Balance/etc.).
+#
+# Match keys downstream:
+#   • idempotencyKey (hard match) — substring of operator_memo on rows the
+#     platform posted. The TS pattern is WININ-yyyymmdd-<12 hex>. The
+#     sidecar pre-extracts when found.
+#   • (phone, amount, postedAt) — soft match for manual posts Carlos made.
+
+
+class ListRecentDepositsRequest(BaseModel):
+    since_days: int = Field(
+        default=30,
+        ge=1, le=120,
+        description="Look-back window in days. The vision agent will read at "
+                    "most ~200 rows from the IWCS deposit log; older rows are "
+                    "trimmed.",
+    )
+
+
+class IwcsDepositRow(BaseModel):
+    posted_at:        str                       # ISO timestamp
+    phone:            str
+    amount:           float
+    ledger_ref:       Optional[str] = None
+    operator_memo:    Optional[str] = None
+    idempotency_key:  Optional[str] = None      # pre-extracted from operator_memo when present
+
+
+class ListRecentDepositsResponse(BaseModel):
+    endpoint_implemented: bool                  # always True from this endpoint; allows degraded callers
+    since_days:           int
+    as_of:                str                   # ISO timestamp
+    deposits:             list[IwcsDepositRow]
+    vision_steps:         int
+    error:                Optional[str] = None
+
+
+_LIST_RECENT_DEPOSITS_RESULT_SCHEMA: dict = {
+    "type": "object",
+    "required": ["deposits"],
+    "properties": {
+        "deposits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["posted_at", "phone", "amount"],
+                "properties": {
+                    "posted_at":     {"type": "string"},          # ISO 8601 or "YYYY-MM-DD HH:MM"
+                    "phone":         {"type": "string"},
+                    "amount":        {"type": "number"},
+                    "ledger_ref":    {"type": ["string", "null"]},
+                    "operator_memo": {"type": ["string", "null"]},
+                },
+                "additionalProperties": False,
+            },
+        },
+        "error": {"type": ["string", "null"]},
+    },
+    "additionalProperties": False,
+}
+
+
+def _list_recent_deposits_goal(since_days: int) -> str:
+    return (
+        f"GOAL: Read the IWCS deposit history for the last {since_days} days "
+        "and return a structured list of posted deposits. READ-ONLY — never "
+        "click 'Adjust Balance', 'Save', 'Submit', 'New', 'Edit', or any "
+        "button that would mutate state. This is a list/extract operation.\n"
+        "\n"
+        "Page context: the IWCS top-nav has tabs like Search | Profile | "
+        "Wallet | Products | Logs. The Logs tab (or a 'Wallet Logs' / "
+        "'Deposits' sub-view) is where the deposit history lives. The page "
+        "typically shows a table with columns: date/time, customer phone or "
+        "account number, amount, ledger reference, operator memo / notes.\n"
+        "\n"
+        "Steps:\n"
+        "  1. From wherever the agent currently is, navigate to the Logs / "
+        "Deposit History view. If multiple log types exist, pick the one "
+        "that lists wallet credits or deposits (not voucher logs).\n"
+        f"  2. Filter the view to the last {since_days} days if a date "
+        "filter is available. If no filter, read what's visible and rely "
+        "on the date column to bound the result downstream.\n"
+        "  3. Read each row from the table. Up to ~200 rows is enough — "
+        "if there are more, take the most recent ~200.\n"
+        "  4. For each row extract:\n"
+        "       posted_at:    timestamp the deposit was posted (ISO 8601 "
+        "preferred, or 'YYYY-MM-DD HH:MM' which the caller normalizes)\n"
+        "       phone:        customer mobile phone, digits only\n"
+        "       amount:       USD value as a number (no $ sign)\n"
+        "       ledger_ref:   IWCS internal journal/transaction ID if "
+        "shown (often a 6-12 char alphanumeric)\n"
+        "       operator_memo: the Notes / Memo / Description field text "
+        "verbatim. This is critical — the caller substring-matches it for "
+        "the platform's idempotency key (WININ-yyyymmdd-<12hex>).\n"
+        "  5. Call done() with the structured array.\n"
+        "\n"
+        "If the Logs page is empty or unavailable, call done() with "
+        '{"deposits": [], "error": "logs view unreachable"}.\n'
+        "\n"
+        "Result schema:\n"
+        "  deposits: array of {posted_at, phone, amount, ledger_ref?, operator_memo?}\n"
+        "  error:    null on success, error text on failure\n"
+        "\n"
+        "DO NOT click any row's action buttons, edit links, or 'View detail' "
+        "if doing so would navigate away to a write surface. Use wait_ms(1500) "
+        "and a fresh screenshot if the table is still loading. Read amount "
+        "fields carefully — this is accounting data."
+    )
+
+
+import re as _re
+_IDEMPOTENCY_KEY_RE = _re.compile(r"WININ-\d{8}-[0-9a-f]{12}")
+
+
+@app.post("/list-recent-deposits", response_model=ListRecentDepositsResponse)
+def list_recent_deposits(
+    req: ListRecentDepositsRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> ListRecentDepositsResponse:
+    """Read the IWCS deposit history for the last N days. Used by the TS
+    reconcile cron to compute the true backlog (= emails received − deposits
+    actually posted in IWCS). Session must already be warm via
+    /iwcs-full-login; auto-relogin is the TS layer's responsibility (the
+    self-healing wrapper triggers /iwcs-full-login on logged-out signature)."""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+
+    from datetime import datetime, timezone
+    as_of = datetime.now(timezone.utc).isoformat()
+
+    page = XvfbPage(display=":99", viewport=(1920, 1080))
+    titles = page.list_windows()
+    iwcs_visible = any("Integrated Wallet" in t for t in titles)
+    if not iwcs_visible:
+        return ListRecentDepositsResponse(
+            endpoint_implemented=True,
+            since_days=req.since_days,
+            as_of=as_of,
+            deposits=[],
+            vision_steps=0,
+            error="session not warm — run /iwcs-full-login first",
+        )
+
+    try:
+        agent = VisionAgent(model="claude-opus-4-7", effort="high", max_steps=40)
+        result = agent.run(
+            page=page,
+            goal=_list_recent_deposits_goal(req.since_days),
+            result_schema=_LIST_RECENT_DEPOSITS_RESULT_SCHEMA,
+            read_only=True,
+            initial_screenshot=True,
+        )
+    except VisionAgentError as err:
+        log.exception("list-recent-deposits: vision agent failed")
+        return ListRecentDepositsResponse(
+            endpoint_implemented=True,
+            since_days=req.since_days,
+            as_of=as_of,
+            deposits=[],
+            vision_steps=0,
+            error=f"vision agent: {err}",
+        )
+
+    raw = result.result.get("deposits") or []
+    out: list[IwcsDepositRow] = []
+    for row in raw:
+        # Defensive normalization — phone digits-only, idempotency key
+        # extracted from operator_memo when present.
+        phone_raw = str(row.get("phone") or "")
+        phone = "".join(ch for ch in phone_raw if ch.isdigit())
+        memo = row.get("operator_memo")
+        idem = None
+        if isinstance(memo, str):
+            m = _IDEMPOTENCY_KEY_RE.search(memo)
+            if m:
+                idem = m.group(0)
+        try:
+            amount = float(row.get("amount") or 0.0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        out.append(IwcsDepositRow(
+            posted_at=     str(row.get("posted_at") or ""),
+            phone=         phone,
+            amount=        amount,
+            ledger_ref=    row.get("ledger_ref"),
+            operator_memo= memo,
+            idempotency_key=idem,
+        ))
+
+    return ListRecentDepositsResponse(
+        endpoint_implemented=True,
+        since_days=req.since_days,
+        as_of=as_of,
+        deposits=out,
+        vision_steps=result.steps,
+        error=result.result.get("error"),
+    )
+
+
 # ─── ConfigError surfacing ───────────────────────────────────────────────────
 
 @app.exception_handler(ConfigError)

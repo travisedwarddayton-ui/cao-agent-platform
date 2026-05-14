@@ -140,6 +140,7 @@ import { getDb, ensureIndexes, snapshotSet, snapshotWarmAll, getUserAccountsMong
 import { startPoller as startCompliancePoller, runOnce as runCompliancePollOnce, getPollerStatus as getCompliancePollerStatus } from './compliance/poller.js';
 import { startBakeryPoller, runToastDeltaOnce, runToastBackfillOnce, runR365SyncOnce, getBakeryPollerStatus } from './bakery/poller.js';
 import { startWininPoller, runDepositIngestSweepOnce, getWininPollerStatus } from './winin/poller.js';
+import { startReconcilePoller, getLatestReconcileResult, forceReconcileNow } from './winin/reconcile-poller.js';
 import { startTokenRefresher, getTokenRefresherStatus, runTokenRefresherOnce } from './email/refresher.js';
 import { listItems as listComplianceItems, getItem as getComplianceItem, listUpcomingDeadlines as listComplianceDeadlines, getLatestDigest as getLatestComplianceDigest, lastFetchPerSource as complianceLastFetches } from './compliance/store.js';
 import { COMPLIANCE_SOURCES } from './compliance/sources.js';
@@ -170,6 +171,12 @@ Promise.all([
   // 180s). The Sportsbook Finance dashboard is just a live view of the
   // resulting state; no operator button-clicks needed.
   startWininPoller();
+  // Winin reconcile poller — every 10 min, compares IWCS-side posted
+  // deposits to local pending+approved proposals and flips matches to
+  // status='executed'. Closes the loop on the "$198K · 4,368 backlog"
+  // pre-fix problem where the local ledger had no way to know Carlos
+  // had been manually posting these deposits in IWCS.
+  startReconcilePoller();
   startTokenRefresher();
 });
 
@@ -2556,6 +2563,27 @@ app.get('/api/winin/emails/preview', requireSessionUser, async (req, res) => {
  *  the operator can see the autonomous poller's health + last-tick result. */
 app.get('/api/winin/poller/status', requireSessionUser, async (_req, res) => {
   res.json(getWininPollerStatus());
+});
+
+/** GET /api/winin/reconcile/status — latest result from the reconcile poller.
+ *  The dashboard's backlog tile reads this to surface "last reconcile X min
+ *  ago, Y matched" alongside the local-pending count. When
+ *  endpointImplemented=false on the result, the UI explains that the
+ *  sidecar's /list-recent-deposits isn't wired yet and the local backlog
+ *  count is a best-effort upper bound. */
+app.get('/api/winin/reconcile/status', requireSessionUser, async (_req, res) => {
+  res.json(getLatestReconcileResult());
+});
+
+/** POST /api/winin/reconcile/force — operator-triggered one-shot reconcile.
+ *  Same code path as the periodic sweep; respects single-flight. */
+app.post('/api/winin/reconcile/force', requireSessionUser, async (_req, res) => {
+  try {
+    const result = await forceReconcileNow();
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message ?? String(err) });
+  }
 });
 
 /** POST /api/winin/emails/process-now — force an immediate sweep (bypasses the
