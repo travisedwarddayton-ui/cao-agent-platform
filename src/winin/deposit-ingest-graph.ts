@@ -22,6 +22,9 @@
 //                check_idempotency ── outcome=duplicate ┤
 //                        │                              │
 //                        ▼                              │
+//             verify_customer (best-effort) ────────────┤
+//                        │                              │
+//                        ▼                              │
 //                 submit_proposal ── outcome=submit_failed ┤
 //                        │                              │
 //                        ▼                              │
@@ -35,7 +38,13 @@
 // for the graph's verdict — same shape as the DSS commit graph.
 //
 // All side effects are scoped to one node each:
-//   • submit_proposal     — writes to winin_deposits
+//   • verify_customer     — calls the Citrix sidecar /verify (best-effort;
+//                           failure leaves wallet=null and the proposal
+//                           still gets created — Approve will retry the
+//                           lookup later)
+//   • submit_proposal     — writes to winin_customers.transactions[]
+//                           with wallet pre-populated when verify
+//                           succeeded
 //   • mark_email_read     — modifies Gmail labels (best-effort; failure does
 //                           NOT change the deposit-ingest outcome because
 //                           the proposal is already durably stored)
@@ -52,8 +61,10 @@ import { routeDepositEmail } from './source-router.js';
 import { parseDepositEmail } from './parser.js';
 import { getProposal, submitProposalAwaitingLookup } from './store.js';
 import { retryWithBackoff } from './retry.js';
+import { verifyCustomer } from './iwcs-driver.js';
 import type { ParseResult } from './parser.js';
 import type { DepositSource } from './types.js';
+import type { WalletReceipt } from './iwcs-driver.js';
 
 // ─── Public types ───────────────────────────────────────────────────────────
 
@@ -104,6 +115,14 @@ const IngestState = Annotation.Root({
 
   // Computed by parse_email
   parsed:        Annotation<ParseResult | null>(),
+
+  // Computed by verify_customer (best-effort sidecar /verify lookup).
+  // Either the receipt or an error string — never both, never neither.
+  // submit_proposal consumes whichever is set: receipt → wallet populated,
+  // error → wallet=null with the error stashed (so the dashboard can
+  // surface "sidecar unreachable" vs "phone not in IWCS").
+  walletLookup:      Annotation<WalletReceipt | null>(),
+  walletLookupError: Annotation<string | null>(),
 
   // Computed by submit_proposal
   proposalId:    Annotation<string | null>(),
@@ -209,6 +228,53 @@ async function checkIdempotency(s: State): Promise<Partial<State>> {
   return {};   // either non-existent (will create) or pending (will update)
 }
 
+/**
+ * verify_customer (best-effort) — call the Citrix sidecar's /verify endpoint
+ * RIGHT NOW (not deferred to Approve) so the dashboard shows the live IWCS
+ * state for every pending row as it lands. Without this node, every newly-
+ * ingested proposal sits with `wallet.customer = null` until the operator
+ * clicks Approve — which is what the dashboard was displaying as
+ * "⚠ phone not in IWCS" on rows that ARE in IWCS.
+ *
+ * Best-effort by design:
+ *   • Sidecar down → set walletLookupError, leave walletLookup=null,
+ *     continue to submit_proposal. The Approve LangGraph will retry
+ *     the lookup later.
+ *   • Customer genuinely not in IWCS → sidecar returns a receipt with
+ *     customer=null, balance=null. That's still a SUCCESSFUL lookup —
+ *     just one whose answer is "not found." Stash it as walletLookup
+ *     so submit_proposal can record the null on the proposal (the UI
+ *     shows "phone not in IWCS" correctly, and a future re-ingest
+ *     won't waste another sidecar call).
+ *   • Network blip → Pattern A retry 3× before giving up.
+ *
+ * This node MUST NOT fail the graph. The proposal is the source of truth
+ * for the deposit-email-was-received fact; the wallet lookup is just an
+ * enrichment.
+ */
+async function verifyCustomerAtIngest(s: State): Promise<Partial<State>> {
+  if (!s.parsed || !s.parsed.ok || s.parsed.type !== 'deposit') {
+    // Refund branch terminated upstream; nothing to verify.
+    return {};
+  }
+  const phone = s.parsed.extracted.phone;
+  try {
+    const receipt = await retryWithBackoff(
+      () => verifyCustomer(phone),
+      { attempts: 3, backoffMs: 500, backoffFactor: 2.5, label: `verify_customer_at_ingest ${phone}` },
+    );
+    return { walletLookup: receipt, walletLookupError: null };
+  } catch (err: any) {
+    // Sidecar unreachable, NotImplementedDriver, timeout, etc. Don't fail
+    // the graph — the proposal still gets created with wallet=null and
+    // the Approve flow's own verify_customer node will retry the lookup.
+    return {
+      walletLookup:      null,
+      walletLookupError: err?.message ?? String(err),
+    };
+  }
+}
+
 async function submitProposal(s: State): Promise<Partial<State>> {
   if (!s.parsed || !s.parsed.ok) {
     return { outcome: 'submit_failed', reason: 'submit_proposal reached without parsed fields (state-machine bug)' };
@@ -224,6 +290,21 @@ async function submitProposal(s: State): Promise<Partial<State>> {
   };
   // Capture parsed locally so TypeScript can narrow within the retry closure.
   const parsed = s.parsed;
+
+  // Wallet field: prefer the live sidecar lookup if verify_customer landed
+  // a receipt. The receipt's `phone` will match parsed.extracted.phone
+  // (sidecar echoes what we sent), so validateProposal's "wallet.phone
+  // must match extracted.phone" gate is satisfied. If the lookup failed
+  // or returned an error, fall back to null wallet — same as pre-fix
+  // behavior, so no regression on degraded paths.
+  const walletField = s.walletLookup
+    ? {
+        phone:    parsed.extracted.phone,
+        customer: s.walletLookup.customer,
+        balance:  s.walletLookup.balance,
+      }
+    : { phone: parsed.extracted.phone, customer: null, balance: null };
+
   try {
     const before = await retryWithBackoff(
       () => getProposal(`winin-${s.input.messageId}`),
@@ -236,9 +317,7 @@ async function submitProposal(s: State): Promise<Partial<State>> {
         emailSubject: s.input.subject,
         receivedAt:   s.input.receivedAt,
         extracted:    parsed.extracted,
-        // wallet.phone must equal extracted.phone (validateProposal enforces).
-        // customer/balance null = "lookup not attempted yet".
-        wallet: { phone: parsed.extracted.phone, customer: null, balance: null },
+        wallet:       walletField,
       }),
       { label: `submit_proposal write ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },
     );
@@ -291,12 +370,17 @@ export function buildIngestGraph() {
     .addNode('route_email',       routeEmail)
     .addNode('parse_email',       parseEmail)
     .addNode('check_idempotency', checkIdempotency)
+    .addNode('verify_customer',   verifyCustomerAtIngest)
     .addNode('submit_proposal',   submitProposal)
     .addNode('mark_email_read',   markEmailRead)
     .addEdge(START, 'route_email')
     .addConditionalEdges('route_email',       continueOrEnd('parse_email'),       ['parse_email',       END])
     .addConditionalEdges('parse_email',       continueOrEnd('check_idempotency'), ['check_idempotency', END])
-    .addConditionalEdges('check_idempotency', continueOrEnd('submit_proposal'),   ['submit_proposal',   END])
+    .addConditionalEdges('check_idempotency', continueOrEnd('verify_customer'),   ['verify_customer',   END])
+    // verify_customer is best-effort: it never sets `outcome`, so the
+    // router always continues to submit_proposal. Failures stash an error
+    // in `walletLookupError` and submit_proposal still runs with wallet=null.
+    .addConditionalEdges('verify_customer',   continueOrEnd('submit_proposal'),   ['submit_proposal',   END])
     .addConditionalEdges('submit_proposal',   continueOrEnd('mark_email_read'),   ['mark_email_read',   END])
     .addEdge('mark_email_read', END);
 }

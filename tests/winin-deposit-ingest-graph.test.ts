@@ -15,8 +15,17 @@ vi.mock('../src/winin/store.js', () => ({
   submitProposalAwaitingLookup:   vi.fn(),
 }));
 
+// The new verify_customer node calls into iwcs-driver. Mock it so the
+// graph doesn't hit the real Citrix sidecar over HTTP during tests.
+// Default behavior is "lookup failed" — same wallet shape as the
+// pre-fix behavior, so existing tests keep their assertions valid.
+vi.mock('../src/winin/iwcs-driver.js', () => ({
+  verifyCustomer: vi.fn().mockRejectedValue(new Error('iwcs-driver not mocked for this test')),
+}));
+
 import { runDepositIngestGraph } from '../src/winin/deposit-ingest-graph.js';
 import { getProposal, submitProposalAwaitingLookup } from '../src/winin/store.js';
+import { verifyCustomer } from '../src/winin/iwcs-driver.js';
 
 function baseInput(over: Partial<Parameters<typeof runDepositIngestGraph>[0]> = {}) {
   return {
@@ -33,6 +42,25 @@ function baseInput(over: Partial<Parameters<typeof runDepositIngestGraph>[0]> = 
 beforeEach(() => {
   vi.mocked(getProposal).mockReset().mockResolvedValue(null);
   vi.mocked(submitProposalAwaitingLookup).mockReset().mockResolvedValue({ _id: 'winin-msg-pedro-1', status: 'pending' } as any);
+  // Default verify_customer to "successful lookup, customer not found".
+  // This matches pre-fix wallet shape (customer/balance null) so existing
+  // assertions stay valid, AND it skips the retry-backoff delay that would
+  // otherwise blow up the suite runtime. Tests that need a different
+  // behavior (sidecar throw, customer found) override with mockResolvedValueOnce
+  // or mockRejectedValueOnce.
+  vi.mocked(verifyCustomer).mockReset().mockResolvedValue({
+    phone:              '7875034109',
+    customer:           null,
+    balance:            null,
+    accountStatus:      null,
+    canLogOn:           null,
+    excludedAreas:      null,
+    suspension:         null,
+    failedClawbacks:    null,
+    verificationState:  null,
+    language:           null,
+    complianceBlock:    null,
+  });
 });
 
 // ─── Happy path: created ───────────────────────────────────────────────────
@@ -228,5 +256,97 @@ describe('runDepositIngestGraph — state-machine invariants', () => {
     const r = await runDepositIngestGraph(baseInput({ from: 'unknown@x.com' }));
     expect(r.outcome).toBe('quarantined');
     expect(r.source).toBeUndefined();
+  });
+});
+
+// ─── verify_customer (best-effort sidecar /verify) ─────────────────────────
+//
+// This node was added to fix the "every pending row shows phone not in IWCS"
+// bug: previously the ingest graph hard-coded wallet={null,null}, deferring
+// the IWCS lookup to the Approve LangGraph — which meant the dashboard had
+// no balance info for any pending row. The node now calls the sidecar
+// /verify endpoint at ingest time so the dashboard surfaces live IWCS state.
+
+describe('runDepositIngestGraph — verify_customer (live IWCS lookup at ingest)', () => {
+  it('populates wallet with the sidecar receipt when the customer is found in IWCS', async () => {
+    vi.mocked(verifyCustomer).mockResolvedValueOnce({
+      phone:              '7875034109',
+      customer:           'PEDRO ITHIER',
+      balance:            42.50,
+      accountStatus:      'Open',
+      canLogOn:           true,
+      excludedAreas:      '',
+      suspension:         'No',
+      failedClawbacks:    'N/N',
+      verificationState:  'Verified',
+      language:           'es',
+      complianceBlock:    null,
+    });
+
+    const r = await runDepositIngestGraph(baseInput());
+
+    expect(r.outcome).toBe('created');
+    expect(verifyCustomer).toHaveBeenCalledWith('7875034109');
+
+    // submit_proposal must have used the sidecar's receipt verbatim.
+    const submitArg = vi.mocked(submitProposalAwaitingLookup).mock.calls[0][0];
+    expect(submitArg.wallet.phone).toBe('7875034109');
+    expect(submitArg.wallet.customer).toBe('PEDRO ITHIER');
+    expect(submitArg.wallet.balance).toBe(42.50);
+  });
+
+  it('falls back to wallet=null when the sidecar reports the customer is not in IWCS', async () => {
+    // Sidecar returned a successful receipt with customer=null — that's a
+    // legitimate "not found" answer, not an error.
+    vi.mocked(verifyCustomer).mockResolvedValueOnce({
+      phone:              '7875034109',
+      customer:           null,
+      balance:            null,
+      accountStatus:      null,
+      canLogOn:           null,
+      excludedAreas:      null,
+      suspension:         null,
+      failedClawbacks:    null,
+      verificationState:  null,
+      language:           null,
+      complianceBlock:    null,
+    });
+
+    const r = await runDepositIngestGraph(baseInput());
+
+    expect(r.outcome).toBe('created');
+    const submitArg = vi.mocked(submitProposalAwaitingLookup).mock.calls[0][0];
+    expect(submitArg.wallet.customer).toBeNull();
+    expect(submitArg.wallet.balance).toBeNull();
+  });
+
+  it('still creates the proposal when the sidecar throws (best-effort node never fails the graph)', async () => {
+    vi.mocked(verifyCustomer).mockReset()
+      .mockRejectedValueOnce(new Error('ECONNREFUSED 10.128.0.2:8080'))
+      .mockRejectedValueOnce(new Error('ECONNREFUSED 10.128.0.2:8080'))
+      .mockRejectedValueOnce(new Error('ECONNREFUSED 10.128.0.2:8080'));
+
+    const r = await runDepositIngestGraph(baseInput());
+
+    // The proposal MUST still get created. The verify failure is a UI
+    // enrichment miss, not a deposit-pipeline failure.
+    expect(r.outcome).toBe('created');
+    expect(submitProposalAwaitingLookup).toHaveBeenCalledTimes(1);
+
+    // Wallet falls back to null since the lookup failed.
+    const submitArg = vi.mocked(submitProposalAwaitingLookup).mock.calls[0][0];
+    expect(submitArg.wallet.customer).toBeNull();
+    expect(submitArg.wallet.balance).toBeNull();
+  });
+
+  it('does not call the sidecar for refund emails (no phone to look up)', async () => {
+    vi.mocked(verifyCustomer).mockClear();
+    // Refund subject — parser flags as type='refund', graph terminates
+    // before submit_proposal.
+    const r = await runDepositIngestGraph(baseInput({
+      subject: 'You refunded $25.00 to Pedro Ithier',
+    }));
+    expect(r.outcome).toBe('refund_recognized');
+    expect(verifyCustomer).not.toHaveBeenCalled();
   });
 });
