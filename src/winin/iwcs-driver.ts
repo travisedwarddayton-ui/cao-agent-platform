@@ -121,11 +121,21 @@ export interface ExecuteDepositArgs {
   amount:       number;
   /** Free-text Reason field. Already-formatted canonical string from the
    *  TS-side reason builder (e.g. "ATH Movil 4/22/2026 821am Devo").
-   *  Empty / null skips the Reason step in the vision goal. */
+   *  Empty / null skips the Reason step in the vision goal.
+   *
+   *  Ledger-aware callers (deposit-graph.executeDepositNode) compose the
+   *  note as `<canonical reason> [<idempotencyKey>]` so the reconcile
+   *  cron can substring-match an IWCS Note back to the originating
+   *  ledger row. See formatNoteWithIdempotencyKey() in idempotency.ts. */
   note:         string | null;
   /** External reference field — the originating Gmail messageId so an
    *  IWCS auditor can backlink to the source email (G-8). */
   externalRef:  string | null;
+  /** Cross-system idempotency key — passed through for the sidecar's
+   *  use (currently informational, will be load-bearing once Phase B
+   *  /find-deposit lands). The TS graph also embeds it in `note` so a
+   *  human reading IWCS Notes can see it. */
+  idempotencyKey?: string;
   /** Optional per-call cap override. Default uses the sidecar's
    *  WININ_MAX_DEPOSIT_AMOUNT. */
   maxAmount?:   number;
