@@ -953,6 +953,281 @@ def dispatcher_login(
     )
 
 
+# ─── /iwcs-tile-probe — discover tile-launch behavior ──────────────────────
+#
+# After /dispatcher-login lands on the Welcome page, click PR-ST-IWCS and
+# record what the SPA does. Three plausible outcomes:
+#
+#   (A) HTML5 in-browser launch — a new Citrix HTML5 Receiver page renders
+#       in the same browser context, eventually showing the published
+#       Chrome's display. Playwright can drive this entirely.
+#       Signal: new page (popup or tab) opens; URL contains
+#       `/clients/HTML5Client/` or `vpnoverhtml5` or `Receiver/Resources`.
+#
+#   (B) .ica download — StoreFront issues a Content-Type:
+#       application/x-ica file for native Citrix Workspace to consume.
+#       Headless Chromium has no Workspace client; the download would
+#       sit there unused.
+#       Signal: download event fires; file extension `.ica`.
+#
+#   (C) Modal / pop-up asking the user to install Workspace, or showing
+#       "client detected" UI before launching.
+#       Signal: no navigation, no download — but DOM mutates.
+#
+# This endpoint performs ONE StoreFront auth attempt (cdevarona/Tori.5995,
+# already proven), then clicks the tile and reports the outcome. It does
+# NOT type any IWCS credentials, so c.devarona has zero lockout risk.
+
+class IwcsTileProbeResponse(BaseModel):
+    storefront_login_ok:  bool
+    tile_click_attempted: bool
+    pages_after_click:    list[dict]    # one entry per open page: {url, title, viewport}
+    downloads:            list[dict]    # one entry per download: {suggested_filename, content_type, url}
+    dom_mutated:          bool          # body innerText changed length by >100 chars after click
+    final_url_primary:    str
+    final_title_primary:  str
+    screenshot:           Optional[str] # base64 PNG of the primary page after click
+    screenshot_secondary: Optional[str] # base64 PNG of any new tab/window
+    error:                Optional[str]
+    # New in v3: every HTTP request fired during the post-click window.
+    # If HTML5 receiver is enabled, we expect to see fetches to
+    # /Citrix/PR-STWeb/Resources/SDK/clients/, /HTML5Client/, or
+    # *.ica with content-type text/html. If only native, we expect
+    # an application/x-ica download (which we'd also capture in
+    # `downloads`).
+    network_log:          list[dict]    # [{method, url, status, content_type, ms_after_click}, ...]
+    open_link_html:       Optional[str] # outerHTML of the Open element we clicked (for diagnosis)
+
+
+@app.post("/iwcs-tile-probe", response_model=IwcsTileProbeResponse)
+def iwcs_tile_probe(
+    authorization: Optional[str] = Header(default=None),
+) -> IwcsTileProbeResponse:
+    """Login to StoreFront, click PR-ST-IWCS, report what happened.
+    Read-only with respect to IWCS — never types c.devarona credentials.
+    Spends one StoreFront auth attempt (already proven safe)."""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+    cfg = _get_config()
+    target_url = f"{cfg.storefront_url}{cfg.storefront_store_path}/?clientDetection=false"
+
+    def _do() -> dict:
+        from playwright.sync_api import sync_playwright
+        import base64
+        pw = sync_playwright().start()
+        try:
+            browser = pw.chromium.launch(headless=cfg.citrix_headless)
+            try:
+                context = browser.new_context(
+                    ignore_https_errors=cfg.storefront_insecure,
+                    user_agent=(
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                        "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                        "Version/17.0 Safari/605.1.15"
+                    ),
+                    accept_downloads=True,
+                )
+                context.add_cookies([
+                    {"name": "CtxsClientDetectionDone", "value": "true", "url": cfg.storefront_url},
+                    {"name": "CtxsHasUpgradeBeenShown", "value": "true", "url": cfg.storefront_url},
+                ])
+                downloads: list[dict] = []
+                def _on_download(d):
+                    try:
+                        downloads.append({
+                            "suggested_filename": d.suggested_filename,
+                            "url": d.url,
+                            "content_type": "",  # not exposed by Playwright; inferred from filename
+                        })
+                    except Exception:
+                        pass
+                context.on("download", _on_download)
+
+                page = context.new_page()
+                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+
+                # ── StoreFront login (same one-shot as /dispatcher-login) ──
+                page.wait_for_selector("input#username", state="visible", timeout=15_000)
+                page.wait_for_selector("input#password", state="visible", timeout=5_000)
+                page.fill("input#username", cfg.storefront_user)
+                page.fill("input#password", cfg.storefront_pass)
+                page.locator("text=Log On").first.click()
+
+                # Dismiss password-expiry prompt if present
+                try:
+                    page.wait_for_function(
+                        "() => !document.querySelector('input#password') || !document.querySelector('input#password').offsetParent",
+                        timeout=15_000,
+                    )
+                except Exception:
+                    pass
+                try:
+                    not_now = page.locator("text=Not Now").first
+                    if not_now.is_visible(timeout=3_000):
+                        not_now.click()
+                        page.wait_for_timeout(2_000)
+                except Exception:
+                    pass
+
+                # Wait for the Dispatcher / IWCS tile to render
+                try:
+                    page.wait_for_selector("text=PR-ST-IWCS", state="visible", timeout=15_000)
+                except Exception:
+                    return {
+                        "storefront_login_ok": False,
+                        "tile_click_attempted": False,
+                        "pages_after_click": [],
+                        "downloads": downloads,
+                        "dom_mutated": False,
+                        "final_url_primary": page.url,
+                        "final_title_primary": page.title(),
+                        "screenshot": base64.b64encode(page.screenshot(full_page=False)).decode("ascii"),
+                        "screenshot_secondary": None,
+                        "error": "PR-ST-IWCS tile did not appear after StoreFront login",
+                        "network_log": [],
+                        "open_link_html": None,
+                    }
+
+                # Snapshot DOM length before click for the (C)-no-nav-no-download case
+                body_before = page.evaluate("() => (document.body.innerText || '').length")
+
+                # ── First click: the tile label TOGGLES a details panel exposing
+                #    the Open / Remove-from-favorites actions. Then click Open
+                #    to actually launch. (Discovered via /iwcs-tile-probe v1.)
+                page.locator("text=PR-ST-IWCS").first.click()
+                try:
+                    page.wait_for_selector("text=Open", state="visible", timeout=5_000)
+                except Exception:
+                    pass
+
+                # Capture the Open link's outerHTML for diagnosis BEFORE clicking.
+                # If it's an <a href="receiver://...">, headless Chromium silently
+                # drops the request; if it's an <a href="/Citrix/.../launch.ica">,
+                # we'd see a download event.
+                try:
+                    open_link_html = page.locator("text=Open").first.evaluate(
+                        "el => el.outerHTML.slice(0, 1500)"
+                    )
+                except Exception:
+                    open_link_html = None
+
+                # ── Wire request/response listeners on BOTH the main context and any
+                # new pages, so we capture the launch URL regardless of where it
+                # opens. Time-stamp relative to the click for easy reading.
+                import time as _time
+                network_log: list[dict] = []
+                t0 = _time.time()
+                def _on_request(req):
+                    try:
+                        network_log.append({
+                            "method":   req.method,
+                            "url":      req.url[:300],
+                            "status":   None,
+                            "content_type": None,
+                            "ms_after_click": int((_time.time() - t0) * 1000),
+                        })
+                    except Exception:
+                        pass
+                def _on_response(resp):
+                    try:
+                        # Patch the most-recent matching request with the response info
+                        for entry in reversed(network_log):
+                            if entry["url"] == resp.url[:300] and entry["status"] is None:
+                                entry["status"] = resp.status
+                                entry["content_type"] = (resp.headers or {}).get("content-type", "")[:120]
+                                break
+                    except Exception:
+                        pass
+                context.on("request", _on_request)
+                context.on("response", _on_response)
+                # also catch the case where Open opens a new page
+                def _on_page(p):
+                    p.on("request", _on_request)
+                    p.on("response", _on_response)
+                context.on("page", _on_page)
+
+                pages_before = set(id(p) for p in context.pages)
+                t0 = _time.time()  # reset so ms_after_click is relative to actual click
+                try:
+                    with context.expect_page(timeout=12_000) as page_info:
+                        page.locator("text=Open").first.click()
+                    new_page = page_info.value
+                except Exception:
+                    new_page = None
+
+                # Let the platform settle. HTML5 launches need extra time —
+                # the Receiver client downloads, then negotiates the ICA channel.
+                page.wait_for_timeout(8_000)
+
+                # Collect info on every page in the context
+                pages_info = []
+                for p in context.pages:
+                    try:
+                        pages_info.append({
+                            "url": p.url,
+                            "title": p.title(),
+                            "is_new": id(p) not in pages_before,
+                        })
+                    except Exception:
+                        pass
+
+                body_after = page.evaluate("() => (document.body.innerText || '').length")
+                dom_mutated = abs(body_after - body_before) > 100
+
+                shot_primary = base64.b64encode(page.screenshot(full_page=False)).decode("ascii")
+                shot_secondary = None
+                if new_page is not None and new_page is not page:
+                    try:
+                        new_page.wait_for_load_state("domcontentloaded", timeout=5_000)
+                    except Exception:
+                        pass
+                    try:
+                        shot_secondary = base64.b64encode(new_page.screenshot(full_page=False)).decode("ascii")
+                    except Exception:
+                        pass
+
+                # Filter network_log to interesting entries only — drop static
+                # asset noise (.png, .css, .woff, .svg, font, image) to keep
+                # the response readable.
+                def _is_interesting(e):
+                    u = e["url"].lower()
+                    if any(u.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ttf", ".css")):
+                        return False
+                    return True
+                filtered_log = [e for e in network_log if _is_interesting(e)][:80]
+
+                return {
+                    "storefront_login_ok": True,
+                    "tile_click_attempted": True,
+                    "pages_after_click": pages_info,
+                    "downloads": downloads,
+                    "dom_mutated": dom_mutated,
+                    "final_url_primary": page.url,
+                    "final_title_primary": page.title(),
+                    "screenshot": shot_primary,
+                    "screenshot_secondary": shot_secondary,
+                    "error": None,
+                    "network_log": filtered_log,
+                    "open_link_html": open_link_html,
+                }
+            finally:
+                browser.close()
+        finally:
+            pw.stop()
+
+    try:
+        out = _pw_call(_do)
+    except Exception as err:
+        # NB: we do NOT trip the latch here. This endpoint only types StoreFront
+        # creds, not IWCS creds; the latch is intended to defend the shared AD
+        # account against retry-based lockout. A probe-time exception could be
+        # network/Playwright related rather than auth-related.
+        log.exception("iwcs-tile-probe: unhandled exception")
+        raise HTTPException(status_code=500, detail=f"probe error: {err}") from err
+
+    return IwcsTileProbeResponse(**out)
+
+
 # ─── ConfigError surfacing ───────────────────────────────────────────────────
 
 @app.exception_handler(ConfigError)
