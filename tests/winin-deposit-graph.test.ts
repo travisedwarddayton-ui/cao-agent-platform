@@ -31,6 +31,11 @@ vi.mock('../src/winin/audit_store.js', () => ({
   acquireCustomerLock:        vi.fn(),
   acquireOrConfirmOwnership:  vi.fn(),
   releaseCustomerLock:        vi.fn(),
+  // Phase B: recoverOpenAttempts queries by idempotencyKey BEFORE the
+  // audit-pending write. Default to "no prior row" so existing tests
+  // (which assume a fresh first attempt) keep their happy paths.
+  // Recovery-specific tests override this per-test.
+  findEventByIdempotencyKey:  vi.fn(),
 }));
 
 vi.mock('../src/winin/iwcs-driver.js', () => ({
@@ -62,6 +67,7 @@ import {
   completeDepositAttempt,
   acquireOrConfirmOwnership,
   releaseCustomerLock,
+  findEventByIdempotencyKey,
 } from '../src/winin/audit_store.js';
 import {
   healthz,
@@ -130,6 +136,10 @@ beforeEach(() => {
   (completeDepositAttempt as Mock).mockResolvedValue(undefined);
   (acquireOrConfirmOwnership as Mock).mockResolvedValue('acquired');
   (releaseCustomerLock as Mock).mockResolvedValue(undefined);
+  // Phase B default: no prior ledger row exists → recoverOpenAttempts
+  // passes through to the normal flow. Recovery-specific tests override
+  // this per-test to return a prior 'saved' / 'failed' / 'pending' row.
+  (findEventByIdempotencyKey as Mock).mockResolvedValue(null);
 
   (healthz as Mock).mockResolvedValue({
     ok: true, sessionState: 'warm', uptimeSeconds: 42,
@@ -287,6 +297,168 @@ describe('Node 1 — runGate (pre-action refusal)', () => {
     expect(result.outcome).toBe('saved');
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Node 1.5 — recoverOpenAttempts (Phase B — ledger durability gate)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
+  // Helper: build a minimal "prior ledger row" of a given status. Real
+  // rows have more fields; the recovery node only consults status,
+  // reasonCode, attemptNumber, _id, ledgerRef, balances, screenshotUri.
+  function priorRow(opts: {
+    status:        'saved' | 'failed' | 'pending';
+    reasonCode?:   string | null;
+    ledgerRef?:    string | null;
+    balanceBefore?: number | null;
+    balanceAfter?:  number | null;
+  }): any {
+    return {
+      _id:                 'prior-audit-id',
+      startedAt:           new Date('2026-05-13T08:00:00Z'),
+      completedAt:         opts.status === 'pending' ? null : new Date('2026-05-13T08:00:30Z'),
+      transaction_ref:     'msg-abc',
+      source:              'ATH-Móvil',
+      raw_email_id:        'msg-abc',
+      idempotencyKey:      'WININ-20260513-deadbeefcafe',
+      customer_phone:      '939-555-1234',
+      customer_name_email: 'Jose Rodriguez',
+      amount_cents:        400,
+      approvedBy:          'bot-prior',
+      approvedByName:      'Bot Prior',
+      approvedByEmail:     'prior@example.com',
+      operatorMemo:        'bot-approved-1',
+      status:              opts.status,
+      reasonCode:          opts.reasonCode ?? (opts.status === 'saved' ? 'saved' : null),
+      errorMessage:        null,
+      ledgerRef:           opts.ledgerRef ?? (opts.status === 'saved' ? 'LEDGER-PRIOR-WIN' : null),
+      balanceBefore:       opts.balanceBefore ?? (opts.status === 'saved' ? 0 : null),
+      balanceAfter:        opts.balanceAfter ?? (opts.status === 'saved' ? 4 : null),
+      screenshotUri:       null,
+      attemptNumber:       1,
+    };
+  }
+
+  it('passes through cleanly when no prior ledger row exists', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(null);
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('saved');
+    // Normal flow: recordAuditPending was called, IWCS was hit
+    expect(recordDepositAttempt).toHaveBeenCalledTimes(1);
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  // Critical: prior saved → short-circuit. The graph must NOT re-write
+  // to IWCS. This is the operator-panic-clicks-Approve-again protection.
+  it('short-circuits to saved when prior attempt for the same idempotencyKey was already saved', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'saved',
+      ledgerRef: 'LEDGER-PRIOR-WIN',
+      balanceBefore: 0,
+      balanceAfter: 4,
+    }));
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('saved');
+    expect(result.reasonCode).toBe('saved');
+    expect(result.ledgerRef).toBe('LEDGER-PRIOR-WIN');
+    expect(result.balanceBefore).toBe(0);
+    expect(result.balanceAfter).toBe(4);
+    expect(result.reason).toMatch(/recovery: prior attempt #1/);
+    // IWCS was NEVER called
+    expect(healthz).not.toHaveBeenCalled();
+    expect(verifyCustomer).not.toHaveBeenCalled();
+    expect(executeDeposit).not.toHaveBeenCalled();
+    // No new pending row was written
+    expect(recordDepositAttempt).not.toHaveBeenCalled();
+    // No mongo update on the prior row (its completedAt + state stay intact)
+    expect(completeDepositAttempt).not.toHaveBeenCalled();
+  });
+
+  // Safe-retry path: prior attempt failed BEFORE any IWCS write.
+  // The graph allows a fresh attempt to proceed.
+  it('allows retry when prior attempt failed with a safe-retry reasonCode (citrix_connect_failed)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'failed',
+      reasonCode: 'citrix_connect_failed',
+    }));
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('saved');
+    // Normal flow ran: new pending row, IWCS hit
+    expect(recordDepositAttempt).toHaveBeenCalledTimes(1);
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'customer_not_found',
+    'compliance_refused',
+    'name_mismatch',
+    'audit_pending_failed',
+    'concurrent_customer_run',
+    'operator_memo_unset',
+    'amount_over_cap',
+  ])('allows retry when prior failure reasonCode is %s (provably pre-IWCS)', async (safeReason) => {
+    // beforeEach already restored full mock baseline; we override just
+    // findEventByIdempotencyKey to return a prior failed row.
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status:     'failed',
+      reasonCode: safeReason,
+    }));
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('saved');
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  // Unsafe-retry: prior attempt failed AFTER touching IWCS. We can't
+  // know whether the write happened — refuse, require manual review.
+  it('refuses retry when prior attempt failed with iwcs_execute_failed (IWCS state unknown)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'failed',
+      reasonCode: 'iwcs_execute_failed',
+    }));
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('iwcs_execute_failed');
+    expect(result.reason).toMatch(/may have left IWCS in an unknown state/);
+    expect(result.reason).toMatch(/Manual reconciliation required/);
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('refuses retry when prior attempt failed with balance_drift', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'failed',
+      reasonCode: 'balance_drift',
+    }));
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('failed');
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+
+  // Pending: prior graph crashed. Can't tell IWCS state until Phase B
+  // sidecar /find-deposit lands.
+  it('refuses retry when prior attempt is still pending (graph crash mid-flight)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'pending',
+    }));
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('audit_pending_failed');
+    expect(result.reason).toMatch(/still 'pending'/);
+    expect(result.reason).toMatch(/Cannot determine IWCS state without \/find-deposit/);
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+
+  // Mongo read failure → fail closed. We refuse to skip the check.
+  it('fails closed when the ledger lookup throws', async () => {
+    (findEventByIdempotencyKey as Mock).mockRejectedValue(new Error('mongo down'));
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('failed');
+    expect(result.reasonCode).toBe('audit_pending_failed');
+    expect(result.reason).toMatch(/ledger lookup by idempotencyKey/);
+    expect(result.reason).toMatch(/mongo down/);
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+});
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Node 2 — recordAuditPending (Pattern A retry on Mongo)
