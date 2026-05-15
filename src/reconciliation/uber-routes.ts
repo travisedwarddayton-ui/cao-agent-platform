@@ -46,6 +46,12 @@ import {
   saveUemStorageState,
   deleteUemStorageState,
 } from './uber-uem-state-store.js';
+import { loadR365StorageState, R365StorageStateError } from './r365-login.js';
+import {
+  getR365StorageStateStatus,
+  saveR365StorageState,
+  deleteR365StorageState,
+} from './uber-r365-state-store.js';
 import {
   startUemLogin,
   continueUemLogin,
@@ -162,6 +168,13 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   // can POST cookies from its background service worker.
   app.post('/api/uber-reconciliation/storage-state/upload',     deps.requireSessionOrBearer, postStorageStateUploadHandler);
   app.post('/api/uber-reconciliation/storage-state/disconnect', deps.requireSessionUser,     postStorageStateDisconnectHandler);
+  // R365 — parallel triple. Same shape, different domain
+  // (caobakerycafe.restaurant365.com). Status is read-only; upload
+  // accepts session OR bearer (operator can curl from a script). Disconnect
+  // is session-only because it's destructive.
+  app.get( '/api/uber-reconciliation/r365-storage-state/status',     deps.requireSessionUser,     getR365StorageStateStatusHandler);
+  app.post('/api/uber-reconciliation/r365-storage-state/upload',     deps.requireSessionOrBearer, postR365StorageStateUploadHandler);
+  app.post('/api/uber-reconciliation/r365-storage-state/disconnect', deps.requireSessionUser,     postR365StorageStateDisconnectHandler);
   app.post('/api/uber-reconciliation/storage-state/login-start',    deps.requireSessionUser, postLoginStartHandler);
   app.post('/api/uber-reconciliation/storage-state/login-continue', deps.requireSessionUser, postLoginContinueHandler);
   app.post('/api/uber-reconciliation/storage-state/login-cancel',   deps.requireSessionUser, postLoginCancelHandler);
@@ -819,6 +832,46 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
       }
     }
 
+    // Same pattern for R365. When R365 driver is live, load the
+    // restaurant365.com cookies. Failure refuses the sweep cleanly.
+    let r365StorageState: Awaited<ReturnType<typeof loadR365StorageState>> | null = null;
+    if (r365Mode === 'live') {
+      try {
+        r365StorageState = await loadR365StorageState();
+        console.log(`[uber-routes] R365 storage-state loaded (${r365StorageState.cookies.length} cookies)`);
+      } catch (err) {
+        const reasonCode = err instanceof R365StorageStateError ? err.reasonCode : 'r365_storage_state_unreadable';
+        const reason     = err instanceof Error ? err.message : String(err);
+        console.error(`[uber-routes] R365 storage-state failed: ${reason}`);
+        for (const r of args.runs) {
+          pushResult(r.runId, {
+            runId:      r.runId,
+            outcome:    'refused',
+            reasonCode: reasonCode as any,
+            reason,
+            bdNumber:   null,
+            diffAmount: null,
+            durationMs: 0,
+          });
+        }
+        return;
+      }
+    }
+
+    // Merge both storage states into the single Playwright context. Cookies
+    // are scoped per-domain so they don't collide; origins/localStorage are
+    // scoped per-origin similarly. If only one is loaded, we use it alone.
+    const mergedStorageState = (uemStorageState || r365StorageState) ? {
+      cookies: [
+        ...(uemStorageState?.cookies  ?? []),
+        ...(r365StorageState?.cookies ?? []),
+      ],
+      origins: [
+        ...(uemStorageState?.origins  ?? []),
+        ...(r365StorageState?.origins ?? []),
+      ],
+    } : undefined;
+
     const browser = await chromium.launch({
       headless: true,
       args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
@@ -828,9 +881,9 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
         viewport:     { width: 1440, height: 900 },
         userAgent:    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         // Playwright accepts the storage-state object loosely; our typed
-        // UemStorageState narrows origins to optional which the SDK type
+        // *StorageState narrows origins to optional which the SDK type
         // declares as required. Cast through `any` to bridge.
-        storageState: uemStorageState ? (uemStorageState as any) : undefined,
+        storageState: mergedStorageState ? (mergedStorageState as any) : undefined,
       });
       for (const r of args.runs) {
         const page = await context.newPage();
@@ -1001,6 +1054,49 @@ async function postStorageStateDisconnectHandler(_req: Request, res: Response): 
     res.json({ ok: true });
   } catch (err: any) {
     console.error('[uber-routes] storage-state/disconnect failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+// ─── R365 storage-state handlers (parallel triple) ─────────────────────────
+
+async function getR365StorageStateStatusHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    const status = await getR365StorageStateStatus();
+    res.json(status);
+  } catch (err: any) {
+    console.error('[uber-routes] r365-storage-state/status failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+async function postR365StorageStateUploadHandler(req: Request, res: Response): Promise<void> {
+  const body = (req.body ?? {}) as { json?: unknown; cookies?: unknown };
+  const candidate = body.json !== undefined ? body.json
+                  : ('cookies' in body ? body : null);
+  if (!candidate) {
+    res.status(400).json({ error: 'Body must be the Playwright storage-state JSON (an object with a cookies array), or { json: <storage-state> }.' });
+    return;
+  }
+  try {
+    const saved = await saveR365StorageState(candidate);
+    res.json({ ok: true, status: saved });
+  } catch (err: any) {
+    if (err instanceof R365StorageStateError) {
+      res.status(400).json({ error: err.message, reasonCode: err.reasonCode });
+      return;
+    }
+    console.error('[uber-routes] r365-storage-state/upload failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+async function postR365StorageStateDisconnectHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    await deleteR365StorageState();
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('[uber-routes] r365-storage-state/disconnect failed:', err);
     res.status(500).json({ error: String(err?.message ?? err) });
   }
 }
