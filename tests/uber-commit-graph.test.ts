@@ -112,13 +112,15 @@ describe('runUberCommitGraph — Quail Roost canonical happy path', () => {
     const completeCall = vi.mocked(completeUberReconAttempt).mock.calls[0][1];
     expect(completeCall.status).toBe('approved');
     expect(completeCall.outcome).toBe('approved');
-    // Node trace — 16 nodes (gate_ledger_state added 2026-05-15 to refuse
-    // re-runs against already-approved or in-flight rows).
+    // Node trace — 17 nodes (gate_ledger_state added 2026-05-15 to refuse
+    // re-runs against already-approved or in-flight rows; r365_login
+    // added 2026-05-15 to drive the R365 cred-login from inside the graph).
     const nodeIds = events.filter(e => e.eventType === 'started').map(e => e.nodeId);
     expect(nodeIds).toEqual([
       'resolve_triple',
       'gate_ledger_state',
       'gate_period_boundary',
+      'r365_login',
       'fetch_uber_payout',
       'open_bd_and_fetch_undeposited',
       'compute_plan_estimate',
