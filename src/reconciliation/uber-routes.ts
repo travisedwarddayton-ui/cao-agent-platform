@@ -41,6 +41,11 @@ import {
   type R365BdDriver,
 } from './uber-r365-bd-driver.js';
 import { loadUemStorageState, UemStorageStateError } from './uem-login.js';
+import {
+  getUemStorageStateStatus,
+  saveUemStorageState,
+  deleteUemStorageState,
+} from './uber-uem-state-store.js';
 import { storeMappingCol } from './uber-store-mapping.js';
 import type { NodeEvent, UberReconResult } from './uber-commit-types.js';
 
@@ -115,6 +120,16 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   app.post('/api/uber-reconciliation/admin/store-mapping',  deps.requireSessionUser, postUpsertMappingHandler);
   app.post('/api/uber-reconciliation/admin/populate-ledger', deps.requireSessionUser, postPopulateLedgerHandler);
   app.post('/api/uber-reconciliation/admin/smoke',          deps.requireSessionUser, postSmokeHandler);
+
+  // UEM storage-state — the "login" surface. Operator runs scripts/login-uem.ts
+  // on their laptop, then uploads the resulting JSON here. After a successful
+  // upload the ledger is auto-populated so the table is immediately useful.
+  app.get( '/api/uber-reconciliation/storage-state/status',   deps.requireSessionUser, getStorageStateStatusHandler);
+  app.post('/api/uber-reconciliation/storage-state/upload',   deps.requireSessionUser, postStorageStateUploadHandler);
+  app.post('/api/uber-reconciliation/storage-state/disconnect', deps.requireSessionUser, postStorageStateDisconnectHandler);
+
+  // Operator reject — terminal-with-note transition off ready/escalated/failed.
+  app.post('/api/uber-reconciliation/ledger/reject',          deps.requireSessionUser, postRejectHandler);
 }
 
 // ─── POST /run ─────────────────────────────────────────────────────────────
@@ -736,6 +751,97 @@ function addDays(d: Date, n: number): Date {
 }
 function toISO(d: Date): string {
   return d.toISOString().slice(0, 10);
+}
+
+// ─── Storage-state handlers ───────────────────────────────────────────────
+//
+// The "login" surface. UEM has no programmatic OAuth — the operator runs
+// `npx tsx scripts/login-uem.ts` on their laptop (interactive Playwright,
+// CAPTCHA + 2FA in a real browser window), gets a JSON file, and uploads
+// it here. Upload validates shape, persists to Mongo, and kicks off a
+// ledger populate so the table is useful immediately.
+
+async function getStorageStateStatusHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    const status = await getUemStorageStateStatus();
+    res.json(status);
+  } catch (err: any) {
+    console.error('[uber-routes] storage-state/status failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+async function postStorageStateUploadHandler(req: Request, res: Response): Promise<void> {
+  // Accept the storage state either as JSON body (preferred — the operator's
+  // browser parses the file and POSTs the object) or wrapped under .json (in
+  // case a future client sends multipart form metadata).
+  const body = (req.body ?? {}) as { json?: unknown; cookies?: unknown };
+  const candidate = body.json !== undefined ? body.json
+                  : ('cookies' in body ? body : null);
+  if (!candidate) {
+    res.status(400).json({ error: 'Body must be the Playwright storage-state JSON (an object with a cookies array), or { json: <storage-state> }.' });
+    return;
+  }
+  try {
+    const saved = await saveUemStorageState(candidate);
+    // Kick off a populate so the ledger has the latest periods × mapping rows.
+    // Non-fatal — if populate fails the upload still succeeded and the
+    // operator can click Run All Ready to retry.
+    let populateError: string | null = null;
+    let populateResult: { rowsEnsured: number; rowsPromoted: number } | null = null;
+    try {
+      const { populateUberLedger } = await import('./uber-ledger-seeder.js');
+      const r = await populateUberLedger({});
+      populateResult = { rowsEnsured: r.rowsEnsured, rowsPromoted: r.rowsPromoted };
+    } catch (err) {
+      populateError = String((err as any)?.message ?? err);
+      console.warn('[uber-routes] post-upload populate failed (non-fatal):', err);
+    }
+    res.json({ ok: true, status: saved, populate: populateResult, populateError });
+  } catch (err: any) {
+    if (err instanceof UemStorageStateError) {
+      res.status(400).json({ error: err.message, reasonCode: err.reasonCode });
+      return;
+    }
+    console.error('[uber-routes] storage-state/upload failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+async function postStorageStateDisconnectHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    await deleteUemStorageState();
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('[uber-routes] storage-state/disconnect failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+// ─── Operator reject ──────────────────────────────────────────────────────
+//
+// Travis 2026-05-15: each ledger row needs an explicit Approve OR Reject
+// affordance (Winin-style). Approve = run the graph for this row (the
+// existing /run path). Reject = mark this row as "do not auto-process" with
+// an operator note. We model that by transitioning to `failed` with a
+// reasonCode='operator_rejected' so the row still surfaces in the operator's
+// review queue and can be re-queued later if the rejection was wrong.
+
+async function postRejectHandler(req: Request, res: Response): Promise<void> {
+  const { operatorReject } = await import('./uber-ledger.js');
+  const { locationCode, payPeriodStart, operatorNote } = (req.body ?? {}) as {
+    locationCode?: string; payPeriodStart?: string; operatorNote?: string;
+  };
+  if (!locationCode || !payPeriodStart || !operatorNote) {
+    res.status(400).json({ error: 'locationCode + payPeriodStart + operatorNote required' });
+    return;
+  }
+  const result = await operatorReject({ locationCode, payPeriodStart, operatorNote });
+  if (!result.ok) {
+    res.status(409).json({ error: result.reason, row: result.row });
+    return;
+  }
+  res.json({ row: result.row });
 }
 
 // ─── Test hooks ───────────────────────────────────────────────────────────

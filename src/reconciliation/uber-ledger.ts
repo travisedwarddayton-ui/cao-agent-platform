@@ -160,10 +160,10 @@ export async function ensureLedgerRow(input: UpsertLedgerRowInput): Promise<Uber
 /** All legal state transitions. Source of truth — anything not listed is
  *  rejected by transitionLedger(). */
 const TRANSITIONS: Record<UberLedgerState, Set<UberLedgerState>> = {
-  expected:  new Set<UberLedgerState>(['ready']),
-  ready:     new Set<UberLedgerState>(['running']),
+  expected:  new Set<UberLedgerState>(['ready', 'failed']),     // failed = operator reject before settlement
+  ready:     new Set<UberLedgerState>(['running', 'failed']),   // failed = operator reject before run
   running:   new Set<UberLedgerState>(['approved', 'escalated', 'failed']),
-  escalated: new Set<UberLedgerState>(['ready', 'approved']),  // operator may re-queue OR manually mark complete
+  escalated: new Set<UberLedgerState>(['ready', 'approved', 'failed']),  // failed = operator confirms rejection
   failed:    new Set<UberLedgerState>(['ready', 'approved']),
   approved:  new Set<UberLedgerState>([]),                       // terminal
 };
@@ -317,6 +317,59 @@ export async function operatorReQueue(args: {
     fromState:      row.state,
     toState:        'ready',
     fields:         { operatorNote: args.operatorNote ?? null, lastReasonCode: null, lastReason: null },
+  });
+}
+
+/** Operator-explicit rejection. Carlos clicks "Reject" on a ledger row to
+ *  say "do not auto-process this period × location" — possibly because the
+ *  period is invalid, the location is closed, or the Uber payout looks
+ *  wrong. The row transitions to `failed` with reasonCode='operator_rejected'
+ *  so it stays visible in the review queue (Approved is terminal-good;
+ *  Failed is terminal-with-note). Operator can re-queue later if they
+ *  reconsider. Allowed from expected, ready, escalated, and failed (no-op
+ *  on failed if the note differs — just updates the note). Not allowed from
+ *  `running` (would race the graph) or `approved` (terminal). */
+export async function operatorReject(args: {
+  locationCode:   string;
+  payPeriodStart: string;
+  operatorNote:   string;
+}): Promise<TransitionResult> {
+  const row = await getLedgerRow(args.locationCode, args.payPeriodStart);
+  if (!row) return { ok: false, row: null, reason: 'row_not_found' };
+  if (row.state === 'running' || row.state === 'approved') {
+    return { ok: false, row, reason: 'illegal_transition' };
+  }
+  // failed → failed: same terminal state, just refresh the note + reason.
+  if (row.state === 'failed') {
+    const col = await uberLedgerCol();
+    const now = new Date();
+    const result = await col.findOneAndUpdate(
+      { _id: row._id, state: 'failed' },
+      {
+        $set: {
+          operatorNote:    args.operatorNote,
+          lastReasonCode:  'operator_rejected',
+          lastReason:      args.operatorNote,
+          updatedAt:       now,
+        },
+      },
+      { returnDocument: 'after' },
+    );
+    const updated = (result as any)?.value ?? result;
+    return updated && '_id' in updated
+      ? { ok: true, row: updated as UberLedgerRow }
+      : { ok: false, row, reason: 'stale_from_state' };
+  }
+  return transitionLedger({
+    locationCode:   args.locationCode,
+    payPeriodStart: args.payPeriodStart,
+    fromState:      row.state,
+    toState:        'failed',
+    fields: {
+      operatorNote:   args.operatorNote,
+      lastReasonCode: 'operator_rejected',
+      lastReason:     args.operatorNote,
+    },
   });
 }
 
