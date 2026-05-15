@@ -6118,6 +6118,7 @@ function paintReconQueue(data) {
 let _uberRefreshTimer = null;
 let _uberLastLoadedAt = null;
 let _uberPendingActions = new Set();          // locationCode:payPeriodStart while a button is mid-call
+let _uberPreviewAllRunning = false;           // set true while the post-login preview fan-out is in flight
 
 function stopUberRefresh() {
     if (_uberRefreshTimer) {
@@ -6202,6 +6203,7 @@ async function loadUberLedger() {
 
         _uberLastLoadedAt = new Date();
         renderUberConnectedBanner(status);
+        await refreshUberPreviewAllBanner();
         renderUberSummary(board);
         renderUberTable(board);
         updateUberFooter();
@@ -6425,13 +6427,19 @@ function handleUberLoginSnapshot(snap) {
     switch (snap.status) {
         case 'success':
             _uberLoginSession = null;
-            // Kick off a populate + reload — same finishing sequence as the
-            // upload path.
+            // Post-login bootstrap, in strict order:
+            //   1. Auto-seed cao_store_mapping if empty (idempotent after).
+            //   2. Populate the ledger from mapping × pay periods.
+            //   3. Kick off background previews for every ready row so the
+            //      cards show the proposed transaction line-items instead
+            //      of an empty "Compute preview" CTA.
+            //   4. Render the ledger surface; 4s polling surfaces previews
+            //      as they complete.
             (async () => {
-                try {
-                    // Server doesn't auto-populate from login-start; do it from the UI.
-                    await fetch('/api/uber-reconciliation/admin/populate-ledger', { method: 'POST' });
-                } catch {}
+                try { await fetch('/api/uber-reconciliation/admin/auto-seed-if-empty', { method: 'POST' }); } catch {}
+                try { await fetch('/api/uber-reconciliation/admin/populate-ledger',     { method: 'POST' }); } catch {}
+                try { await fetch('/api/uber-reconciliation/ledger/preview-all-ready',  { method: 'POST' }); } catch {}
+                _uberPreviewAllRunning = true;
                 loadUberLedger();
             })();
             break;
@@ -6528,6 +6536,50 @@ function renderUberConnectedBanner(status) {
           <a href="#" onclick="runAllReadyUber();return false;"
              style="font-size:0.78rem;font-weight:700;color:#7fa9ff;text-decoration:none">Run All Ready &rarr;</a>
         </div>`;
+}
+
+// Polls /ledger/preview-all-ready/status. Renders a "Computing transaction
+// details X of Y…" pill into the connected banner area while the background
+// preview fan-out is in flight. Self-clears when the job finishes; the
+// 4s ledger refresh naturally surfaces the now-populated cards.
+async function refreshUberPreviewAllBanner() {
+    const bannerHost = document.getElementById('uber-banner');
+    if (!bannerHost) return;
+    // Remove any prior preview-all pill before deciding whether to repaint.
+    const existing = bannerHost.querySelector('[data-uber-pill="preview-all"]');
+    if (existing) existing.remove();
+    if (!_uberPreviewAllRunning) return;
+
+    try {
+        const r = await fetch('/api/uber-reconciliation/ledger/preview-all-ready/status');
+        if (!r.ok) return;
+        const s = await r.json();
+        if (!s.running && s.completed === 0 && s.failed === 0) {
+            _uberPreviewAllRunning = false;
+            return;
+        }
+        if (!s.running) {
+            // Job finished. Show a one-shot summary toast that fades on next refresh.
+            const pill = document.createElement('span');
+            pill.dataset.uberPill = 'preview-all';
+            pill.style.cssText = 'margin-left:8px;font-size:0.72rem;padding:3px 10px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-weight:600';
+            pill.textContent = `Previews complete · ${s.completed}/${s.totalRows} ok${s.failed ? ` · ${s.failed} failed` : ''}`;
+            bannerHost.appendChild(pill);
+            _uberPreviewAllRunning = false;
+            return;
+        }
+        // Still running.
+        const pill = document.createElement('span');
+        pill.dataset.uberPill = 'preview-all';
+        pill.style.cssText = 'margin-left:8px;font-size:0.72rem;padding:3px 10px;border-radius:10px;background:rgba(127,169,255,0.12);color:#7fa9ff;font-weight:600;display:inline-flex;align-items:center;gap:6px';
+        pill.innerHTML = `
+          <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#7fa9ff;animation:wininPollerPulse 1.4s infinite"></span>
+          Computing transaction details · ${s.completed}/${s.totalRows}${s.failed ? ` · ${s.failed} failed` : ''}
+        `;
+        bannerHost.appendChild(pill);
+    } catch (err) {
+        // Network blip — silently skip; next refresh will retry.
+    }
 }
 
 async function disconnectUberStorageState() {
