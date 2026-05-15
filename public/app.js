@@ -101,12 +101,11 @@ const AGENTS = {
         // Takeout box (U+1F961). Distinct from Email/Finance icons; signals
         // 3rd-party-delivery domain at a glance.
         icon: '\uD83E\uDD61',
-        hint: 'Bakery \u00b7 Weekly Uber Eats payout reconciliation \u2014 UEM \u2194 R365',
-        greeting: null,
-        // First-message brief: status snapshot across recent runs + any
-        // locations missing from the most recent pay period (silent fails).
-        // Mirrors the Sportsbook-Finance autoBrief pattern.
-        autoBrief: "Brief me. Show: 1) recent Uber reconciliation runs (last 7 days) grouped by status \u2014 approved / refused / escalated / pending. 2) Any reasonCode='audit_persist_failed_*' rows (those need manual reconciliation). 3) Locations in cao_store_mapping that have NOT been reconciled in the most recent pay period \u2014 silent failures. 4) /Diff distribution by location over the last 90 days, charted, with a callout for any location whose mean residual is trending away from zero. Lead with what matters; quote structured reasonCodes verbatim.",
+        hint: 'Bakery \u00b7 Weekly Uber Eats payout ledger \u2014 review & approve',
+        greeting: null,           // renderUberLedger handles the initial view
+        // No autoBrief \u2014 switching to the agent renders the ledger UI directly.
+        // The user interacts via per-row Approve / Reject / Re-queue buttons,
+        // not free-form chat. Matches the Sportsbook-Finance pattern.
     },
     email: {
         name: 'Email',
@@ -414,6 +413,7 @@ function switchAgent(btn) {
         if (currentAgent === 'bakery-reconciliation') stopReconQueueRefresh();
         if (currentAgent === 'sportsbook-finance')    stopWininRefresh();
         if (currentAgent === 'sportsbook-compliance') stopComplianceRefresh();
+        if (currentAgent === 'bakery-uber')           stopUberRefresh();
     }
 
     document.querySelectorAll('.agent-item').forEach(b => b.classList.remove('active'));
@@ -433,7 +433,7 @@ function switchAgent(btn) {
 
     // Agents with a live data view always re-render on entry so the user
     // sees fresh state, not a cached snapshot from the previous visit.
-    const liveAgents = new Set(['sportsbook-finance', 'sportsbook-compliance', 'bakery-sales', 'bakery-finance', 'bakery', 'bakery-menu', 'bakery-labor', 'bakery-reconciliation']);
+    const liveAgents = new Set(['sportsbook-finance', 'sportsbook-compliance', 'bakery-sales', 'bakery-finance', 'bakery', 'bakery-menu', 'bakery-labor', 'bakery-reconciliation', 'bakery-uber']);
     const hasSaved = !liveAgents.has(agentId)
                    && agentThreads[agentId] && agentThreads[agentId].trim();
     if (hasSaved) {
@@ -483,6 +483,10 @@ function switchAgent(btn) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderComplianceTile();
+    } else if (agentId === 'bakery-uber') {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderUberLedger();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -6079,4 +6083,520 @@ function paintReconQueue(data) {
             Status: <strong style="color:${pillColor}">${pillText}</strong> across last 7 days · ${total} location-days compared
         </div>`;
 }
+// ═══════════════════════════════════════════════════════════════════════════
+// Bakery → Uber agent — single-surface inline ledger.
+//
+// Mirrors the sportsbook-finance / renderWininLedger pattern:
+//   1. Shell paints into the chat thread (no separate page).
+//   2. First fetch checks the storage-state status. If UEM is not connected
+//      we paint a setup screen with a file-upload CTA. Once the operator
+//      uploads scripts/login-uem.ts's JSON output, the server persists it
+//      to Mongo, kicks off populateUberLedger(), and we transition into the
+//      ledger view.
+//   3. Ledger view = a table grouped by state with per-row Approve / Reject
+//      buttons (Winin parity). Approve runs the graph for that row;
+//      Reject moves the row to `failed` with an operator note.
+//   4. Polls every 4s while the agent is active. Stops when switching away.
+// ═══════════════════════════════════════════════════════════════════════════
+
+let _uberRefreshTimer = null;
+let _uberLastLoadedAt = null;
+let _uberPendingActions = new Set();          // locationCode:payPeriodStart while a button is mid-call
+
+function stopUberRefresh() {
+    if (_uberRefreshTimer) {
+        clearInterval(_uberRefreshTimer);
+        _uberRefreshTimer = null;
+    }
+}
+
+function renderUberLedger() {
+    const agentId = 'bakery-uber';
+    const thread  = document.getElementById('chat-thread');
+    if (!thread) return;
+
+    const shellHtml = `
+        <div class="msg msg-agent" id="uber-ledger">
+            <div class="msg-avatar">🥡</div>
+            <div class="msg-body">
+                <span class="msg-sender">Uber Eats Agent</span>
+                <div style="margin-top:12px">
+                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">Uber Eats Weekly Payout Ledger</div>
+                    <p style="font-size:0.9rem;opacity:0.7;margin-bottom:16px">
+                        One row per (location × Mon→Sun pay period). Approve runs the LangGraph reconciliation
+                        in R365; Reject marks the row as not-to-process with your note. UEM session expires
+                        every 30–90 days — when /Diff sign drifts or the run refuses with a UEM error,
+                        re-connect from the banner.
+                    </p>
+                    <div id="uber-banner" style="margin-bottom:10px"></div>
+                    <div id="uber-summary" style="margin-bottom:14px"></div>
+                    <div id="uber-table-wrap" style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:0;overflow:hidden">
+                        <div id="uber-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:rgba(255,255,255,0.4);font-size:0.85rem">
+                            Loading ledger…
+                        </div>
+                    </div>
+                    <div id="uber-footer" style="margin-top:10px;font-size:0.72rem;opacity:0.35;display:flex;justify-content:space-between;align-items:center"></div>
+                </div>
+            </div>
+        </div>`;
+
+    thread.innerHTML = shellHtml;
+    agentThreads[agentId] = shellHtml;
+    agentRendering[agentId] = false;
+
+    loadUberLedger();
+    stopUberRefresh();
+    _uberRefreshTimer = setInterval(() => {
+        if (currentAgent !== 'bakery-uber') {
+            stopUberRefresh();
+            return;
+        }
+        loadUberLedger();
+    }, 4000);
+}
+
+async function loadUberLedger() {
+    const agentId = 'bakery-uber';
+    if (currentAgent !== agentId) return;
+
+    try {
+        // Gate on storage-state status. If UEM isn't connected, show the
+        // setup screen and skip the ledger fetch entirely — no point showing
+        // an empty kanban with no way to act on it.
+        const stResp = await fetch('/api/uber-reconciliation/storage-state/status');
+        if (stResp.status === 401) {
+            renderUberError('Session expired. Refresh the page to sign in again.');
+            return;
+        }
+        if (!stResp.ok) throw new Error(`storage-state/status ${stResp.status}`);
+        const status = await stResp.json();
+        if (!status.configured) {
+            renderUberSetup(status);
+            return;
+        }
+
+        const ledgerResp = await fetch('/api/uber-reconciliation/ledger');
+        if (ledgerResp.status === 401) {
+            renderUberError('Session expired. Refresh the page to sign in again.');
+            return;
+        }
+        if (!ledgerResp.ok) throw new Error(`ledger ${ledgerResp.status}`);
+        const board = await ledgerResp.json();
+
+        _uberLastLoadedAt = new Date();
+        renderUberConnectedBanner(status);
+        renderUberSummary(board);
+        renderUberTable(board);
+        updateUberFooter();
+        // Refresh cached HTML so a quick switch-away/switch-back shows the
+        // latest paint instead of the loading shell.
+        const el = document.getElementById('uber-ledger');
+        if (el) agentThreads[agentId] = el.outerHTML;
+    } catch (err) {
+        console.error('[uber] ledger load failed:', err);
+        renderUberError(`Failed to load ledger: ${err.message || err}`);
+    }
+}
+
+function renderUberError(msg) {
+    const host = document.getElementById('uber-table-wrap');
+    if (!host) return;
+    host.innerHTML = `<div style="padding:24px;color:#ff6b6b;font-size:0.85rem">${escapeHtml(msg)}</div>`;
+}
+
+// ─── Setup screen — UEM "login" via storage-state upload ─────────────────
+//
+// UEM has CAPTCHA + 2FA on the username/password form; we can't OAuth or
+// inject creds. The only viable flow is: operator runs scripts/login-uem.ts
+// on their laptop ONCE, logs in interactively in the real browser the script
+// pops open, and uploads the resulting JSON here. Server validates +
+// persists to Mongo, then auto-populates the ledger.
+
+function renderUberSetup(status) {
+    const host = document.getElementById('uber-table-wrap');
+    const summary = document.getElementById('uber-summary');
+    const banner  = document.getElementById('uber-banner');
+    if (summary) summary.innerHTML = '';
+    if (banner)  banner.innerHTML  = '';
+    if (!host) return;
+
+    host.innerHTML = `
+        <div style="padding:32px 36px;max-width:720px;margin:0 auto">
+          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Setup required</div>
+          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 10px">Connect Uber Eats Manager</h3>
+          <p style="font-size:0.9rem;opacity:0.75;line-height:1.5;margin-bottom:14px">
+            UEM has CAPTCHA + 2FA on its login form, so we use a one-time browser session.
+            On a laptop (not on this server), generate a storage-state file and upload it here.
+            Sessions stay valid for 30–90 days; re-upload when /Diff sign drifts or runs refuse with a UEM error.
+          </p>
+
+          <ol style="font-size:0.85rem;opacity:0.78;line-height:1.7;margin:0 0 16px;padding-left:22px">
+            <li>On your laptop, clone the repo and run <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">npx tsx scripts/login-uem.ts --out ./uem-storage.json</code></li>
+            <li>A Chromium window opens at <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">merchants.ubereats.com</code> — log in normally (username/password + 2FA).</li>
+            <li>When the UEM dashboard ("Today's summary") loads, return to the terminal and press <strong>Enter</strong>.</li>
+            <li>Upload the <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">uem-storage.json</code> file below.</li>
+          </ol>
+
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <input type="file" id="uber-storage-file" accept="application/json,.json"
+                   style="font-size:0.85rem;color:rgba(255,255,255,0.8)" />
+            <button onclick="uploadUberStorageState()"
+                    style="background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:10px 22px;font-size:0.88rem;font-weight:800;cursor:pointer;letter-spacing:0.02em">
+              Upload & sync ledger
+            </button>
+          </div>
+          <div id="uber-upload-status" style="margin-top:14px;font-size:0.82rem;min-height:18px"></div>
+
+          ${status.source === 'env'
+            ? '<div style="margin-top:18px;font-size:0.72rem;opacity:0.45">Note: an environment-variable storage-state is configured but the dashboard could not read it. Uploading via this form will take precedence.</div>'
+            : ''}
+        </div>`;
+
+    const footer = document.getElementById('uber-footer');
+    if (footer) footer.innerHTML = '';
+}
+
+async function uploadUberStorageState() {
+    const fileInput = document.getElementById('uber-storage-file');
+    const statusEl  = document.getElementById('uber-upload-status');
+    if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
+        if (statusEl) statusEl.innerHTML = '<span style="color:#f0a500">Pick the uem-storage.json file first.</span>';
+        return;
+    }
+    const file = fileInput.files[0];
+    if (statusEl) statusEl.innerHTML = '<span style="opacity:0.7">Reading file…</span>';
+
+    let parsed;
+    try {
+        const text = await file.text();
+        parsed = JSON.parse(text);
+    } catch (err) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Not valid JSON: ${escapeHtml(err.message || String(err))}</span>`;
+        return;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cookies)) {
+        if (statusEl) statusEl.innerHTML = '<span style="color:#ff6b6b">File is not a Playwright storage-state (missing cookies array).</span>';
+        return;
+    }
+
+    if (statusEl) statusEl.innerHTML = '<span style="opacity:0.7">Uploading…</span>';
+    try {
+        const resp = await fetch('/api/uber-reconciliation/storage-state/upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ json: parsed }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            const msg = body.error || `HTTP ${resp.status}`;
+            const code = body.reasonCode ? ` <code style="opacity:0.6">[${escapeHtml(body.reasonCode)}]</code>` : '';
+            if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Upload rejected: ${escapeHtml(msg)}${code}</span>`;
+            return;
+        }
+        if (statusEl) {
+            const populated = body.populate
+                ? ` · ledger populated (${body.populate.rowsEnsured} ensured, ${body.populate.rowsPromoted} promoted)`
+                : (body.populateError ? ` · populate failed (${escapeHtml(body.populateError)})` : '');
+            statusEl.innerHTML = `<span style="color:#00b894">Connected · ${body.status.cookieCount} cookies${populated}. Loading ledger…</span>`;
+        }
+        // Reload the ledger surface — bypass the 4s timer.
+        setTimeout(loadUberLedger, 600);
+    } catch (err) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Network error: ${escapeHtml(err.message || String(err))}</span>`;
+    }
+}
+
+// ─── Connected banner — visible on every ledger view ─────────────────────
+
+function renderUberConnectedBanner(status) {
+    const host = document.getElementById('uber-banner');
+    if (!host) return;
+    const ageLabel = status.ageDays === null ? '—'
+                   : status.ageDays === 0 ? 'today'
+                   : `${status.ageDays}d ago`;
+    const expiresLabel = status.earliestExpiry
+        ? new Date(status.earliestExpiry).toISOString().slice(0, 10)
+        : 'session-only';
+    host.innerHTML = `
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:0.78rem">
+          <span style="padding:3px 10px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-weight:600">● connected</span>
+          <span style="opacity:0.7">UEM session · uploaded <b>${ageLabel}</b> · earliest cookie expiry <b>${expiresLabel}</b></span>
+          <a href="#" onclick="disconnectUberStorageState();return false;"
+             style="font-size:0.72rem;color:#ff6b6b;text-decoration:none;margin-left:6px">disconnect</a>
+          <span style="opacity:0.5">·</span>
+          <a href="#" onclick="runAllReadyUber();return false;"
+             style="font-size:0.78rem;font-weight:700;color:#7fa9ff;text-decoration:none">Run All Ready &rarr;</a>
+        </div>`;
+}
+
+async function disconnectUberStorageState() {
+    if (!confirm('Disconnect UEM? You will need to re-upload a storage-state file to run reconciliations again.')) return;
+    try {
+        await fetch('/api/uber-reconciliation/storage-state/disconnect', { method: 'POST' });
+        loadUberLedger();
+    } catch (err) {
+        alert(`Failed to disconnect: ${err.message || err}`);
+    }
+}
+
+// ─── KPI strip ────────────────────────────────────────────────────────────
+
+function renderUberSummary(board) {
+    const host = document.getElementById('uber-summary');
+    if (!host) return;
+    const counts = {
+        ready:     (board.ready     || []).length,
+        running:   (board.running   || []).length,
+        escalated: (board.escalated || []).length,
+        failed:    (board.failed    || []).length,
+        approved:  (board.approved  || []).length,
+        expected:  (board.expected  || []).length,
+    };
+    const tile = (label, value, color) => `
+        <div style="flex:1;min-width:110px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+            <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">${label}</div>
+            <div style="font-size:1.1rem;font-weight:800;font-variant-numeric:tabular-nums;color:${color}">${value}</div>
+        </div>`;
+    host.innerHTML = `
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${tile('Ready',     counts.ready,     counts.ready     > 0 ? '#7fa9ff' : 'rgba(255,255,255,0.4)')}
+            ${tile('Running',   counts.running,   counts.running   > 0 ? '#f0a500' : 'rgba(255,255,255,0.4)')}
+            ${tile('Escalated', counts.escalated, counts.escalated > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.4)')}
+            ${tile('Failed',    counts.failed,    counts.failed    > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.4)')}
+            ${tile('Approved',  counts.approved,  '#00b894')}
+            ${tile('Expected',  counts.expected,  'rgba(255,255,255,0.5)')}
+        </div>`;
+}
+
+// ─── The table — one row per ledger entry, with Approve / Reject ─────────
+
+function renderUberTable(board) {
+    const host = document.getElementById('uber-table-wrap');
+    if (!host) return;
+
+    // Display order: most urgent first.
+    const order = ['escalated', 'failed', 'running', 'ready', 'expected', 'approved'];
+    const all = [];
+    for (const state of order) {
+        for (const row of (board[state] || [])) all.push(row);
+    }
+
+    if (all.length === 0) {
+        host.innerHTML = `
+            <div style="padding:28px;color:rgba(255,255,255,0.5);font-size:0.85rem;text-align:center">
+                Ledger is empty — no locations seeded in cao_store_mapping yet.
+                Run <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">npx tsx scripts/seed-uber-store-mapping.ts --all</code> on the deploy host.
+            </div>`;
+        return;
+    }
+
+    const headerCell = (label, alignRight = false) =>
+        `<th style="text-align:${alignRight ? 'right' : 'left'};padding:10px 14px;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.55;font-weight:700;border-bottom:1px solid rgba(255,255,255,0.06)">${label}</th>`;
+
+    const stateBadge = (state) => {
+        const colorMap = {
+            ready:     ['rgba(127,169,255,0.15)', '#7fa9ff'],
+            running:   ['rgba(240,165,0,0.15)',   '#f0a500'],
+            approved:  ['rgba(0,184,148,0.15)',   '#00b894'],
+            escalated: ['rgba(255,107,107,0.18)', '#ff6b6b'],
+            failed:    ['rgba(255,107,107,0.18)', '#ff6b6b'],
+            expected:  ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.5)'],
+        };
+        const [bg, text] = colorMap[state] || ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.6)'];
+        return `<span style="display:inline-block;padding:3px 10px;border-radius:10px;font-size:0.7rem;font-weight:700;background:${bg};color:${text};text-transform:uppercase;letter-spacing:0.05em">${state}</span>`;
+    };
+
+    const fmtDiff = (n) => {
+        if (n === null || n === undefined) return '<span style="opacity:0.35">—</span>';
+        const sign  = n >= 0 ? '+' : '−';
+        const color = Math.abs(n) > 5 ? '#f0a500' : 'rgba(255,255,255,0.8)';
+        return `<span style="color:${color};font-variant-numeric:tabular-nums">${sign}$${Math.abs(n).toFixed(2)}</span>`;
+    };
+
+    const actionCell = (row) => {
+        const key = `${row.locationCode}:${row.payPeriodStart}`;
+        const pending = _uberPendingActions.has(key);
+        const btn = (label, onclick, bg, fg, opts = {}) => `
+            <button onclick="${onclick}"
+                    ${opts.disabled ? 'disabled' : ''}
+                    title="${opts.title || ''}"
+                    style="padding:5px 12px;border-radius:6px;border:none;cursor:${opts.disabled ? 'not-allowed' : 'pointer'};font-weight:700;font-size:0.74rem;font-family:inherit;margin-right:4px;background:${bg};color:${fg};${opts.disabled ? 'opacity:0.3;cursor:not-allowed' : ''}">${pending ? '…' : label}</button>`;
+
+        if (row.state === 'ready' || row.state === 'expected') {
+            return `
+                ${btn('Approve', `approveUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#00b894', '#052e16', { disabled: pending })}
+                ${btn('Reject',  `rejectUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,  '#ef4444', '#fff',    { disabled: pending })}
+            `;
+        }
+        if (row.state === 'escalated' || row.state === 'failed') {
+            return `
+                ${btn('Re-queue',     `requeueUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#7fa9ff', '#0c0f14', { disabled: pending })}
+                ${btn('Mark Approved',`markApprovedUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#00b894', '#052e16', { disabled: pending, title: 'Use if you completed the deposit manually in R365' })}
+                ${btn('Reject',       `rejectUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,  '#ef4444', '#fff',    { disabled: pending })}
+            `;
+        }
+        if (row.state === 'running') {
+            return `<span style="font-size:0.72rem;opacity:0.6">graph in flight…</span>`;
+        }
+        if (row.state === 'approved') {
+            return `<span style="font-size:0.72rem;color:#00b894">✓ BD ${escapeHtml(row.bdNumber || '?')}</span>`;
+        }
+        return '';
+    };
+
+    const noteCell = (row) => {
+        const parts = [];
+        if (row.lastReasonCode) parts.push(`<code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px;font-size:0.7rem">${escapeHtml(row.lastReasonCode)}</code>`);
+        if (row.lastReason)    parts.push(`<span style="opacity:0.6">${escapeHtml(String(row.lastReason).slice(0, 80))}</span>`);
+        if (row.operatorNote)  parts.push(`<span style="opacity:0.55;font-style:italic">"${escapeHtml(row.operatorNote.slice(0, 80))}"</span>`);
+        return parts.length > 0
+            ? `<div style="display:flex;flex-direction:column;gap:3px">${parts.map(p => `<div>${p}</div>`).join('')}</div>`
+            : '<span style="opacity:0.3">—</span>';
+    };
+
+    const rows = all.map(row => `
+        <tr style="border-bottom:1px solid rgba(255,255,255,0.04)">
+            <td style="padding:10px 14px;font-size:0.85rem;font-weight:600">${escapeHtml(row.locationCode)}</td>
+            <td style="padding:10px 14px;font-size:0.78rem;opacity:0.7;font-variant-numeric:tabular-nums">${escapeHtml(row.payPeriodStart)} → ${escapeHtml(row.payPeriodEnd)}</td>
+            <td style="padding:10px 14px">${stateBadge(row.state)}</td>
+            <td style="padding:10px 14px;text-align:right">${fmtDiff(row.diffAmount)}</td>
+            <td style="padding:10px 14px;font-size:0.78rem">${noteCell(row)}</td>
+            <td style="padding:10px 14px;text-align:right">${actionCell(row)}</td>
+        </tr>`).join('');
+
+    host.innerHTML = `
+        <table style="width:100%;border-collapse:collapse">
+            <thead style="background:rgba(255,255,255,0.02)">
+                <tr>
+                    ${headerCell('Location')}
+                    ${headerCell('Pay period')}
+                    ${headerCell('State')}
+                    ${headerCell('/Diff', true)}
+                    ${headerCell('Notes')}
+                    ${headerCell('Action', true)}
+                </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+        </table>`;
+}
+
+function updateUberFooter() {
+    const host = document.getElementById('uber-footer');
+    if (!host) return;
+    const when = _uberLastLoadedAt ? _uberLastLoadedAt.toLocaleTimeString() : '—';
+    host.innerHTML = `
+        <span>auto-refreshes every 4s · last load ${when}</span>
+        <span style="opacity:0.5">All times Eastern (CAO local)</span>`;
+}
+
+// ─── Per-row actions ─────────────────────────────────────────────────────
+
+async function approveUberRow(encodedLoc, payPeriodStart) {
+    const locationCode = decodeURIComponent(encodedLoc);
+    const key = `${locationCode}:${payPeriodStart}`;
+    if (_uberPendingActions.has(key)) return;
+    _uberPendingActions.add(key);
+    try {
+        // Trigger the run for just this row. Server resolves the rest of the
+        // period boundaries from the ledger entry.
+        const resp = await fetch('/api/uber-reconciliation/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ locationCodes: [locationCode], payPeriodStart }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            alert(`Run failed: ${body.error || resp.status}`);
+        }
+    } catch (err) {
+        alert(`Run failed: ${err.message || err}`);
+    } finally {
+        _uberPendingActions.delete(key);
+        loadUberLedger();
+    }
+}
+
+async function rejectUberRow(encodedLoc, payPeriodStart) {
+    const locationCode = decodeURIComponent(encodedLoc);
+    const note = prompt(`Reject reconciliation for ${locationCode} · ${payPeriodStart}?\n\nEnter a note (required) explaining why this row should not be processed:`);
+    if (!note || !note.trim()) return;
+    const key = `${locationCode}:${payPeriodStart}`;
+    _uberPendingActions.add(key);
+    try {
+        const resp = await fetch('/api/uber-reconciliation/ledger/reject', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ locationCode, payPeriodStart, operatorNote: note.trim() }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            alert(`Reject failed: ${body.error || resp.status}`);
+        }
+    } catch (err) {
+        alert(`Reject failed: ${err.message || err}`);
+    } finally {
+        _uberPendingActions.delete(key);
+        loadUberLedger();
+    }
+}
+
+async function requeueUberRow(encodedLoc, payPeriodStart) {
+    const locationCode = decodeURIComponent(encodedLoc);
+    const note = prompt(`Re-queue ${locationCode} · ${payPeriodStart} for another auto-run? Optional note:`) || '';
+    const key = `${locationCode}:${payPeriodStart}`;
+    _uberPendingActions.add(key);
+    try {
+        const resp = await fetch('/api/uber-reconciliation/ledger/requeue', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ locationCode, payPeriodStart, operatorNote: note }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) alert(`Re-queue failed: ${body.error || resp.status}`);
+    } catch (err) {
+        alert(`Re-queue failed: ${err.message || err}`);
+    } finally {
+        _uberPendingActions.delete(key);
+        loadUberLedger();
+    }
+}
+
+async function markApprovedUberRow(encodedLoc, payPeriodStart) {
+    const locationCode = decodeURIComponent(encodedLoc);
+    const bdNumber = prompt(`R365 BD number for the manual reconciliation of ${locationCode} · ${payPeriodStart}?`);
+    if (!bdNumber || !bdNumber.trim()) return;
+    const note = prompt('Operator note for the audit trail (required):');
+    if (!note || !note.trim()) return;
+    const key = `${locationCode}:${payPeriodStart}`;
+    _uberPendingActions.add(key);
+    try {
+        const resp = await fetch('/api/uber-reconciliation/ledger/mark-approved', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ locationCode, payPeriodStart, bdNumber: bdNumber.trim(), operatorNote: note.trim() }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) alert(`Mark approved failed: ${body.error || resp.status}`);
+    } catch (err) {
+        alert(`Mark approved failed: ${err.message || err}`);
+    } finally {
+        _uberPendingActions.delete(key);
+        loadUberLedger();
+    }
+}
+
+async function runAllReadyUber() {
+    try {
+        const resp = await fetch('/api/uber-reconciliation/ledger/run-ready', { method: 'POST' });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            alert(`Run all ready failed: ${body.error || resp.status}`);
+            return;
+        }
+        loadUberLedger();
+    } catch (err) {
+        alert(`Run all ready failed: ${err.message || err}`);
+    }
+}
+
 document.getElementById('chat-input')?.focus();

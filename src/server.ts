@@ -83,8 +83,9 @@ process.on('unhandledRejection', (reason: any) => {
   console.error('[unhandledRejection] Non-fatal:', reason?.message ?? reason);
 });
 
-// Middleware
-app.use(express.json());
+// Middleware. 2 MB limit (default is 100 KB) because the UEM storage-state
+// upload + some compliance evidence uploads exceed the default.
+app.use(express.json({ limit: '2mb' }));
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://cao:REDACTED_NEO4J_PASSWORD@localhost:27018/cao_platform?authSource=admin';
 
 const _mongoStore = MongoStore.create({
