@@ -6121,12 +6121,13 @@ function renderUberLedger() {
             <div class="msg-body">
                 <span class="msg-sender">Uber Eats Agent</span>
                 <div style="margin-top:12px">
-                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">Uber Eats Weekly Payout Ledger</div>
+                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">Uber Eats Weekly Reconciliations</div>
                     <p style="font-size:0.9rem;opacity:0.7;margin-bottom:16px">
-                        One row per (location × Mon→Sun pay period). Approve runs the LangGraph reconciliation
-                        in R365; Reject marks the row as not-to-process with your note. UEM session expires
-                        every 30–90 days — when /Diff sign drifts or the run refuses with a UEM error,
-                        re-connect from the banner.
+                        Each card below is one proposed Bank Deposit (location × Mon→Sun pay period).
+                        Click <strong>Compute preview</strong> to fetch UEM + R365 read-only and see the 5-line
+                        breakdown that would be posted; click <strong>Approve &amp; post</strong> to commit it to R365.
+                        Reject marks it as do-not-process. UEM session expires every 30–90 days —
+                        re-connect from the banner when previews start refusing on UEM auth.
                     </p>
                     <div id="uber-banner" style="margin-bottom:10px"></div>
                     <div id="uber-summary" style="margin-bottom:14px"></div>
@@ -6370,11 +6371,21 @@ function renderUberSummary(board) {
 
 // ─── The table — one row per ledger entry, with Approve / Reject ─────────
 
+// ─── Transaction-card renderer ─────────────────────────────────────────────
+//
+// Each ledger row renders as a CARD showing the proposed Bank Deposit's
+// line-items (Toast subtotal + 5 adjustment lines + computed Deposit Total
+// vs Uber's Total Payout target). The operator approves the TRANSACTION,
+// not a ledger work-unit.
+//
+// If no preview exists yet, the card shows a "Compute preview" CTA that
+// fires off the read-only graph. Approve runs the full graph (which
+// re-fetches and re-verifies — preview is just for the human's eyes).
+
 function renderUberTable(board) {
     const host = document.getElementById('uber-table-wrap');
     if (!host) return;
 
-    // Display order: most urgent first.
     const order = ['escalated', 'failed', 'running', 'ready', 'expected', 'approved'];
     const all = [];
     for (const state of order) {
@@ -6384,100 +6395,197 @@ function renderUberTable(board) {
     if (all.length === 0) {
         host.innerHTML = `
             <div style="padding:28px;color:rgba(255,255,255,0.5);font-size:0.85rem;text-align:center">
-                Ledger is empty — no locations seeded in cao_store_mapping yet.
+                Ledger is empty — no locations seeded in <code>cao_store_mapping</code> yet.
                 Run <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">npx tsx scripts/seed-uber-store-mapping.ts --all</code> on the deploy host.
             </div>`;
         return;
     }
 
-    const headerCell = (label, alignRight = false) =>
-        `<th style="text-align:${alignRight ? 'right' : 'left'};padding:10px 14px;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.55;font-weight:700;border-bottom:1px solid rgba(255,255,255,0.06)">${label}</th>`;
+    host.innerHTML = `<div style="padding:14px;display:flex;flex-direction:column;gap:14px">${all.map(renderUberTransactionCard).join('')}</div>`;
+}
 
-    const stateBadge = (state) => {
-        const colorMap = {
-            ready:     ['rgba(127,169,255,0.15)', '#7fa9ff'],
-            running:   ['rgba(240,165,0,0.15)',   '#f0a500'],
-            approved:  ['rgba(0,184,148,0.15)',   '#00b894'],
-            escalated: ['rgba(255,107,107,0.18)', '#ff6b6b'],
-            failed:    ['rgba(255,107,107,0.18)', '#ff6b6b'],
-            expected:  ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.5)'],
-        };
-        const [bg, text] = colorMap[state] || ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.6)'];
-        return `<span style="display:inline-block;padding:3px 10px;border-radius:10px;font-size:0.7rem;font-weight:700;background:${bg};color:${text};text-transform:uppercase;letter-spacing:0.05em">${state}</span>`;
+function renderUberTransactionCard(row) {
+    const key = `${row.locationCode}:${row.payPeriodStart}`;
+    const pending = _uberPendingActions.has(key);
+    const stateBadge = uberStateBadge(row.state);
+
+    // ─── Header — location + period + state ───
+    const header = `
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span style="font-size:0.95rem;font-weight:700">${escapeHtml(row.locationCode)}</span>
+            <span style="font-size:0.78rem;opacity:0.65;font-variant-numeric:tabular-nums">${escapeHtml(row.payPeriodStart)} → ${escapeHtml(row.payPeriodEnd)}</span>
+            ${stateBadge}
+            ${row.bdNumber ? `<span style="font-size:0.74rem;opacity:0.55">BD ${escapeHtml(row.bdNumber)}</span>` : ''}
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            ${uberCardActions(row, pending, key)}
+          </div>
+        </div>`;
+
+    // ─── Notes (escalation reason, operator note) — always visible if present ───
+    const notes = uberCardNotes(row);
+
+    // ─── Transaction body — the 5-line breakdown or a "Compute preview" CTA ───
+    const body = uberCardBody(row, pending);
+
+    return `
+        <div data-uber-row-key="${escapeHtml(key)}"
+             style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:14px 18px">
+            ${header}
+            ${notes ? `<div style="margin-bottom:12px">${notes}</div>` : ''}
+            ${body}
+        </div>`;
+}
+
+function uberStateBadge(state) {
+    const colorMap = {
+        ready:     ['rgba(127,169,255,0.18)', '#7fa9ff'],
+        running:   ['rgba(240,165,0,0.18)',   '#f0a500'],
+        approved:  ['rgba(0,184,148,0.18)',   '#00b894'],
+        escalated: ['rgba(255,107,107,0.20)', '#ff6b6b'],
+        failed:    ['rgba(255,107,107,0.20)', '#ff6b6b'],
+        expected:  ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.55)'],
     };
+    const [bg, fg] = colorMap[state] || ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.6)'];
+    return `<span style="display:inline-block;padding:3px 10px;border-radius:10px;font-size:0.7rem;font-weight:700;background:${bg};color:${fg};text-transform:uppercase;letter-spacing:0.05em">${state}</span>`;
+}
 
-    const fmtDiff = (n) => {
-        if (n === null || n === undefined) return '<span style="opacity:0.35">—</span>';
-        const sign  = n >= 0 ? '+' : '−';
-        const color = Math.abs(n) > 5 ? '#f0a500' : 'rgba(255,255,255,0.8)';
-        return `<span style="color:${color};font-variant-numeric:tabular-nums">${sign}$${Math.abs(n).toFixed(2)}</span>`;
+function uberCardNotes(row) {
+    const parts = [];
+    if (row.lastReasonCode) parts.push(`<code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px;font-size:0.72rem">${escapeHtml(row.lastReasonCode)}</code>`);
+    if (row.lastReason)     parts.push(`<span style="font-size:0.78rem;opacity:0.65">${escapeHtml(String(row.lastReason).slice(0, 240))}</span>`);
+    if (row.operatorNote)   parts.push(`<span style="font-size:0.78rem;opacity:0.6;font-style:italic">operator note: "${escapeHtml(row.operatorNote.slice(0, 240))}"</span>`);
+    return parts.length > 0
+        ? `<div style="display:flex;flex-direction:column;gap:4px">${parts.map(p => `<div>${p}</div>`).join('')}</div>`
+        : '';
+}
+
+function uberCardActions(row, pending, key) {
+    const btn = (label, onclick, bg, fg, opts = {}) => `
+        <button onclick="${onclick}"
+                ${opts.disabled ? 'disabled' : ''}
+                title="${opts.title || ''}"
+                style="padding:6px 14px;border-radius:6px;border:none;cursor:${opts.disabled ? 'not-allowed' : 'pointer'};font-weight:700;font-size:0.78rem;font-family:inherit;background:${bg};color:${fg};${opts.disabled ? 'opacity:0.3;cursor:not-allowed' : ''}">${pending ? '…' : label}</button>`;
+
+    if (row.state === 'running') {
+        return `<span style="font-size:0.74rem;opacity:0.7">graph in flight…</span>`;
+    }
+    if (row.state === 'approved') {
+        return `<span style="font-size:0.78rem;color:#00b894;font-weight:600">✓ Approved</span>`;
+    }
+
+    // For ready / expected / escalated / failed: show preview-driven actions.
+    const hasPreview = !!row.previewedAt && row.previewOutcome === 'planned';
+    const previewBtn = btn(hasPreview ? '↻ Refresh' : '🔍 Compute preview',
+        `previewUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
+        'rgba(255,255,255,0.08)', 'rgba(255,255,255,0.85)',
+        { disabled: pending, title: hasPreview ? 'Re-run the preview against current UEM/R365 data' : 'Fetch UEM + R365 and compute the proposed line-items' });
+
+    const approveBtn = btn('Approve & post', `approveUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
+        '#00b894', '#052e16',
+        { disabled: pending || !hasPreview, title: hasPreview ? 'Post this Bank Deposit to R365' : 'Compute preview first so you can see what would be posted' });
+
+    const rejectBtn = btn('Reject', `rejectUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
+        '#ef4444', '#fff', { disabled: pending });
+
+    if (row.state === 'escalated' || row.state === 'failed') {
+        const requeue = btn('Re-queue', `requeueUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#7fa9ff', '#0c0f14', { disabled: pending });
+        const markApproved = btn('Mark posted', `markApprovedUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#00b894', '#052e16', { disabled: pending, title: 'Use if you posted the BD manually in R365' });
+        return `${previewBtn} ${requeue} ${approveBtn} ${markApproved} ${rejectBtn}`;
+    }
+    // ready / expected
+    return `${previewBtn} ${approveBtn} ${rejectBtn}`;
+}
+
+function uberCardBody(row, pending) {
+    // No preview yet → CTA.
+    if (!row.previewedAt) {
+        return `
+            <div style="padding:18px;background:rgba(0,0,0,0.18);border:1px dashed rgba(255,255,255,0.08);border-radius:8px;text-align:center">
+                <div style="font-size:0.82rem;opacity:0.55;margin-bottom:4px">No preview yet</div>
+                <div style="font-size:0.74rem;opacity:0.45">Click <strong>Compute preview</strong> to fetch the proposed Bank Deposit from UEM + R365. Read-only — no R365 mutation.</div>
+            </div>`;
+    }
+
+    // Preview was attempted but refused/escalated.
+    if (row.previewOutcome !== 'planned' || !row.previewAdjustments || row.previewAdjustments.length === 0) {
+        return `
+            <div style="padding:14px 18px;background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.18);border-radius:8px">
+                <div style="font-size:0.78rem;font-weight:700;color:#ff6b6b;margin-bottom:6px">Preview ${escapeHtml(row.previewOutcome || 'refused')}</div>
+                ${row.previewReasonCode ? `<div style="font-size:0.74rem;margin-bottom:4px"><code style="background:rgba(0,0,0,0.2);padding:1px 6px;border-radius:4px">${escapeHtml(row.previewReasonCode)}</code></div>` : ''}
+                ${row.previewReason ? `<div style="font-size:0.78rem;opacity:0.7">${escapeHtml(row.previewReason)}</div>` : ''}
+                <div style="font-size:0.72rem;opacity:0.45;margin-top:8px">Previewed ${formatRelativeTime(row.previewedAt)}.</div>
+            </div>`;
+    }
+
+    // The transaction breakdown — the thing the operator actually approves.
+    const fmt$ = (n) => {
+        if (n === null || n === undefined) return '—';
+        const sign = n < 0 ? '−' : '';
+        return `${sign}$${Math.abs(n).toFixed(2)}`;
     };
+    const toastTotal   = row.previewToastInPeriodTotal;
+    const uberTarget   = row.previewUberTotalPayout;
+    const depositTotal = row.previewDepositTotal;
+    const settlement   = row.previewSettlementDate;
+    const delta        = (depositTotal != null && uberTarget != null) ? (depositTotal - uberTarget) : null;
+    const tiesToCent   = delta != null && Math.abs(delta) <= 0.005;
 
-    const actionCell = (row) => {
-        const key = `${row.locationCode}:${row.payPeriodStart}`;
-        const pending = _uberPendingActions.has(key);
-        const btn = (label, onclick, bg, fg, opts = {}) => `
-            <button onclick="${onclick}"
-                    ${opts.disabled ? 'disabled' : ''}
-                    title="${opts.title || ''}"
-                    style="padding:5px 12px;border-radius:6px;border:none;cursor:${opts.disabled ? 'not-allowed' : 'pointer'};font-weight:700;font-size:0.74rem;font-family:inherit;margin-right:4px;background:${bg};color:${fg};${opts.disabled ? 'opacity:0.3;cursor:not-allowed' : ''}">${pending ? '…' : label}</button>`;
+    const lineRow = (label, amount, glStrong = false) => `
+        <tr>
+            <td style="padding:4px 14px 4px 0;font-size:0.82rem;${glStrong ? 'font-weight:600' : 'opacity:0.78'}">${escapeHtml(label)}</td>
+            <td style="padding:4px 0;text-align:right;font-variant-numeric:tabular-nums;font-size:0.85rem;${amount < 0 ? 'color:#ff9999' : ''}">${fmt$(amount)}</td>
+        </tr>`;
 
-        if (row.state === 'ready' || row.state === 'expected') {
-            return `
-                ${btn('Approve', `approveUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#00b894', '#052e16', { disabled: pending })}
-                ${btn('Reject',  `rejectUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,  '#ef4444', '#fff',    { disabled: pending })}
-            `;
-        }
-        if (row.state === 'escalated' || row.state === 'failed') {
-            return `
-                ${btn('Re-queue',     `requeueUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#7fa9ff', '#0c0f14', { disabled: pending })}
-                ${btn('Mark Approved',`markApprovedUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`, '#00b894', '#052e16', { disabled: pending, title: 'Use if you completed the deposit manually in R365' })}
-                ${btn('Reject',       `rejectUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,  '#ef4444', '#fff',    { disabled: pending })}
-            `;
-        }
-        if (row.state === 'running') {
-            return `<span style="font-size:0.72rem;opacity:0.6">graph in flight…</span>`;
-        }
-        if (row.state === 'approved') {
-            return `<span style="font-size:0.72rem;color:#00b894">✓ BD ${escapeHtml(row.bdNumber || '?')}</span>`;
-        }
-        return '';
-    };
+    const adjustmentRows = (row.previewAdjustments || []).map(adj => lineRow(adj.glAccount, adj.amount, true)).join('');
 
-    const noteCell = (row) => {
-        const parts = [];
-        if (row.lastReasonCode) parts.push(`<code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px;font-size:0.7rem">${escapeHtml(row.lastReasonCode)}</code>`);
-        if (row.lastReason)    parts.push(`<span style="opacity:0.6">${escapeHtml(String(row.lastReason).slice(0, 80))}</span>`);
-        if (row.operatorNote)  parts.push(`<span style="opacity:0.55;font-style:italic">"${escapeHtml(row.operatorNote.slice(0, 80))}"</span>`);
-        return parts.length > 0
-            ? `<div style="display:flex;flex-direction:column;gap:3px">${parts.map(p => `<div>${p}</div>`).join('')}</div>`
-            : '<span style="opacity:0.3">—</span>';
-    };
-
-    const rows = all.map(row => `
-        <tr style="border-bottom:1px solid rgba(255,255,255,0.04)">
-            <td style="padding:10px 14px;font-size:0.85rem;font-weight:600">${escapeHtml(row.locationCode)}</td>
-            <td style="padding:10px 14px;font-size:0.78rem;opacity:0.7;font-variant-numeric:tabular-nums">${escapeHtml(row.payPeriodStart)} → ${escapeHtml(row.payPeriodEnd)}</td>
-            <td style="padding:10px 14px">${stateBadge(row.state)}</td>
-            <td style="padding:10px 14px;text-align:right">${fmtDiff(row.diffAmount)}</td>
-            <td style="padding:10px 14px;font-size:0.78rem">${noteCell(row)}</td>
-            <td style="padding:10px 14px;text-align:right">${actionCell(row)}</td>
-        </tr>`).join('');
-
-    host.innerHTML = `
-        <table style="width:100%;border-collapse:collapse">
-            <thead style="background:rgba(255,255,255,0.02)">
-                <tr>
-                    ${headerCell('Location')}
-                    ${headerCell('Pay period')}
-                    ${headerCell('State')}
-                    ${headerCell('/Diff', true)}
-                    ${headerCell('Notes')}
-                    ${headerCell('Action', true)}
+    return `
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,auto);gap:18px">
+          <!-- LEFT: the proposed Bank Deposit's line items -->
+          <div style="background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.05);border-radius:8px;padding:14px 18px">
+            <div style="font-size:0.72rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:8px">Proposed Bank Deposit</div>
+            <table style="width:100%;border-collapse:collapse">
+              <tbody>
+                ${lineRow('Toast undeposited (gross-of-tax)', toastTotal)}
+                ${adjustmentRows}
+              </tbody>
+              <tfoot>
+                <tr style="border-top:1px solid rgba(255,255,255,0.10)">
+                  <td style="padding:8px 14px 0 0;font-size:0.85rem;font-weight:700">Deposit Total</td>
+                  <td style="padding:8px 0 0 0;text-align:right;font-variant-numeric:tabular-nums;font-weight:800;font-size:0.92rem;color:${tiesToCent ? '#00b894' : '#f0a500'}">${fmt$(depositTotal)}</td>
                 </tr>
-            </thead>
-            <tbody>${rows}</tbody>
-        </table>`;
+              </tfoot>
+            </table>
+          </div>
+
+          <!-- RIGHT: the Uber target + tie-check + metadata -->
+          <div style="display:flex;flex-direction:column;gap:8px;min-width:180px">
+            <div style="background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.05);border-radius:8px;padding:10px 14px">
+              <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:4px">Uber Total Payout</div>
+              <div style="font-size:1.05rem;font-weight:800;font-variant-numeric:tabular-nums">${fmt$(uberTarget)}</div>
+              <div style="font-size:0.7rem;opacity:0.55;margin-top:2px">target · settle ${escapeHtml(settlement || '?')}</div>
+            </div>
+            <div style="background:${tiesToCent ? 'rgba(0,184,148,0.10)' : 'rgba(240,165,0,0.10)'};border:1px solid ${tiesToCent ? 'rgba(0,184,148,0.25)' : 'rgba(240,165,0,0.25)'};border-radius:8px;padding:10px 14px">
+              <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.6;margin-bottom:4px;color:${tiesToCent ? '#00b894' : '#f0a500'}">Strict-zero</div>
+              <div style="font-size:0.88rem;font-weight:700;color:${tiesToCent ? '#00b894' : '#f0a500'}">
+                ${tiesToCent ? '✓ ties to the cent' : `⚠ off by ${fmt$(Math.abs(delta))}`}
+              </div>
+            </div>
+            <div style="font-size:0.66rem;opacity:0.4">Previewed ${formatRelativeTime(row.previewedAt)}</div>
+          </div>
+        </div>`;
+}
+
+function formatRelativeTime(iso) {
+    if (!iso) return 'never';
+    const t = new Date(iso).getTime();
+    if (!Number.isFinite(t)) return iso;
+    const seconds = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (seconds < 60)      return `${seconds}s ago`;
+    if (seconds < 3600)    return `${Math.floor(seconds / 60)}m ago`;
+    if (seconds < 86400)   return `${Math.floor(seconds / 3600)}h ago`;
+    return `${Math.floor(seconds / 86400)}d ago`;
 }
 
 function updateUberFooter() {
@@ -6490,6 +6598,37 @@ function updateUberFooter() {
 }
 
 // ─── Per-row actions ─────────────────────────────────────────────────────
+
+// Compute the read-only plan for one row. Server runs the LangGraph in
+// preview mode (real UEM + real R365 reads, no mutation) and persists the
+// 5-line breakdown to the ledger row's preview* fields. UI re-renders the
+// row's transaction body on completion.
+async function previewUberRow(encodedLoc, payPeriodStart) {
+    const locationCode = decodeURIComponent(encodedLoc);
+    const key = `${locationCode}:${payPeriodStart}`;
+    if (_uberPendingActions.has(key)) return;
+    _uberPendingActions.add(key);
+    // Visual feedback during the (potentially slow) UEM + R365 fetch.
+    const card = document.querySelector(`[data-uber-row-key="${key}"]`);
+    if (card) card.style.opacity = '0.6';
+    try {
+        const resp = await fetch('/api/uber-reconciliation/ledger/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ locationCode, payPeriodStart }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            alert(`Preview failed: ${body.error || resp.status}`);
+        }
+    } catch (err) {
+        alert(`Preview failed: ${err.message || err}`);
+    } finally {
+        _uberPendingActions.delete(key);
+        if (card) card.style.opacity = '1';
+        loadUberLedger();
+    }
+}
 
 async function approveUberRow(encodedLoc, payPeriodStart) {
     const locationCode = decodeURIComponent(encodedLoc);
