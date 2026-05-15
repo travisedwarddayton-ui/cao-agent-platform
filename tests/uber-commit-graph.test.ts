@@ -30,6 +30,7 @@ import {
 } from '../src/reconciliation/uber-commit-graph.js';
 import {
   SimulatedUemDriver,
+  NotImplementedUemDriver,
   DEFAULT_UEM_FIXTURES,
 } from '../src/reconciliation/uber-uem-driver.js';
 import {
@@ -744,5 +745,114 @@ describe('runUberPlanPreview — read-only graph', () => {
     expect(result.outcome).toBe('refused');
     expect(result.reasonCode).toBe('triple_missing');
     expect(result.planEstimate).toBeNull();
+  });
+});
+
+// ─── CSV-ledger source for fetch_uber_payout ────────────────────────────
+//
+// Pre-2026-05-15, fetch_uber_payout unconditionally called the UemDriver.
+// That blocked approval when UBER_RECON_UEM_DRIVER=not-implemented even
+// though the CSV ingest had already populated the ledger row with the
+// payout. Now: if previewUberPayoutRaw is on the row, use it; UEM driver
+// is never touched.
+
+describe('runUberCommitGraph — CSV-ledger payout source', () => {
+  it('uses previewUberPayoutRaw from the ledger row when present, never calls UemDriver', async () => {
+    // Quail Roost 5/4 row carries a CSV-derived payout (from save_previews).
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:                    '21 - Quail Roost:2026-05-04',
+      locationCode:           '21 - Quail Roost',
+      payPeriodStart:         '2026-05-04',
+      payPeriodEnd:           '2026-05-10',
+      expectedSettlementDate: '2026-05-12',
+      state:                  'ready',
+      attemptCount:           0,
+      // CSV-derived payout — matches the Quail Roost test fixture so the
+      // downstream nodes (plan-estimate / live /Diff / verify) all line up.
+      previewUberPayoutRaw: {
+        totalPayout:                   774.35,
+        earnings:                      1230.59,
+        marketing:                     -56.16,
+        uberFees:                      -312.45,
+        netOrderErrorAdjustments:      -21.07,
+        netTaxes:                      -66.56,
+        taxOnEarnings:                 86.14,
+        taxOnNetOrderErrorAdjustments: 0,
+        marketplaceFacilitatorTax:     -152.70,
+        settlementDate:                '2026-05-12',
+        transactionId:                 'uber-tx-csv',
+        dailyBreakdown: [
+          { date: '2026-05-04', sales: 200, totalPayout: 130 },
+          { date: '2026-05-05', sales: 200, totalPayout: 130 },
+          { date: '2026-05-06', sales: 200, totalPayout: 130 },
+          { date: '2026-05-07', sales: 200, totalPayout: 130 },
+          { date: '2026-05-08', sales: 200, totalPayout: 130 },
+          { date: '2026-05-09', sales: 200, totalPayout: 130 },
+          { date: '2026-05-10', sales: 30.59, totalPayout: -5.65 },
+        ],
+      },
+    } as any);
+
+    // UemDriver = NotImplemented — proves the graph never calls it.
+    const uemDriver  = new NotImplementedUemDriver();
+    const r365Driver = new SimulatedR365BdDriver();
+
+    const events: NodeEvent[] = [];
+    const result = await runUberCommitGraph(baseInput({
+      uemDriver, r365Driver,
+      onNodeEvent: e => events.push(e),
+    }));
+
+    expect(result.outcome).toBe('approved');
+    // The fetch_uber_payout node completed with source='csv-ledger'.
+    const fetched = events.find(e => e.nodeId === 'fetch_uber_payout' && e.eventType === 'completed');
+    expect(fetched).toBeDefined();
+    expect((fetched as any).details?.source).toBe('csv-ledger');
+    // NotImplementedUemDriver would have thrown if any method was called.
+    // Reaching 'approved' is the assertion.
+  });
+
+  it('falls back to the UemDriver when the row has no CSV payload', async () => {
+    // No row → falls through to UEM driver path. SimulatedUemDriver has
+    // Quail Roost in DEFAULT_UEM_FIXTURES, so this still approves.
+    vi.mocked(getLedgerRow).mockResolvedValue(null);
+
+    const events: NodeEvent[] = [];
+    const result = await runUberCommitGraph(baseInput({
+      onNodeEvent: e => events.push(e),
+    }));
+    expect(result.outcome).toBe('approved');
+    const fetched = events.find(e => e.nodeId === 'fetch_uber_payout' && e.eventType === 'completed');
+    expect((fetched as any).details?.source).toBe('uem-driver');
+  });
+
+  it('refuses cleanly when CSV payload is corrupted (Σ(parts) ≠ totalPayout)', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:           '21 - Quail Roost:2026-05-04',
+      locationCode:  '21 - Quail Roost',
+      payPeriodStart:'2026-05-04',
+      payPeriodEnd:  '2026-05-10',
+      state:         'ready',
+      previewUberPayoutRaw: {
+        totalPayout:                   100.00,    // ← doesn't match parts
+        earnings:                      1000.00,
+        marketing:                     0,
+        uberFees:                      0,
+        netOrderErrorAdjustments:      0,
+        netTaxes:                      0,
+        taxOnEarnings:                 0,
+        taxOnNetOrderErrorAdjustments: 0,
+        marketplaceFacilitatorTax:     0,
+        settlementDate:                '2026-05-12',
+        transactionId:                 'uber-tx-bad',
+      },
+    } as any);
+
+    const result = await runUberCommitGraph(baseInput({
+      uemDriver: new NotImplementedUemDriver(),
+    }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('uem_breakdown_inconsistent');
+    expect(result.reason).toContain('(CSV source)');
   });
 });
