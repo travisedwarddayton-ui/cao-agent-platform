@@ -1,0 +1,357 @@
+// Uber-reconciliation work ledger.
+//
+// One Mongo collection: `uber_reconciliation_ledger`. One row per UNIT OF
+// WORK = (locationCode, payPeriodStart). MUTABLE state machine — distinct
+// from the immutable `uber_reconciliation_events` audit log.
+//
+// Why a separate collection from events:
+//   - events is APPEND-ONLY (one row per attempt). N attempts at the same
+//     (location, period) = N rows. Source-of-truth for "what happened".
+//   - ledger is ONE-ROW-PER-WORK-UNIT. N attempts at the same key = 1
+//     row whose `state` field reflects current truth and whose
+//     `attemptCount` increments. Source-of-truth for "what work exists
+//     and where each piece stands".
+//
+// Cron and operator queries hit the ledger ("which reconciliations are
+// ready to run?", "what's stuck in escalated?"). The graph writes to BOTH:
+// events for the audit, ledger for the state transition.
+//
+// State machine:
+//
+//     [seeder]
+//        ↓
+//     expected ──(settlement date ≤ today)──▶ ready
+//     ready    ──(graph starts)─────────────▶ running
+//     running  ──(graph ends successfully)──▶ approved
+//     running  ──(graph escalates)──────────▶ escalated
+//     running  ──(graph fails)──────────────▶ failed
+//     escalated ──(operator clears)─────────▶ ready
+//     failed   ──(operator clears)──────────▶ ready
+//     approved [TERMINAL]
+//
+// Optimistic concurrency: every transition checks the prior state in the
+// update filter. If two graph runs race for the same row, one wins; the
+// loser sees a no-op update result and bails. Eliminates split-brain.
+
+import type { Collection } from 'mongodb';
+
+import { getDb } from '../db/mongo.js';
+
+const COLLECTION = 'uber_reconciliation_ledger';
+
+export type UberLedgerState =
+  | 'expected'    // ledger row exists; settlement hasn't happened yet
+  | 'ready'       // settlement date passed; eligible to be run
+  | 'running'     // a graph invocation is in flight
+  | 'approved'    // terminal; reconciliation complete in R365
+  | 'escalated'   // operator action needed (diff_sign_drift, etc.)
+  | 'failed';     // recoverable error; operator can re-queue
+
+export interface UberLedgerRow {
+  /** Deterministic id: "${locationCode}:${payPeriodStart}". */
+  _id:                    string;
+  locationCode:           string;
+  payPeriodStart:         string;   // ISO YYYY-MM-DD (Mon)
+  payPeriodEnd:           string;   // ISO YYYY-MM-DD (Sun)
+  /** ISO YYYY-MM-DD — Uber's settlement date (typically Tue after period close). */
+  expectedSettlementDate: string;
+
+  state:                  UberLedgerState;
+  /** Bumps every time a graph run is recorded against this row. */
+  attemptCount:           number;
+  /** Most recent run's audit-event id (= runId). Null until first run. */
+  lastRunId:              string | null;
+  lastRunStartedAt:       Date | null;
+  lastRunCompletedAt:     Date | null;
+  lastReasonCode:         string | null;
+  lastReason:             string | null;
+
+  /** Populated once the graph successfully approves. */
+  bdNumber:               string | null;
+  diffAmount:             number | null;
+  residualAccountId:      string | null;
+
+  /** Set when state ∈ {escalated, failed} so the dashboard can highlight. */
+  needsOperatorReview:    boolean;
+  /** Optional free-text note from the operator who last touched this row. */
+  operatorNote:           string | null;
+
+  createdAt:              Date;
+  updatedAt:              Date;
+}
+
+export async function uberLedgerCol(): Promise<Collection<UberLedgerRow>> {
+  return (await getDb()).collection<UberLedgerRow>(COLLECTION);
+}
+
+export async function ensureUberLedgerIndexes(): Promise<void> {
+  const col = await uberLedgerCol();
+  // Unique on (locationCode, payPeriodStart) — both via _id and via field
+  // index for clarity in queries.
+  await col.createIndex({ locationCode: 1, payPeriodStart: 1 }, { unique: true });
+  // Board view: group by state, sort by payPeriodStart desc.
+  await col.createIndex({ state: 1, payPeriodStart: -1 });
+  // Operator-review highlights.
+  await col.createIndex({ needsOperatorReview: 1, updatedAt: -1 });
+  // Settlement-date promotion sweep (expected → ready).
+  await col.createIndex({ state: 1, expectedSettlementDate: 1 });
+  console.log(`[uber-ledger] Indexes ensured on ${COLLECTION}`);
+}
+
+function ledgerId(locationCode: string, payPeriodStart: string): string {
+  return `${locationCode}:${payPeriodStart}`;
+}
+
+// ─── Upsert: ensure a row exists for a (location, period) ──────────────────
+
+export interface UpsertLedgerRowInput {
+  locationCode:           string;
+  payPeriodStart:         string;
+  payPeriodEnd:           string;
+  expectedSettlementDate: string;
+}
+
+/** Idempotent: if a row already exists for (locationCode, payPeriodStart),
+ *  this is a no-op (returns existing row). If not, creates a row in
+ *  `expected` state. NEVER overwrites state of an existing row. */
+export async function ensureLedgerRow(input: UpsertLedgerRowInput): Promise<UberLedgerRow> {
+  const col = await uberLedgerCol();
+  const _id = ledgerId(input.locationCode, input.payPeriodStart);
+  const existing = await col.findOne({ _id });
+  if (existing) return existing;
+  const now = new Date();
+  const doc: UberLedgerRow = {
+    _id,
+    locationCode:           input.locationCode,
+    payPeriodStart:         input.payPeriodStart,
+    payPeriodEnd:           input.payPeriodEnd,
+    expectedSettlementDate: input.expectedSettlementDate,
+    state:                  'expected',
+    attemptCount:           0,
+    lastRunId:              null,
+    lastRunStartedAt:       null,
+    lastRunCompletedAt:     null,
+    lastReasonCode:         null,
+    lastReason:             null,
+    bdNumber:               null,
+    diffAmount:             null,
+    residualAccountId:      null,
+    needsOperatorReview:    false,
+    operatorNote:           null,
+    createdAt:              now,
+    updatedAt:              now,
+  };
+  try {
+    await col.insertOne(doc);
+    return doc;
+  } catch (err: any) {
+    // Race: another caller inserted between our findOne and insertOne.
+    // Re-read and return.
+    if (err?.code === 11000) {
+      const winner = await col.findOne({ _id });
+      if (winner) return winner;
+    }
+    throw err;
+  }
+}
+
+// ─── Transition: state-machine guard with optimistic concurrency ───────────
+
+/** All legal state transitions. Source of truth — anything not listed is
+ *  rejected by transitionLedger(). */
+const TRANSITIONS: Record<UberLedgerState, Set<UberLedgerState>> = {
+  expected:  new Set<UberLedgerState>(['ready']),
+  ready:     new Set<UberLedgerState>(['running']),
+  running:   new Set<UberLedgerState>(['approved', 'escalated', 'failed']),
+  escalated: new Set<UberLedgerState>(['ready', 'approved']),  // operator may re-queue OR manually mark complete
+  failed:    new Set<UberLedgerState>(['ready', 'approved']),
+  approved:  new Set<UberLedgerState>([]),                       // terminal
+};
+
+export interface TransitionFields {
+  lastRunId?:          string | null;
+  lastRunStartedAt?:   Date | null;
+  lastRunCompletedAt?: Date | null;
+  lastReasonCode?:     string | null;
+  lastReason?:         string | null;
+  bdNumber?:           string | null;
+  diffAmount?:         number | null;
+  residualAccountId?:  string | null;
+  operatorNote?:       string | null;
+  /** Bump attemptCount by 1. Used when transitioning ready → running. */
+  bumpAttempt?:        boolean;
+}
+
+export interface TransitionResult {
+  ok:        boolean;
+  /** Updated row on success; the read-of-record row on contention. */
+  row:       UberLedgerRow | null;
+  /** Why the transition didn't apply, if it didn't. */
+  reason?:   'illegal_transition' | 'stale_from_state' | 'row_not_found';
+}
+
+/** Move a ledger row from `fromState` to `toState`. Filter includes both
+ *  the _id AND the current state, so a concurrent transition that already
+ *  advanced past `fromState` causes our update to find nothing — we read
+ *  the row and report a stale_from_state. Idempotent retries are safe. */
+export async function transitionLedger(args: {
+  locationCode:   string;
+  payPeriodStart: string;
+  fromState:      UberLedgerState;
+  toState:        UberLedgerState;
+  fields?:        TransitionFields;
+}): Promise<TransitionResult> {
+  const legal = TRANSITIONS[args.fromState];
+  if (!legal || !legal.has(args.toState)) {
+    return { ok: false, row: null, reason: 'illegal_transition' };
+  }
+  const col = await uberLedgerCol();
+  const _id = ledgerId(args.locationCode, args.payPeriodStart);
+
+  const now = new Date();
+  const $set: Partial<UberLedgerRow> = {
+    state:               args.toState,
+    needsOperatorReview: args.toState === 'escalated' || args.toState === 'failed',
+    updatedAt:           now,
+  };
+  const fields = args.fields ?? {};
+  if (fields.lastRunId          !== undefined) $set.lastRunId          = fields.lastRunId;
+  if (fields.lastRunStartedAt   !== undefined) $set.lastRunStartedAt   = fields.lastRunStartedAt;
+  if (fields.lastRunCompletedAt !== undefined) $set.lastRunCompletedAt = fields.lastRunCompletedAt;
+  if (fields.lastReasonCode     !== undefined) $set.lastReasonCode     = fields.lastReasonCode;
+  if (fields.lastReason         !== undefined) $set.lastReason         = fields.lastReason;
+  if (fields.bdNumber           !== undefined) $set.bdNumber           = fields.bdNumber;
+  if (fields.diffAmount         !== undefined) $set.diffAmount         = fields.diffAmount;
+  if (fields.residualAccountId  !== undefined) $set.residualAccountId  = fields.residualAccountId;
+  if (fields.operatorNote       !== undefined) $set.operatorNote       = fields.operatorNote;
+
+  const update: Record<string, unknown> = { $set };
+  if (fields.bumpAttempt) update.$inc = { attemptCount: 1 };
+
+  const result = await col.findOneAndUpdate(
+    { _id, state: args.fromState },
+    update,
+    { returnDocument: 'after' },
+  );
+  const updated = (result as any)?.value ?? result;   // Driver version differences
+  if (updated && typeof updated === 'object' && '_id' in (updated as Record<string, unknown>)) {
+    return { ok: true, row: updated as UberLedgerRow };
+  }
+  // Filter didn't match — read the row to figure out why.
+  const current = await col.findOne({ _id });
+  if (!current) return { ok: false, row: null, reason: 'row_not_found' };
+  return { ok: false, row: current, reason: 'stale_from_state' };
+}
+
+// ─── Settlement-date promotion sweep ───────────────────────────────────────
+
+/** Promote every `expected` row whose settlement date has passed to `ready`.
+ *  Idempotent. Runs from the seeder cron + the admin populate-ledger route.
+ *  Returns the count of rows moved. */
+export async function promoteExpiredToReady(asOf: Date = new Date()): Promise<number> {
+  const col = await uberLedgerCol();
+  const today = asOf.toISOString().slice(0, 10);
+  const res = await col.updateMany(
+    { state: 'expected', expectedSettlementDate: { $lte: today } },
+    { $set: { state: 'ready', updatedAt: asOf } },
+  );
+  return res.modifiedCount;
+}
+
+// ─── Read helpers ──────────────────────────────────────────────────────────
+
+export interface LedgerFilter {
+  state?:           UberLedgerState | UberLedgerState[];
+  locationCode?:    string;
+  payPeriodStart?:  string;
+  needsOperatorReview?: boolean;
+  limit?:           number;
+}
+
+export async function listLedger(filter: LedgerFilter = {}): Promise<UberLedgerRow[]> {
+  const col = await uberLedgerCol();
+  const q: Record<string, unknown> = {};
+  if (filter.state) {
+    q.state = Array.isArray(filter.state) ? { $in: filter.state } : filter.state;
+  }
+  if (filter.locationCode)        q.locationCode        = filter.locationCode;
+  if (filter.payPeriodStart)      q.payPeriodStart      = filter.payPeriodStart;
+  if (filter.needsOperatorReview !== undefined) q.needsOperatorReview = filter.needsOperatorReview;
+  const limit = Math.min(Math.max(filter.limit ?? 500, 1), 5000);
+  return col.find(q).sort({ payPeriodStart: -1, locationCode: 1 }).limit(limit).toArray();
+}
+
+/** Board view — grouped by state, useful for the operator dashboard. */
+export async function getLedgerBoard(): Promise<Record<UberLedgerState, UberLedgerRow[]>> {
+  const rows = await listLedger({ limit: 1000 });
+  const board: Record<UberLedgerState, UberLedgerRow[]> = {
+    expected: [], ready: [], running: [], approved: [], escalated: [], failed: [],
+  };
+  for (const r of rows) board[r.state].push(r);
+  return board;
+}
+
+/** Find one row by canonical key. */
+export async function getLedgerRow(locationCode: string, payPeriodStart: string): Promise<UberLedgerRow | null> {
+  const col = await uberLedgerCol();
+  return col.findOne({ _id: ledgerId(locationCode, payPeriodStart) });
+}
+
+// ─── Operator-driven transitions (re-queue / manual-approve) ───────────────
+
+/** Move an escalated or failed row back to ready so cron / button can retry.
+ *  Returns the transition result. */
+export async function operatorReQueue(args: {
+  locationCode:   string;
+  payPeriodStart: string;
+  operatorNote?:  string;
+}): Promise<TransitionResult> {
+  const row = await getLedgerRow(args.locationCode, args.payPeriodStart);
+  if (!row) return { ok: false, row: null, reason: 'row_not_found' };
+  if (row.state !== 'escalated' && row.state !== 'failed') {
+    return { ok: false, row, reason: 'illegal_transition' };
+  }
+  return transitionLedger({
+    locationCode:   args.locationCode,
+    payPeriodStart: args.payPeriodStart,
+    fromState:      row.state,
+    toState:        'ready',
+    fields:         { operatorNote: args.operatorNote ?? null, lastReasonCode: null, lastReason: null },
+  });
+}
+
+/** Operator-manual completion (they fixed it directly in R365). Force the
+ *  row to `approved` regardless of intermediate state. Auditable via the
+ *  operatorNote. */
+export async function operatorMarkApproved(args: {
+  locationCode:   string;
+  payPeriodStart: string;
+  bdNumber:       string;
+  operatorNote:   string;
+}): Promise<TransitionResult> {
+  const row = await getLedgerRow(args.locationCode, args.payPeriodStart);
+  if (!row) return { ok: false, row: null, reason: 'row_not_found' };
+  if (row.state === 'approved') return { ok: true, row };
+  // Allow from any non-terminal state. Implemented as a raw update since
+  // multiple from-states are valid.
+  const col = await uberLedgerCol();
+  const now = new Date();
+  const result = await col.findOneAndUpdate(
+    { _id: row._id, state: { $ne: 'approved' } },
+    {
+      $set: {
+        state:                'approved',
+        bdNumber:             args.bdNumber,
+        operatorNote:         args.operatorNote,
+        needsOperatorReview:  false,
+        lastRunCompletedAt:   now,
+        updatedAt:            now,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  const updated = (result as any)?.value ?? result;
+  return updated && '_id' in updated
+    ? { ok: true, row: updated as UberLedgerRow }
+    : { ok: false, row, reason: 'stale_from_state' };
+}

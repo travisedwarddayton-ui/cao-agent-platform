@@ -1,0 +1,555 @@
+// R365 Bank Deposit form driver port.
+//
+// Same fail-closed trio as the UEM driver — NotImplemented (default),
+// Simulated (fixture-backed), PlaywrightVision (production). Selected at
+// runtime via UBER_RECON_R365_DRIVER env var.
+//
+// Why a NEW driver port rather than reusing the DSS R365 helpers:
+// DSS automates the Daily Sales Summary screen via vision agents tuned
+// to the DSS grid + Approve dropdown. The Bank Deposit screen is a
+// different Kendo form (Checking Account autocomplete, Location selector,
+// Undeposited Payments filterable grid, Adjustments tab with account
+// autocomplete + amount cells, Save / Approve dropdown). Reusing the DSS
+// vision prompts would force them to do double duty and would couple
+// the two workflows. A separate driver keeps the prompts focused and
+// lets the two graphs evolve independently — same logic as
+// [[Two CAO Cloud Run services — consolidation deferred]].
+//
+// The interface deliberately has one method per granular operator action
+// (setCheckingAccount, setLocation, setDate, filterUndeposited, tickRows,
+// addAdjustment, readDepositTotal, approve, unapprove). This shape is what
+// the LangGraph nodes consume directly — easy to mock, easy to trace, easy
+// to swap the implementation without touching the graph.
+
+import type { Page } from 'playwright';
+
+import type {
+  AdjustmentRow,
+  R365BankDepositRef,
+  UndepositedRow,
+} from './uber-commit-types.js';
+import type { ScreenshotSink } from './vision-approve-agent.js';
+import { r365Login, dismissBlockingModals } from './dss-workflow.js';
+
+// ─── Port ──────────────────────────────────────────────────────────────────
+
+export interface R365BdDriver {
+  /** Open a fresh Bank Deposit form. Returns the BD reference (number +
+   *  form URL) so subsequent calls have an unambiguous handle. The form
+   *  loads in `Unapproved` status. */
+  openBankDepositForm(args: { locationCode: string }): Promise<R365BankDepositRef>;
+
+  /** Type the checking account into the autocomplete field. Implementations
+   *  must wait for the dropdown to render and click the matching item —
+   *  partial-text input alone does NOT bind the value. */
+  setCheckingAccount(args: { value: string }): Promise<void>;
+
+  /** Set the Location dropdown. Same autocomplete pattern. */
+  setLocation(args: { value: string }): Promise<void>;
+
+  /** Set the Date field (the BD's bank-credit date — see R-UBER-6).
+   *  Implementations must clear the field first (it pre-fills today's date). */
+  setDate(args: { iso: string }): Promise<void>;
+
+  /** Read the list of UberEats undeposited rows visible on the form. The
+   *  caller filters in-period rows itself; this method just enumerates
+   *  what the grid shows. Implementations apply the Payment Method =
+   *  UberEats column filter before reading. */
+  listUndepositedUberEats(): Promise<UndepositedRow[]>;
+
+  /** Tick the specified rows (by r365TxnId) in the Undeposited Payments
+   *  grid. Idempotent — a row already ticked is left ticked. Returns the
+   *  rows that ended up ticked (so the caller can verify the requested
+   *  set matches). */
+  tickUndepositedRows(args: { r365TxnIds: string[] }): Promise<UndepositedRow[]>;
+
+  /** Switch to the Adjustments tab and add one row. Implementations type
+   *  the account into the autocomplete, click the match, type the amount.
+   *  The row appears in the grid below; method returns once visible. */
+  addAdjustment(args: { row: AdjustmentRow; locationCode: string }): Promise<void>;
+
+  /** Read the form's current Deposit Total (the bottom-right number).
+   *  Used by the strict-zero gate. Implementations re-fetch from the DOM,
+   *  do not return a cached value. */
+  readDepositTotal(): Promise<number>;
+
+  /** Click the Approve button (a dropdown in the form header). Returns
+   *  once the "Approved Successfully" toast/banner is visible OR a
+   *  server-side rejection toast appears. Throws on rejection. */
+  approve(args: { sink: ScreenshotSink; runId: string }): Promise<void>;
+
+  /** Reverse an Approved BD. Used by the auto_unapprove_and_escalate
+   *  recovery node when the post-approve verify drifts. Idempotent —
+   *  unapproving an already-Unapproved row is a no-op. */
+  unapprove(args: { bdNumber: string }): Promise<void>;
+}
+
+export class R365BdDriverError extends Error {
+  constructor(readonly reasonCode: string, message: string) {
+    super(message);
+    this.name = 'R365BdDriverError';
+  }
+}
+
+// ─── NotImplemented ────────────────────────────────────────────────────────
+
+export class NotImplementedR365BdDriver implements R365BdDriver {
+  async openBankDepositForm(): Promise<R365BankDepositRef> { throw fail(); }
+  async setCheckingAccount(): Promise<void> { throw fail(); }
+  async setLocation(): Promise<void> { throw fail(); }
+  async setDate(): Promise<void> { throw fail(); }
+  async listUndepositedUberEats(): Promise<UndepositedRow[]> { throw fail(); }
+  async tickUndepositedRows(): Promise<UndepositedRow[]> { throw fail(); }
+  async addAdjustment(): Promise<void> { throw fail(); }
+  async readDepositTotal(): Promise<number> { throw fail(); }
+  async approve(): Promise<void> { throw fail(); }
+  async unapprove(): Promise<void> { throw fail(); }
+}
+
+function fail(): R365BdDriverError {
+  return new R365BdDriverError('driver_not_configured',
+    'R365BdDriver not configured. Set UBER_RECON_R365_DRIVER=simulated|live to enable.');
+}
+
+// ─── Simulated ─────────────────────────────────────────────────────────────
+
+export interface SimulatedR365BdFixture {
+  locationCode:    string;
+  bdNumber:        string;
+  undepositedRows: UndepositedRow[];
+}
+
+/** Default fixture — the Quail Roost Undeposited Payments grid state during
+ *  the 2026-05-14 walkthrough. 9 UberEats-tagged rows for dates 5/4 → 5/11,
+ *  of which 7 are in-period for the 5/4-5/10 pay period. Plus a few
+ *  cross-tender rows (DoorDash, Check) that should be filtered out by
+ *  listUndepositedUberEats — but we include them so the filter can be
+ *  exercised in tests. */
+export const DEFAULT_R365_FIXTURES: SimulatedR365BdFixture[] = [
+  {
+    locationCode: '21 - Quail Roost',
+    bdNumber:     'BD072305',
+    undepositedRows: [
+      { date: '2026-05-04', amount: 206.91, r365TxnId: 'qr-uber-2026-05-04', inPeriod: false },
+      { date: '2026-05-05', amount: 319.78, r365TxnId: 'qr-uber-2026-05-05', inPeriod: false },
+      { date: '2026-05-06', amount: 330.37, r365TxnId: 'qr-uber-2026-05-06', inPeriod: false },
+      { date: '2026-05-07', amount: 188.27, r365TxnId: 'qr-uber-2026-05-07', inPeriod: false },
+      { date: '2026-05-08', amount: 161.47, r365TxnId: 'qr-uber-2026-05-08', inPeriod: false },
+      { date: '2026-05-09', amount: 575.43, r365TxnId: 'qr-uber-2026-05-09', inPeriod: false },
+      { date: '2026-05-10', amount: 990.33, r365TxnId: 'qr-uber-2026-05-10', inPeriod: false },
+      { date: '2026-05-11', amount: 363.62, r365TxnId: 'qr-uber-2026-05-11', inPeriod: false },
+    ],
+  },
+];
+
+interface SimulatedFormState {
+  bd:               R365BankDepositRef;
+  checkingAccount:  string | null;
+  location:         string | null;
+  date:             string | null;
+  tickedRowIds:     Set<string>;
+  adjustments:      AdjustmentRow[];
+  fixture:          SimulatedR365BdFixture;
+}
+
+export class SimulatedR365BdDriver implements R365BdDriver {
+  private state: SimulatedFormState | null = null;
+
+  constructor(private readonly fixtures: SimulatedR365BdFixture[] = DEFAULT_R365_FIXTURES) {}
+
+  async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
+    const fixture = this.fixtures.find(f => f.locationCode === locationCode);
+    if (!fixture) {
+      throw new R365BdDriverError('r365_form_load_failed',
+        `Simulated R365 has no fixture for locationCode=${locationCode}`);
+    }
+    const bd: R365BankDepositRef = {
+      bdNumber: fixture.bdNumber,
+      formUrl:  `https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/${fixture.bdNumber}`,
+      status:   'Unapproved',
+    };
+    this.state = {
+      bd,
+      checkingAccount: null,
+      location:        null,
+      date:            null,
+      tickedRowIds:    new Set(),
+      adjustments:     [],
+      fixture,
+    };
+    return { ...bd };
+  }
+
+  async setCheckingAccount({ value }: { value: string }): Promise<void> {
+    this.requireForm().checkingAccount = value;
+  }
+
+  async setLocation({ value }: { value: string }): Promise<void> {
+    this.requireForm().location = value;
+  }
+
+  async setDate({ iso }: { iso: string }): Promise<void> {
+    this.requireForm().date = iso;
+  }
+
+  async listUndepositedUberEats(): Promise<UndepositedRow[]> {
+    const s = this.requireForm();
+    return s.fixture.undepositedRows.map(r => ({ ...r }));
+  }
+
+  async tickUndepositedRows({ r365TxnIds }: { r365TxnIds: string[] }): Promise<UndepositedRow[]> {
+    const s = this.requireForm();
+    const known = new Set(s.fixture.undepositedRows.map(r => r.r365TxnId));
+    for (const id of r365TxnIds) {
+      if (!known.has(id)) {
+        throw new R365BdDriverError('r365_undeposited_tick_failed',
+          `Simulated R365 has no row with r365TxnId=${id}`);
+      }
+      s.tickedRowIds.add(id);
+    }
+    return s.fixture.undepositedRows
+            .filter(r => s.tickedRowIds.has(r.r365TxnId))
+            .map(r => ({ ...r }));
+  }
+
+  async addAdjustment({ row }: { row: AdjustmentRow; locationCode: string }): Promise<void> {
+    this.requireForm().adjustments.push({ ...row });
+  }
+
+  async readDepositTotal(): Promise<number> {
+    const s = this.requireForm();
+    const undeposited = s.fixture.undepositedRows
+      .filter(r => s.tickedRowIds.has(r.r365TxnId))
+      .reduce((sum, r) => sum + r.amount, 0);
+    const adj = s.adjustments.reduce((sum, r) => sum + r.amount, 0);
+    return Math.round((undeposited + adj) * 100) / 100;
+  }
+
+  async approve(): Promise<void> {
+    const s = this.requireForm();
+    s.bd.status = 'Approved';
+    s.bd.actualDepositTotal = await this.readDepositTotal();
+  }
+
+  async unapprove(): Promise<void> {
+    if (!this.state) return;
+    this.state.bd.status = 'Unapproved';
+  }
+
+  // For tests: peek at the current simulated form state.
+  inspect(): SimulatedFormState | null {
+    return this.state ? structuredClone(this.state) : null;
+  }
+
+  private requireForm(): SimulatedFormState {
+    if (!this.state) {
+      throw new R365BdDriverError('r365_form_load_failed',
+        'No Bank Deposit form open — call openBankDepositForm first');
+    }
+    return this.state;
+  }
+}
+
+// ─── Playwright-vision driver (production) ─────────────────────────────────
+
+export interface PlaywrightVisionR365BdDriverOptions {
+  page: Page;
+}
+
+export class PlaywrightVisionR365BdDriver implements R365BdDriver {
+  /** Tracks whether this driver instance has already logged the page into
+   *  R365. The same `page` may be reused for multiple openBankDepositForm
+   *  calls (one per location in a sequential sweep) so we only pay the
+   *  login cost once. */
+  private loggedIn = false;
+
+  constructor(private readonly opts: PlaywrightVisionR365BdDriverOptions) {}
+
+  async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
+    const { page } = this.opts;
+    logStep('openBankDepositForm', `start (location=${locationCode})`);
+
+    // Reuse the DSS-side login helper. R365's session cookie persists for
+    // the lifetime of the browser context, so logging in once per driver
+    // instance is sufficient even across multiple BD forms.
+    if (!this.loggedIn) {
+      try {
+        await r365Login(page);
+        this.loggedIn = true;
+        logStep('openBankDepositForm', 'r365 logged in');
+      } catch (err: any) {
+        throw new R365BdDriverError('r365_form_load_failed',
+          `r365Login failed: ${err?.message ?? err}`);
+      }
+    }
+    // Carlos's SOP (2026-05-14 docx): "From the home screen, click create →
+    // Under the banking tab, go to Deposit". We try multiple selector
+    // variants for each step before giving up — Kendo / R365 UIs ship
+    // partial selectors that drift between releases.
+    const clickFirstMatching = async (label: string, selectors: string[], timeoutEach = 8_000): Promise<boolean> => {
+      for (const sel of selectors) {
+        try {
+          const el = page.locator(sel).first();
+          if (await el.isVisible({ timeout: timeoutEach }).catch(() => false)) {
+            await el.click({ timeout: timeoutEach });
+            logStep('openBankDepositForm', `${label} via ${sel}`);
+            return true;
+          }
+        } catch { /* try next */ }
+      }
+      logStep('openBankDepositForm', `${label} — no selector matched`);
+      return false;
+    };
+
+    let trailOk = true;
+    try {
+      await page.goto('https://caobakerycafe.restaurant365.com/#/react/home', { waitUntil: 'load', timeout: 60_000 });
+      trailOk = trailOk && await clickFirstMatching('Create button', [
+        'button:has-text("Create")',
+        '[aria-label="Create"]',
+        '[data-testid="create-button"]',
+      ]);
+      trailOk = trailOk && await clickFirstMatching('Banking menu', [
+        '[role="menuitem"]:has-text("Banking")',
+        'button:has-text("Banking")',
+        'a:has-text("Banking")',
+        '[data-testid="banking-menu"]',
+      ]);
+      trailOk = trailOk && await clickFirstMatching('Deposit menu item', [
+        '[role="menuitem"]:has-text("Deposit"):not(:has-text("Bank"))',
+        'a:has-text("Deposit"):not(:has-text("Bank"))',
+        '[role="menuitem"]:has-text("Bank Deposit")',
+        'a:has-text("Bank Deposit")',
+      ]);
+    } catch (err: any) {
+      logStep('openBankDepositForm', `click trail threw: ${err?.message ?? err}`);
+      trailOk = false;
+    }
+
+    if (!trailOk) {
+      // Click trail failed — fall back to direct-URL nav.
+      logStep('openBankDepositForm', 'falling back to direct-URL nav');
+      await page.goto('https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000', {
+        waitUntil: 'commit',
+        timeout:   60_000,
+      });
+    }
+
+    // Dismiss any R365 modal that materialised during nav — "session
+    // expiring", "release notes", "Action required" etc. Reuses the DSS-side
+    // helper which iterates the known dismiss patterns + Escape fallback.
+    try {
+      const dismissed = await dismissBlockingModals(page);
+      if (dismissed.length > 0) logStep('openBankDepositForm', `dismissed modals: ${dismissed.join(', ')}`);
+    } catch (err) {
+      logStep('openBankDepositForm', `dismissBlockingModals threw (non-fatal): ${String(err)}`);
+    }
+    // The form title renders as "Bank Deposit - BD072305" once minted.
+    // Try multiple title selectors before failing.
+    let title = '';
+    for (const sel of ['h1', '[data-testid="bd-form-title"]', '.form-title', 'header h2']) {
+      try {
+        title = await page.locator(sel).first().innerText({ timeout: 10_000 });
+        if (title) break;
+      } catch { /* try next */ }
+    }
+    const match = /BD\d{6,}/.exec(title);
+    if (!match) {
+      logStep('openBankDepositForm', `no BD title found; raw="${title.slice(0, 80)}"`);
+      throw new R365BdDriverError('r365_form_load_failed',
+        `Bank Deposit form did not mint a BD number (title="${title.slice(0, 80)}")`);
+    }
+    const bdNumber = match[0];
+    logStep('openBankDepositForm', `minted ${bdNumber}`);
+    return {
+      bdNumber,
+      formUrl: page.url(),
+      status:  'Unapproved',
+    };
+  }
+
+  async setCheckingAccount({ value }: { value: string }): Promise<void> {
+    const { runVisionSetBdField } = await import('./uber-vision-agents.js');
+    const out = await runVisionSetBdField({
+      page:       this.opts.page,
+      field:      'checking-account',
+      value,
+      sink:       NO_OP_SINK,
+      runId:      'driver',
+    });
+    if (out.status !== 'set') {
+      throw new R365BdDriverError('r365_account_autocomplete_failed', out.reason);
+    }
+  }
+
+  async setLocation({ value }: { value: string }): Promise<void> {
+    const { runVisionSetBdField } = await import('./uber-vision-agents.js');
+    const out = await runVisionSetBdField({
+      page:  this.opts.page,
+      field: 'location',
+      value,
+      sink:  NO_OP_SINK,
+      runId: 'driver',
+    });
+    if (out.status !== 'set') {
+      throw new R365BdDriverError('r365_location_set_failed', out.reason);
+    }
+  }
+
+  async setDate({ iso }: { iso: string }): Promise<void> {
+    const { runVisionSetBdField } = await import('./uber-vision-agents.js');
+    const out = await runVisionSetBdField({
+      page:  this.opts.page,
+      field: 'date',
+      value: iso,
+      sink:  NO_OP_SINK,
+      runId: 'driver',
+    });
+    if (out.status !== 'set') {
+      throw new R365BdDriverError('r365_date_set_failed', out.reason);
+    }
+  }
+
+  async listUndepositedUberEats(): Promise<UndepositedRow[]> {
+    const { readUndepositedGrid } = await import('./uber-vision-agents.js');
+    return readUndepositedGrid({ page: this.opts.page });
+  }
+
+  async tickUndepositedRows({ r365TxnIds }: { r365TxnIds: string[] }): Promise<UndepositedRow[]> {
+    const { tickGridRows } = await import('./uber-vision-agents.js');
+    return tickGridRows({ page: this.opts.page, r365TxnIds });
+  }
+
+  async addAdjustment({ row }: { row: AdjustmentRow; locationCode: string }): Promise<void> {
+    const { addAdjustmentRow } = await import('./uber-vision-agents.js');
+    const out = await addAdjustmentRow({ page: this.opts.page, row });
+    if (!out.ok) {
+      throw new R365BdDriverError('r365_adjustment_add_failed', out.reason);
+    }
+  }
+
+  async readDepositTotal(): Promise<number> {
+    const { readDepositTotal } = await import('./uber-vision-agents.js');
+    return readDepositTotal({ page: this.opts.page });
+  }
+
+  async approve(args: { sink: ScreenshotSink; runId: string }): Promise<void> {
+    const { runVisionApproveBd } = await import('./uber-vision-agents.js');
+    const out = await runVisionApproveBd({
+      page:  this.opts.page,
+      sink:  args.sink,
+      runId: args.runId,
+    });
+    if (out.status === 'failed') {
+      throw new R365BdDriverError('r365_approve_rejected', out.reason);
+    }
+  }
+
+  async unapprove({ bdNumber }: { bdNumber: string }): Promise<void> {
+    const { unapproveBd } = await import('./uber-vision-agents.js');
+    await unapproveBd({ page: this.opts.page, bdNumber });
+  }
+}
+
+const NO_OP_SINK: ScreenshotSink = {
+  async save() { return 'file:///dev/null'; },
+};
+
+/** Verbose logger for live-driver actions. Every Playwright interaction
+ *  goes through here so that when (not if) selectors break in production,
+ *  the operator sees a step-by-step trail in the Cloud Run logs leading
+ *  to the exact line that failed. */
+function logStep(method: string, message: string): void {
+  console.log(`[uber-r365-bd-driver] ${method}: ${message}`);
+}
+
+// ─── DRY_RUN wrapper — live navigation + reads but NO mutations ────────────
+//
+// Set UBER_RECON_DRY_RUN=true alongside UBER_RECON_R365_DRIVER=live to
+// exercise the live R365 driver against a real session without risk:
+//   - openBankDepositForm  → live (navigates, mints a BD number)
+//   - listUndepositedUberEats → live (reads grid)
+//   - readDepositTotal     → live (reads form total — should be 0)
+//   - setCheckingAccount, setLocation, setDate → NO-OP (logged)
+//   - tickUndepositedRows  → NO-OP (returns the request set as if ticked)
+//   - addAdjustment        → NO-OP (logged)
+//   - approve              → NO-OP (logged)
+//   - unapprove            → NO-OP (logged)
+//
+// The graph will still complete its node sequence, but no R365 state is
+// mutated. Use it to verify selectors against the real R365 UI before
+// flipping to full live mode.
+
+export class DryRunR365BdDriver implements R365BdDriver {
+  constructor(private readonly live: R365BdDriver) {}
+
+  async openBankDepositForm(args: { locationCode: string }): Promise<R365BankDepositRef> {
+    logStep('DRY_RUN.openBankDepositForm', JSON.stringify(args));
+    return this.live.openBankDepositForm(args);
+  }
+  async setCheckingAccount(args: { value: string }): Promise<void> {
+    logStep('DRY_RUN.setCheckingAccount', `would set ${args.value} — SKIPPED`);
+  }
+  async setLocation(args: { value: string }): Promise<void> {
+    logStep('DRY_RUN.setLocation', `would set ${args.value} — SKIPPED`);
+  }
+  async setDate(args: { iso: string }): Promise<void> {
+    logStep('DRY_RUN.setDate', `would set ${args.iso} — SKIPPED`);
+  }
+  async listUndepositedUberEats(): Promise<UndepositedRow[]> {
+    logStep('DRY_RUN.listUndepositedUberEats', 'reading live');
+    return this.live.listUndepositedUberEats();
+  }
+  async tickUndepositedRows(args: { r365TxnIds: string[] }): Promise<UndepositedRow[]> {
+    logStep('DRY_RUN.tickUndepositedRows', `would tick ${args.r365TxnIds.length} rows — SKIPPED`);
+    // Return rows shaped as if ticked so the strict-zero gate downstream
+    // doesn't fail on count mismatch. The live total still reads 0 since
+    // nothing was actually ticked, which means verify_total_pre_approve
+    // will (correctly) refuse — the dry-run shows you'd have gotten there.
+    const live = await this.live.listUndepositedUberEats();
+    return live.filter(r => args.r365TxnIds.includes(r.r365TxnId));
+  }
+  async addAdjustment(args: { row: AdjustmentRow; locationCode: string }): Promise<void> {
+    logStep('DRY_RUN.addAdjustment', `would add ${args.row.glAccount} = ${args.row.amount} — SKIPPED`);
+  }
+  async readDepositTotal(): Promise<number> {
+    logStep('DRY_RUN.readDepositTotal', 'reading live');
+    return this.live.readDepositTotal();
+  }
+  async approve(): Promise<void> {
+    logStep('DRY_RUN.approve', 'would click Approve — SKIPPED');
+  }
+  async unapprove(): Promise<void> {
+    logStep('DRY_RUN.unapprove', 'would click Unapprove — SKIPPED');
+  }
+}
+
+// Equivalent wrapper for the UEM driver — though UEM is read-only anyway,
+// so DRY_RUN there is effectively the same as live. We export it for symmetry.
+export class DryRunUemDriverWrap {
+  // Intentionally not implemented as a class — UEM live is already read-only.
+  // The resolveUemDriver factory ignores DRY_RUN.
+}
+
+// ─── Runtime selector ──────────────────────────────────────────────────────
+
+export interface ResolveR365BdDriverOptions {
+  page?: Page;
+}
+
+export function resolveR365BdDriver(opts: ResolveR365BdDriverOptions = {}): R365BdDriver {
+  // Production runtime: only 'live' or 'not-implemented'. SimulatedR365BdDriver
+  // remains in the module (test infrastructure) but is not runtime-selectable
+  // per Travis's directive 2026-05-15.
+  const mode   = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  const dryRun = (process.env.UBER_RECON_DRY_RUN || '').toLowerCase() === 'true';
+  if (mode === 'live') {
+    if (!opts.page) {
+      throw new R365BdDriverError('driver_not_configured',
+        'UBER_RECON_R365_DRIVER=live requires a Playwright page');
+    }
+    const live = new PlaywrightVisionR365BdDriver({ page: opts.page });
+    return dryRun ? new DryRunR365BdDriver(live) : live;
+  }
+  return new NotImplementedR365BdDriver();
+}

@@ -38,6 +38,7 @@ import { runDSSWorkflow, r365Login, getDSSFormUrls, DssGridUnavailable } from '.
 import { withR365Lock } from './r365/lock.js';
 import { runDSSCommitGraph } from './reconciliation/dss-commit-graph.js';
 import { makeScreenshotSink } from './reconciliation/screenshot-sink.js';
+import { registerUberRoutes } from './reconciliation/uber-routes.js';
 import { chromium } from 'playwright';
 import {
   submitProposal as submitWininProposal,
@@ -508,6 +509,15 @@ function buildOrientationContext(agent: string): string {
         `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. ${dataAvailability} ` +
         `Start by calling get_r365_window (startDate="${d7iso}" endDate="${todayIso}") and get_reconciliation in parallel. ` +
         `Lead with reconciliation match rate and any cash anomalies. Generate charts where helpful.`;
+    case 'bakery-uber':
+      return `Today: ${todayIso}. Uber pays out every Tuesday for the prior Mon→Sun. ` +
+        `${dataAvailability} ` +
+        `On the user's FIRST message of a conversation, call get_uber_ledger (no filters — returns the board view) AND get_uber_location_mapping in parallel. ` +
+        `Lead with the headline from the ledger.interpretation field: how many rows in each state, what needs operator review, what's ready to run. ` +
+        `If anything is in 'escalated' or 'failed' state, name the rows and their lastReasonCode verbatim. Apply the reasonCode interpretation table from your system prompt. ` +
+        `If the user asks WHY a specific run failed (not just IF), drill into search_uber_reconciliations for the events history at that (location, payPeriodStart). ` +
+        `If the user asks about /Diff drift or category mapping, call get_uber_diff_distribution (default 90-day window) and render a bar chart of per-location mean residual. ` +
+        `You never trigger reconciliations directly — point the user to the Uber Reconciliation Ledger page (/uber-reconciliation.html) which has the one-click Run All Ready button. The operator's button is the source of truth for triggering work; you are the source of truth for explaining what happened.`;
     case 'bakery':
       return `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
         `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. Last 28 days Toast: ${d28}–${today}. ${dataAvailability} ` +
@@ -4066,6 +4076,10 @@ app.post('/api/r365/level0', requireAuth, async (req, res) => {
   runLevel0Sync().catch(e => console.error('[r365-l0] error:', e.message));
 });
 
+// Uber Eats → R365 reconciliation routes (operator button + cron + SSE stream).
+// Mounted before the catch-all so the SPA fallback can't intercept them.
+registerUberRoutes(app, { requireSessionUser });
+
 // Catch-all
 app.get('*', (req, res) => {
   if (req.path.startsWith('/auth/')) { res.status(404).send('Not found'); return; }
@@ -4078,4 +4092,10 @@ app.listen(PORT, () => {
   console.log(`  Running at http://localhost:${PORT}`);
   console.log(`  Agents: bakery, bakery-sales, bakery-menu, bakery-labor, bakery-finance, email, sportsbook, executive, property, fitness`);
   console.log(`  Email system: dynamic (accounts registered on login)\n`);
+  // Uber reconciliation pre-flight — logs a loud warning if live mode is
+  // configured without the required credentials. Doesn't block boot;
+  // dashboard + agent still load so the operator can see what's missing.
+  import('./reconciliation/uem-login.js')
+    .then(({ preflightUberLiveDriverEnv }) => preflightUberLiveDriverEnv())
+    .catch((err) => console.warn(`[uber preflight] check skipped: ${String(err)}`));
 });
