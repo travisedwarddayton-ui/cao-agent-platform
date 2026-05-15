@@ -6213,48 +6213,232 @@ function renderUberError(msg) {
 // pops open, and uploads the resulting JSON here. Server validates +
 // persists to Mongo, then auto-populates the ledger.
 
+// ─── Setup screen — interactive credentials login ─────────────────────────
+//
+// Three steps, gated on what UEM responds with:
+//   1. Email + password form     (renderUberSetupCredentials)
+//   2. 2FA code prompt           (renderUberSetupTwoFactor)
+//   3. CAPTCHA prompt with image (renderUberSetupCaptcha)
+//
+// All three render into the same #uber-table-wrap container. State lives in
+// _uberLoginSession on the client (sessionId returned by the server).
+
+let _uberLoginSession = null;        // current login session ID (server-side)
+
 function renderUberSetup(status) {
-    const host = document.getElementById('uber-table-wrap');
+    // Pause the auto-poller while the user is mid-login; restart in
+    // loadUberLedger() once the status flips to configured.
+    stopUberRefresh();
     const summary = document.getElementById('uber-summary');
     const banner  = document.getElementById('uber-banner');
     if (summary) summary.innerHTML = '';
     if (banner)  banner.innerHTML  = '';
-    if (!host) return;
-
-    host.innerHTML = `
-        <div style="padding:32px 36px;max-width:720px;margin:0 auto">
-          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Setup required</div>
-          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 10px">Connect Uber Eats Manager</h3>
-          <p style="font-size:0.9rem;opacity:0.75;line-height:1.5;margin-bottom:14px">
-            UEM has CAPTCHA + 2FA on its login form, so we use a one-time browser session.
-            On a laptop (not on this server), generate a storage-state file and upload it here.
-            Sessions stay valid for 30–90 days; re-upload when /Diff sign drifts or runs refuse with a UEM error.
-          </p>
-
-          <ol style="font-size:0.85rem;opacity:0.78;line-height:1.7;margin:0 0 16px;padding-left:22px">
-            <li>On your laptop, clone the repo and run <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">npx tsx scripts/login-uem.ts --out ./uem-storage.json</code></li>
-            <li>A Chromium window opens at <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">merchants.ubereats.com</code> — log in normally (username/password + 2FA).</li>
-            <li>When the UEM dashboard ("Today's summary") loads, return to the terminal and press <strong>Enter</strong>.</li>
-            <li>Upload the <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">uem-storage.json</code> file below.</li>
-          </ol>
-
-          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-            <input type="file" id="uber-storage-file" accept="application/json,.json"
-                   style="font-size:0.85rem;color:rgba(255,255,255,0.8)" />
-            <button onclick="uploadUberStorageState()"
-                    style="background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:10px 22px;font-size:0.88rem;font-weight:800;cursor:pointer;letter-spacing:0.02em">
-              Upload & sync ledger
-            </button>
-          </div>
-          <div id="uber-upload-status" style="margin-top:14px;font-size:0.82rem;min-height:18px"></div>
-
-          ${status.source === 'env'
-            ? '<div style="margin-top:18px;font-size:0.72rem;opacity:0.45">Note: an environment-variable storage-state is configured but the dashboard could not read it. Uploading via this form will take precedence.</div>'
-            : ''}
-        </div>`;
-
+    renderUberSetupCredentials({ envFallbackNote: status.source === 'env' });
     const footer = document.getElementById('uber-footer');
     if (footer) footer.innerHTML = '';
+}
+
+function renderUberSetupCredentials({ envFallbackNote = false, errorMessage = null } = {}) {
+    const host = document.getElementById('uber-table-wrap');
+    if (!host) return;
+    host.innerHTML = `
+        <div style="padding:32px 36px;max-width:480px;margin:0 auto">
+          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Sign in</div>
+          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 16px">Connect Uber Eats Manager</h3>
+
+          <form id="uber-login-form" onsubmit="submitUberCredentials(event);return false;">
+            <label style="display:block;font-size:0.78rem;opacity:0.65;margin-bottom:4px">Email</label>
+            <input type="email" id="uber-login-email" autocomplete="username" required
+                   style="width:100%;padding:10px 12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:0.9rem;margin-bottom:14px" />
+
+            <label style="display:block;font-size:0.78rem;opacity:0.65;margin-bottom:4px">Password</label>
+            <input type="password" id="uber-login-password" autocomplete="current-password" required
+                   style="width:100%;padding:10px 12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:0.9rem;margin-bottom:18px" />
+
+            ${errorMessage ? `<div style="margin-bottom:14px;padding:10px 14px;background:rgba(255,107,107,0.10);border:1px solid rgba(255,107,107,0.25);border-radius:8px;color:#ff6b6b;font-size:0.82rem">${escapeHtml(errorMessage)}</div>` : ''}
+
+            <button type="submit" id="uber-login-submit"
+                    style="width:100%;background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:11px 22px;font-size:0.9rem;font-weight:800;cursor:pointer;letter-spacing:0.02em">
+              Sign in
+            </button>
+          </form>
+
+          <div id="uber-login-status" style="margin-top:16px;font-size:0.82rem;min-height:18px;opacity:0.75"></div>
+
+          <div style="margin-top:22px;padding-top:18px;border-top:1px solid rgba(255,255,255,0.06);font-size:0.72rem;opacity:0.55">
+            Uber may ask for a verification code or a CAPTCHA — we'll show it here when it does.
+            Credentials are sent to the server over the existing CAO session; the server logs in to UEM
+            on your behalf and stores the resulting session cookies in Mongo.
+            ${envFallbackNote ? '<br><br>An environment-variable session is already configured but the dashboard could not read it — signing in here will take precedence.' : ''}
+          </div>
+        </div>`;
+}
+
+function renderUberSetupTwoFactor(snap) {
+    const host = document.getElementById('uber-table-wrap');
+    if (!host) return;
+    host.innerHTML = `
+        <div style="padding:32px 36px;max-width:480px;margin:0 auto">
+          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Verify it's you</div>
+          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 12px">Enter the verification code</h3>
+          <p style="font-size:0.86rem;opacity:0.7;margin-bottom:18px">${escapeHtml(snap.message || 'Uber sent a code to your phone or authenticator.')}</p>
+
+          <form onsubmit="submitUberLoginCode(event);return false;">
+            <input type="text" id="uber-login-code" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code"
+                   placeholder="123456" required
+                   style="width:100%;padding:14px 16px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:1.4rem;font-variant-numeric:tabular-nums;text-align:center;letter-spacing:0.5em;margin-bottom:18px" />
+
+            <button type="submit"
+                    style="width:100%;background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:11px 22px;font-size:0.9rem;font-weight:800;cursor:pointer">
+              Verify
+            </button>
+          </form>
+
+          <div id="uber-login-status" style="margin-top:16px;font-size:0.82rem;min-height:18px;opacity:0.75"></div>
+
+          <div style="margin-top:16px;text-align:center;font-size:0.75rem">
+            <a href="#" onclick="cancelUberLogin();return false;" style="color:#7fa9ff;text-decoration:none">Cancel sign-in</a>
+          </div>
+        </div>`;
+    setTimeout(() => document.getElementById('uber-login-code')?.focus(), 50);
+}
+
+function renderUberSetupCaptcha(snap) {
+    const host = document.getElementById('uber-table-wrap');
+    if (!host) return;
+    host.innerHTML = `
+        <div style="padding:32px 36px;max-width:600px;margin:0 auto">
+          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Solve the CAPTCHA</div>
+          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 12px">Prove you're human</h3>
+          <p style="font-size:0.86rem;opacity:0.7;margin-bottom:14px">${escapeHtml(snap.message || 'Uber wants a CAPTCHA. Solve the image below.')}</p>
+
+          ${snap.captchaImage
+            ? `<div style="background:#fff;border-radius:8px;padding:8px;text-align:center;margin-bottom:18px">
+                 <img src="${snap.captchaImage}" alt="CAPTCHA" style="max-width:100%;max-height:280px" />
+               </div>`
+            : '<div style="opacity:0.5;font-size:0.8rem;margin-bottom:18px">(Could not capture the CAPTCHA image — fall back to a fresh sign-in.)</div>'}
+
+          <form onsubmit="submitUberLoginCode(event);return false;">
+            <input type="text" id="uber-login-code" placeholder="Type what you see" autocomplete="off" required
+                   style="width:100%;padding:12px 14px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:1rem;margin-bottom:18px" />
+
+            <button type="submit"
+                    style="width:100%;background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:11px 22px;font-size:0.9rem;font-weight:800;cursor:pointer">
+              Submit
+            </button>
+          </form>
+
+          <div id="uber-login-status" style="margin-top:16px;font-size:0.82rem;min-height:18px;opacity:0.75"></div>
+
+          <div style="margin-top:16px;text-align:center;font-size:0.75rem">
+            <a href="#" onclick="cancelUberLogin();return false;" style="color:#7fa9ff;text-decoration:none">Cancel sign-in</a>
+          </div>
+        </div>`;
+    setTimeout(() => document.getElementById('uber-login-code')?.focus(), 50);
+}
+
+// ─── Login flow controllers ───────────────────────────────────────────────
+
+async function submitUberCredentials(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    const email    = document.getElementById('uber-login-email')?.value?.trim();
+    const password = document.getElementById('uber-login-password')?.value;
+    if (!email || !password) return;
+
+    const submit = document.getElementById('uber-login-submit');
+    const status = document.getElementById('uber-login-status');
+    if (submit) { submit.disabled = true; submit.textContent = 'Signing in…'; }
+    if (status) status.textContent = 'Driving the Uber Eats Manager login…';
+
+    try {
+        const resp = await fetch('/api/uber-reconciliation/storage-state/login-start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password }),
+        });
+        const snap = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            renderUberSetupCredentials({ errorMessage: snap.error || `Sign-in failed (HTTP ${resp.status})` });
+            return;
+        }
+        _uberLoginSession = snap.sessionId || null;
+        handleUberLoginSnapshot(snap);
+    } catch (err) {
+        renderUberSetupCredentials({ errorMessage: `Network error: ${err.message || err}` });
+    }
+}
+
+async function submitUberLoginCode(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    const code = document.getElementById('uber-login-code')?.value?.trim();
+    if (!code || !_uberLoginSession) return;
+    const status = document.getElementById('uber-login-status');
+    if (status) status.textContent = 'Submitting…';
+    try {
+        const resp = await fetch('/api/uber-reconciliation/storage-state/login-continue', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: _uberLoginSession, code }),
+        });
+        const snap = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            if (status) status.innerHTML = `<span style="color:#ff6b6b">${escapeHtml(snap.error || 'Failed')}</span>`;
+            return;
+        }
+        handleUberLoginSnapshot(snap);
+    } catch (err) {
+        if (status) status.innerHTML = `<span style="color:#ff6b6b">Network error: ${escapeHtml(err.message || String(err))}</span>`;
+    }
+}
+
+async function cancelUberLogin() {
+    if (_uberLoginSession) {
+        try {
+            await fetch('/api/uber-reconciliation/storage-state/login-cancel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sessionId: _uberLoginSession }),
+            });
+        } catch {}
+        _uberLoginSession = null;
+    }
+    renderUberSetupCredentials({});
+}
+
+function handleUberLoginSnapshot(snap) {
+    switch (snap.status) {
+        case 'success':
+            _uberLoginSession = null;
+            // Kick off a populate + reload — same finishing sequence as the
+            // upload path.
+            (async () => {
+                try {
+                    // Server doesn't auto-populate from login-start; do it from the UI.
+                    await fetch('/api/uber-reconciliation/admin/populate-ledger', { method: 'POST' });
+                } catch {}
+                loadUberLedger();
+            })();
+            break;
+        case 'awaiting_2fa':
+            renderUberSetupTwoFactor(snap);
+            break;
+        case 'awaiting_captcha':
+            renderUberSetupCaptcha(snap);
+            break;
+        case 'invalid_credentials':
+            renderUberSetupCredentials({ errorMessage: snap.message || 'Email or password rejected by Uber.' });
+            _uberLoginSession = null;
+            break;
+        case 'blocked_by_bot_detection':
+            renderUberSetupCredentials({ errorMessage: snap.message || 'Uber blocked this sign-in attempt as suspicious. Wait a few minutes and try again.' });
+            _uberLoginSession = null;
+            break;
+        case 'failed':
+        default:
+            renderUberSetupCredentials({ errorMessage: snap.message || `Sign-in failed (${snap.reasonCode || 'unknown'}).` });
+            _uberLoginSession = null;
+            break;
+    }
 }
 
 async function uploadUberStorageState() {
