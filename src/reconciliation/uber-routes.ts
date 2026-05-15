@@ -511,7 +511,16 @@ async function getAdminStateHandler(_req: Request, res: Response): Promise<void>
   try {
     const { getDb } = await import('../db/mongo.js');
     const db = await getDb();
-    const collections = ['uber_csv_ingest_audit', 'uber_ledger', 'cao_store_mapping', 'uber_recon_audit'];
+    // NB: the actual ledger collection is `uber_reconciliation_ledger`
+    // (see src/reconciliation/uber-ledger.ts:40). We list both names —
+    // if one is populated and the other isn't, that's a fork to fix.
+    const collections = [
+      'uber_csv_ingest_audit',
+      'uber_reconciliation_ledger',
+      'uber_ledger',
+      'cao_store_mapping',
+      'uber_recon_audit',
+    ];
     const result: Record<string, any> = { dbName: db.databaseName };
     for (const name of collections) {
       const col = db.collection(name);
