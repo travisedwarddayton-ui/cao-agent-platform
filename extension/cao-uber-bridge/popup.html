@@ -5,7 +5,7 @@
   <title>CAO Uber Bridge</title>
   <style>
     body {
-      width: 320px;
+      width: 340px;
       margin: 0;
       padding: 16px 18px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -37,14 +37,18 @@
     .status .ok    { color: #00b894; }
     .status .err   { color: #ff6b6b; }
     .status .muted { opacity: 0.55; }
+    .status a {
+      color: #7fa9ff;
+      text-decoration: none;
+    }
     button {
       width: 100%;
       background: #00b894;
       color: #0c0f14;
       border: none;
       border-radius: 8px;
-      padding: 10px 14px;
-      font-size: 0.86rem;
+      padding: 11px 14px;
+      font-size: 0.92rem;
       font-weight: 800;
       cursor: pointer;
       font-family: inherit;
@@ -54,19 +58,15 @@
       background: rgba(255,255,255,0.06);
       color: #f1f5f9;
       margin-top: 8px;
-    }
-    a {
-      color: #7fa9ff;
-      text-decoration: none;
-      font-size: 0.74rem;
+      font-size: 0.82rem;
+      padding: 8px 14px;
+      font-weight: 600;
     }
     .footer {
       margin-top: 14px;
       font-size: 0.7rem;
       opacity: 0.5;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
+      text-align: center;
     }
   </style>
 </head>
@@ -74,11 +74,9 @@
   <h1>🥡 CAO Uber Bridge</h1>
   <div id="status" class="status muted">Loading…</div>
   <button id="sync-btn">Sync to CAO</button>
-  <button id="open-uem" class="secondary">Open Uber Eats Manager</button>
-  <div class="footer">
-    <a href="#" id="open-options">Options</a>
-    <a href="#" id="open-dashboard">Open dashboard ↗</a>
-  </div>
+  <button id="open-uem"       class="secondary">Open Uber Eats Manager</button>
+  <button id="open-dashboard" class="secondary">Open CAO dashboard</button>
+  <div class="footer">v1.1.0</div>
   <script src="popup.js"></script>
 </body>
 </html>

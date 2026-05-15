@@ -13,6 +13,11 @@
 
 import type { Collection } from 'mongodb';
 import { randomBytes, createHash, timingSafeEqual } from 'crypto';
+// `cookie-signature` is a transitive dep of express-session; we use it to
+// unsign the session cookie value that the Chrome extension forwards as a
+// bearer token.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+import signature from 'cookie-signature';
 
 import { getDb } from '../db/mongo.js';
 
@@ -128,4 +133,68 @@ export async function verifyExtensionToken(rawToken: string): Promise<VerifiedEx
     }
   }
   return null;
+}
+
+// ─── Session-cookie-as-bearer ─────────────────────────────────────────────
+//
+// The Chrome extension authenticates by forwarding the operator's CAO
+// session cookie (`connect.sid`) as `Authorization: Bearer …`. This lets
+// the extension authenticate without minting a separate token — the
+// operator is already signed in to CAO via Google OAuth.
+//
+// Express-session signs the cookie value as `s:<sid>.<sig>` (after a
+// URL-decode pass the browser does). `cookie-signature.unsign()` verifies
+// the signature using the same SESSION_SECRET env var that signs them on
+// the way out, and returns the bare session id.
+//
+// Once unsigned, we look the session up in the same Mongo store
+// express-session uses, validate the user, and return it.
+
+export interface VerifiedSessionUser {
+  userId:    string;
+  userEmail: string;
+  /** Full express-session.user shape so callers that previously read
+   *  req.session.user can keep working unchanged. */
+  raw: { userId: string; name?: string; email?: string };
+}
+
+/** Verify a Bearer token that's actually a signed express-session cookie
+ *  value (the URL-decoded form, like `s:abc123.signature…`). Returns the
+ *  session's `user` field if valid; null otherwise. */
+export async function verifySessionCookieBearer(rawValue: string): Promise<VerifiedSessionUser | null> {
+  if (!rawValue || typeof rawValue !== 'string') return null;
+  // The browser sends the cookie URL-encoded; the extension reads via
+  // chrome.cookies which returns it as-is (unencoded). Handle both —
+  // strip a leading `s:` after URL-decoding if needed.
+  let candidate = rawValue;
+  if (candidate.startsWith('s%3A')) candidate = decodeURIComponent(candidate);
+  if (!candidate.startsWith('s:')) return null;
+
+  const secret = process.env.SESSION_SECRET || 'cao-platform-secret-change-me';
+  const sid = (signature as any).unsign(candidate.slice(2), secret);
+  if (sid === false || typeof sid !== 'string') return null;
+
+  // Look up the session in the same Mongo collection express-session
+  // writes to. We avoid a circular dependency on the live MongoStore
+  // instance by querying the raw collection.
+  try {
+    const sess = await (await getDb()).collection('sessions').findOne({ _id: sid as any });
+    if (!sess) return null;
+    // express-session stores `session` as a JSON string field on the doc.
+    let parsed: any;
+    if (typeof (sess as any).session === 'string') {
+      try { parsed = JSON.parse((sess as any).session); } catch { return null; }
+    } else {
+      parsed = (sess as any).session ?? sess;
+    }
+    const user = parsed?.user;
+    if (!user || !user.userId) return null;
+    return {
+      userId:    user.userId,
+      userEmail: user.email ?? user.userId,
+      raw:       { userId: user.userId, name: user.name, email: user.email },
+    };
+  } catch {
+    return null;
+  }
 }
