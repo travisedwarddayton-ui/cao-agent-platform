@@ -6193,7 +6193,16 @@ async function loadUberLedger() {
         }
         if (!ledgerResp.ok) throw new Error(`ledger ${ledgerResp.status}`);
         const status = stResp.ok ? await stResp.json() : { configured: false };
-        const board  = await ledgerResp.json();
+        // Server returns `{ board: {...by state}, counts: {...} }`. The
+        // renderers below treat their argument AS the by-state map, so
+        // we unwrap here. Pre-2026-05-15 the server returned the flat map
+        // — the wrap was added when counts were introduced, but this
+        // client-side unwrap got missed. That left the dashboard rendering
+        // "Ledger is empty" even when the collection had 20 rows.
+        const json   = await ledgerResp.json();
+        const board  = (json && typeof json === 'object' && json.board && typeof json.board === 'object')
+            ? json.board
+            : json;
 
         _uberLastLoadedAt = new Date();
         renderUberLedgerHeader(status, board);
@@ -6946,8 +6955,7 @@ function renderUberTable(board) {
     if (all.length === 0) {
         host.innerHTML = `
             <div style="padding:28px;color:rgba(255,255,255,0.5);font-size:0.85rem;text-align:center">
-                Ledger is empty — no locations seeded in <code>cao_store_mapping</code> yet.
-                Run <code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px">npx tsx scripts/seed-uber-store-mapping.ts --all</code> on the deploy host.
+                No reconciliation rows yet. Drop a UEM payout export above to populate the ledger.
             </div>`;
         return;
     }
