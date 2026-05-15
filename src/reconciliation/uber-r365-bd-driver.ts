@@ -260,34 +260,76 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
 
   async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
     const { page } = this.opts;
+    logStep('openBankDepositForm', `start (location=${locationCode})`);
     // Carlos's SOP (2026-05-14 docx): "From the home screen, click create →
-    // Under the banking tab, go to Deposit". We follow the click trail
-    // because direct-URL nav to a zero-UUID form has historically failed
-    // when R365 changes its router shape. Direct URL is the fallback if
-    // the click trail can't find the menu items.
+    // Under the banking tab, go to Deposit". We try multiple selector
+    // variants for each step before giving up — Kendo / R365 UIs ship
+    // partial selectors that drift between releases.
+    const clickFirstMatching = async (label: string, selectors: string[], timeoutEach = 8_000): Promise<boolean> => {
+      for (const sel of selectors) {
+        try {
+          const el = page.locator(sel).first();
+          if (await el.isVisible({ timeout: timeoutEach }).catch(() => false)) {
+            await el.click({ timeout: timeoutEach });
+            logStep('openBankDepositForm', `${label} via ${sel}`);
+            return true;
+          }
+        } catch { /* try next */ }
+      }
+      logStep('openBankDepositForm', `${label} — no selector matched`);
+      return false;
+    };
+
+    let trailOk = true;
     try {
       await page.goto('https://caobakerycafe.restaurant365.com/#/react/home', { waitUntil: 'load', timeout: 60_000 });
-      await page.locator('button:has-text("Create")').first().click({ timeout: 15_000 });
-      await page.locator('[role="menuitem"]:has-text("Banking"), button:has-text("Banking")').first().click({ timeout: 10_000 });
-      await page.locator('[role="menuitem"]:has-text("Deposit"), a:has-text("Deposit")').first().click({ timeout: 10_000 });
-      // Form should now be loading; fall through to title-read below.
-    } catch {
-      // Click trail failed (UI changed?). Fall back to direct-URL nav.
+      trailOk = trailOk && await clickFirstMatching('Create button', [
+        'button:has-text("Create")',
+        '[aria-label="Create"]',
+        '[data-testid="create-button"]',
+      ]);
+      trailOk = trailOk && await clickFirstMatching('Banking menu', [
+        '[role="menuitem"]:has-text("Banking")',
+        'button:has-text("Banking")',
+        'a:has-text("Banking")',
+        '[data-testid="banking-menu"]',
+      ]);
+      trailOk = trailOk && await clickFirstMatching('Deposit menu item', [
+        '[role="menuitem"]:has-text("Deposit"):not(:has-text("Bank"))',
+        'a:has-text("Deposit"):not(:has-text("Bank"))',
+        '[role="menuitem"]:has-text("Bank Deposit")',
+        'a:has-text("Bank Deposit")',
+      ]);
+    } catch (err: any) {
+      logStep('openBankDepositForm', `click trail threw: ${err?.message ?? err}`);
+      trailOk = false;
+    }
+
+    if (!trailOk) {
+      // Click trail failed — fall back to direct-URL nav.
+      logStep('openBankDepositForm', 'falling back to direct-URL nav');
       await page.goto('https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000', {
         waitUntil: 'commit',
         timeout:   60_000,
       });
     }
     // The form title renders as "Bank Deposit - BD072305" once minted.
-    const title = await page.locator('h1, [data-testid="bd-form-title"]')
-                            .first()
-                            .innerText({ timeout: 30_000 });
+    // Try multiple title selectors before failing.
+    let title = '';
+    for (const sel of ['h1', '[data-testid="bd-form-title"]', '.form-title', 'header h2']) {
+      try {
+        title = await page.locator(sel).first().innerText({ timeout: 10_000 });
+        if (title) break;
+      } catch { /* try next */ }
+    }
     const match = /BD\d{6,}/.exec(title);
     if (!match) {
+      logStep('openBankDepositForm', `no BD title found; raw="${title.slice(0, 80)}"`);
       throw new R365BdDriverError('r365_form_load_failed',
-        `Bank Deposit form did not mint a BD number (title="${title}")`);
+        `Bank Deposit form did not mint a BD number (title="${title.slice(0, 80)}")`);
     }
     const bdNumber = match[0];
+    logStep('openBankDepositForm', `minted ${bdNumber}`);
     return {
       bdNumber,
       formUrl: page.url(),
@@ -382,6 +424,82 @@ const NO_OP_SINK: ScreenshotSink = {
   async save() { return 'file:///dev/null'; },
 };
 
+/** Verbose logger for live-driver actions. Every Playwright interaction
+ *  goes through here so that when (not if) selectors break in production,
+ *  the operator sees a step-by-step trail in the Cloud Run logs leading
+ *  to the exact line that failed. */
+function logStep(method: string, message: string): void {
+  console.log(`[uber-r365-bd-driver] ${method}: ${message}`);
+}
+
+// ─── DRY_RUN wrapper — live navigation + reads but NO mutations ────────────
+//
+// Set UBER_RECON_DRY_RUN=true alongside UBER_RECON_R365_DRIVER=live to
+// exercise the live R365 driver against a real session without risk:
+//   - openBankDepositForm  → live (navigates, mints a BD number)
+//   - listUndepositedUberEats → live (reads grid)
+//   - readDepositTotal     → live (reads form total — should be 0)
+//   - setCheckingAccount, setLocation, setDate → NO-OP (logged)
+//   - tickUndepositedRows  → NO-OP (returns the request set as if ticked)
+//   - addAdjustment        → NO-OP (logged)
+//   - approve              → NO-OP (logged)
+//   - unapprove            → NO-OP (logged)
+//
+// The graph will still complete its node sequence, but no R365 state is
+// mutated. Use it to verify selectors against the real R365 UI before
+// flipping to full live mode.
+
+export class DryRunR365BdDriver implements R365BdDriver {
+  constructor(private readonly live: R365BdDriver) {}
+
+  async openBankDepositForm(args: { locationCode: string }): Promise<R365BankDepositRef> {
+    logStep('DRY_RUN.openBankDepositForm', JSON.stringify(args));
+    return this.live.openBankDepositForm(args);
+  }
+  async setCheckingAccount(args: { value: string }): Promise<void> {
+    logStep('DRY_RUN.setCheckingAccount', `would set ${args.value} — SKIPPED`);
+  }
+  async setLocation(args: { value: string }): Promise<void> {
+    logStep('DRY_RUN.setLocation', `would set ${args.value} — SKIPPED`);
+  }
+  async setDate(args: { iso: string }): Promise<void> {
+    logStep('DRY_RUN.setDate', `would set ${args.iso} — SKIPPED`);
+  }
+  async listUndepositedUberEats(): Promise<UndepositedRow[]> {
+    logStep('DRY_RUN.listUndepositedUberEats', 'reading live');
+    return this.live.listUndepositedUberEats();
+  }
+  async tickUndepositedRows(args: { r365TxnIds: string[] }): Promise<UndepositedRow[]> {
+    logStep('DRY_RUN.tickUndepositedRows', `would tick ${args.r365TxnIds.length} rows — SKIPPED`);
+    // Return rows shaped as if ticked so the strict-zero gate downstream
+    // doesn't fail on count mismatch. The live total still reads 0 since
+    // nothing was actually ticked, which means verify_total_pre_approve
+    // will (correctly) refuse — the dry-run shows you'd have gotten there.
+    const live = await this.live.listUndepositedUberEats();
+    return live.filter(r => args.r365TxnIds.includes(r.r365TxnId));
+  }
+  async addAdjustment(args: { row: AdjustmentRow; locationCode: string }): Promise<void> {
+    logStep('DRY_RUN.addAdjustment', `would add ${args.row.glAccount} = ${args.row.amount} — SKIPPED`);
+  }
+  async readDepositTotal(): Promise<number> {
+    logStep('DRY_RUN.readDepositTotal', 'reading live');
+    return this.live.readDepositTotal();
+  }
+  async approve(): Promise<void> {
+    logStep('DRY_RUN.approve', 'would click Approve — SKIPPED');
+  }
+  async unapprove(): Promise<void> {
+    logStep('DRY_RUN.unapprove', 'would click Unapprove — SKIPPED');
+  }
+}
+
+// Equivalent wrapper for the UEM driver — though UEM is read-only anyway,
+// so DRY_RUN there is effectively the same as live. We export it for symmetry.
+export class DryRunUemDriverWrap {
+  // Intentionally not implemented as a class — UEM live is already read-only.
+  // The resolveUemDriver factory ignores DRY_RUN.
+}
+
 // ─── Runtime selector ──────────────────────────────────────────────────────
 
 export interface ResolveR365BdDriverOptions {
@@ -389,7 +507,8 @@ export interface ResolveR365BdDriverOptions {
 }
 
 export function resolveR365BdDriver(opts: ResolveR365BdDriverOptions = {}): R365BdDriver {
-  const mode = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  const mode    = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  const dryRun  = (process.env.UBER_RECON_DRY_RUN || '').toLowerCase() === 'true';
   switch (mode) {
     case 'simulated':
       return new SimulatedR365BdDriver();
@@ -398,7 +517,8 @@ export function resolveR365BdDriver(opts: ResolveR365BdDriverOptions = {}): R365
         throw new R365BdDriverError('driver_not_configured',
           'UBER_RECON_R365_DRIVER=live requires a Playwright page');
       }
-      return new PlaywrightVisionR365BdDriver({ page: opts.page });
+      const live = new PlaywrightVisionR365BdDriver({ page: opts.page });
+      return dryRun ? new DryRunR365BdDriver(live) : live;
     case 'not-implemented':
     default:
       return new NotImplementedR365BdDriver();

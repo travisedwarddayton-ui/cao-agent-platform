@@ -99,10 +99,22 @@ export interface UberRoutesDeps {
 }
 
 export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void {
-  app.post('/api/uber-reconciliation/run',     deps.requireSessionUser, postRunHandler);
-  app.get( '/api/uber-reconciliation/stream',                          getStreamHandler);
-  app.post('/api/uber-reconciliation/cron',                            postCronHandler);
-  app.get( '/api/uber-reconciliation/recent', deps.requireSessionUser, getRecentHandler);
+  // Core graph triggers + observation.
+  app.post('/api/uber-reconciliation/run',                deps.requireSessionUser, postRunHandler);
+  app.get( '/api/uber-reconciliation/stream',                                      getStreamHandler);
+  app.post('/api/uber-reconciliation/cron',                                        postCronHandler);
+  app.get( '/api/uber-reconciliation/recent',             deps.requireSessionUser, getRecentHandler);
+
+  // Ledger — operator dashboard read + write.
+  app.get( '/api/uber-reconciliation/ledger',             deps.requireSessionUser, getLedgerHandler);
+  app.post('/api/uber-reconciliation/ledger/run-ready',   deps.requireSessionUser, postRunReadyHandler);
+  app.post('/api/uber-reconciliation/ledger/requeue',     deps.requireSessionUser, postRequeueHandler);
+  app.post('/api/uber-reconciliation/ledger/mark-approved', deps.requireSessionUser, postMarkApprovedHandler);
+
+  // Admin — seeding + smoke.
+  app.post('/api/uber-reconciliation/admin/store-mapping',  deps.requireSessionUser, postUpsertMappingHandler);
+  app.post('/api/uber-reconciliation/admin/populate-ledger', deps.requireSessionUser, postPopulateLedgerHandler);
+  app.post('/api/uber-reconciliation/admin/smoke',          deps.requireSessionUser, postSmokeHandler);
 }
 
 // ─── POST /run ─────────────────────────────────────────────────────────────
@@ -251,6 +263,245 @@ async function getRecentHandler(_req: Request, res: Response): Promise<void> {
   const { listRecentUberRecon } = await import('./uber-audit-store.js');
   const rows = await listRecentUberRecon(50);
   res.json({ rows });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Ledger handlers — operator dashboard
+// ═══════════════════════════════════════════════════════════════════════════
+
+async function getLedgerHandler(_req: Request, res: Response): Promise<void> {
+  const { getLedgerBoard } = await import('./uber-ledger.js');
+  const board = await getLedgerBoard();
+  // Order matters in the UI — operator-attention states first.
+  res.json({
+    board: {
+      escalated: board.escalated,
+      failed:    board.failed,
+      running:   board.running,
+      ready:     board.ready,
+      expected:  board.expected,
+      approved:  board.approved,
+    },
+    counts: {
+      escalated: board.escalated.length,
+      failed:    board.failed.length,
+      running:   board.running.length,
+      ready:     board.ready.length,
+      expected:  board.expected.length,
+      approved:  board.approved.length,
+      total:     Object.values(board).reduce((s, arr) => s + arr.length, 0),
+    },
+  });
+}
+
+/** The morning button: run every `ready` row in the ledger. */
+async function postRunReadyHandler(req: Request, res: Response): Promise<void> {
+  const { listLedger } = await import('./uber-ledger.js');
+  const readyRows = await listLedger({ state: 'ready', limit: 100 });
+  if (readyRows.length === 0) {
+    res.json({ runs: [], message: 'No ledger rows in `ready` state. Either nothing has settled yet or everything is already approved/escalated. POST /api/uber-reconciliation/admin/populate-ledger to refresh.' });
+    return;
+  }
+
+  const user = (req as any).session?.user ?? { userId: 'system', name: 'system', email: 'system@cao' };
+  const userPayload = { userId: user.userId, userName: user.name ?? '', userEmail: user.email ?? '' };
+
+  // Group by pay period — typically all `ready` rows are the same period,
+  // but if multiple periods are simultaneously ready we batch them.
+  const byPeriod = new Map<string, typeof readyRows>();
+  for (const row of readyRows) {
+    const key = `${row.payPeriodStart}..${row.payPeriodEnd}`;
+    if (!byPeriod.has(key)) byPeriod.set(key, []);
+    byPeriod.get(key)!.push(row);
+  }
+
+  const allRuns: Array<{ runId: string; locationCode: string }> = [];
+  for (const rows of byPeriod.values()) {
+    const period = { payPeriodStart: rows[0].payPeriodStart, payPeriodEnd: rows[0].payPeriodEnd };
+    const runs = rows.map(r => ({ runId: randomUUID(), locationCode: r.locationCode }));
+    allRuns.push(...runs);
+    void executeRunsSequentially({
+      runs,
+      payPeriodStart: period.payPeriodStart,
+      payPeriodEnd:   period.payPeriodEnd,
+      user:           userPayload,
+      source:         'operator',
+    });
+  }
+
+  res.json({ runs: allRuns, readyRowCount: readyRows.length });
+}
+
+async function postRequeueHandler(req: Request, res: Response): Promise<void> {
+  const { operatorReQueue } = await import('./uber-ledger.js');
+  const { locationCode, payPeriodStart, operatorNote } = (req.body ?? {}) as {
+    locationCode?: string; payPeriodStart?: string; operatorNote?: string;
+  };
+  if (!locationCode || !payPeriodStart) {
+    res.status(400).json({ error: 'locationCode + payPeriodStart required' });
+    return;
+  }
+  const result = await operatorReQueue({ locationCode, payPeriodStart, operatorNote });
+  if (!result.ok) {
+    res.status(409).json({ error: result.reason, row: result.row });
+    return;
+  }
+  res.json({ row: result.row });
+}
+
+async function postMarkApprovedHandler(req: Request, res: Response): Promise<void> {
+  const { operatorMarkApproved } = await import('./uber-ledger.js');
+  const { locationCode, payPeriodStart, bdNumber, operatorNote } = (req.body ?? {}) as {
+    locationCode?: string; payPeriodStart?: string; bdNumber?: string; operatorNote?: string;
+  };
+  if (!locationCode || !payPeriodStart || !bdNumber || !operatorNote) {
+    res.status(400).json({ error: 'locationCode + payPeriodStart + bdNumber + operatorNote required' });
+    return;
+  }
+  const result = await operatorMarkApproved({ locationCode, payPeriodStart, bdNumber, operatorNote });
+  if (!result.ok) {
+    res.status(409).json({ error: result.reason, row: result.row });
+    return;
+  }
+  res.json({ row: result.row });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Admin handlers
+// ═══════════════════════════════════════════════════════════════════════════
+
+async function postUpsertMappingHandler(req: Request, res: Response): Promise<void> {
+  const { upsertStoreTriple } = await import('./uber-store-mapping.js');
+  const body = (req.body ?? {}) as {
+    locationCode?:        string;
+    uemStoreId?:          string;
+    uemStoreName?:        string;
+    r365Location?:        string;
+    r365CheckingAccount?: string;
+  };
+  const required: (keyof typeof body)[] = ['locationCode', 'uemStoreId', 'uemStoreName', 'r365Location', 'r365CheckingAccount'];
+  for (const k of required) {
+    if (typeof body[k] !== 'string' || !body[k]) {
+      res.status(400).json({ error: `Missing required field: ${k}` });
+      return;
+    }
+  }
+  await upsertStoreTriple({
+    locationCode:        body.locationCode!,
+    uemStoreId:          body.uemStoreId!,
+    uemStoreName:        body.uemStoreName!,
+    r365Location:        body.r365Location!,
+    r365CheckingAccount: body.r365CheckingAccount!,
+    lastVerifiedAt:      new Date(),
+  });
+  res.json({ ok: true, locationCode: body.locationCode });
+}
+
+async function postPopulateLedgerHandler(req: Request, res: Response): Promise<void> {
+  const { populateUberLedger } = await import('./uber-ledger-seeder.js');
+  const body = (req.body ?? {}) as { lookbackWeeks?: number; onlyLocation?: string };
+  const result = await populateUberLedger({
+    lookbackWeeks: typeof body.lookbackWeeks === 'number' ? body.lookbackWeeks : undefined,
+    onlyLocation:  typeof body.onlyLocation === 'string'  ? body.onlyLocation  : undefined,
+  });
+  res.json(result);
+}
+
+/** The "one curl proves the stack is wired" route. Seeds Quail Roost
+ *  mapping if absent, ensures a ledger row, runs the graph with simulated
+ *  drivers, returns the full result + node events + final ledger state. */
+async function postSmokeHandler(req: Request, res: Response): Promise<void> {
+  const { upsertStoreTriple, lookupStoreTriple } = await import('./uber-store-mapping.js');
+  const { ensureLedgerRow, transitionLedger, getLedgerRow } = await import('./uber-ledger.js');
+  const { SimulatedUemDriver }     = await import('./uber-uem-driver.js');
+  const { SimulatedR365BdDriver }  = await import('./uber-r365-bd-driver.js');
+  const { runUberCommitGraph }     = await import('./uber-commit-graph.js');
+
+  const QUAIL_LOCATION_CODE = '21 - Quail Roost';
+  const PERIOD_START        = '2026-05-04';
+  const PERIOD_END          = '2026-05-10';
+  const SETTLEMENT          = '2026-05-12';
+
+  // 1. Seed canonical Quail Roost mapping if absent.
+  const existing = await lookupStoreTriple(QUAIL_LOCATION_CODE);
+  let mappingAction: 'existed' | 'seeded' | 'refreshed';
+  if (existing.status === 'fresh') {
+    mappingAction = 'existed';
+  } else {
+    await upsertStoreTriple({
+      locationCode:        QUAIL_LOCATION_CODE,
+      uemStoreId:          'quail-roost-uem-id',                            // matches Simulated fixture
+      uemStoreName:        'CAO Bakery & Cafe (Quail Roost)',
+      r365Location:        QUAIL_LOCATION_CODE,
+      r365CheckingAccount: '14033 - Quail Roost -1813',
+      lastVerifiedAt:      new Date(),
+    });
+    mappingAction = existing.status === 'missing' ? 'seeded' : 'refreshed';
+  }
+
+  // 2. Ensure ledger row exists; advance to `ready` if currently `expected`.
+  await ensureLedgerRow({
+    locationCode:           QUAIL_LOCATION_CODE,
+    payPeriodStart:         PERIOD_START,
+    payPeriodEnd:           PERIOD_END,
+    expectedSettlementDate: SETTLEMENT,
+  });
+  const beforeRun = await getLedgerRow(QUAIL_LOCATION_CODE, PERIOD_START);
+  if (beforeRun?.state === 'expected') {
+    await transitionLedger({
+      locationCode:   QUAIL_LOCATION_CODE,
+      payPeriodStart: PERIOD_START,
+      fromState:      'expected',
+      toState:        'ready',
+    });
+  } else if (beforeRun?.state === 'approved') {
+    // Smoke is idempotent at the ledger level — won't re-run an approved
+    // row. Caller can DELETE the ledger row in mongosh to force a re-smoke.
+    res.json({
+      mappingAction,
+      ledgerBefore: beforeRun,
+      smokeSkipped: 'ledger row is already approved; nothing to run. delete the row in mongosh to force re-smoke.',
+    });
+    return;
+  } else if (beforeRun?.state === 'escalated' || beforeRun?.state === 'failed') {
+    // Re-queue first so transition ready → running can succeed.
+    await transitionLedger({
+      locationCode:   QUAIL_LOCATION_CODE,
+      payPeriodStart: PERIOD_START,
+      fromState:      beforeRun.state,
+      toState:        'ready',
+    });
+  }
+
+  // 3. Run the graph with simulated drivers.
+  const sink = makeScreenshotSink();
+  const user = (req as any).session?.user ?? { userId: 'smoke', name: 'smoke', email: 'smoke@cao' };
+  const nodeEvents: any[] = [];
+  const runId = randomUUID();
+  const result = await runUberCommitGraph({
+    runId,
+    locationCode:   QUAIL_LOCATION_CODE,
+    payPeriodStart: PERIOD_START,
+    payPeriodEnd:   PERIOD_END,
+    user:           { userId: user.userId, userName: user.name ?? '', userEmail: user.email ?? '' },
+    source:         'operator',
+    uemDriver:      new SimulatedUemDriver(),
+    r365Driver:     new SimulatedR365BdDriver(),
+    sink,
+    onNodeEvent:    (ev) => nodeEvents.push(ev),
+  });
+
+  // 4. Read back final state for the response.
+  const afterRun = await getLedgerRow(QUAIL_LOCATION_CODE, PERIOD_START);
+
+  res.json({
+    mappingAction,
+    ledgerBefore: beforeRun,
+    ledgerAfter:  afterRun,
+    graphResult:  result,
+    nodeEvents,
+    smokeOk:      result.outcome === 'approved' && afterRun?.state === 'approved',
+  });
 }
 
 // ─── Core: sequential execution of N runs ──────────────────────────────────

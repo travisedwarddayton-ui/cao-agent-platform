@@ -16,6 +16,10 @@ vi.mock('../src/reconciliation/uber-audit-store.js', () => ({
   completeUberReconAttempt:      vi.fn(),
   getRecentLocationResiduals:    vi.fn(),
 }));
+vi.mock('../src/reconciliation/uber-ledger.js', () => ({
+  ensureLedgerRow:               vi.fn().mockResolvedValue({ _id: 'x', state: 'expected' }),
+  transitionLedger:              vi.fn().mockResolvedValue({ ok: true, row: { _id: 'x', state: 'running' } }),
+}));
 
 import {
   runUberCommitGraph,

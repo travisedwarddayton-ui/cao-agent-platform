@@ -1,7 +1,7 @@
 // Tests for the Bakery → Uber agent — registration + tool wiring + tool
 // handlers. Verifies that the agent is discoverable by name, has the
-// expected tool set, and that each of the three new tool handlers reads
-// from Mongo with the right shape.
+// expected tool set, and that each tool handler reads from Mongo with
+// the right shape.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
@@ -9,12 +9,16 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mockUberFind   = vi.fn();
 const mockMappingFind = vi.fn();
 const mockDiffAgg    = vi.fn();
+const mockLedgerFind = vi.fn(() => ({
+  sort: () => ({ limit: () => ({ toArray: async () => [] }) }),
+}));
 
 vi.mock('../src/db/mongo.js', () => ({
   getDb: async () => ({
     collection: (name: string) => {
       if (name === 'uber_reconciliation_events') return { find: mockUberFind,    aggregate: () => ({ toArray: async () => mockDiffAgg() }) };
       if (name === 'cao_store_mapping')          return { find: mockMappingFind, createIndex: vi.fn() };
+      if (name === 'uber_reconciliation_ledger') return { find: mockLedgerFind, createIndex: vi.fn(), findOne: async () => null };
       return { find: vi.fn(() => ({ toArray: async () => [] })), createIndex: vi.fn(), countDocuments: async () => 0, insertOne: vi.fn(), updateOne: vi.fn() };
     },
   }),
@@ -44,10 +48,51 @@ describe('bakery-uber — registration', () => {
     expect(names.has('get_reconciliation')).toBe(true);
   });
 
-  it('UBER_TOOLS is exported with the three expected tool schemas', () => {
-    expect(UBER_TOOLS).toHaveLength(3);
+  it('UBER_TOOLS is exported with the four expected tool schemas', () => {
+    expect(UBER_TOOLS).toHaveLength(4);
     const names = UBER_TOOLS.map(t => t.name).sort();
-    expect(names).toEqual(['get_uber_diff_distribution', 'get_uber_location_mapping', 'search_uber_reconciliations']);
+    expect(names).toEqual([
+      'get_uber_diff_distribution',
+      'get_uber_ledger',
+      'get_uber_location_mapping',
+      'search_uber_reconciliations',
+    ]);
+  });
+
+  it('agent tool set includes get_uber_ledger', () => {
+    const tools = AGENT_TOOLS['bakery-uber'];
+    const names = new Set(tools.map(t => t.name));
+    expect(names.has('get_uber_ledger')).toBe(true);
+  });
+});
+
+describe('get_uber_ledger — handler', () => {
+  beforeEach(() => {
+    mockLedgerFind.mockReset();
+    mockLedgerFind.mockReturnValue({
+      sort: () => ({ limit: () => ({ toArray: async () => [
+        { _id: 'A:2026-05-04', locationCode: 'A', payPeriodStart: '2026-05-04', state: 'ready' },
+        { _id: 'B:2026-05-04', locationCode: 'B', payPeriodStart: '2026-05-04', state: 'escalated', needsOperatorReview: true },
+        { _id: 'A:2026-04-27', locationCode: 'A', payPeriodStart: '2026-04-27', state: 'approved' },
+      ] }) }),
+    });
+  });
+
+  it('returns board shape with no filters', async () => {
+    const result = await executeTool('get_uber_ledger', {});
+    expect(result.shape).toBe('board');
+    expect(result.counts.total).toBe(3);
+    expect(result.counts.ready).toBe(1);
+    expect(result.counts.escalated).toBe(1);
+    expect(result.counts.approved).toBe(1);
+    expect(result.board.ready).toHaveLength(1);
+    expect(result.interpretation).toMatch(/operator review|ready to run/i);
+  });
+
+  it('returns flat shape when filters are provided', async () => {
+    const result = await executeTool('get_uber_ledger', { state: 'ready' });
+    expect(result.shape).toBe('flat');
+    expect(result.count).toBeGreaterThanOrEqual(0);
   });
 });
 

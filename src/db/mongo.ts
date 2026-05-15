@@ -247,11 +247,13 @@ export async function ensureIndexes(): Promise<void> {
   await ensureWininDepositIndexes();
   await ensureWininLockIndexes();
 
-  // ── Uber reconciliation audit log + store-mapping ──
+  // ── Uber reconciliation audit log + store-mapping + ledger ──
   const { ensureUberReconIndexes } = await import('../reconciliation/uber-audit-store.js');
   const { ensureStoreMappingIndexes } = await import('../reconciliation/uber-store-mapping.js');
+  const { ensureUberLedgerIndexes } = await import('../reconciliation/uber-ledger.js');
   await ensureUberReconIndexes();
   await ensureStoreMappingIndexes();
+  await ensureUberLedgerIndexes();
 
   console.log('[mongo] Indexes ensured');
 }
