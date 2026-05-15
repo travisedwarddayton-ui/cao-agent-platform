@@ -6268,133 +6268,46 @@ async function renderUberSetupExtension(opts = {}) {
     const host = document.getElementById('uber-table-wrap');
     if (!host) return;
 
-    // Fetch the operator's bearer-token status so we can either show
-    // "Token configured X days ago" or a "Generate token" button.
-    let tokenStatus = { configured: false, tokenPrefix: null, createdAt: null, lastUsedAt: null };
-    try {
-        const r = await fetch('/api/me/extension-token');
-        if (r.ok) tokenStatus = await r.json();
-    } catch { /* offline / 500 — show the screen anyway */ }
-
-    const serverUrl = `${window.location.protocol}//${window.location.host}`;
-
     host.innerHTML = `
-        <div style="padding:28px 32px;max-width:680px;margin:0 auto">
+        <div style="padding:28px 32px;max-width:620px;margin:0 auto">
           <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Connect Uber Eats Manager</div>
           <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 14px">Install the CAO Uber Bridge extension</h3>
-          <p style="font-size:0.88rem;opacity:0.72;line-height:1.55;margin-bottom:20px">
-            Uber's anti-bot puzzle blocks server-side automated logins. The Chrome extension solves this by
-            running inside <em>your own</em> browser — it reads the Uber session cookies after you sign in
-            normally and forwards them to CAO. Nothing is stored on disk; no password ever touches our servers.
+          <p style="font-size:0.88rem;opacity:0.72;line-height:1.55;margin-bottom:22px">
+            Uber blocks automated sign-ins from data centers. The Chrome extension solves this by reading
+            your Uber session from your own browser after you sign in normally — no password ever touches
+            our servers, nothing is stored on disk.
           </p>
 
-          <!-- Step 1: install -->
-          <div style="margin-bottom:18px">
-            <div style="font-size:0.76rem;font-weight:700;opacity:0.5;margin-bottom:6px">STEP 1 · INSTALL</div>
-            <ol style="font-size:0.86rem;line-height:1.65;margin:0;padding-left:22px;opacity:0.85">
+          <!-- Step 1: install (one time) -->
+          <div style="margin-bottom:20px">
+            <div style="font-size:0.76rem;font-weight:700;opacity:0.5;margin-bottom:6px">STEP 1 · INSTALL (one time)</div>
+            <ol style="font-size:0.88rem;line-height:1.7;margin:0;padding-left:22px;opacity:0.88">
               <li>Open <code style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px">chrome://extensions</code> in Chrome, toggle <b>Developer mode</b> on (top-right).</li>
-              <li>Clone or download the <code style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px">cao-agent-platform</code> repo, click <b>Load unpacked</b>, pick <code style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px">extension/cao-uber-bridge/</code>.</li>
-              <li>A 🥡 icon appears in Chrome's toolbar. Pin it from the puzzle-piece menu.</li>
+              <li>Click <b>Load unpacked</b>, pick the <code style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px">extension/cao-uber-bridge/</code> folder.</li>
+              <li>The 🥡 icon will appear in your Chrome toolbar.</li>
             </ol>
           </div>
 
-          <!-- Step 2: configure with the bearer token -->
-          <div style="margin-bottom:18px">
-            <div style="font-size:0.76rem;font-weight:700;opacity:0.5;margin-bottom:6px">STEP 2 · CONFIGURE</div>
-            <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:14px 16px;margin-bottom:8px">
-              <div style="font-size:0.72rem;opacity:0.55;margin-bottom:4px">SERVER URL</div>
-              <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
-                <code style="flex:1;background:rgba(0,0,0,0.25);padding:6px 10px;border-radius:6px;font-size:0.82rem;overflow-x:auto;white-space:nowrap" id="uber-ext-server">${escapeHtml(serverUrl)}</code>
-                <button onclick="copyToClipboard('${escapeHtml(serverUrl)}', this)" style="background:rgba(255,255,255,0.08);border:none;border-radius:6px;padding:5px 10px;color:#f1f5f9;font-size:0.74rem;cursor:pointer;font-family:inherit">Copy</button>
-              </div>
-
-              <div style="font-size:0.72rem;opacity:0.55;margin-bottom:4px">BEARER TOKEN</div>
-              <div id="uber-ext-token-row">
-                ${tokenStatus.configured
-                    ? `<div style="display:flex;align-items:center;gap:8px">
-                        <code style="flex:1;background:rgba(0,0,0,0.25);padding:6px 10px;border-radius:6px;font-size:0.82rem;opacity:0.7">${escapeHtml(tokenStatus.tokenPrefix || '(hidden)')}</code>
-                        <button onclick="mintUberExtensionToken()" style="background:rgba(255,255,255,0.08);border:none;border-radius:6px;padding:5px 10px;color:#f1f5f9;font-size:0.74rem;cursor:pointer;font-family:inherit">Rotate</button>
-                        <button onclick="revokeUberExtensionToken()" style="background:rgba(255,107,107,0.15);border:1px solid rgba(255,107,107,0.3);border-radius:6px;padding:5px 10px;color:#ff6b6b;font-size:0.74rem;cursor:pointer;font-family:inherit">Revoke</button>
-                       </div>
-                       <div style="font-size:0.7rem;opacity:0.45;margin-top:6px">
-                         Created ${formatRelativeTime(tokenStatus.createdAt)} · last used ${tokenStatus.lastUsedAt ? formatRelativeTime(tokenStatus.lastUsedAt) : 'never'}.
-                         Token value is hidden after creation — click Rotate to mint a new one.
-                       </div>`
-                    : `<button onclick="mintUberExtensionToken()" style="background:#00b894;color:#0c0f14;border:none;border-radius:6px;padding:8px 16px;font-size:0.82rem;font-weight:700;cursor:pointer;font-family:inherit">Generate bearer token</button>`}
-              </div>
-            </div>
-            <div style="font-size:0.78rem;opacity:0.65;line-height:1.55">
-              Click 🥡 in Chrome's toolbar → <b>Options</b> → paste both values → <b>Save</b>.
-            </div>
-          </div>
-
-          <!-- Step 3: sign in to UEM + sync -->
+          <!-- Step 2: sign in + sync (each session) -->
           <div style="margin-bottom:8px">
-            <div style="font-size:0.76rem;font-weight:700;opacity:0.5;margin-bottom:6px">STEP 3 · SYNC</div>
-            <ol style="font-size:0.86rem;line-height:1.65;margin:0;padding-left:22px;opacity:0.85">
-              <li>In the same Chrome, open <a href="https://merchants.ubereats.com/manager/" target="_blank" rel="noopener" style="color:#7fa9ff">merchants.ubereats.com</a> and sign in (use <b>Continue with Google</b> to skip the puzzle).</li>
-              <li>Click the 🥡 toolbar icon, then <b>Sync to CAO</b>.</li>
-              <li>This page will refresh automatically and show the proposed Bank Deposit per location.</li>
+            <div style="font-size:0.76rem;font-weight:700;opacity:0.5;margin-bottom:6px">STEP 2 · SYNC (each time the Uber session expires)</div>
+            <ol style="font-size:0.88rem;line-height:1.7;margin:0;padding-left:22px;opacity:0.88">
+              <li>In the same Chrome, open <a href="https://merchants.ubereats.com/manager/" target="_blank" rel="noopener" style="color:#7fa9ff">merchants.ubereats.com</a> and sign in. Use <b>Continue with Google</b> to skip Uber's puzzle.</li>
+              <li>Click the 🥡 icon in Chrome's toolbar, then <b>Sync to CAO</b>.</li>
+              <li>This page will refresh and show the proposed Bank Deposit per location.</li>
             </ol>
           </div>
 
-          <div style="margin-top:22px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.06);font-size:0.72rem;opacity:0.5">
+          <div style="margin-top:24px;padding:12px 14px;background:rgba(0,184,148,0.06);border:1px solid rgba(0,184,148,0.15);border-radius:8px;font-size:0.78rem;line-height:1.5;color:rgba(255,255,255,0.78)">
+            <strong style="color:#00b894">Zero config.</strong> The extension reads your current CAO sign-in
+            from this browser automatically. No URLs to paste, no tokens to manage.
+          </div>
+
+          <div style="margin-top:18px;font-size:0.72rem;opacity:0.45;line-height:1.55">
             ${opts.envFallbackNote ? 'Note: an environment-variable storage state is configured but the dashboard could not read it. An extension upload will take precedence.<br><br>' : ''}
-            Advanced users: a <a href="#" onclick="renderUberSetupCredentials();return false;" style="color:#7fa9ff">password-based fallback</a> is available — but Uber's puzzle currently blocks this path from datacenter IPs.
+            Advanced operator: <a href="#" onclick="renderUberSetupCredentials();return false;" style="color:#7fa9ff">password-based fallback</a> (currently blocked by Uber's puzzle from datacenter IPs).
           </div>
         </div>`;
-}
-
-async function mintUberExtensionToken() {
-    let body;
-    try {
-        const r = await fetch('/api/me/extension-token', { method: 'POST' });
-        body = await r.json();
-        if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-    } catch (err) {
-        alert(`Failed to mint token: ${err.message || err}`);
-        return;
-    }
-    // Show the raw token EXACTLY ONCE. Operator must copy it now.
-    const row = document.getElementById('uber-ext-token-row');
-    if (row) {
-        row.innerHTML = `
-            <div style="background:rgba(0,184,148,0.10);border:1px solid rgba(0,184,148,0.30);border-radius:6px;padding:10px 12px;margin-bottom:8px">
-              <div style="font-size:0.7rem;color:#00b894;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px">Copy now — this is the only time you'll see the full token</div>
-              <div style="display:flex;align-items:center;gap:8px">
-                <code style="flex:1;background:rgba(0,0,0,0.4);padding:6px 10px;border-radius:6px;font-size:0.78rem;word-break:break-all;font-family:ui-monospace,monospace">${escapeHtml(body.token)}</code>
-                <button onclick="copyToClipboard('${body.token}', this)" style="background:rgba(255,255,255,0.08);border:none;border-radius:6px;padding:5px 10px;color:#f1f5f9;font-size:0.74rem;cursor:pointer;font-family:inherit;flex-shrink:0">Copy</button>
-              </div>
-              <div style="font-size:0.7rem;opacity:0.55;margin-top:8px">
-                Paste this into the Chrome extension's Options page (click 🥡 → Options).
-              </div>
-            </div>`;
-    }
-}
-
-async function revokeUberExtensionToken() {
-    if (!confirm('Revoke the current bearer token? The extension will stop working until you generate a new one.')) return;
-    try {
-        const r = await fetch('/api/me/extension-token', { method: 'DELETE' });
-        if (!r.ok) {
-            const body = await r.json().catch(() => ({}));
-            alert(`Failed: ${body.error || r.status}`);
-            return;
-        }
-        renderUberSetupExtension();
-    } catch (err) {
-        alert(`Network error: ${err.message || err}`);
-    }
-}
-
-function copyToClipboard(text, btn) {
-    navigator.clipboard.writeText(text).then(() => {
-        const original = btn.textContent;
-        btn.textContent = '✓ Copied';
-        setTimeout(() => { btn.textContent = original; }, 1400);
-    }).catch(err => {
-        alert(`Copy failed: ${err.message || err}`);
-    });
 }
 
 function renderUberSetupCredentials({ envFallbackNote = false, errorMessage = null } = {}) {
