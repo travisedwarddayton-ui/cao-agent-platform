@@ -145,6 +145,171 @@ export const DEFAULT_CAO_MAPPINGS: DefaultMappingSeed[] = [
   { locationCode: '99 - 116 West Hallandale Beach Blvd', uemStoreId: 'PLACEHOLDER-hallandale', uemStoreName: '116 West Hallandale Beach Boulevard', r365Location: '99 - 116 West Hallandale Beach Blvd', r365CheckingAccount: '14099 - Hallandale -XXXX', placeholder: true },
 ];
 
+// ─── Shop-name → R365 location-code lookup ────────────────────────────────
+//
+// Used by the CSV ingest graph to convert a UEM shop name (e.g.
+// "Cao Bakery & Café (Coral Way)") to the canonical R365 location code
+// (e.g. "12 - Coral Way") instead of stamping `?? - Coral Way`.
+//
+// Keyed by the NORMALIZED parenthetical suffix:
+//   - lowercase
+//   - é/è → e, á/à → a  (CSV mixes "Café" / "Cafe")
+//   - trimmed
+//
+// The 10 entries marked null are CAO bakery locations whose R365 code I
+// don't know yet — Travis will fill them in. Lookups for those return
+// null and the ingest graph falls back to `?? - <suffix>`.
+
+const SHOP_NAME_SUFFIX_TO_CODE: Record<string, string | null> = {
+  // Known canonical codes (from DEFAULT_CAO_MAPPINGS + Quail Roost).
+  'hallandale':        '99 - 116 West Hallandale Beach Blvd',
+  'hollywood':         '01 - Hollywood',
+  'miramar':           '03 - Miramar',
+  'nmb':               '04 - NMB',
+  'north bay village': '05 - North Bay Village',
+  'pembroke pines':    '06 - Pembroke Pines',
+  'pinecrest':         '07 - Pinecrest',
+  'quail roost':       '21 - Quail Roost',
+
+  // Known names without canonical codes yet — operator must supply the
+  // R365 location code before these will be approvable.
+  'bird rd':           null,
+  'coral gables':      null,
+  'coral way':         null,
+  'flagler':           null,
+  'fort lauderdale':   null,
+  'palmetto bay':      null,
+  'south beach':       null,
+  'sunset':            null,
+  'tampa':             null,
+  'west kendall':      null,
+};
+
+function normalizeShopSuffix(s: string): string {
+  return s.toLowerCase()
+    .replace(/[éè]/g, 'e')
+    .replace(/[áà]/g, 'a')
+    .replace(/[íì]/g, 'i')
+    .replace(/[óò]/g, 'o')
+    .replace(/[úù]/g, 'u')
+    .trim();
+}
+
+/**
+ * Resolve a UEM shop name to its canonical R365 location code (e.g.
+ * `"Cao Bakery & Café (Coral Way)"` → null | `"12 - Coral Way"`).
+ *
+ * Strategy:
+ *   1. Extract the parenthetical suffix at the end of the shop name.
+ *      Falls back to the whole string if there's no parens.
+ *   2. Normalize it (lowercase, strip accents).
+ *   3. Look up in SHOP_NAME_SUFFIX_TO_CODE. Returns the canonical code,
+ *      `null` if the location is known-but-unmapped, or `undefined` if
+ *      we've never heard of it.
+ *
+ * Special-case: "116 West Hallandale Beach Boulevard" (no parens) hits
+ *   the no-parens fallback and matches via the 'hallandale' key after
+ *   suffix extraction would have produced the whole string. Add the
+ *   raw address as an explicit key when we encounter it.
+ */
+export function lookupCanonicalCodeForShopName(shopName: string): string | null | undefined {
+  const trimmed = shopName.trim();
+  const m       = /\(([^)]+)\)\s*$/.exec(trimmed);
+  const suffix  = (m ? m[1] : trimmed).trim();
+  const key     = normalizeShopSuffix(suffix);
+  // Direct match.
+  if (key in SHOP_NAME_SUFFIX_TO_CODE) return SHOP_NAME_SUFFIX_TO_CODE[key];
+  // Substring match — handles "116 west hallandale beach boulevard" by
+  // detecting "hallandale" inside the full address.
+  for (const k of Object.keys(SHOP_NAME_SUFFIX_TO_CODE)) {
+    if (key.includes(k)) return SHOP_NAME_SUFFIX_TO_CODE[k];
+  }
+  return undefined;
+}
+
+// ─── Repair: rename `?? - X` rows to canonical codes ──────────────────────
+//
+// One-shot data migration. Idempotent — if no `?? -` rows exist, no-op.
+// Renames ledger rows by delete+insert (the _id is `locationCode:period`).
+// Auto-invoked by getLedgerHandler so the operator sees correct codes on
+// the next dashboard load after a deploy.
+
+export interface RepairResult {
+  mappingsRepaired:      number;
+  ledgerRowsRepaired:    number;
+  remainingPlaceholders: string[];   // `?? - X` rows we couldn't resolve
+}
+
+export async function repairPlaceholderMappings(): Promise<RepairResult> {
+  const mapCol = await storeMappingCol();
+  // Late-import to avoid a circular ledger ↔ mapping dependency at module load.
+  const { uberLedgerCol } = await import('./uber-ledger.js');
+  const ledgerCol = await uberLedgerCol();
+
+  // 1. Find every placeholder mapping (locationCode starts with `?? -`).
+  const placeholders = await mapCol.find({ locationCode: { $regex: /^\?\? - / } }).toArray();
+  let mappingsRepaired   = 0;
+  let ledgerRowsRepaired = 0;
+  const remaining: string[] = [];
+
+  for (const ph of placeholders) {
+    const canonical = lookupCanonicalCodeForShopName(ph.uemStoreName);
+    if (!canonical) {
+      remaining.push(ph.locationCode);
+      continue;
+    }
+
+    // 2. Upsert the canonical mapping. Preserve the uemStoreId we already
+    //    have (still a placeholder UUID) so the ingest's auto-seed doesn't
+    //    keep re-running for the same shop.
+    await mapCol.updateOne(
+      { locationCode: canonical },
+      {
+        $set: {
+          locationCode:        canonical,
+          uemStoreId:          ph.uemStoreId,
+          uemStoreName:        ph.uemStoreName,
+          r365Location:        canonical,
+          r365CheckingAccount: ph.r365CheckingAccount,
+          lastVerifiedAt:      ph.lastVerifiedAt instanceof Date ? ph.lastVerifiedAt : new Date(),
+        },
+      },
+      { upsert: true },
+    );
+
+    // 3. Rename every ledger row carrying the placeholder locationCode.
+    //    Mongo _id is immutable, so it's delete-old + insert-new.
+    const oldRows = await ledgerCol.find({ locationCode: ph.locationCode }).toArray();
+    for (const oldRow of oldRows) {
+      const newId = `${canonical}:${oldRow.payPeriodStart}`;
+      // If a canonical-key row already exists (rare — a re-ingest with
+      // canonical codes happened after the placeholder run), keep that
+      // one and drop the placeholder duplicate.
+      const collision = await ledgerCol.findOne({ _id: newId });
+      if (collision) {
+        await ledgerCol.deleteOne({ _id: oldRow._id });
+        continue;
+      }
+      // Re-key the document.
+      const { _id: _drop, ...rest } = oldRow as Record<string, unknown>;
+      await ledgerCol.insertOne({
+        ...rest as any,
+        _id:          newId,
+        locationCode: canonical,
+        updatedAt:    new Date(),
+      });
+      await ledgerCol.deleteOne({ _id: oldRow._id });
+      ledgerRowsRepaired += 1;
+    }
+
+    // 4. Delete the placeholder mapping itself.
+    await mapCol.deleteOne({ _id: ph._id });
+    mappingsRepaired += 1;
+  }
+
+  return { mappingsRepaired, ledgerRowsRepaired, remainingPlaceholders: remaining };
+}
+
 /** Idempotent seed used by the post-login auto-config. Defaults to the
  *  non-placeholder rows only — Travis 2026-05-15 preference: only show
  *  locations we can actually run. Operator can add the placeholder rows

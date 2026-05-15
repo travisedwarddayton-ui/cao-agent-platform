@@ -58,7 +58,11 @@ import {
   type ParseUemPayoutCsvResult,
   type ParsedUemPayoutCsv,
 } from './uem-payout-csv.js';
-import { lookupStoreTriple, upsertStoreTriple } from './uber-store-mapping.js';
+import {
+  lookupStoreTriple,
+  upsertStoreTriple,
+  lookupCanonicalCodeForShopName,
+} from './uber-store-mapping.js';
 import {
   ensureLedgerRow,
   saveLedgerPreview,
@@ -259,10 +263,15 @@ async function gateNoData(s: State): Promise<Partial<State>> {
   return {};
 }
 
-/** Look up the locationCode for a UEM shop name. Map to "21 - Quail Roost"
- *  for the known canonical store, else synthesize a placeholder code. */
+/** Look up the locationCode for a UEM shop name. Tries the canonical
+ *  shop-name → R365-code table first (handles case + accent variation);
+ *  falls back to a `?? - <suffix>` placeholder when the location is
+ *  truly unknown. The placeholder branch lets the ingest still succeed
+ *  for shops we haven't catalogued yet — the operator gets a hint via
+ *  shopNamesAutoMapped in the ingest result. */
 function shopNameToLocationCode(shopName: string): string {
-  if (/Quail Roost/i.test(shopName)) return '21 - Quail Roost';
+  const canonical = lookupCanonicalCodeForShopName(shopName);
+  if (canonical) return canonical;
   const m = /\(([^)]+)\)\s*$/.exec(shopName.trim());
   const suffix = (m ? m[1] : shopName).trim();
   return `?? - ${suffix}`;

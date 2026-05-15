@@ -136,6 +136,10 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   // reports "ledger is empty after a successful ingest" — distinguishes
   // "data isn't where we expect" from "data simply isn't there".
   app.get( '/api/uber-reconciliation/admin/state',          deps.requireSessionUser, getAdminStateHandler);
+  // Explicit one-shot — renames `?? - X` placeholder rows to canonical
+  // R365 codes. Also runs implicitly on GET /ledger.
+  app.post('/api/uber-reconciliation/admin/repair-placeholder-mappings',
+                                                            deps.requireSessionUser, postRepairPlaceholderMappingsHandler);
 
   // UEM storage-state — the "login" surface. Three flavors:
   //  * Interactive login (preferred): operator types email/password in the
@@ -346,6 +350,20 @@ async function getLedgerHandler(_req: Request, res: Response): Promise<void> {
   try { await promoteExpiredToReady(); } catch (err) {
     console.warn(`[uber-routes] auto-promote on GET /ledger failed (non-fatal): ${String(err)}`);
   }
+  // One-shot mapping repair. Renames any `?? - X` placeholder ledger
+  // rows + store mappings to their canonical R365 codes. Idempotent —
+  // if no placeholder rows exist, returns immediately. Safe to call on
+  // every dashboard load; the inner query short-circuits with $regex.
+  try {
+    const { repairPlaceholderMappings } = await import('./uber-store-mapping.js');
+    const r = await repairPlaceholderMappings();
+    if (r.mappingsRepaired > 0 || r.ledgerRowsRepaired > 0) {
+      console.log(`[uber-routes] mapping repair: ${r.mappingsRepaired} mapping(s), ${r.ledgerRowsRepaired} ledger row(s) renamed to canonical codes` +
+        (r.remainingPlaceholders.length > 0 ? `; still unmapped: ${r.remainingPlaceholders.join(', ')}` : ''));
+    }
+  } catch (err) {
+    console.warn(`[uber-routes] mapping repair on GET /ledger failed (non-fatal): ${String(err)}`);
+  }
   const board = await getLedgerBoard();
   // Order matters in the UI — operator-attention states first.
   res.json({
@@ -507,6 +525,16 @@ async function postPopulateLedgerHandler(req: Request, res: Response): Promise<v
  *  run a reconciliation. Returns a structured report of what's wired
  *  vs missing. Replaces the previous simulated-data smoke route per
  *  Travis's 2026-05-15 directive (no fake paths in production). */
+async function postRepairPlaceholderMappingsHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    const { repairPlaceholderMappings } = await import('./uber-store-mapping.js');
+    const result = await repairPlaceholderMappings();
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
 async function getAdminStateHandler(_req: Request, res: Response): Promise<void> {
   try {
     const { getDb } = await import('../db/mongo.js');
