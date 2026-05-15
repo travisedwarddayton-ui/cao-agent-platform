@@ -106,7 +106,12 @@ function flushWaiters(q: RunQueue): void {
 // ─── Route registration ────────────────────────────────────────────────────
 
 export interface UberRoutesDeps {
-  requireSessionUser: RequestHandler;
+  requireSessionUser:     RequestHandler;
+  /** Accepts EITHER a logged-in session OR a valid CAO Uber Bridge bearer
+   *  token (the Chrome extension). Used on the upload + ingest routes the
+   *  extension calls from chrome-extension:// origin where session cookies
+   *  don't attach. */
+  requireSessionOrBearer: RequestHandler;
 }
 
 export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void {
@@ -133,9 +138,11 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   //  * Direct upload (fallback for advanced operators): operator runs
   //    scripts/login-uem.ts locally and uploads the resulting JSON.
   // Both end up persisting the same Mongo doc.
-  app.get( '/api/uber-reconciliation/storage-state/status',     deps.requireSessionUser, getStorageStateStatusHandler);
-  app.post('/api/uber-reconciliation/storage-state/upload',     deps.requireSessionUser, postStorageStateUploadHandler);
-  app.post('/api/uber-reconciliation/storage-state/disconnect', deps.requireSessionUser, postStorageStateDisconnectHandler);
+  app.get( '/api/uber-reconciliation/storage-state/status',     deps.requireSessionUser,     getStorageStateStatusHandler);
+  // upload accepts either session OR bearer token so the Chrome extension
+  // can POST cookies from its background service worker.
+  app.post('/api/uber-reconciliation/storage-state/upload',     deps.requireSessionOrBearer, postStorageStateUploadHandler);
+  app.post('/api/uber-reconciliation/storage-state/disconnect', deps.requireSessionUser,     postStorageStateDisconnectHandler);
   app.post('/api/uber-reconciliation/storage-state/login-start',    deps.requireSessionUser, postLoginStartHandler);
   app.post('/api/uber-reconciliation/storage-state/login-continue', deps.requireSessionUser, postLoginContinueHandler);
   app.post('/api/uber-reconciliation/storage-state/login-cancel',   deps.requireSessionUser, postLoginCancelHandler);

@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "CAO Uber Bridge",
+  "version": "1.0.0",
+  "description": "Captures your Uber Eats Manager session and hands it to the CAO platform so weekly payout reconciliations can run.",
+
+  "permissions": [
+    "cookies",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.uber.com/*",
+    "https://*.ubereats.com/*",
+    "https://cao-agent-platform-we53kffunq-uk.a.run.app/*",
+    "https://cao-agent-platform-932864517975.us-east4.run.app/*"
+  ],
+
+  "background": {
+    "service_worker": "background.js"
+  },
+
+  "action": {
+    "default_title": "CAO Uber Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16":  "icons/icon-16.png",
+      "48":  "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+
+  "icons": {
+    "16":  "icons/icon-16.png",
+    "48":  "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

@@ -251,9 +251,11 @@ export async function ensureIndexes(): Promise<void> {
   const { ensureUberReconIndexes } = await import('../reconciliation/uber-audit-store.js');
   const { ensureStoreMappingIndexes } = await import('../reconciliation/uber-store-mapping.js');
   const { ensureUberLedgerIndexes } = await import('../reconciliation/uber-ledger.js');
+  const { ensureExtensionTokenIndexes } = await import('../auth/extension-token.js');
   await ensureUberReconIndexes();
   await ensureStoreMappingIndexes();
   await ensureUberLedgerIndexes();
+  await ensureExtensionTokenIndexes();
 
   console.log('[mongo] Indexes ensured');
 }
