@@ -161,6 +161,27 @@ describe('runUberCsvIngestGraph — happy path', () => {
     }
   });
 
+  it('refuses a non-UEM CSV up front (no DB writes, no parse)', async () => {
+    const wrong = `Name,Email,Status\nAlice,a@x,active\nBob,b@y,active\n`;
+    const r = await runUberCsvIngestGraph({ csv: wrong, fireReconciliation: false });
+    expect(r.outcome).toBe('refused');
+    expect(r.reasonCode).toBe('csv_wrong_columns');
+    expect(r.reason).toMatch(/Not a UEM payout export/);
+    expect(ensureLedgerRow).not.toHaveBeenCalled();
+    expect(saveLedgerPreview).not.toHaveBeenCalled();
+  });
+
+  it('refuses a UEM-looking but wrong report (e.g. inaccurate-orders)', async () => {
+    // Approximation of the inaccurate-orders header: has Shop name + Order ID
+    // but lacks the payout-specific fee/tax columns.
+    const inaccurate = `Shop name,Order ID,Workflow ID,Order date,Customer name,Issue type,Refund amount\n` +
+                       `CAO Bakery & Cafe (Quail Roost),#X,uuid,11/05/2026,Test,Missing items,5.00\n`;
+    const r = await runUberCsvIngestGraph({ csv: inaccurate, fireReconciliation: false });
+    expect(r.outcome).toBe('refused');
+    expect(r.reasonCode).toBe('csv_wrong_columns');
+    expect(ensureLedgerRow).not.toHaveBeenCalled();
+  });
+
   it('refuses an empty CSV (no order-summary rows)', async () => {
     const r = await runUberCsvIngestGraph({ csv: csv([]), fireReconciliation: false });
     expect(r.outcome).toBe('refused');

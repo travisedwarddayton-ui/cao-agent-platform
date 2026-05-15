@@ -6358,42 +6358,106 @@ function onUberDrop(ev) {
     ev.preventDefault();
     onUberDragLeave(ev);
     const file = ev.dataTransfer?.files?.[0];
-    if (file) uploadUberCsv(file);
+    if (!file) {
+        showUberUploadStatus('error', 'Drop detected, but no file was attached. Try the file picker instead.');
+        return;
+    }
+    uploadUberCsv(file);
 }
 function onUberFilePicked(ev) {
     const file = ev.target?.files?.[0];
-    if (file) uploadUberCsv(file);
+    if (!file) {
+        showUberUploadStatus('error', 'No file selected.');
+        return;
+    }
+    uploadUberCsv(file);
+}
+
+// Single feedback surface. The drop zone re-renders sometimes (after
+// loadUberLedger), so #uber-csv-status may not always exist — fall back
+// to a floating toast pinned to the top of the page so the operator
+// never sees "nothing happens" again. `kind` ∈ info | success | warn | error.
+function showUberUploadStatus(kind, html) {
+    const palette = {
+        info:    { color: 'rgba(255,255,255,0.85)', bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.18)' },
+        success: { color: '#00b894',                bg: 'rgba(0,184,148,0.10)',   border: 'rgba(0,184,148,0.50)' },
+        warn:    { color: '#f0a500',                bg: 'rgba(240,165,0,0.10)',   border: 'rgba(240,165,0,0.50)' },
+        error:   { color: '#ff6b6b',                bg: 'rgba(255,107,107,0.10)', border: 'rgba(255,107,107,0.50)' },
+    }[kind] || { color: 'inherit', bg: 'transparent', border: 'transparent' };
+    const inner = `<span style="color:${palette.color}">${html}</span>`;
+
+    const statusEl = document.getElementById('uber-csv-status');
+    if (statusEl) statusEl.innerHTML = inner;
+
+    // Always also render a transient toast so the message is visible even
+    // if the status element scrolled off-screen or got re-rendered.
+    let toast = document.getElementById('uber-csv-toast');
+    if (!toast) {
+        toast = document.createElement('div');
+        toast.id = 'uber-csv-toast';
+        toast.style.cssText = 'position:fixed;top:16px;right:16px;max-width:520px;padding:12px 16px;border-radius:8px;font-size:0.85rem;line-height:1.45;z-index:10000;box-shadow:0 6px 28px rgba(0,0,0,0.35);';
+        document.body.appendChild(toast);
+    }
+    toast.style.background    = palette.bg;
+    toast.style.borderLeft    = `4px solid ${palette.border}`;
+    toast.style.color         = palette.color;
+    toast.innerHTML           = inner;
+    toast.style.display       = 'block';
+    clearTimeout(toast._hideTimer);
+    if (kind !== 'info') {
+        toast._hideTimer = setTimeout(() => { toast.style.display = 'none'; }, kind === 'error' ? 12000 : 6000);
+    }
 }
 
 async function uploadUberCsv(file) {
-    const statusEl = document.getElementById('uber-csv-status');
-    if (statusEl) statusEl.innerHTML = `<span style="opacity:0.7">Reading <b>${escapeHtml(file.name)}</b> (${(file.size / 1024).toFixed(1)} KB)…</span>`;
+    try {
+        await _uploadUberCsvInner(file);
+    } catch (err) {
+        // Last-resort catch — never let a thrown exception produce silent
+        // "nothing happens". Surface to console + toast.
+        console.error('[uber-csv-upload] uncaught:', err);
+        showUberUploadStatus('error', `Upload crashed: ${escapeHtml(err?.message || String(err))}. See browser console.`);
+    }
+}
+
+async function _uploadUberCsvInner(file) {
+    console.log('[uber-csv-upload] file selected:', file.name, file.size, 'bytes');
+    showUberUploadStatus('info', `Reading <b>${escapeHtml(file.name)}</b> (${(file.size / 1024).toFixed(1)} KB)…`);
 
     let text;
     try {
         text = await file.text();
     } catch (err) {
-        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Could not read file: ${escapeHtml(err.message || String(err))}</span>`;
+        showUberUploadStatus('error', `Could not read file: ${escapeHtml(err.message || String(err))}`);
         return;
     }
 
-    if (statusEl) statusEl.innerHTML = `<span style="opacity:0.7">Uploading + parsing on the server…</span>`;
+    showUberUploadStatus('info', `Uploading + parsing on the server…`);
 
     let resp, body;
     try {
         resp = await fetch('/api/uber-reconciliation/payouts/upload-csv', {
-            method:  'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body:    JSON.stringify({ csv: text }),
+            method:      'POST',
+            headers:     { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body:        JSON.stringify({ csv: text }),
         });
         body = await resp.json().catch(() => ({}));
     } catch (err) {
-        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Upload failed: ${escapeHtml(err.message || String(err))}</span>`;
+        console.error('[uber-csv-upload] fetch failed:', err);
+        showUberUploadStatus('error', `Upload failed: ${escapeHtml(err.message || String(err))}`);
+        return;
+    }
+    console.log('[uber-csv-upload] server response:', resp.status, body);
+
+    if (resp.status === 401 || resp.status === 403) {
+        showUberUploadStatus('error', `You must be signed in to upload. Sign in and try again. (HTTP ${resp.status})`);
         return;
     }
 
     if (!resp.ok) {
-        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Server rejected the file: ${escapeHtml(body.error || `HTTP ${resp.status}`)}</span>`;
+        const code = body?.reasonCode ? ` <span style="opacity:.7">[${escapeHtml(body.reasonCode)}]</span>` : '';
+        showUberUploadStatus('error', `Server rejected the file:${code}<br>${escapeHtml(body.error || `HTTP ${resp.status}`)}`);
         return;
     }
 
@@ -6404,32 +6468,29 @@ async function uploadUberCsv(file) {
     if (body.outcome === 'duplicate') {
         const dup = body.duplicateOf || {};
         const firstSeen = dup.firstSeenAt ? new Date(dup.firstSeenAt).toLocaleString() : 'an earlier upload';
-        if (statusEl) statusEl.innerHTML = `
-            <span style="color:#f0a500;font-weight:700">⊘ Already ingested.</span>
-            This exact file was first uploaded at <b>${escapeHtml(firstSeen)}</b>
-            ${dup.attemptCount ? ` · attempt #${dup.attemptCount}` : ''}.
-            <br><span style="opacity:0.7">No new records were created. The ledger is unchanged.</span>`;
+        showUberUploadStatus('warn', `
+            <b>⊘ Already ingested.</b>
+            This exact file was first uploaded at <b>${escapeHtml(firstSeen)}</b>${dup.attemptCount ? ` · attempt #${dup.attemptCount}` : ''}.
+            <br><span style="opacity:0.7">No new records were created. The ledger is unchanged.</span>`);
         return;
     }
 
     const newlyMappedNote = body.shopNamesNewlyMapped && body.shopNamesNewlyMapped.length > 0
-        ? ` <span style="color:#f0a500">· ${body.shopNamesNewlyMapped.length} new location${body.shopNamesNewlyMapped.length === 1 ? '' : 's'} auto-mapped (verify in store mappings)</span>`
+        ? ` · <span style="color:#f0a500">${body.shopNamesNewlyMapped.length} new location${body.shopNamesNewlyMapped.length === 1 ? '' : 's'} auto-mapped</span>`
         : '';
     const reconNote = body.reconciliationFired
-        ? ` <span style="color:#7fa9ff">· reconciliation workflow fired</span>`
+        ? ` · <span style="color:#7fa9ff">reconciliation workflow fired</span>`
         : '';
     const preservedNote = body.previewsPreservedApproved && body.previewsPreservedApproved > 0
-        ? ` <span style="color:#9b8cff">· ${body.previewsPreservedApproved} already-approved row${body.previewsPreservedApproved === 1 ? '' : 's'} preserved (history untouched)</span>`
+        ? ` · <span style="color:#9b8cff">${body.previewsPreservedApproved} already-approved row${body.previewsPreservedApproved === 1 ? '' : 's'} preserved</span>`
         : '';
 
-    if (statusEl) statusEl.innerHTML = `
-        <span style="color:#00b894;font-weight:700">✓ Ingested via CSV graph.</span>
+    showUberUploadStatus('success', `
+        <b>✓ Ingested via CSV graph.</b>
         ${body.previewsSaved} (location × pay period) preview${body.previewsSaved === 1 ? '' : 's'} saved
         ${body.ordersInFile ? ` · ${body.ordersInFile} orders parsed` : ''}
-        ${reconNote}
-        ${newlyMappedNote}
-        ${preservedNote}
-        <br><span style="opacity:0.65">Loading the ledger…</span>`;
+        ${reconNote}${newlyMappedNote}${preservedNote}
+        <br><span style="opacity:0.65">Loading the ledger…</span>`);
 
     // Brief pause so the operator can read the confirmation, then refresh.
     // The reconciliation workflow runs server-side; the ledger's 4s polling
