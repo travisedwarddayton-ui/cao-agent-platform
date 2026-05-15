@@ -36,6 +36,7 @@ import {
   DEFAULT_R365_FIXTURES,
 } from '../src/reconciliation/uber-r365-bd-driver.js';
 import { lookupStoreTriple } from '../src/reconciliation/uber-store-mapping.js';
+import { transitionLedger as transitionLedgerMock } from '../src/reconciliation/uber-ledger.js';
 import {
   recordUberReconAttempt,
   completeUberReconAttempt,
@@ -490,6 +491,35 @@ describe('runUberCommitGraph — gate_ledger_state', () => {
     vi.mocked(getLedgerRow).mockResolvedValue(null);
     const result = await runUberCommitGraph(baseInput());
     expect(result.outcome).toBe('approved');
+  });
+
+  it('promotes expected → ready → running when operator runs before settlement-date promotion', async () => {
+    // gate_ledger_state allows 'expected' (no ledger row found → proceed).
+    // audit_pending now tries `ready → running` first, falls back to
+    // `expected → ready` + `ready → running` for operator-override runs.
+    vi.mocked(getLedgerRow).mockResolvedValue(null);
+
+    // Mock transitionLedger so the FIRST `ready → running` call fails (row
+    // is still 'expected'), the SECOND `expected → ready` succeeds, and
+    // the THIRD `ready → running` succeeds. Order matters — vi.fn keeps
+    // call history.
+    vi.mocked(transitionLedgerMock).mockReset()
+      // ready → running #1 (fails because the row is still 'expected')
+      .mockResolvedValueOnce({ ok: false, row: null, reason: 'stale_from_state' })
+      // expected → ready (fallback promote)
+      .mockResolvedValueOnce({ ok: true, row: { _id: 'x', state: 'ready' } as any })
+      // ready → running #2 (after promote)
+      .mockResolvedValueOnce({ ok: true, row: { _id: 'x', state: 'running' } as any })
+      // complete_audit's terminal transition
+      .mockResolvedValue({ ok: true, row: { _id: 'x', state: 'approved' } as any });
+
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('approved');
+
+    const calls = vi.mocked(transitionLedgerMock).mock.calls;
+    const fromStates = calls.map(c => c[0].fromState);
+    // Must have attempted the operator-override fallback path.
+    expect(fromStates).toContain('expected');
   });
 });
 
