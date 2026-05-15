@@ -7194,20 +7194,26 @@ async function approveUberRow(encodedLoc, payPeriodStart) {
     const key = `${locationCode}:${payPeriodStart}`;
     if (_uberPendingActions.has(key)) return;
     _uberPendingActions.add(key);
+    showUberUploadStatus('info', `Submitting reconciliation for <b>${escapeHtml(locationCode)}</b> · ${escapeHtml(payPeriodStart)}…`);
     try {
         // Trigger the run for just this row. Server resolves the rest of the
         // period boundaries from the ledger entry.
         const resp = await fetch('/api/uber-reconciliation/run', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify({ locationCodes: [locationCode], payPeriodStart }),
         });
         const body = await resp.json().catch(() => ({}));
+        console.log('[uber-approve]', resp.status, body);
         if (!resp.ok) {
-            alert(`Run failed: ${body.error || resp.status}`);
+            showUberUploadStatus('error', `Approve failed: ${escapeHtml(body.error || `HTTP ${resp.status}`)}`);
+            return;
         }
+        const runId = body.runs?.[0]?.runId || '?';
+        showUberUploadStatus('success', `✓ Reconciliation queued · runId <code>${escapeHtml(runId.slice(0, 8))}…</code> · the row will transition to <b>running</b> on the next 4-second poll. If drivers aren't live, expect <code>driver_not_configured</code>.`);
     } catch (err) {
-        alert(`Run failed: ${err.message || err}`);
+        showUberUploadStatus('error', `Approve crashed: ${escapeHtml(err.message || String(err))}`);
     } finally {
         _uberPendingActions.delete(key);
         loadUberLedger();
