@@ -1,13 +1,13 @@
-// Popup behavior. Reads stored config + last-sync status, drives the
-// background script via chrome.runtime.sendMessage.
+// Popup behavior. Zero-config — no server URL or token to enter.
 
 const els = {
   status:        document.getElementById('status'),
   sync:          document.getElementById('sync-btn'),
   openUem:       document.getElementById('open-uem'),
-  openOptions:   document.getElementById('open-options'),
   openDashboard: document.getElementById('open-dashboard'),
 };
+
+let serverUrl = '';
 
 function fmtAgo(at) {
   const sec = Math.max(0, Math.floor((Date.now() - at) / 1000));
@@ -17,20 +17,16 @@ function fmtAgo(at) {
   return `${Math.floor(sec / 86400)}d ago`;
 }
 
+async function init() {
+  serverUrl = await chrome.runtime.sendMessage({ type: 'get-server-url' });
+  await paintStatus();
+}
+
 async function paintStatus() {
-  const { lastSync, serverUrl, bearerToken } = await chrome.storage.local.get(['lastSync', 'serverUrl', 'bearerToken']);
-  if (!serverUrl || !bearerToken) {
-    els.status.className = 'status err';
-    els.status.innerHTML = `Not configured. <a href="#" id="open-options-inline">Open options</a> to paste your CAO server URL and bearer token.`;
-    document.getElementById('open-options-inline')?.addEventListener('click', (e) => {
-      e.preventDefault();
-      chrome.runtime.openOptionsPage();
-    });
-    return;
-  }
+  const { lastSync } = await chrome.storage.local.get(['lastSync']);
   if (!lastSync) {
     els.status.className = 'status muted';
-    els.status.innerHTML = `Ready. Sign into <b>merchants.ubereats.com</b> in this Chrome, then click <b>Sync to CAO</b>.`;
+    els.status.innerHTML = `Sign in to the CAO dashboard and to <b>merchants.ubereats.com</b> in this Chrome, then click <b>Sync to CAO</b>.`;
     return;
   }
   if (lastSync.ok) {
@@ -42,7 +38,15 @@ async function paintStatus() {
   } else {
     els.status.className = 'status err';
     const code = lastSync.reasonCode ? ` <code>[${lastSync.reasonCode}]</code>` : '';
-    els.status.innerHTML = `<b>Last attempt failed</b> ${fmtAgo(lastSync.at)}${code}<br>${lastSync.reason ?? ''}`;
+    let action = '';
+    if (lastSync.needsCaoLogin) {
+      action = `<br><a href="#" id="login-cao">Open CAO dashboard to sign in →</a>`;
+    } else if (lastSync.needsUberLogin) {
+      action = `<br><a href="#" id="login-uem">Open Uber Eats Manager to sign in →</a>`;
+    }
+    els.status.innerHTML = `<b>${lastSync.reason ?? 'Failed'}</b>${code}${action}`;
+    document.getElementById('login-cao')?.addEventListener('click', (e) => { e.preventDefault(); openDashboard(); });
+    document.getElementById('login-uem')?.addEventListener('click', (e) => { e.preventDefault(); openUem(); });
   }
 }
 
@@ -50,11 +54,10 @@ async function syncNow() {
   els.sync.disabled = true;
   els.sync.textContent = 'Syncing…';
   els.status.className = 'status muted';
-  els.status.textContent = 'Reading cookies + uploading to CAO…';
+  els.status.textContent = 'Reading Uber cookies + uploading to CAO…';
   try {
     await chrome.runtime.sendMessage({ type: 'sync-now' });
   } catch (err) {
-    // sendMessage rejects if no listener; surface that distinctly
     console.error(err);
   }
   await paintStatus();
@@ -62,22 +65,16 @@ async function syncNow() {
   els.sync.textContent = 'Sync to CAO';
 }
 
-els.sync.addEventListener('click', syncNow);
-els.openUem.addEventListener('click', () => {
+function openUem() {
   chrome.tabs.create({ url: 'https://merchants.ubereats.com/manager/' });
-});
-els.openOptions.addEventListener('click', (e) => {
-  e.preventDefault();
-  chrome.runtime.openOptionsPage();
-});
-els.openDashboard.addEventListener('click', async (e) => {
-  e.preventDefault();
-  const { serverUrl } = await chrome.storage.local.get(['serverUrl']);
-  if (!serverUrl) {
-    chrome.runtime.openOptionsPage();
-    return;
-  }
+}
+function openDashboard() {
+  if (!serverUrl) return;
   chrome.tabs.create({ url: serverUrl.replace(/\/+$/, '') + '/dashboard.html' });
-});
+}
 
-paintStatus();
+els.sync.addEventListener('click', syncNow);
+els.openUem.addEventListener('click', openUem);
+els.openDashboard.addEventListener('click', openDashboard);
+
+init();

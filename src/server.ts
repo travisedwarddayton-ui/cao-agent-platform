@@ -1652,11 +1652,18 @@ function requireSessionUser(
   });
 }
 
-/** Either an authenticated session OR a valid CAO Uber Bridge bearer token.
+/** Either an authenticated session OR a valid bearer token.
  *  Used on routes the Chrome extension calls from chrome-extension:// origin
- *  where SameSite=Lax session cookies don't attach. Maps the verified token
- *  to a `session.user`-shaped object so downstream handlers don't need to
- *  branch on auth source. */
+ *  where SameSite=Lax session cookies don't attach. Two bearer formats are
+ *  accepted, tried in order:
+ *
+ *    1. A signed express-session cookie value forwarded by the CAO Uber
+ *       Bridge extension (zero-config path — extension just reads the
+ *       operator's existing CAO session cookie via chrome.cookies).
+ *    2. A long-lived mint token (legacy/admin path).
+ *
+ *  Either way the verified user is injected as `req.session.user` so
+ *  downstream handlers don't branch on auth source. */
 async function requireSessionOrBearer(
   req: express.Request,
   res: express.Response,
@@ -1669,14 +1676,29 @@ async function requireSessionOrBearer(
     res.status(401).json({ detail: 'Authentication required (session cookie or Authorization: Bearer …).' });
     return;
   }
+  const candidate = match[1].trim();
   try {
-    const { verifyExtensionToken } = await import('./auth/extension-token.js');
-    const result = await verifyExtensionToken(match[1].trim());
+    const auth = await import('./auth/extension-token.js');
+
+    // Path 1 — signed session cookie from the extension.
+    if (candidate.startsWith('s:') || candidate.startsWith('s%3A')) {
+      const sess = await auth.verifySessionCookieBearer(candidate);
+      if (sess) {
+        (req as any).session = (req as any).session || {};
+        (req as any).session.user = sess.raw;
+        next();
+        return;
+      }
+      res.status(401).json({ detail: 'CAO session expired. Sign back into the dashboard, then click Sync.' });
+      return;
+    }
+
+    // Path 2 — mint token.
+    const result = await auth.verifyExtensionToken(candidate);
     if (!result) {
       res.status(401).json({ detail: 'Invalid or revoked bearer token.' });
       return;
     }
-    // Inject a session.user-shaped view so existing handlers Just Work.
     (req as any).session = (req as any).session || {};
     (req as any).session.user = { userId: result.userId, name: result.userEmail, email: result.userEmail };
     next();
