@@ -34,6 +34,13 @@ import { r365Login, dismissBlockingModals } from './dss-workflow.js';
 // ─── Port ──────────────────────────────────────────────────────────────────
 
 export interface R365BdDriver {
+  /** Ensure the driver's underlying page is logged into R365. Called by
+   *  the commit graph's `r365_login` node before any other R365
+   *  interaction. Idempotent — implementations should detect an existing
+   *  authenticated session and return fast in that case. The live
+   *  implementation reuses `r365Login(page)` from dss-workflow.ts. */
+  login(): Promise<void>;
+
   /** Open a fresh Bank Deposit form. Returns the BD reference (number +
    *  form URL) so subsequent calls have an unambiguous handle. The form
    *  loads in `Unapproved` status. */
@@ -94,6 +101,7 @@ export class R365BdDriverError extends Error {
 // ─── NotImplemented ────────────────────────────────────────────────────────
 
 export class NotImplementedR365BdDriver implements R365BdDriver {
+  async login(): Promise<void> { throw fail(); }
   async openBankDepositForm(): Promise<R365BankDepositRef> { throw fail(); }
   async setCheckingAccount(): Promise<void> { throw fail(); }
   async setLocation(): Promise<void> { throw fail(); }
@@ -156,6 +164,9 @@ export class SimulatedR365BdDriver implements R365BdDriver {
   private state: SimulatedFormState | null = null;
 
   constructor(private readonly fixtures: SimulatedR365BdFixture[] = DEFAULT_R365_FIXTURES) {}
+
+  /** No login required for the in-memory simulator. */
+  async login(): Promise<void> { /* no-op */ }
 
   async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
     const fixture = this.fixtures.find(f => f.locationCode === locationCode);
@@ -265,22 +276,34 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
 
   constructor(private readonly opts: PlaywrightVisionR365BdDriverOptions) {}
 
+  /** Drive the R365 login form using R365_USERNAME / R365_PASSWORD env vars.
+   *  Same r365Login() helper the DSS pipeline uses in production. Idempotent
+   *  — the loggedIn flag short-circuits subsequent calls so multiple
+   *  openBankDepositForm rounds on the same driver instance only pay the
+   *  login cost once. The commit LangGraph's r365_login node calls this
+   *  before any other R365 interaction. */
+  async login(): Promise<void> {
+    if (this.loggedIn) return;
+    const { page } = this.opts;
+    try {
+      await r365Login(page);
+      this.loggedIn = true;
+      logStep('login', 'r365 logged in');
+    } catch (err: any) {
+      throw new R365BdDriverError('r365_login_failed',
+        `r365Login failed: ${err?.message ?? err}`);
+    }
+  }
+
   async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
     const { page } = this.opts;
     logStep('openBankDepositForm', `start (location=${locationCode})`);
 
-    // Reuse the DSS-side login helper. R365's session cookie persists for
-    // the lifetime of the browser context, so logging in once per driver
-    // instance is sufficient even across multiple BD forms.
+    // Defence-in-depth: if the graph somehow reached this node without
+    // calling login() first, do it now. Normally login() runs as a
+    // graph node and short-circuits here via this.loggedIn.
     if (!this.loggedIn) {
-      try {
-        await r365Login(page);
-        this.loggedIn = true;
-        logStep('openBankDepositForm', 'r365 logged in');
-      } catch (err: any) {
-        throw new R365BdDriverError('r365_form_load_failed',
-          `r365Login failed: ${err?.message ?? err}`);
-      }
+      await this.login();
     }
     // Carlos's SOP (2026-05-14 docx): "From the home screen, click create →
     // Under the banking tab, go to Deposit". We try multiple selector
@@ -482,6 +505,12 @@ function logStep(method: string, message: string): void {
 
 export class DryRunR365BdDriver implements R365BdDriver {
   constructor(private readonly live: R365BdDriver) {}
+
+  /** Delegate — login is read-only against R365, no mutation, safe in dry-run. */
+  async login(): Promise<void> {
+    logStep('DRY_RUN.login', 'delegating to live driver (read-only navigation)');
+    return this.live.login();
+  }
 
   async openBankDepositForm(args: { locationCode: string }): Promise<R365BankDepositRef> {
     logStep('DRY_RUN.openBankDepositForm', JSON.stringify(args));

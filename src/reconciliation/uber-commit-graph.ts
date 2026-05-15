@@ -252,6 +252,34 @@ async function gatePeriodBoundary(s: State): Promise<Partial<State>> {
   return {};
 }
 
+// ─── Node 2.5: r365_login ───────────────────────────────────────────────────
+//
+// Drive R365 to a logged-in state before any node touches it. Same
+// mechanism the DSS pipeline uses in production (r365Login in
+// dss-workflow.ts): page.fill(email) → page.fill(password) → click submit →
+// wait for /react/ redirect.
+//
+// The driver method is idempotent — repeated calls short-circuit once
+// the page is authenticated. NotImplemented driver throws cleanly here,
+// surfacing the missing config at the EARLIEST possible point in the
+// graph rather than letting downstream R365 nodes fail with cryptic
+// driver_not_configured surfacing as r365_form_load_failed.
+//
+// Travis 2026-05-15: the LangGraph is the right place for this. Cookies
+// fall out as a side effect on the underlying browser context. The
+// operator never uploads a JSON file.
+
+async function r365Login(s: State): Promise<Partial<State>> {
+  emit(s, { nodeId: 'r365_login', eventType: 'started' });
+  try {
+    await s.r365Driver.login();
+    emit(s, { nodeId: 'r365_login', eventType: 'completed' });
+    return {};
+  } catch (err: any) {
+    return fail('r365_login_failed', `r365_login: ${err?.message ?? err}`);
+  }
+}
+
 // ─── Node 3: fetch_uber_payout (with daily breakdown) ──────────────────────
 
 async function fetchUberPayout(s: State): Promise<Partial<State>> {
@@ -819,6 +847,7 @@ function buildGraph() {
     .addNode('resolve_triple',                    resolveTriple)
     .addNode('gate_ledger_state',                 gateLedgerState)
     .addNode('gate_period_boundary',              gatePeriodBoundary)
+    .addNode('r365_login',                        r365Login)
     .addNode('fetch_uber_payout',                 fetchUberPayout)
     .addNode('open_bd_and_fetch_undeposited',     openBdAndFetchUndeposited)
     .addNode('compute_plan_estimate',             computePlanEstimate)
@@ -837,7 +866,8 @@ function buildGraph() {
     .addEdge(START, 'resolve_triple')
     .addConditionalEdges('resolve_triple',                continueOrComplete('gate_ledger_state'),             ['gate_ledger_state', 'complete_audit'])
     .addConditionalEdges('gate_ledger_state',             continueOrComplete('gate_period_boundary'),          ['gate_period_boundary', 'complete_audit'])
-    .addConditionalEdges('gate_period_boundary',          continueOrComplete('fetch_uber_payout'),             ['fetch_uber_payout', 'complete_audit'])
+    .addConditionalEdges('gate_period_boundary',          continueOrComplete('r365_login'),                    ['r365_login', 'complete_audit'])
+    .addConditionalEdges('r365_login',                    continueOrComplete('fetch_uber_payout'),             ['fetch_uber_payout', 'complete_audit'])
     .addConditionalEdges('fetch_uber_payout',             continueOrComplete('open_bd_and_fetch_undeposited'), ['open_bd_and_fetch_undeposited', 'complete_audit'])
     .addConditionalEdges('open_bd_and_fetch_undeposited', continueOrComplete('compute_plan_estimate'),         ['compute_plan_estimate', 'complete_audit'])
     .addConditionalEdges('compute_plan_estimate',         continueOrComplete('gate_diff_sign_drift'),          ['gate_diff_sign_drift', 'complete_audit'])
