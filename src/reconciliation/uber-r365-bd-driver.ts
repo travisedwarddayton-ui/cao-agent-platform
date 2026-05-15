@@ -89,6 +89,25 @@ export interface R365BdDriver {
    *  recovery node when the post-approve verify drifts. Idempotent —
    *  unapproving an already-Unapproved row is a no-op. */
   unapprove(args: { bdNumber: string }): Promise<void>;
+
+  /** Scrape the Bank Deposits list grid for existing BDs newer than
+   *  `sinceISO`. Used by the out-of-band scan LangGraph
+   *  (uber-r365-bd-scan-graph) to populate the cache that the commit
+   *  graph's gate_existing_bd_in_r365 node + dashboard render path
+   *  both read. Closes the R-UBER-7 gap — a BD Carlos posted manually
+   *  outside this automation is detectable here. */
+  scrapeBankDepositsList(args: {
+    sinceISO: string;
+    sink:     ScreenshotSink;
+    runId:    string;
+  }): Promise<Array<{
+    bdNumber:        string;
+    locationCode:    string;
+    settlementDate:  string;
+    depositTotal:    number;
+    checkingAccount: string;
+    status:          'Approved' | 'Unapproved';
+  }>>;
 }
 
 export class R365BdDriverError extends Error {
@@ -102,6 +121,7 @@ export class R365BdDriverError extends Error {
 
 export class NotImplementedR365BdDriver implements R365BdDriver {
   async login(): Promise<void> { throw fail(); }
+  async scrapeBankDepositsList(): Promise<Array<any>> { throw fail(); }
   async openBankDepositForm(): Promise<R365BankDepositRef> { throw fail(); }
   async setCheckingAccount(): Promise<void> { throw fail(); }
   async setLocation(): Promise<void> { throw fail(); }
@@ -167,6 +187,23 @@ export class SimulatedR365BdDriver implements R365BdDriver {
 
   /** No login required for the in-memory simulator. */
   async login(): Promise<void> { /* no-op */ }
+
+  /** Configurable fixture for the scan graph's tests. Defaults to an empty
+   *  array (no existing BDs in R365). Tests override via setBdListFixture(). */
+  private bdListFixture: Array<{
+    bdNumber:        string;
+    locationCode:    string;
+    settlementDate:  string;
+    depositTotal:    number;
+    checkingAccount: string;
+    status:          'Approved' | 'Unapproved';
+  }> = [];
+
+  setBdListFixture(rows: typeof this.bdListFixture): void { this.bdListFixture = rows; }
+
+  async scrapeBankDepositsList(): Promise<typeof this.bdListFixture> {
+    return [...this.bdListFixture];
+  }
 
   async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
     const fixture = this.fixtures.find(f => f.locationCode === locationCode);
@@ -472,6 +509,28 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     const { unapproveBd } = await import('./uber-vision-agents.js');
     await unapproveBd({ page: this.opts.page, bdNumber });
   }
+
+  async scrapeBankDepositsList(args: {
+    sinceISO: string;
+    sink:     ScreenshotSink;
+    runId:    string;
+  }): Promise<Array<{
+    bdNumber:        string;
+    locationCode:    string;
+    settlementDate:  string;
+    depositTotal:    number;
+    checkingAccount: string;
+    status:          'Approved' | 'Unapproved';
+  }>> {
+    if (!this.loggedIn) await this.login();
+    const { scrapeR365BdList } = await import('./uber-vision-agents.js');
+    return scrapeR365BdList({
+      page:     this.opts.page,
+      sinceISO: args.sinceISO,
+      sink:     args.sink,
+      runId:    args.runId,
+    });
+  }
 }
 
 const NO_OP_SINK: ScreenshotSink = {
@@ -510,6 +569,12 @@ export class DryRunR365BdDriver implements R365BdDriver {
   async login(): Promise<void> {
     logStep('DRY_RUN.login', 'delegating to live driver (read-only navigation)');
     return this.live.login();
+  }
+
+  /** Delegate — BD list scrape is read-only, safe in dry-run. */
+  async scrapeBankDepositsList(args: { sinceISO: string; sink: ScreenshotSink; runId: string }): Promise<any[]> {
+    logStep('DRY_RUN.scrapeBankDepositsList', `since=${args.sinceISO}`);
+    return this.live.scrapeBankDepositsList(args);
   }
 
   async openBankDepositForm(args: { locationCode: string }): Promise<R365BankDepositRef> {

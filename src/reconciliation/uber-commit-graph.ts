@@ -280,6 +280,88 @@ async function r365Login(s: State): Promise<Partial<State>> {
   }
 }
 
+// ─── Node 2.6: gate_existing_bd_in_r365 ─────────────────────────────────────
+//
+// R-UBER-7 invariant: each (R365 Location, settlement-date) maps to at most
+// ONE Bank Deposit in R365. Our Mongo-side dedupe (gate_ledger_state)
+// covers BDs WE created. This node covers BDs Carlos may have created
+// manually outside the automation.
+//
+// Reads from the uber_r365_external_bd_cache populated by the scan
+// LangGraph. If the cache is stale (>10 min), triggers an inline scan
+// before deciding — slow on the first stale check, fast on subsequent.
+//
+// Refusal policy (per plan decision #3):
+//   - Approved BD found    → refuse with bd_already_posted_in_r365
+//   - Unapproved BD found  → proceed but log a warning (draft BD; operator
+//                             chose not to finalize it)
+//   - No BD found          → proceed
+
+async function gateExistingBdInR365(s: State): Promise<Partial<State>> {
+  emit(s, { nodeId: 'gate_existing_bd_in_r365', eventType: 'started' });
+  try {
+    const { getLedgerRow } = await import('./uber-ledger.js');
+    const row = await getLedgerRow(s.locationCode, s.payPeriodStart);
+    const settlementDate = row?.expectedSettlementDate ?? null;
+    if (!settlementDate) {
+      // No ledger row / no settlement date known → can't query the cache
+      // by the right key. Don't block; downstream nodes will populate it.
+      emit(s, { nodeId: 'gate_existing_bd_in_r365', eventType: 'skipped',
+                details: { reason: 'no-settlement-date-on-ledger' } });
+      return {};
+    }
+
+    const { findExistingBdForPeriod, readR365BdCache } = await import('./uber-r365-bd-cache.js');
+    let cache = await readR365BdCache().catch(() => null);
+
+    // Inline scan if cache is stale or missing. Skipped when the R365 driver
+    // doesn't support live scrape (NotImplemented / Simulated in tests).
+    if ((!cache || !cache.fresh) && s.r365Driver) {
+      try {
+        const { runUberR365BdScanGraph } = await import('./uber-r365-bd-scan-graph.js');
+        await runUberR365BdScanGraph({
+          r365Driver: s.r365Driver,
+          sink:       s.sink,
+          runId:      `${s.runId}-inline-scan`,
+        });
+        cache = await readR365BdCache().catch(() => null);
+      } catch (err: any) {
+        // Inline scan failed — don't refuse the commit on a cache-fetch
+        // problem. Log and proceed; we have other layers of dedupe.
+        console.warn(`[uber-commit-graph] inline R365 BD scan failed (non-fatal): ${err?.message ?? err}`);
+      }
+    }
+
+    const existing = await findExistingBdForPeriod(s.locationCode, settlementDate).catch(() => null);
+    if (existing && existing.status === 'Approved') {
+      return fail('bd_already_posted_in_r365',
+        `R365 already has an Approved Bank Deposit for ${s.locationCode} on ${settlementDate}: ${existing.bdNumber} (deposit total $${existing.depositTotal.toFixed(2)}, checking account ${existing.checkingAccount}). Refusing to re-run — would create a duplicate BD. R-UBER-7 invariant.`);
+    }
+    if (existing && existing.status === 'Unapproved') {
+      // Warn but proceed — operator may want to discard the draft or
+      // finalize it in R365. Either way, this run won't create a
+      // duplicate of an APPROVED BD.
+      emit(s, {
+        nodeId: 'gate_existing_bd_in_r365', eventType: 'completed',
+        details: { warn: 'unapproved-draft-exists', bdNumber: existing.bdNumber },
+      });
+      return {};
+    }
+    emit(s, {
+      nodeId: 'gate_existing_bd_in_r365', eventType: 'completed',
+      details: { hasCache: !!cache, cacheFresh: cache?.fresh ?? false, existing: null },
+    });
+    return {};
+  } catch (err: any) {
+    // Defence-in-depth: if the cache machinery completely fails, don't
+    // block the run — the Mongo-side dedupe layers still protect us.
+    console.warn(`[uber-commit-graph] gate_existing_bd_in_r365 errored (non-fatal): ${err?.message ?? err}`);
+    emit(s, { nodeId: 'gate_existing_bd_in_r365', eventType: 'failed',
+              details: { error: err?.message ?? String(err) } });
+    return {};
+  }
+}
+
 // ─── Node 3: fetch_uber_payout (with daily breakdown) ──────────────────────
 
 async function fetchUberPayout(s: State): Promise<Partial<State>> {
@@ -848,6 +930,7 @@ function buildGraph() {
     .addNode('gate_ledger_state',                 gateLedgerState)
     .addNode('gate_period_boundary',              gatePeriodBoundary)
     .addNode('r365_login',                        r365Login)
+    .addNode('gate_existing_bd_in_r365',          gateExistingBdInR365)
     .addNode('fetch_uber_payout',                 fetchUberPayout)
     .addNode('open_bd_and_fetch_undeposited',     openBdAndFetchUndeposited)
     .addNode('compute_plan_estimate',             computePlanEstimate)
@@ -867,7 +950,8 @@ function buildGraph() {
     .addConditionalEdges('resolve_triple',                continueOrComplete('gate_ledger_state'),             ['gate_ledger_state', 'complete_audit'])
     .addConditionalEdges('gate_ledger_state',             continueOrComplete('gate_period_boundary'),          ['gate_period_boundary', 'complete_audit'])
     .addConditionalEdges('gate_period_boundary',          continueOrComplete('r365_login'),                    ['r365_login', 'complete_audit'])
-    .addConditionalEdges('r365_login',                    continueOrComplete('fetch_uber_payout'),             ['fetch_uber_payout', 'complete_audit'])
+    .addConditionalEdges('r365_login',                    continueOrComplete('gate_existing_bd_in_r365'),      ['gate_existing_bd_in_r365', 'complete_audit'])
+    .addConditionalEdges('gate_existing_bd_in_r365',      continueOrComplete('fetch_uber_payout'),             ['fetch_uber_payout', 'complete_audit'])
     .addConditionalEdges('fetch_uber_payout',             continueOrComplete('open_bd_and_fetch_undeposited'), ['open_bd_and_fetch_undeposited', 'complete_audit'])
     .addConditionalEdges('open_bd_and_fetch_undeposited', continueOrComplete('compute_plan_estimate'),         ['compute_plan_estimate', 'complete_audit'])
     .addConditionalEdges('compute_plan_estimate',         continueOrComplete('gate_diff_sign_drift'),          ['gate_diff_sign_drift', 'complete_audit'])

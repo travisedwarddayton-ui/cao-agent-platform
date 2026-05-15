@@ -34,6 +34,7 @@ export type UberReconReasonCode =
   | 'audit_persist_failed_pending'     // node 7 — couldn't record the pending event
   // R365-side refusals (may leave a partial BD; recovery node will unapprove)
   | 'r365_login_failed'                // pre-graph — credential login to caobakerycafe.restaurant365.com refused
+  | 'bd_already_posted_in_r365'        // node 2.6 — existing-BD cache shows an Approved BD already lives in R365 for this (location, settlement-date). R-UBER-7 invariant.
   | 'r365_form_load_failed'            // node 8
   | 'r365_account_autocomplete_failed' // node 8
   | 'r365_location_set_failed'         // node 8

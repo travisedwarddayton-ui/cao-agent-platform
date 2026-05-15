@@ -151,6 +151,11 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   // CSV and the ingest will repopulate planned previews from scratch.
   app.post('/api/uber-reconciliation/admin/reset-bad-previews',
                                                             deps.requireSessionUser, postResetBadPreviewsHandler);
+  // Fires the R365 BD scan LangGraph. Refreshes the existing-BD cache
+  // that gate_existing_bd_in_r365 + the dashboard read. Idempotent via
+  // the 10-minute cache TTL unless force=true is passed.
+  app.post('/api/uber-reconciliation/admin/scan-r365-bds',
+                                                            deps.requireSessionUser, postScanR365BdsHandler);
   // Hard purge — wipes uber_reconciliation_ledger + uber_csv_ingest_audit.
   // Preserves cao_store_mapping (the canonical R365 codes from the repair).
   // After a purge the dashboard is empty until the operator drops a CSV.
@@ -388,6 +393,22 @@ async function getLedgerHandler(_req: Request, res: Response): Promise<void> {
     console.warn(`[uber-routes] mapping repair on GET /ledger failed (non-fatal): ${String(err)}`);
   }
   const board = await getLedgerBoard();
+  // Enrich every row with the existing-BD cache. Closes R-UBER-7: the
+  // dashboard can now show a banner + disable the Approve button when
+  // R365 already has a posted BD for the row's (location, settlement-date).
+  // Cache read is one Mongo doc; cheap relative to the ledger query.
+  let enrich:
+    | ((rows: any[]) => Promise<any[]>)
+    | null = null;
+  try {
+    const { enrichRowsWithExistingBd } = await import('./uber-r365-bd-cache.js');
+    enrich = enrichRowsWithExistingBd as any;
+  } catch { /* non-fatal */ }
+  if (enrich) {
+    for (const state of ['escalated','failed','running','ready','expected','approved'] as const) {
+      board[state] = await enrich(board[state]) as any;
+    }
+  }
   // Order matters in the UI — operator-attention states first.
   res.json({
     board: {
@@ -573,6 +594,70 @@ async function postPurgeLedgerHandler(_req: Request, res: Response): Promise<voi
     });
   } catch (err: any) {
     res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+async function postScanR365BdsHandler(req: Request, res: Response): Promise<void> {
+  const body  = (req.body ?? {}) as { force?: boolean; sinceISO?: string };
+  const force = body.force === true;
+  const sinceISO = typeof body.sinceISO === 'string' ? body.sinceISO : undefined;
+  const r365Mode = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  if (r365Mode !== 'live') {
+    res.status(400).json({ error: `UBER_RECON_R365_DRIVER=${r365Mode}; scan needs 'live'.` });
+    return;
+  }
+
+  // Cache-only short-circuit — avoid launching a browser when we can answer
+  // from the existing cache.
+  if (!force) {
+    const { readR365BdCache } = await import('./uber-r365-bd-cache.js');
+    const snap = await readR365BdCache().catch(() => null);
+    if (snap?.fresh) {
+      res.json({
+        outcome:   'cached',
+        bdsFound:  snap.bds.length,
+        scannedAt: snap.scannedAt.toISOString(),
+        ageMs:     snap.ageMs,
+        fromCache: true,
+      });
+      return;
+    }
+  }
+
+  // Live scan — launch a browser, login via DSS creds, run the scan graph.
+  const sink   = makeScreenshotSink();
+  const runId  = randomUUID();
+  const { runUberR365BdScanGraph } = await import('./uber-r365-bd-scan-graph.js');
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+    });
+    const context = await browser.newContext({
+      viewport:  { width: 1440, height: 900 },
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    });
+    const page = await context.newPage();
+    const r365Driver: R365BdDriver = new PlaywrightVisionR365BdDriver({ page });
+    const result = await runUberR365BdScanGraph({
+      r365Driver, sink, sinceISO, force, runId,
+    });
+    await page.close().catch(() => {});
+    res.json({
+      outcome:   result.outcome,
+      bdsFound:  result.bdsFound,
+      scannedAt: result.scannedAt.toISOString(),
+      durationMs: result.durationMs,
+      fromCache:  result.fromCache,
+      reasonCode: result.reasonCode,
+      reason:     result.reason,
+    });
+  } catch (err: any) {
+    console.error('[uber-routes] scan-r365-bds failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  } finally {
+    await browser?.close().catch(() => {});
   }
 }
 

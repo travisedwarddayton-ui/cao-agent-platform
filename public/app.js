@@ -6116,6 +6116,7 @@ function paintReconQueue(data) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 let _uberRefreshTimer = null;
+let _uberR365ScanKickedOff = false;          // throttle the first-load BD scan kick-off
 let _uberLastLoadedAt = null;
 let _uberPendingActions = new Set();          // locationCode:payPeriodStart while a button is mid-call
 let _uberPreviewAllRunning = false;           // set true while the post-login preview fan-out is in flight
@@ -6214,6 +6215,23 @@ async function loadUberLedger() {
         await refreshUberPreviewAllBanner();
         renderUberSummary(board);
         renderUberTable(board);
+        // First-load: kick off a non-forced R365 BD scan. The server's
+        // 10-minute cache TTL prevents thrashing — repeated loads in the
+        // same coffee-break window are no-ops.
+        if (!_uberR365ScanKickedOff) {
+            _uberR365ScanKickedOff = true;
+            fetch('/api/uber-reconciliation/admin/scan-r365-bds', {
+                method:      'POST',
+                headers:     { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body:        JSON.stringify({}),
+            }).then(r => r.json()).then(j => {
+                console.log('[r365-bd-scan]', j);
+                // If the scan actually ran (not cached), refresh once to
+                // pull the newly-cached existing-BD info into the ledger.
+                if (j && j.outcome === 'scanned') setTimeout(() => loadUberLedger(), 400);
+            }).catch(err => console.warn('[r365-bd-scan] failed:', err));
+        }
         updateUberFooter();
         const el = document.getElementById('uber-ledger');
         if (el) agentThreads[agentId] = el.outerHTML;
@@ -6274,6 +6292,9 @@ function renderUberLedgerHeader(status, board) {
           ` : ''}
           <span title="Server logs into R365 via R365_USERNAME / R365_PASSWORD env vars (same path the DSS pipeline uses). No operator cookie upload needed."
                 style="padding:6px 12px;border-radius:10px;background:rgba(127,169,255,0.14);color:#7fa9ff;font-size:0.74rem;font-weight:600">● R365 · server creds</span>
+          <button onclick="rescanR365Bds()"
+                  title="Force a fresh scan of R365 for existing Bank Deposits. Used to refresh the cache that disables the Approve button when a BD already exists (R-UBER-7)."
+                  style="padding:6px 12px;border-radius:10px;background:rgba(255,255,255,0.06);color:rgba(255,255,255,0.85);font-size:0.74rem;font-weight:600;border:1px solid rgba(255,255,255,0.12);cursor:pointer;font-family:inherit">↻ Re-scan R365</button>
         </div>
         <div id="uber-csv-status" style="font-size:0.82rem;min-height:18px;margin-bottom:6px"></div>`;
 }
@@ -7098,6 +7119,10 @@ function uberCardActions(row, pending, key) {
 
     // For ready / expected / escalated / failed: show preview-driven actions.
     const hasPreview = !!row.previewedAt && row.previewOutcome === 'planned';
+    // R-UBER-7 — if R365 already has an Approved BD for this period, the
+    // Approve button must be disabled. Surfaces from the existing-BD cache
+    // populated by uber-r365-bd-scan-graph.
+    const existingApproved = row.existingBdInR365 && row.existingBdInR365.status === 'Approved';
     const previewBtn = btn(hasPreview ? '↻ Refresh' : '🔍 Compute preview',
         `previewUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
         'rgba(255,255,255,0.08)', 'rgba(255,255,255,0.85)',
@@ -7105,7 +7130,14 @@ function uberCardActions(row, pending, key) {
 
     const approveBtn = btn('Approve & post', `approveUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
         '#00b894', '#052e16',
-        { disabled: pending || !hasPreview, title: hasPreview ? 'Post this Bank Deposit to R365' : 'Compute preview first so you can see what would be posted' });
+        {
+            disabled: pending || !hasPreview || existingApproved,
+            title: existingApproved
+                ? `R365 already has Approved BD ${row.existingBdInR365.bdNumber} for this period. Re-running would create a duplicate (R-UBER-7).`
+                : hasPreview
+                    ? 'Post this Bank Deposit to R365'
+                    : 'Compute preview first so you can see what would be posted',
+        });
 
     const rejectBtn = btn('Reject', `rejectUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
         '#ef4444', '#fff', { disabled: pending });
@@ -7119,10 +7151,53 @@ function uberCardActions(row, pending, key) {
     return `${previewBtn} ${approveBtn} ${rejectBtn}`;
 }
 
+function renderExistingBdBanner(existing) {
+    const approved = existing.status === 'Approved';
+    const palette = approved
+        ? { bg: 'rgba(255,107,107,0.10)', border: 'rgba(255,107,107,0.45)', color: '#ff6b6b', icon: '⊘', title: 'Already reconciled in R365' }
+        : { bg: 'rgba(240,165,0,0.10)',   border: 'rgba(240,165,0,0.45)',   color: '#f0a500', icon: '⚠', title: 'Draft Bank Deposit exists in R365 (Unapproved)' };
+    return `
+        <div style="margin-bottom:12px;padding:10px 14px;background:${palette.bg};border:1px solid ${palette.border};border-radius:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span style="font-size:1.05rem;color:${palette.color}">${palette.icon}</span>
+          <span style="font-size:0.82rem;font-weight:700;color:${palette.color}">${palette.title}</span>
+          <span style="font-size:0.78rem;opacity:0.8">·</span>
+          <span style="font-size:0.78rem"><b>${escapeHtml(existing.bdNumber)}</b></span>
+          <span style="font-size:0.74rem;opacity:0.65">${escapeHtml(existing.settlementDate)} · $${(existing.depositTotal || 0).toFixed(2)} · ${escapeHtml(existing.checkingAccount || '')}</span>
+          ${approved ? `<span style="font-size:0.72rem;opacity:0.55;margin-left:auto">Approve button disabled — R-UBER-7 prevents duplicate BDs</span>` : ''}
+        </div>`;
+}
+
+async function rescanR365Bds() {
+    showUberUploadStatus('info', 'Re-scanning R365 for existing Bank Deposits…');
+    try {
+        const resp = await fetch('/api/uber-reconciliation/admin/scan-r365-bds', {
+            method:      'POST',
+            headers:     { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body:        JSON.stringify({ force: true }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            showUberUploadStatus('error', `Scan failed: ${escapeHtml(body.error || `HTTP ${resp.status}`)}`);
+            return;
+        }
+        showUberUploadStatus('success', `✓ R365 scan complete · ${body.bdsFound} BDs found · ${body.durationMs}ms · refreshing ledger…`);
+        setTimeout(() => loadUberLedger(), 700);
+    } catch (err) {
+        showUberUploadStatus('error', `Scan crashed: ${escapeHtml(err.message || String(err))}`);
+    }
+}
+
 function uberCardBody(row, pending) {
+    // R-UBER-7 banner — if R365 already has a BD for this period, surface
+    // it prominently. Banner appears above the preview details so the
+    // operator can't miss it.
+    const r365Banner = row.existingBdInR365 ? renderExistingBdBanner(row.existingBdInR365) : '';
+
     // No preview yet → CTA.
     if (!row.previewedAt) {
         return `
+            ${r365Banner}
             <div style="padding:18px;background:rgba(0,0,0,0.18);border:1px dashed rgba(255,255,255,0.08);border-radius:8px;text-align:center">
                 <div style="font-size:0.82rem;opacity:0.55;margin-bottom:4px">No preview yet</div>
                 <div style="font-size:0.74rem;opacity:0.45">Click <strong>Compute preview</strong> to fetch the proposed Bank Deposit from UEM + R365. Read-only — no R365 mutation.</div>
@@ -7132,6 +7207,7 @@ function uberCardBody(row, pending) {
     // Preview was attempted but refused/escalated.
     if (row.previewOutcome !== 'planned' || !row.previewAdjustments || row.previewAdjustments.length === 0) {
         return `
+            ${r365Banner}
             <div style="padding:14px 18px;background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.18);border-radius:8px">
                 <div style="font-size:0.78rem;font-weight:700;color:#ff6b6b;margin-bottom:6px">Preview ${escapeHtml(row.previewOutcome || 'refused')}</div>
                 ${row.previewReasonCode ? `<div style="font-size:0.74rem;margin-bottom:4px"><code style="background:rgba(0,0,0,0.2);padding:1px 6px;border-radius:4px">${escapeHtml(row.previewReasonCode)}</code></div>` : ''}
@@ -7162,6 +7238,7 @@ function uberCardBody(row, pending) {
     const adjustmentRows = (row.previewAdjustments || []).map(adj => lineRow(adj.glAccount, adj.amount, true)).join('');
 
     return `
+        ${r365Banner}
         <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,auto);gap:18px">
           <!-- LEFT: the proposed Bank Deposit's line items -->
           <div style="background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.05);border-radius:8px;padding:14px 18px">

@@ -571,3 +571,119 @@ export async function unapproveBd(args: { page: Page; bdNumber: string }): Promi
   // with"; both leave the form in the safe state.
   void bdNumber;
 }
+
+// ─── R365 Bank Deposits list scraper ────────────────────────────────────
+//
+// Used by uber-r365-bd-scan-graph to populate the existing-BD cache that
+// closes the R-UBER-7 invariant gap. Navigates to R365's Bank Deposits
+// list page, applies date + status filters, and DOM-extracts each row.
+//
+// Why DOM and not vision: Kendo grids expose stable structure
+// (k-master-row + cell ordinals) that's faster + cheaper than screenshot
+// reads. We fall back to vision-driven navigation if the URL/selector
+// drifts but the grid itself is read directly. Same hybrid as
+// readUndepositedGrid above.
+//
+// Date filter strategy: R365's Bank Deposit list defaults to "last 30 days".
+// Per plan decision #2 we want 12 weeks, so we set the from-date picker
+// after page load. The grid auto-refreshes once the date binds.
+
+const R365_BD_LIST_URL = 'https://caobakerycafe.restaurant365.com/#/forms/BankDepositList';
+
+export async function scrapeR365BdList(args: {
+  page:     Page;
+  sinceISO: string;            // ISO YYYY-MM-DD lower bound
+  sink:     ScreenshotSink;
+  runId:    string;
+}): Promise<Array<{
+  bdNumber:        string;
+  locationCode:    string;
+  settlementDate:  string;
+  depositTotal:    number;
+  checkingAccount: string;
+  status:          'Approved' | 'Unapproved';
+}>> {
+  const { page, sinceISO } = args;
+  await page.goto(R365_BD_LIST_URL, { waitUntil: 'load', timeout: 60_000 }).catch(() => {});
+
+  // Try to widen the date filter. R365 has a date-range picker at the top
+  // of the list. The selector is a moving target; we attempt the common
+  // shapes and fall through if none match — the default 30-day window is
+  // still useful for the most-recent-period check.
+  try {
+    const fromInput = page.locator('input[name*="StartDate"], input[name*="FromDate"], input[aria-label*="From"]').first();
+    if (await fromInput.isVisible({ timeout: 4000 }).catch(() => false)) {
+      const [yyyy, mm, dd] = sinceISO.split('-');
+      const us = `${mm}/${dd}/${yyyy}`;
+      await fromInput.click({ timeout: 3000 }).catch(() => {});
+      await fromInput.fill('', { timeout: 3000 }).catch(() => {});
+      await fromInput.type(us, { delay: 30 });
+      await page.keyboard.press('Tab');
+      await page.waitForTimeout(1200);
+    }
+  } catch { /* date filter is best-effort */ }
+
+  // Wait for the grid to render at least one row OR an empty-state.
+  await page.waitForSelector('div.k-grid-content tr.k-master-row, div.k-grid-norecords', { timeout: 30_000 }).catch(() => {});
+
+  // DOM-extract. Header layout per Carlos's R365 view:
+  //   col 0: checkbox
+  //   col 1: BD Number (e.g. "BD072305")
+  //   col 2: Date (MM/DD/YYYY)
+  //   col 3: Checking Account
+  //   col 4: Location
+  //   col 5: Deposit Total
+  //   col 6: Status ("Approved" / "Unapproved")
+  // Column order may drift between R365 versions; we read by data-field if
+  // present, else by ordinal.
+  return await page.$$eval('div.k-grid-content tr.k-master-row', (trs) => {
+    const out: Array<{
+      bdNumber:        string;
+      locationCode:    string;
+      settlementDate:  string;
+      depositTotal:    number;
+      checkingAccount: string;
+      status:          'Approved' | 'Unapproved';
+    }> = [];
+
+    function isoFromUs(us: string): string {
+      const m = us.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      if (!m) return us.trim();
+      const [, mm, dd, yyyy] = m;
+      return `${yyyy}-${mm.padStart(2,'0')}-${dd.padStart(2,'0')}`;
+    }
+    function num(s: string): number {
+      const v = Number((s || '').replace(/[^0-9.-]/g, ''));
+      return Number.isFinite(v) ? v : 0;
+    }
+    function readByField(tr: HTMLTableRowElement, field: string): string {
+      const cell = tr.querySelector(`td[data-field="${field}"]`) as HTMLElement | null;
+      return cell?.textContent?.trim() ?? '';
+    }
+
+    for (const trEl of trs as HTMLTableRowElement[]) {
+      const cells = Array.from(trEl.querySelectorAll('td')) as HTMLTableCellElement[];
+      if (cells.length < 5) continue;
+
+      // Prefer data-field; fall back to ordinal layout.
+      const number  = readByField(trEl, 'Number')    || cells[1]?.textContent?.trim() || '';
+      const dateUs  = readByField(trEl, 'Date')      || cells[2]?.textContent?.trim() || '';
+      const chkAcc  = readByField(trEl, 'GLAccount') || cells[3]?.textContent?.trim() || '';
+      const loc     = readByField(trEl, 'Location')  || cells[4]?.textContent?.trim() || '';
+      const total   = readByField(trEl, 'Amount')    || cells[5]?.textContent?.trim() || '';
+      const stat    = readByField(trEl, 'Status')    || cells[6]?.textContent?.trim() || '';
+
+      if (!number) continue;
+      const status = /approve/i.test(stat) && !/unapproved/i.test(stat) ? 'Approved' : 'Unapproved';
+      out.push({
+        bdNumber:        number,
+        locationCode:    loc,
+        settlementDate:  isoFromUs(dateUs),
+        depositTotal:    num(total),
+        checkingAccount: chkAcc,
+        status,
+      });
+    }
+    return out;
+  });
+}
