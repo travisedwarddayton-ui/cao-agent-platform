@@ -10,6 +10,12 @@
 //   START
 //     │
 //     ▼
+//   dedupe_check         ─ SHA-256 of (BOM-stripped, LF, trimmed) body;
+//     │                    short-circuit if already 'ingested'
+//     ▼
+//   validate_schema      ─ refuse early if the header isn't a UEM payout
+//     │                    export (wrong report → no DB writes, no parse)
+//     ▼
 //   parse_csv            ─ csv-parse + aggregate per (shop, Mon-Sun period)
 //     │
 //     ▼
@@ -48,6 +54,7 @@ import { randomUUID } from 'crypto';
 import type { NodeEvent } from './uber-commit-types.js';
 import {
   parseUemPayoutCsv,
+  validateUemPayoutCsvHeader,
   type ParseUemPayoutCsvResult,
   type ParsedUemPayoutCsv,
 } from './uem-payout-csv.js';
@@ -158,6 +165,12 @@ function fail(reasonCode: string, reason: string): Partial<State> {
 async function dedupeCheck(s: State): Promise<Partial<State>> {
   emit(s, { nodeId: 'dedupe_check', eventType: 'started' });
   if (!s.csv) return refuse('csv_missing', 'No CSV body supplied');
+  if (s.csv.length > 15 * 1024 * 1024) {
+    // Catch the size violation here too, BEFORE we hash 15+ MB of body
+    // and BEFORE we feed an oversized first-line to csv-parse in
+    // validate_schema. parse_csv still has the same check as belt-and-braces.
+    return refuse('csv_too_large', `CSV is ${(s.csv.length / 1024 / 1024).toFixed(1)} MB; max is 15 MB`);
+  }
   try {
     const hash  = hashCsvContent(s.csv);
     const prior = await getPriorCsvIngest(hash);
@@ -183,6 +196,32 @@ async function dedupeCheck(s: State): Promise<Partial<State>> {
   } catch (err: any) {
     return fail('dedupe_check_failed', `dedupe_check: ${err?.message ?? err}`);
   }
+}
+
+async function validateSchema(s: State): Promise<Partial<State>> {
+  emit(s, { nodeId: 'validate_schema', eventType: 'started' });
+  if (!s.csv || typeof s.csv !== 'string') {
+    return refuse('csv_missing', 'No CSV body supplied');
+  }
+  const v = validateUemPayoutCsvHeader(s.csv);
+  if (!v.ok) {
+    // Distinguish "wrong UEM report" (e.g. inaccurate-orders) from
+    // "totally unrelated file". Both refuse; the message differs so the
+    // operator knows whether to switch reports or open a different file.
+    const reason = v.appearsToBeUem
+      ? `This looks like a UEM export but is missing required columns for the payout report: ${v.missingColumns.slice(0, 6).join(', ')}${v.missingColumns.length > 6 ? `, … (+${v.missingColumns.length - 6} more)` : ''}. Use Payments → Payouts → Statements → Download.`
+      : `Not a UEM payout export. ${v.observedColumns.length === 0 ? 'No columns detected.' : `First columns seen: ${v.observedColumns.slice(0, 4).join(', ')}…`}. Expected the per-period payout CSV (Payments → Payouts → Statements → Download).`;
+    emit(s, {
+      nodeId: 'validate_schema', eventType: 'completed',
+      details: { ok: false, missingColumnCount: v.missingColumns.length, appearsToBeUem: v.appearsToBeUem },
+    });
+    return refuse('csv_wrong_columns', reason);
+  }
+  emit(s, {
+    nodeId: 'validate_schema', eventType: 'completed',
+    details: { ok: true, columnCount: v.observedColumns.length },
+  });
+  return {};
 }
 
 async function parseCsv(s: State): Promise<Partial<State>> {
@@ -410,6 +449,7 @@ let _compiled: ReturnType<ReturnType<typeof build>['compile']> | null = null;
 function build() {
   return new StateGraph(CsvIngestState)
     .addNode('dedupe_check',           dedupeCheck)
+    .addNode('validate_schema',        validateSchema)
     .addNode('parse_csv',              parseCsv)
     .addNode('gate_no_data',           gateNoData)
     .addNode('auto_seed_mappings',     autoSeedMappings)
@@ -419,7 +459,8 @@ function build() {
     .addNode('complete_audit',         completeAudit)
 
     .addEdge(START, 'dedupe_check')
-    .addConditionalEdges('dedupe_check',           continueOrComplete('parse_csv'),               ['parse_csv', 'complete_audit'])
+    .addConditionalEdges('dedupe_check',           continueOrComplete('validate_schema'),         ['validate_schema', 'complete_audit'])
+    .addConditionalEdges('validate_schema',        continueOrComplete('parse_csv'),               ['parse_csv', 'complete_audit'])
     .addConditionalEdges('parse_csv',              continueOrComplete('gate_no_data'),            ['gate_no_data', 'complete_audit'])
     .addConditionalEdges('gate_no_data',           continueOrComplete('auto_seed_mappings'),      ['auto_seed_mappings', 'complete_audit'])
     .addConditionalEdges('auto_seed_mappings',     continueOrComplete('upsert_ledger_rows'),      ['upsert_ledger_rows', 'complete_audit'])
