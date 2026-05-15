@@ -6178,43 +6178,86 @@ async function loadUberLedger() {
     if (currentAgent !== agentId) return;
 
     try {
-        // Gate on storage-state status. If UEM isn't connected, show the
-        // setup screen and skip the ledger fetch entirely — no point showing
-        // an empty kanban with no way to act on it.
-        const stResp = await fetch('/api/uber-reconciliation/storage-state/status');
-        if (stResp.status === 401) {
-            renderUberError('Session expired. Refresh the page to sign in again.');
-            return;
-        }
-        if (!stResp.ok) throw new Error(`storage-state/status ${stResp.status}`);
-        const status = await stResp.json();
-        if (!status.configured) {
-            renderUberSetup(status);
-            return;
-        }
-
-        const ledgerResp = await fetch('/api/uber-reconciliation/ledger');
-        if (ledgerResp.status === 401) {
+        // Ledger is ALWAYS the primary view. Storage-state status is just a
+        // banner hint (when configured we show "Connected · N days ago"; when
+        // not, the slim drop-zone at the top is the only way to land data).
+        // The setup screen is no longer surfaced as a separate view —
+        // dropping a CSV is the configuration step.
+        const [stResp, ledgerResp] = await Promise.all([
+            fetch('/api/uber-reconciliation/storage-state/status'),
+            fetch('/api/uber-reconciliation/ledger'),
+        ]);
+        if (stResp.status === 401 || ledgerResp.status === 401) {
             renderUberError('Session expired. Refresh the page to sign in again.');
             return;
         }
         if (!ledgerResp.ok) throw new Error(`ledger ${ledgerResp.status}`);
-        const board = await ledgerResp.json();
+        const status = stResp.ok ? await stResp.json() : { configured: false };
+        const board  = await ledgerResp.json();
 
         _uberLastLoadedAt = new Date();
-        renderUberConnectedBanner(status);
+        renderUberLedgerHeader(status, board);
         await refreshUberPreviewAllBanner();
         renderUberSummary(board);
         renderUberTable(board);
         updateUberFooter();
-        // Refresh cached HTML so a quick switch-away/switch-back shows the
-        // latest paint instead of the loading shell.
         const el = document.getElementById('uber-ledger');
         if (el) agentThreads[agentId] = el.outerHTML;
     } catch (err) {
         console.error('[uber] ledger load failed:', err);
         renderUberError(`Failed to load ledger: ${err.message || err}`);
     }
+}
+
+// ─── Top header: drop zone + connection status ─────────────────────────────
+//
+// Always-present banner above the kanban. Two states:
+//   1. Empty ledger (no rows yet)  → big drop zone, "drag UEM export to start"
+//   2. Non-empty ledger            → slim "+ Drop another CSV" row + connection pill
+
+function renderUberLedgerHeader(status, board) {
+    const host = document.getElementById('uber-banner');
+    if (!host) return;
+    const totalRows = ['expected','ready','running','approved','escalated','failed']
+        .reduce((s, k) => s + ((board[k] && board[k].length) || 0), 0);
+
+    if (totalRows === 0) {
+        host.innerHTML = `
+            <div id="uber-dropzone-big"
+                 ondragover="onUberDragOver(event)"
+                 ondragleave="onUberDragLeave(event)"
+                 ondrop="onUberDrop(event)"
+                 onclick="document.getElementById('uber-csv-file').click()"
+                 style="border:2px dashed rgba(255,255,255,0.18);border-radius:12px;padding:34px 24px;text-align:center;cursor:pointer;margin-bottom:12px;transition:background 0.15s, border-color 0.15s">
+              <div style="font-size:1.8rem;margin-bottom:8px">📂</div>
+              <div style="font-size:0.94rem;font-weight:700;margin-bottom:4px">Drop a UEM payout export to populate the ledger</div>
+              <div style="font-size:0.76rem;opacity:0.55">Payments → Payouts → Statements → Download in Uber Eats Manager. CSV up to 15 MB.</div>
+              <input type="file" id="uber-csv-file" accept=".csv,text/csv" style="display:none" onchange="onUberFilePicked(event)" />
+            </div>
+            <div id="uber-csv-status" style="font-size:0.82rem;min-height:18px;margin-bottom:6px"></div>`;
+        return;
+    }
+
+    // Non-empty: slim drop bar + connection pill side by side.
+    const ageLabel = status.ageDays === null ? 'never' : status.ageDays === 0 ? 'today' : `${status.ageDays}d ago`;
+    host.innerHTML = `
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+          <div id="uber-dropzone-slim"
+               ondragover="onUberDragOver(event)"
+               ondragleave="onUberDragLeave(event)"
+               ondrop="onUberDrop(event)"
+               onclick="document.getElementById('uber-csv-file').click()"
+               style="flex:1;min-width:240px;border:1.5px dashed rgba(255,255,255,0.15);border-radius:10px;padding:10px 14px;cursor:pointer;display:flex;align-items:center;gap:10px;transition:background 0.15s, border-color 0.15s">
+            <span style="font-size:1.05rem">📂</span>
+            <span style="font-size:0.82rem;font-weight:600">Drop another UEM export</span>
+            <span style="font-size:0.72rem;opacity:0.5">— or click to choose a file</span>
+            <input type="file" id="uber-csv-file" accept=".csv,text/csv" style="display:none" onchange="onUberFilePicked(event)" />
+          </div>
+          ${status.configured ? `
+            <span title="UEM session captured ${ageLabel}" style="padding:6px 12px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-size:0.74rem;font-weight:600">● Connected · ${ageLabel}</span>
+          ` : ''}
+        </div>
+        <div id="uber-csv-status" style="font-size:0.82rem;min-height:18px;margin-bottom:6px"></div>`;
 }
 
 function renderUberError(msg) {
@@ -6354,19 +6397,47 @@ async function uploadUberCsv(file) {
         return;
     }
 
+    // Duplicate-content short-circuit. The platform's idempotency layer
+    // detected this exact CSV has been ingested before — surface the
+    // original ingest's date + attempt count and stop. No ledger refresh
+    // needed (no rows changed).
+    if (body.outcome === 'duplicate') {
+        const dup = body.duplicateOf || {};
+        const firstSeen = dup.firstSeenAt ? new Date(dup.firstSeenAt).toLocaleString() : 'an earlier upload';
+        if (statusEl) statusEl.innerHTML = `
+            <span style="color:#f0a500;font-weight:700">⊘ Already ingested.</span>
+            This exact file was first uploaded at <b>${escapeHtml(firstSeen)}</b>
+            ${dup.attemptCount ? ` · attempt #${dup.attemptCount}` : ''}.
+            <br><span style="opacity:0.7">No new records were created. The ledger is unchanged.</span>`;
+        return;
+    }
+
     const newlyMappedNote = body.shopNamesNewlyMapped && body.shopNamesNewlyMapped.length > 0
         ? ` <span style="color:#f0a500">· ${body.shopNamesNewlyMapped.length} new location${body.shopNamesNewlyMapped.length === 1 ? '' : 's'} auto-mapped (verify in store mappings)</span>`
         : '';
+    const reconNote = body.reconciliationFired
+        ? ` <span style="color:#7fa9ff">· reconciliation workflow fired</span>`
+        : '';
+    const preservedNote = body.previewsPreservedApproved && body.previewsPreservedApproved > 0
+        ? ` <span style="color:#9b8cff">· ${body.previewsPreservedApproved} already-approved row${body.previewsPreservedApproved === 1 ? '' : 's'} preserved (history untouched)</span>`
+        : '';
 
     if (statusEl) statusEl.innerHTML = `
-        <span style="color:#00b894;font-weight:700">✓ Ingested.</span>
+        <span style="color:#00b894;font-weight:700">✓ Ingested via CSV graph.</span>
         ${body.previewsSaved} (location × pay period) preview${body.previewsSaved === 1 ? '' : 's'} saved
-        ${body.spannedWeeks ? ` · ${body.spannedWeeks} week${body.spannedWeeks === 1 ? '' : 's'} of data` : ''}
+        ${body.ordersInFile ? ` · ${body.ordersInFile} orders parsed` : ''}
+        ${reconNote}
         ${newlyMappedNote}
+        ${preservedNote}
         <br><span style="opacity:0.65">Loading the ledger…</span>`;
 
     // Brief pause so the operator can read the confirmation, then refresh.
+    // The reconciliation workflow runs server-side; the ledger's 4s polling
+    // will surface each row's preview as the R365-side data lands.
     setTimeout(() => loadUberLedger(), 1100);
+    // Also enable the preview-all-ready progress pill so the operator sees
+    // the post-ingest reconciliation finishing in the connected banner.
+    _uberPreviewAllRunning = true;
 }
 
 // ─── Extension-first setup screen ─────────────────────────────────────────
