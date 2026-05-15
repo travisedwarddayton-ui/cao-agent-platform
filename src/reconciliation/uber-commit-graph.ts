@@ -416,17 +416,36 @@ async function auditPending(s: State): Promise<Partial<State>> {
       }).catch(() => { /* swallow — covered by retry below */ });
     }
     // Try ready → running first (the normal path: operator/cron flipped
-    // expected→ready, then triggered the graph). If the row is already in
-    // some other state (e.g. operator re-queued from escalated), the
-    // transition fails cleanly — log but don't refuse, since the events
-    // row IS the source of truth for "this attempt happened".
-    await transitionLedger({
+    // expected→ready, then triggered the graph). If the row is in 'expected'
+    // (operator clicked Approve before settlement-date auto-promotion ran),
+    // promote it to 'ready' first so the ready → running transition lands.
+    // This makes operator-driven early runs reflect in the ledger correctly
+    // instead of silently leaving the row in 'expected' forever.
+    const moveFields = { bumpAttempt: true, lastRunId: s.runId, lastRunStartedAt: new Date() };
+    let ledgerMoved = await transitionLedger({
       locationCode:   s.locationCode,
       payPeriodStart: s.payPeriodStart,
       fromState:      'ready',
       toState:        'running',
-      fields:         { bumpAttempt: true, lastRunId: s.runId, lastRunStartedAt: new Date() },
-    }).catch(() => { /* log-only; not fatal */ });
+      fields:         moveFields,
+    }).catch(() => null);
+    if (!ledgerMoved || !ledgerMoved.ok) {
+      // Operator-override path: promote expected → ready, then ready → running.
+      await transitionLedger({
+        locationCode:   s.locationCode,
+        payPeriodStart: s.payPeriodStart,
+        fromState:      'expected',
+        toState:        'ready',
+        fields:         { operatorNote: 'auto-promoted by operator-triggered run' },
+      }).catch(() => null);
+      await transitionLedger({
+        locationCode:   s.locationCode,
+        payPeriodStart: s.payPeriodStart,
+        fromState:      'ready',
+        toState:        'running',
+        fields:         moveFields,
+      }).catch(() => null);
+    }
 
     emit(s, { nodeId: 'audit_pending', eventType: 'completed', details: { eventId } });
     return { auditEventId: eventId };

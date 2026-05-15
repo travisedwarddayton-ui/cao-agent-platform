@@ -52,7 +52,7 @@ import {
   cancelUemLogin,
   peekUemLogin,
 } from './uem-interactive-login.js';
-import { storeMappingCol } from './uber-store-mapping.js';
+import { storeMappingCol, getStoreMappingCount, seedDefaultCaoMappings } from './uber-store-mapping.js';
 import type { NodeEvent, UberReconResult } from './uber-commit-types.js';
 
 // ─── Live event bus (in-process, per runId) ────────────────────────────────
@@ -140,6 +140,12 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   app.post('/api/uber-reconciliation/storage-state/login-continue', deps.requireSessionUser, postLoginContinueHandler);
   app.post('/api/uber-reconciliation/storage-state/login-cancel',   deps.requireSessionUser, postLoginCancelHandler);
   app.get( '/api/uber-reconciliation/storage-state/login-peek',     deps.requireSessionUser, getLoginPeekHandler);
+
+  // Auto-seed cao_store_mapping if empty (post-login bootstrap).
+  app.post('/api/uber-reconciliation/admin/auto-seed-if-empty',  deps.requireSessionUser, postAutoSeedHandler);
+  // Preview every ready ledger row in the background (post-login fan-out).
+  app.post('/api/uber-reconciliation/ledger/preview-all-ready',  deps.requireSessionUser, postPreviewAllReadyHandler);
+  app.get( '/api/uber-reconciliation/ledger/preview-all-ready/status', deps.requireSessionUser, getPreviewAllReadyStatusHandler);
 
   // Operator reject — terminal-with-note transition off ready/escalated/failed.
   app.post('/api/uber-reconciliation/ledger/reject',          deps.requireSessionUser, postRejectHandler);
@@ -1113,6 +1119,112 @@ async function runPreviewOne(args: {
 }
 
 function round2(n: number): number { return Math.round(n * 100) / 100; }
+
+// ─── Auto-seed cao_store_mapping (post-login bootstrap) ───────────────────
+//
+// First-time CAO operators reach the dashboard without `cao_store_mapping`
+// configured. The previous UX told them to ssh in and run a CLI script.
+// This route is called automatically right after a successful login and
+// seeds the canonical Quail Roost row (validated against Carlos's
+// 2026-05-14 walkthrough) so the operator has at least one runnable
+// location. Placeholders for the other 7 are seeded too IF the operator
+// explicitly passes ?includePlaceholders=1.
+
+async function postAutoSeedHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const existingCount = await getStoreMappingCount();
+    if (existingCount > 0) {
+      res.json({ ok: true, action: 'noop', existing: existingCount });
+      return;
+    }
+    const includePlaceholders = req.query.includePlaceholders === '1' || req.query.includePlaceholders === 'true';
+    const result = await seedDefaultCaoMappings({ includePlaceholders });
+    res.json({ ok: true, action: 'seeded', ...result });
+  } catch (err: any) {
+    console.error('[uber-routes] auto-seed failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+// ─── Preview all ready (post-login background fan-out) ────────────────────
+//
+// Operator just logged in — the ledger has rows but every card has
+// previewedAt=null, so the cards show "Compute preview" CTAs instead of
+// the actual transaction line-items. This route walks every `ready` row
+// and runs the preview pipeline sequentially in the background, returning
+// the job's progress via the in-memory PREVIEW_ALL_STATE.
+//
+// One concurrent job at a time per server (singleton). Subsequent calls
+// while a job is in flight return the in-progress status without
+// re-starting. The job releases its withR365Lock between rows so other
+// flows (Approve & post) can interleave.
+
+interface PreviewAllState {
+  running:    boolean;
+  startedAt:  number;
+  totalRows:  number;
+  completed:  number;
+  failed:     number;
+  /** Last error message; null on clean runs. */
+  lastError:  string | null;
+  /** Latest completed row's `(locationCode, payPeriodStart)` for UI ticker. */
+  lastRow:    string | null;
+}
+
+let PREVIEW_ALL_STATE: PreviewAllState = {
+  running: false, startedAt: 0, totalRows: 0, completed: 0, failed: 0, lastError: null, lastRow: null,
+};
+
+async function postPreviewAllReadyHandler(_req: Request, res: Response): Promise<void> {
+  if (PREVIEW_ALL_STATE.running) {
+    res.json({ ok: true, alreadyRunning: true, state: PREVIEW_ALL_STATE });
+    return;
+  }
+  try {
+    const { listLedger } = await import('./uber-ledger.js');
+    const readyRows = await listLedger({ state: 'ready' });
+    if (readyRows.length === 0) {
+      res.json({ ok: true, totalRows: 0, message: 'No ready rows to preview.' });
+      return;
+    }
+    PREVIEW_ALL_STATE = {
+      running: true, startedAt: Date.now(), totalRows: readyRows.length, completed: 0, failed: 0, lastError: null, lastRow: null,
+    };
+    res.json({ ok: true, totalRows: readyRows.length, state: PREVIEW_ALL_STATE });
+
+    // Drive in background — never await the loop before the response.
+    void (async () => {
+      const user = { userId: 'preview-all', userName: 'preview-all', userEmail: 'preview-all@cao.local' };
+      for (const row of readyRows) {
+        try {
+          await runPreviewOne({
+            locationCode:   row.locationCode,
+            payPeriodStart: row.payPeriodStart,
+            payPeriodEnd:   row.payPeriodEnd,
+            user,
+            source:         'operator',
+          });
+          PREVIEW_ALL_STATE.completed += 1;
+          PREVIEW_ALL_STATE.lastRow    = `${row.locationCode}:${row.payPeriodStart}`;
+        } catch (err: any) {
+          PREVIEW_ALL_STATE.failed += 1;
+          PREVIEW_ALL_STATE.lastError = String(err?.message ?? err);
+          console.warn(`[uber-routes] preview-all-ready row failed (${row.locationCode}:${row.payPeriodStart}):`, err);
+          // Keep going — one bad row should not block the others.
+        }
+      }
+      PREVIEW_ALL_STATE.running = false;
+    })();
+  } catch (err: any) {
+    PREVIEW_ALL_STATE.running = false;
+    console.error('[uber-routes] preview-all-ready dispatch failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+function getPreviewAllReadyStatusHandler(_req: Request, res: Response): void {
+  res.json(PREVIEW_ALL_STATE);
+}
 
 // ─── Test hooks ───────────────────────────────────────────────────────────
 
