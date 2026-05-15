@@ -6244,16 +6244,129 @@ function renderUberError(msg) {
 let _uberLoginSession = null;        // current login session ID (server-side)
 
 function renderUberSetup(status) {
-    // Pause the auto-poller while the operator goes through extension setup;
-    // restart in loadUberLedger() once the status flips to configured.
+    // Pause the auto-poller while the operator is mid-setup; restart in
+    // loadUberLedger() once the status flips to configured.
     stopUberRefresh();
     const summary = document.getElementById('uber-summary');
     const banner  = document.getElementById('uber-banner');
     if (summary) summary.innerHTML = '';
     if (banner)  banner.innerHTML  = '';
-    renderUberSetupExtension({ envFallbackNote: status.source === 'env' });
+    // CSV upload is the default setup flow as of 2026-05-15. Extension is
+    // available as a power-user link from inside renderUberSetupCsv.
+    renderUberSetupCsv({ envFallbackNote: status.source === 'env' });
     const footer = document.getElementById('uber-footer');
     if (footer) footer.innerHTML = '';
+}
+
+// ─── CSV upload setup screen (the default) ───────────────────────────────
+//
+// Operator exports a payout CSV from UEM (Payments → Payouts → Statements
+// → Download) and drops it onto this screen. Server parses, aggregates
+// per (location, pay period), populates the ledger, transaction cards
+// fill in. No auth dance with Uber at all.
+
+function renderUberSetupCsv(opts = {}) {
+    const host = document.getElementById('uber-table-wrap');
+    if (!host) return;
+    host.innerHTML = `
+        <div style="padding:28px 32px;max-width:680px;margin:0 auto">
+          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Connect Uber Eats Manager</div>
+          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 14px">Drop the UEM payout export here</h3>
+          <p style="font-size:0.88rem;opacity:0.72;line-height:1.55;margin-bottom:22px">
+            In Uber Eats Manager, go to <b>Payments → Payouts → Statements</b> and click <b>Download</b>.
+            Drop the resulting CSV onto the area below. CAO parses every location in one shot, no
+            per-store steps, no passwords, no extension.
+          </p>
+
+          <div id="uber-dropzone"
+               ondragover="onUberDragOver(event)"
+               ondragleave="onUberDragLeave(event)"
+               ondrop="onUberDrop(event)"
+               style="border:2px dashed rgba(255,255,255,0.18);border-radius:12px;padding:36px 24px;text-align:center;transition:background 0.15s, border-color 0.15s;cursor:pointer"
+               onclick="document.getElementById('uber-csv-file').click()">
+            <div style="font-size:2rem;margin-bottom:8px">📂</div>
+            <div style="font-size:0.92rem;font-weight:600;margin-bottom:4px">Drop CSV here or click to choose</div>
+            <div style="font-size:0.74rem;opacity:0.5">Typical file: <code style="background:rgba(255,255,255,0.06);padding:1px 5px;border-radius:3px">[UUID]-united_states.csv</code>, up to ~10 MB</div>
+            <input type="file" id="uber-csv-file" accept=".csv,text/csv" style="display:none"
+                   onchange="onUberFilePicked(event)" />
+          </div>
+
+          <div id="uber-csv-status" style="margin-top:18px;font-size:0.84rem;min-height:22px"></div>
+
+          <div style="margin-top:24px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.06);font-size:0.72rem;opacity:0.45;line-height:1.55">
+            ${opts.envFallbackNote ? 'Note: an environment-variable storage state is configured but the dashboard could not read it. A CSV upload will populate the ledger directly.<br><br>' : ''}
+            Power users: an <a href="#" onclick="renderUberSetupExtension();return false;" style="color:#7fa9ff">extension-based cookie capture</a> + a <a href="#" onclick="renderUberSetupCredentials();return false;" style="color:#7fa9ff">password fallback</a> still exist.
+          </div>
+        </div>`;
+}
+
+function onUberDragOver(ev) {
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'copy';
+    const zone = document.getElementById('uber-dropzone');
+    if (zone) { zone.style.background = 'rgba(0,184,148,0.06)'; zone.style.borderColor = 'rgba(0,184,148,0.45)'; }
+}
+function onUberDragLeave(ev) {
+    ev.preventDefault();
+    const zone = document.getElementById('uber-dropzone');
+    if (zone) { zone.style.background = ''; zone.style.borderColor = 'rgba(255,255,255,0.18)'; }
+}
+function onUberDrop(ev) {
+    ev.preventDefault();
+    onUberDragLeave(ev);
+    const file = ev.dataTransfer?.files?.[0];
+    if (file) uploadUberCsv(file);
+}
+function onUberFilePicked(ev) {
+    const file = ev.target?.files?.[0];
+    if (file) uploadUberCsv(file);
+}
+
+async function uploadUberCsv(file) {
+    const statusEl = document.getElementById('uber-csv-status');
+    if (statusEl) statusEl.innerHTML = `<span style="opacity:0.7">Reading <b>${escapeHtml(file.name)}</b> (${(file.size / 1024).toFixed(1)} KB)…</span>`;
+
+    let text;
+    try {
+        text = await file.text();
+    } catch (err) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Could not read file: ${escapeHtml(err.message || String(err))}</span>`;
+        return;
+    }
+
+    if (statusEl) statusEl.innerHTML = `<span style="opacity:0.7">Uploading + parsing on the server…</span>`;
+
+    let resp, body;
+    try {
+        resp = await fetch('/api/uber-reconciliation/payouts/upload-csv', {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    JSON.stringify({ csv: text }),
+        });
+        body = await resp.json().catch(() => ({}));
+    } catch (err) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Upload failed: ${escapeHtml(err.message || String(err))}</span>`;
+        return;
+    }
+
+    if (!resp.ok) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:#ff6b6b">Server rejected the file: ${escapeHtml(body.error || `HTTP ${resp.status}`)}</span>`;
+        return;
+    }
+
+    const newlyMappedNote = body.shopNamesNewlyMapped && body.shopNamesNewlyMapped.length > 0
+        ? ` <span style="color:#f0a500">· ${body.shopNamesNewlyMapped.length} new location${body.shopNamesNewlyMapped.length === 1 ? '' : 's'} auto-mapped (verify in store mappings)</span>`
+        : '';
+
+    if (statusEl) statusEl.innerHTML = `
+        <span style="color:#00b894;font-weight:700">✓ Ingested.</span>
+        ${body.previewsSaved} (location × pay period) preview${body.previewsSaved === 1 ? '' : 's'} saved
+        ${body.spannedWeeks ? ` · ${body.spannedWeeks} week${body.spannedWeeks === 1 ? '' : 's'} of data` : ''}
+        ${newlyMappedNote}
+        <br><span style="opacity:0.65">Loading the ledger…</span>`;
+
+    // Brief pause so the operator can read the confirmation, then refresh.
+    setTimeout(() => loadUberLedger(), 1100);
 }
 
 // ─── Extension-first setup screen ─────────────────────────────────────────
