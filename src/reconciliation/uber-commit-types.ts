@@ -33,6 +33,7 @@ export type UberReconReasonCode =
   | 'diff_sign_drift'                  // node 6 — /Diff sign flipped vs historical pattern
   | 'audit_persist_failed_pending'     // node 7 — couldn't record the pending event
   // R365-side refusals (may leave a partial BD; recovery node will unapprove)
+  | 'r365_login_failed'                // pre-graph — credential login to caobakerycafe.restaurant365.com refused
   | 'r365_form_load_failed'            // node 8
   | 'r365_account_autocomplete_failed' // node 8
   | 'r365_location_set_failed'         // node 8
