@@ -979,113 +979,61 @@ async function postUploadCsvHandler(req: Request, res: Response): Promise<void> 
     res.status(400).json({ error: 'Body must include { csv: "<file contents>" }' });
     return;
   }
-  if (body.csv.length > 15 * 1024 * 1024) {
-    res.status(413).json({ error: 'CSV exceeds 15 MB. Split the export by date range and re-upload.' });
-    return;
-  }
 
   try {
-    const { parseUemPayoutCsv } = await import('./uem-payout-csv.js');
-    const { lookupStoreTriple, upsertStoreTriple } = await import('./uber-store-mapping.js');
-    const {
-      ensureLedgerRow,
-      saveLedgerPreview,
-      promoteExpiredToReady,
-    } = await import('./uber-ledger.js');
-    const { computeDepositPlanEstimate } = await import('./uber-deposit-plan.js');
-
-    const parsed = parseUemPayoutCsv(body.csv);
-    const summary = {
-      rowsParsed:           parsed.groups.length,
-      shopNamesDiscovered:  [] as string[],
-      shopNamesNewlyMapped: [] as string[],
-      previewsSaved:        0,
-      dateRange:            parsed.dateRange,
-      spannedWeeks:         parsed.spannedWeeks,
-    };
-
-    for (const group of parsed.groups) {
-      summary.shopNamesDiscovered.push(group.shopName);
-
-      // 1. Map shop name → locationCode. Auto-seed a placeholder if missing
-      //    so the ledger row can land.
-      const locationCode = shopNameToLocationCode(group.shopName);
-      const mapping = await lookupStoreTriple(locationCode);
-      if (mapping.status !== 'fresh') {
-        // Upsert a placeholder. Operator can later go to /admin/store-mapping
-        // to fill the real R365 location code + checking account.
-        await upsertStoreTriple({
-          locationCode,
-          uemStoreId:          `PLACEHOLDER-${group.payout.transactionId.slice(0, 8) || 'csv'}`,
-          uemStoreName:        group.shopName,
-          r365Location:        locationCode,    // best-guess until operator updates
-          r365CheckingAccount: `${locationCode} -PLACEHOLDER`,
-          lastVerifiedAt:      new Date(),
-        });
-        summary.shopNamesNewlyMapped.push(group.shopName);
-      }
-
-      // 2. Ensure the ledger row exists.
-      await ensureLedgerRow({
-        locationCode,
-        payPeriodStart:         group.payPeriodStart,
-        payPeriodEnd:           group.payPeriodEnd,
-        expectedSettlementDate: group.payout.settlementDate,
+    // Drive the ingest LangGraph. Each node emits a NodeEvent the UI can
+    // surface via the existing SSE infrastructure if needed; for the
+    // synchronous response we just await the final result.
+    const { runUberCsvIngestGraph } = await import('./uber-csv-ingest-graph.js');
+    const result = await runUberCsvIngestGraph({
+      csv:                body.csv,
+      fireReconciliation: true,
+    });
+    // 'duplicate' is a benign outcome — same file content already ingested.
+    // Surface it as ok:true with the original metadata so the UI can show
+    // "already ingested" without alarming the operator.
+    if (result.outcome === 'duplicate') {
+      res.json({
+        ok:                        true,
+        outcome:                   'duplicate',
+        reasonCode:                result.reasonCode,
+        message:                   result.reason,
+        duplicateOf:               result.duplicateOf,
+        ordersInFile:              0,
+        previewsSaved:             0,
+        previewsPreservedApproved: 0,
+        ledgerRowsUpserted:        0,
+        reconciliationFired:       false,
+        durationMs:                result.durationMs,
       });
-
-      // 3. Compute the plan estimate (4 mapped lines + estimated /Diff)
-      //    from the UEM aggregate. The Toast in-period basis comes from R365
-      //    at approve-time; for the preview we use 0 as the basis so the
-      //    operator at least sees the Uber-side breakdown immediately, and
-      //    we mark this as a "UEM-only" preview so the UI labels it as such.
-      const estimate = computeDepositPlanEstimate({
-        uberPayout:         group.payout,
-        toastInPeriodTotal: 0,
-      });
-
-      await saveLedgerPreview({
-        locationCode,
-        payPeriodStart:     group.payPeriodStart,
-        previewedAt:        new Date(),
-        uberTotalPayout:    group.payout.totalPayout,
-        settlementDate:     group.payout.settlementDate,
-        toastInPeriodTotal: null,                       // ← UEM-only ingest; Toast basis from R365 at approve-time
-        adjustments: [
-          ...estimate.mappedAdjustments.map(a => ({ glAccount: a.glAccount, amount: a.amount, sourceLine: a.sourceLine })),
-          { glAccount: '44500 - Ubereats /Diff', amount: estimate.estimatedDiff, sourceLine: 'diff' },
-        ],
-        depositTotal:       null,                       // ← computed at approve-time once Toast basis lands
-        outcome:            'planned',
-        reasonCode:         null,
-        reason:             null,
-      });
-      summary.previewsSaved += 1;
+      return;
     }
-
-    // Promote any rows whose settlement date has now passed.
-    await promoteExpiredToReady(new Date()).catch(() => null);
-
-    res.json({ ok: true, ...summary });
+    if (result.outcome !== 'ingested') {
+      res.status(400).json({
+        ok:           false,
+        outcome:      result.outcome,
+        reasonCode:   result.reasonCode,
+        error:        result.reason || 'Ingest refused',
+      });
+      return;
+    }
+    res.json({
+      ok:                        true,
+      outcome:                   result.outcome,
+      ordersInFile:              result.ordersInFile,
+      shopNamesDiscovered:       result.shopNamesDiscovered,
+      shopNamesNewlyMapped:      result.shopNamesAutoMapped,
+      previewsSaved:             result.previewsSaved,
+      previewsPreservedApproved: result.previewsPreservedApproved,
+      ledgerRowsUpserted:        result.ledgerRowsUpserted,
+      dateRange:                 result.dateRange,
+      reconciliationFired:       result.reconciliationFired,
+      durationMs:                result.durationMs,
+    });
   } catch (err: any) {
     console.error('[uber-routes] CSV ingest failed:', err);
     res.status(500).json({ error: String(err?.message ?? err) });
   }
-}
-
-/** Map a UEM "Shop name" to an R365 location code. Best-effort heuristic
- *  that matches the seed-data naming convention (number-prefix-then-suffix,
- *  e.g. "21 - Quail Roost"). Falls back to the shop name verbatim if no
- *  match — operator updates the mapping later. */
-function shopNameToLocationCode(shopName: string): string {
-  // Known exact-match override: the walkthrough's canonical row.
-  if (/Quail Roost/i.test(shopName)) return '21 - Quail Roost';
-  // Generic: extract the parenthesised suffix and use it as the friendly
-  // half, with a synthetic numeric prefix to keep operator UIs readable.
-  const m = /\(([^)]+)\)\s*$/.exec(shopName.trim());
-  const suffix = (m ? m[1] : shopName).trim();
-  // We don't know the R365 numeric prefix until operator confirms; emit
-  // a synthetic `??` so the dashboard shows it as "needs mapping".
-  return `?? - ${suffix}`;
 }
 
 async function postPreviewHandler(req: Request, res: Response): Promise<void> {
@@ -1325,50 +1273,65 @@ let PREVIEW_ALL_STATE: PreviewAllState = {
 };
 
 async function postPreviewAllReadyHandler(_req: Request, res: Response): Promise<void> {
-  if (PREVIEW_ALL_STATE.running) {
-    res.json({ ok: true, alreadyRunning: true, state: PREVIEW_ALL_STATE });
-    return;
-  }
   try {
-    const { listLedger } = await import('./uber-ledger.js');
-    const readyRows = await listLedger({ state: 'ready' });
-    if (readyRows.length === 0) {
+    const result = await triggerPreviewAllReady();
+    if (result.alreadyRunning) {
+      res.json({ ok: true, alreadyRunning: true, state: PREVIEW_ALL_STATE });
+      return;
+    }
+    if (result.totalRows === 0) {
       res.json({ ok: true, totalRows: 0, message: 'No ready rows to preview.' });
       return;
     }
-    PREVIEW_ALL_STATE = {
-      running: true, startedAt: Date.now(), totalRows: readyRows.length, completed: 0, failed: 0, lastError: null, lastRow: null,
-    };
-    res.json({ ok: true, totalRows: readyRows.length, state: PREVIEW_ALL_STATE });
-
-    // Drive in background — never await the loop before the response.
-    void (async () => {
-      const user = { userId: 'preview-all', userName: 'preview-all', userEmail: 'preview-all@cao.local' };
-      for (const row of readyRows) {
-        try {
-          await runPreviewOne({
-            locationCode:   row.locationCode,
-            payPeriodStart: row.payPeriodStart,
-            payPeriodEnd:   row.payPeriodEnd,
-            user,
-            source:         'operator',
-          });
-          PREVIEW_ALL_STATE.completed += 1;
-          PREVIEW_ALL_STATE.lastRow    = `${row.locationCode}:${row.payPeriodStart}`;
-        } catch (err: any) {
-          PREVIEW_ALL_STATE.failed += 1;
-          PREVIEW_ALL_STATE.lastError = String(err?.message ?? err);
-          console.warn(`[uber-routes] preview-all-ready row failed (${row.locationCode}:${row.payPeriodStart}):`, err);
-          // Keep going — one bad row should not block the others.
-        }
-      }
-      PREVIEW_ALL_STATE.running = false;
-    })();
+    res.json({ ok: true, totalRows: result.totalRows, state: PREVIEW_ALL_STATE });
   } catch (err: any) {
     PREVIEW_ALL_STATE.running = false;
     console.error('[uber-routes] preview-all-ready dispatch failed:', err);
     res.status(500).json({ error: String(err?.message ?? err) });
   }
+}
+
+/** Trigger the existing preview-all-ready job from anywhere (including the
+ *  CSV ingest graph). Idempotent against concurrent invocations — returns
+ *  `alreadyRunning: true` if the previous job hasn't finished. */
+export async function triggerPreviewAllReady(): Promise<{
+  alreadyRunning: boolean;
+  totalRows:      number;
+}> {
+  if (PREVIEW_ALL_STATE.running) {
+    return { alreadyRunning: true, totalRows: PREVIEW_ALL_STATE.totalRows };
+  }
+  const { listLedger } = await import('./uber-ledger.js');
+  const readyRows = await listLedger({ state: 'ready' });
+  if (readyRows.length === 0) {
+    return { alreadyRunning: false, totalRows: 0 };
+  }
+  PREVIEW_ALL_STATE = {
+    running: true, startedAt: Date.now(), totalRows: readyRows.length, completed: 0, failed: 0, lastError: null, lastRow: null,
+  };
+  // Drive in background — caller does not await.
+  void (async () => {
+    const user = { userId: 'preview-all', userName: 'preview-all', userEmail: 'preview-all@cao.local' };
+    for (const row of readyRows) {
+      try {
+        await runPreviewOne({
+          locationCode:   row.locationCode,
+          payPeriodStart: row.payPeriodStart,
+          payPeriodEnd:   row.payPeriodEnd,
+          user,
+          source:         'operator',
+        });
+        PREVIEW_ALL_STATE.completed += 1;
+        PREVIEW_ALL_STATE.lastRow    = `${row.locationCode}:${row.payPeriodStart}`;
+      } catch (err: any) {
+        PREVIEW_ALL_STATE.failed += 1;
+        PREVIEW_ALL_STATE.lastError = String(err?.message ?? err);
+        console.warn(`[uber-routes] preview-all-ready row failed (${row.locationCode}:${row.payPeriodStart}):`, err);
+      }
+    }
+    PREVIEW_ALL_STATE.running = false;
+  })();
+  return { alreadyRunning: false, totalRows: readyRows.length };
 }
 
 function getPreviewAllReadyStatusHandler(_req: Request, res: Response): void {
