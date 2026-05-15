@@ -181,6 +181,17 @@ async function postCronHandler(req: Request, res: Response): Promise<void> {
     return;
   }
 
+  // Refresh ledger first so the cron is self-sufficient — ensures rows
+  // exist for last 4 Mon→Sun periods and promotes any expired expected
+  // rows to ready. Idempotent.
+  try {
+    const { populateUberLedger } = await import('./uber-ledger-seeder.js');
+    const popResult = await populateUberLedger({});
+    console.log(`[uber-routes] cron auto-populate: ${popResult.rowsEnsured} new, ${popResult.rowsPromoted} promoted`);
+  } catch (err) {
+    console.warn(`[uber-routes] cron auto-populate failed (non-fatal): ${String(err)}`);
+  }
+
   const period = computeLastCompletedPayPeriod();
   // Pull every locationCode from cao_store_mapping. If empty, nothing to do.
   const col   = await storeMappingCol();
@@ -270,7 +281,14 @@ async function getRecentHandler(_req: Request, res: Response): Promise<void> {
 // ═══════════════════════════════════════════════════════════════════════════
 
 async function getLedgerHandler(_req: Request, res: Response): Promise<void> {
-  const { getLedgerBoard } = await import('./uber-ledger.js');
+  const { getLedgerBoard, promoteExpiredToReady } = await import('./uber-ledger.js');
+  // Cheap auto-promote on every dashboard load: any `expected` row whose
+  // settlement date has passed becomes `ready`. Idempotent — only updates
+  // rows that actually need to move. Means the dashboard always reflects
+  // current truth without requiring the operator to click Refresh first.
+  try { await promoteExpiredToReady(); } catch (err) {
+    console.warn(`[uber-routes] auto-promote on GET /ledger failed (non-fatal): ${String(err)}`);
+  }
   const board = await getLedgerBoard();
   // Order matters in the UI — operator-attention states first.
   res.json({
@@ -297,6 +315,25 @@ async function getLedgerHandler(_req: Request, res: Response): Promise<void> {
 /** The morning button: run every `ready` row in the ledger. */
 async function postRunReadyHandler(req: Request, res: Response): Promise<void> {
   const { listLedger } = await import('./uber-ledger.js');
+  const { populateUberLedger } = await import('./uber-ledger-seeder.js');
+
+  // One-button semantics — populate + promote BEFORE reading ready rows.
+  // This is what makes the "Run All Ready" button a complete operation
+  // even if the ledger hasn't been refreshed today. populateUberLedger
+  // is idempotent: ensures rows exist for last N weeks × every mapped
+  // location, then promotes any expired `expected` rows to `ready`.
+  // Cost: ~32 Mongo findOnes for 8 locations × 4 weeks; most no-op after
+  // the first run of the day.
+  try {
+    const popResult = await populateUberLedger({});
+    console.log(`[uber-routes] run-ready auto-populate: ${popResult.rowsEnsured} new, ${popResult.rowsPromoted} promoted`);
+  } catch (err) {
+    // Populate failing shouldn't block already-ready rows from running.
+    // Log and continue — the ready set we're about to read is still valid
+    // for whatever's already in the ledger.
+    console.warn(`[uber-routes] auto-populate on run-ready failed (non-fatal): ${String(err)}`);
+  }
+
   const readyRows = await listLedger({ state: 'ready', limit: 100 });
   if (readyRows.length === 0) {
     res.json({ runs: [], message: 'No ledger rows in `ready` state. Either nothing has settled yet or everything is already approved/escalated. POST /api/uber-reconciliation/admin/populate-ledger to refresh.' });
