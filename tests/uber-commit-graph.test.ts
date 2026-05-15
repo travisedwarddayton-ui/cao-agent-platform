@@ -22,6 +22,15 @@ vi.mock('../src/reconciliation/uber-ledger.js', () => ({
   transitionLedger:              vi.fn().mockResolvedValue({ ok: true, row: { _id: 'x', state: 'running' } }),
   getLedgerRow:                  vi.fn().mockResolvedValue(null),   // default: no row → gate proceeds
 }));
+vi.mock('../src/reconciliation/uber-r365-bd-cache.js', () => ({
+  // Default: no cache, no existing BD found → gate_existing_bd_in_r365 proceeds.
+  readR365BdCache:        vi.fn().mockResolvedValue({ scannedAt: new Date(), ageMs: 0, fresh: true, bds: [] }),
+  findExistingBdForPeriod: vi.fn().mockResolvedValue(null),
+  writeR365BdCache:        vi.fn().mockResolvedValue(undefined),
+  invalidateR365BdCache:   vi.fn().mockResolvedValue(undefined),
+  enrichRowsWithExistingBd: vi.fn(async (rows: any[]) => rows.map(r => ({ ...r, existingBdInR365: null }))),
+  R365_BD_CACHE_TTL_MS:    600_000,
+}));
 
 import {
   runUberCommitGraph,
@@ -46,6 +55,7 @@ import {
   getUberReconHistory,
 } from '../src/reconciliation/uber-audit-store.js';
 import { getLedgerRow } from '../src/reconciliation/uber-ledger.js';
+import { findExistingBdForPeriod, readR365BdCache } from '../src/reconciliation/uber-r365-bd-cache.js';
 import type { NodeEvent, StoreTriple } from '../src/reconciliation/uber-commit-types.js';
 import type { ScreenshotSink } from '../src/reconciliation/vision-approve-agent.js';
 
@@ -112,15 +122,17 @@ describe('runUberCommitGraph — Quail Roost canonical happy path', () => {
     const completeCall = vi.mocked(completeUberReconAttempt).mock.calls[0][1];
     expect(completeCall.status).toBe('approved');
     expect(completeCall.outcome).toBe('approved');
-    // Node trace — 17 nodes (gate_ledger_state added 2026-05-15 to refuse
-    // re-runs against already-approved or in-flight rows; r365_login
-    // added 2026-05-15 to drive the R365 cred-login from inside the graph).
+    // Node trace — 18 nodes. Additions 2026-05-15:
+    //   - gate_ledger_state           (refuse re-run vs already-approved/in-flight)
+    //   - r365_login                  (drive R365 cred-login from inside the graph)
+    //   - gate_existing_bd_in_r365    (R-UBER-7 invariant — check R365 itself)
     const nodeIds = events.filter(e => e.eventType === 'started').map(e => e.nodeId);
     expect(nodeIds).toEqual([
       'resolve_triple',
       'gate_ledger_state',
       'gate_period_boundary',
       'r365_login',
+      'gate_existing_bd_in_r365',
       'fetch_uber_payout',
       'open_bd_and_fetch_undeposited',
       'compute_plan_estimate',
@@ -925,5 +937,90 @@ describe('runUberCommitGraph — CSV-ledger payout source', () => {
     expect(result.outcome).toBe('refused');
     expect(result.reasonCode).toBe('uem_breakdown_inconsistent');
     expect(result.reason).toContain('(CSV source)');
+  });
+});
+
+// ─── gate_existing_bd_in_r365 (R-UBER-7 closure) ────────────────────────
+
+describe('runUberCommitGraph — gate_existing_bd_in_r365', () => {
+  it('refuses with bd_already_posted_in_r365 when cache shows an Approved BD for this (location, settlement-date)', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:                    '21 - Quail Roost:2026-05-04',
+      locationCode:           '21 - Quail Roost',
+      payPeriodStart:         '2026-05-04',
+      payPeriodEnd:           '2026-05-10',
+      expectedSettlementDate: '2026-05-12',
+      state:                  'ready',
+      attemptCount:           0,
+    } as any);
+    vi.mocked(findExistingBdForPeriod).mockResolvedValue({
+      bdNumber:        'BD072305',
+      locationCode:    '21 - Quail Roost',
+      settlementDate:  '2026-05-12',
+      depositTotal:    1718.87,
+      checkingAccount: '14033 - Quail Roost -1813',
+      status:          'Approved',
+      observedAt:      new Date('2026-05-15T12:00:00Z'),
+    });
+
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('bd_already_posted_in_r365');
+    expect(result.reason).toContain('BD072305');
+    expect(result.reason).toContain('1718.87');
+    expect(result.reason).toContain('R-UBER-7');
+  });
+
+  it('proceeds when cache has an Unapproved BD (draft — warn, do not block)', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      locationCode:           '21 - Quail Roost',
+      payPeriodStart:         '2026-05-04',
+      payPeriodEnd:           '2026-05-10',
+      expectedSettlementDate: '2026-05-12',
+      state:                  'ready',
+    } as any);
+    vi.mocked(findExistingBdForPeriod).mockResolvedValue({
+      bdNumber:        'BD-DRAFT',
+      locationCode:    '21 - Quail Roost',
+      settlementDate:  '2026-05-12',
+      depositTotal:    0,
+      checkingAccount: '14033 - Quail Roost -1813',
+      status:          'Unapproved',         // ← draft, not posted
+      observedAt:      new Date(),
+    });
+    const result = await runUberCommitGraph(baseInput());
+    // Unapproved BD is a warning, not a refusal — runs through to 'approved'
+    // via the simulated drivers.
+    expect(result.outcome).toBe('approved');
+  });
+
+  it('proceeds when cache is empty', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      locationCode:           '21 - Quail Roost',
+      payPeriodStart:         '2026-05-04',
+      expectedSettlementDate: '2026-05-12',
+      state:                  'ready',
+    } as any);
+    vi.mocked(findExistingBdForPeriod).mockResolvedValue(null);
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('approved');
+  });
+
+  it('proceeds (skipped) when ledger row has no settlement date — cache can\'t be queried', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      locationCode:           '21 - Quail Roost',
+      payPeriodStart:         '2026-05-04',
+      expectedSettlementDate: null,           // ← missing
+      state:                  'ready',
+    } as any);
+    const events: NodeEvent[] = [];
+    const result = await runUberCommitGraph(baseInput({ onNodeEvent: e => events.push(e) }));
+    expect(result.outcome).toBe('approved');
+    // Find the TERMINAL event for the gate (started is always first; we
+    // care about whether it ended in skipped or completed — both proceed).
+    const gateEvents = events.filter(e => e.nodeId === 'gate_existing_bd_in_r365');
+    const terminal   = gateEvents[gateEvents.length - 1];
+    expect(terminal).toBeDefined();
+    expect(['skipped', 'completed']).toContain(terminal.eventType);
   });
 });
