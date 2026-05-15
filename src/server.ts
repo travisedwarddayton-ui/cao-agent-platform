@@ -1652,6 +1652,40 @@ function requireSessionUser(
   });
 }
 
+/** Either an authenticated session OR a valid CAO Uber Bridge bearer token.
+ *  Used on routes the Chrome extension calls from chrome-extension:// origin
+ *  where SameSite=Lax session cookies don't attach. Maps the verified token
+ *  to a `session.user`-shaped object so downstream handlers don't need to
+ *  branch on auth source. */
+async function requireSessionOrBearer(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+): Promise<void> {
+  if (req.session.user) { next(); return; }
+  const header = req.get('Authorization') || '';
+  const match = header.match(/^Bearer (.+)$/);
+  if (!match) {
+    res.status(401).json({ detail: 'Authentication required (session cookie or Authorization: Bearer …).' });
+    return;
+  }
+  try {
+    const { verifyExtensionToken } = await import('./auth/extension-token.js');
+    const result = await verifyExtensionToken(match[1].trim());
+    if (!result) {
+      res.status(401).json({ detail: 'Invalid or revoked bearer token.' });
+      return;
+    }
+    // Inject a session.user-shaped view so existing handlers Just Work.
+    (req as any).session = (req as any).session || {};
+    (req as any).session.user = { userId: result.userId, name: result.userEmail, email: result.userEmail };
+    next();
+  } catch (err: any) {
+    console.error('[requireSessionOrBearer]', err);
+    res.status(500).json({ detail: 'Auth check failed' });
+  }
+}
+
 // ── Sportsbook Compliance — read-only API for the tile + agent ──────────────
 // All compliance reads require a logged-in human. The hourly poller runs
 // in-process and does not need a request to fire; the /refresh route is a
@@ -4079,7 +4113,44 @@ app.post('/api/r365/level0', requireAuth, async (req, res) => {
 
 // Uber Eats → R365 reconciliation routes (operator button + cron + SSE stream).
 // Mounted before the catch-all so the SPA fallback can't intercept them.
-registerUberRoutes(app, { requireSessionUser });
+registerUberRoutes(app, { requireSessionUser, requireSessionOrBearer });
+
+// ── CAO Uber Bridge extension — bearer token CRUD ─────────────────────────
+// The dashboard mints a long-lived bearer token here; the operator pastes
+// it into the Chrome extension's options. Token uploads go through
+// /api/uber-reconciliation/storage-state/upload using requireSessionOrBearer.
+app.get('/api/me/extension-token', requireSessionUser, async (req, res) => {
+  try {
+    const { getExtensionTokenStatus } = await import('./auth/extension-token.js');
+    const user = req.session.user!;
+    const status = await getExtensionTokenStatus(user.userId);
+    res.json(status);
+  } catch (err: any) {
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+});
+app.post('/api/me/extension-token', requireSessionUser, async (req, res) => {
+  try {
+    const { mintExtensionToken } = await import('./auth/extension-token.js');
+    const user = req.session.user!;
+    const out  = await mintExtensionToken({ userId: user.userId, userEmail: user.email ?? user.userId });
+    // Return the RAW token exactly once. Subsequent GETs only return the
+    // prefix; this is by design (it's the only time the operator can copy it).
+    res.json({ token: out.token, status: out.status });
+  } catch (err: any) {
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+});
+app.delete('/api/me/extension-token', requireSessionUser, async (req, res) => {
+  try {
+    const { revokeExtensionToken } = await import('./auth/extension-token.js');
+    const user = req.session.user!;
+    await revokeExtensionToken(user.userId);
+    res.json({ ok: true });
+  } catch (err: any) {
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+});
 
 // Catch-all
 app.get('*', (req, res) => {

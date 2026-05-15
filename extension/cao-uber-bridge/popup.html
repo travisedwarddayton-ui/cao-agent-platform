@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>CAO Uber Bridge</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 16px 18px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #1a1a24;
+      color: #f1f5f9;
+      font-size: 13px;
+    }
+    h1 {
+      font-size: 0.86rem;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      opacity: 0.55;
+      margin: 0 0 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .status {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.07);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      min-height: 38px;
+    }
+    .status .ok    { color: #00b894; }
+    .status .err   { color: #ff6b6b; }
+    .status .muted { opacity: 0.55; }
+    button {
+      width: 100%;
+      background: #00b894;
+      color: #0c0f14;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 0.86rem;
+      font-weight: 800;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .secondary {
+      background: rgba(255,255,255,0.06);
+      color: #f1f5f9;
+      margin-top: 8px;
+    }
+    a {
+      color: #7fa9ff;
+      text-decoration: none;
+      font-size: 0.74rem;
+    }
+    .footer {
+      margin-top: 14px;
+      font-size: 0.7rem;
+      opacity: 0.5;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>🥡 CAO Uber Bridge</h1>
+  <div id="status" class="status muted">Loading…</div>
+  <button id="sync-btn">Sync to CAO</button>
+  <button id="open-uem" class="secondary">Open Uber Eats Manager</button>
+  <div class="footer">
+    <a href="#" id="open-options">Options</a>
+    <a href="#" id="open-dashboard">Open dashboard ↗</a>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
