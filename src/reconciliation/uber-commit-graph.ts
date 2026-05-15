@@ -69,6 +69,7 @@ import {
   recordUberReconAttempt,
   completeUberReconAttempt,
   getRecentLocationResiduals,
+  getUberReconHistory,
 } from './uber-audit-store.js';
 import {
   transitionLedger,
@@ -162,10 +163,23 @@ async function resolveTriple(s: State): Promise<Partial<State>> {
 // ─── Node 1.5: gate_ledger_state ───────────────────────────────────────────
 //
 // Read the ledger row for (location, period) BEFORE any external system is
-// touched. Refuse on states that would create duplicate work:
+// touched. The job is to refuse anything that would create duplicate work
+// in R365. Three independent checks — any one is a hard refusal:
 //
-//   approved  → `already_approved`  — would create a duplicate R365 BD
-//   running   → `concurrent_run`    — another graph invocation is in flight
+//   1. row.state === 'approved'      → would create a duplicate R365 BD
+//   2. row.state === 'running'       → another graph invocation is in flight
+//   3. row.bdNumber !== null         → R365 BD already exists for this row,
+//                                       even if the ledger state didn't
+//                                       successfully write back (catches
+//                                       partial-failure where approve
+//                                       succeeded but the post-approve
+//                                       ledger write crashed)
+//   4. audit history has any         → defence-in-depth: the recon-audit
+//      outcome='approved' attempt      collection is an independent record
+//                                       of every prior successful approve.
+//                                       If THAT says we've already synched
+//                                       this (location, period), refuse —
+//                                       even if the ledger row got reset.
 //
 // Pass through on states that are legitimately re-runnable:
 //
@@ -183,9 +197,21 @@ async function resolveTriple(s: State): Promise<Partial<State>> {
 async function gateLedgerState(s: State): Promise<Partial<State>> {
   emit(s, { nodeId: 'gate_ledger_state', eventType: 'started' });
   const row = await getLedgerRow(s.locationCode, s.payPeriodStart);
+
+  // (4) Audit-collection check — independent of the ledger row. If the
+  // recon-audit table has any prior approved attempt for this (location,
+  // period), the transaction has already been synched to R365. Refuse.
+  // Read FIRST so a corrupted/missing ledger row still hits this guard.
+  const history = await getUberReconHistory(s.locationCode, s.payPeriodStart).catch(() => []);
+  const priorApproved = history.find(h => h.outcome === 'approved');
+  if (priorApproved) {
+    return fail('already_synced_per_audit',
+      `Ledger row ${s.locationCode}:${s.payPeriodStart} has a prior approved reconciliation in the audit log (eventId=${priorApproved._id}, BD=${priorApproved.r365Bd?.bdNumber ?? '?'}, approvedAt=${priorApproved.completedAt?.toISOString?.() ?? '?'}). Refusing to re-sync — would create a duplicate R365 BD. To force a re-run, operator must manually mark the audit entry void.`);
+  }
+
   if (!row) {
     // No row yet — graph will create it in audit_pending. Proceed.
-    emit(s, { nodeId: 'gate_ledger_state', eventType: 'completed', details: { ledgerState: '(none)' } });
+    emit(s, { nodeId: 'gate_ledger_state', eventType: 'completed', details: { ledgerState: '(none)', historyAttempts: history.length } });
     return {};
   }
   if (row.state === 'approved') {
@@ -196,8 +222,18 @@ async function gateLedgerState(s: State): Promise<Partial<State>> {
     return fail('concurrent_run',
       `Ledger row ${s.locationCode}:${s.payPeriodStart} is already in 'running' state (lastRunId=${row.lastRunId}, started ${row.lastRunStartedAt}). Another graph invocation is in flight — refusing to proceed to avoid duplicate work.`);
   }
+  // (3) bdNumber set even though state isn't 'approved' — partial-failure
+  // case where R365 saw an Approve but our post-approve ledger writeback
+  // crashed. The BD exists in R365 regardless of what our ledger thinks.
+  if (row.bdNumber) {
+    return fail('bd_already_exists',
+      `Ledger row ${s.locationCode}:${s.payPeriodStart} carries bdNumber=${row.bdNumber} but state=${row.state} (partial-failure indicator: previous approve reached R365 but our post-approve writeback crashed). Refusing to re-run — would create duplicate R365 BD. Operator must inspect R365 directly and either complete the writeback or unapprove the BD before retrying.`);
+  }
   // expected | ready | escalated | failed — all legitimately re-runnable.
-  emit(s, { nodeId: 'gate_ledger_state', eventType: 'completed', details: { ledgerState: row.state, attemptCount: row.attemptCount } });
+  emit(s, {
+    nodeId: 'gate_ledger_state', eventType: 'completed',
+    details: { ledgerState: row.state, attemptCount: row.attemptCount, historyAttempts: history.length },
+  });
   return {};
 }
 
