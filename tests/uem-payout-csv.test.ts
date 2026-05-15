@@ -7,7 +7,10 @@
 
 import { describe, it, expect } from 'vitest';
 import { existsSync, readFileSync } from 'fs';
-import { parseUemPayoutCsv } from '../src/reconciliation/uem-payout-csv.js';
+import {
+  parseUemPayoutCsv,
+  validateUemPayoutCsvHeader,
+} from '../src/reconciliation/uem-payout-csv.js';
 
 // ─── Synthetic fixtures ─────────────────────────────────────────────────
 
@@ -214,5 +217,50 @@ describe.skipIf(!existsSync(REAL_FILE))('parseUemPayoutCsv — real CSV', () => 
       + g.payout.marketing
       + g.payout.marketplaceFacilitatorTax;
     expect(reconstructed).toBeCloseTo(g.payout.totalPayout, 2);
+  });
+});
+
+// ─── Header schema validator ─────────────────────────────────────────────
+
+describe('validateUemPayoutCsvHeader', () => {
+  it('accepts a real UEM payout export header', () => {
+    const csv = csvFile([row()]);
+    const v   = validateUemPayoutCsvHeader(csv);
+    expect(v.ok).toBe(true);
+    expect(v.missingColumns).toEqual([]);
+    expect(v.appearsToBeUem).toBe(true);
+  });
+
+  it('accepts the header even with a BOM prefix', () => {
+    // csvFile() already adds a BOM. Verify explicitly.
+    const csv = `﻿${HEADER}\n${row()}\n`;
+    expect(validateUemPayoutCsvHeader(csv).ok).toBe(true);
+  });
+
+  it('accepts CRLF line endings', () => {
+    const csv = `${HEADER}\r\n${row()}\r\n`;
+    expect(validateUemPayoutCsvHeader(csv).ok).toBe(true);
+  });
+
+  it('rejects a completely unrelated CSV (Customer export, etc.)', () => {
+    const csv = `Name,Email,Status\nAlice,a@x,active\n`;
+    const v   = validateUemPayoutCsvHeader(csv);
+    expect(v.ok).toBe(false);
+    expect(v.appearsToBeUem).toBe(false);
+    expect(v.missingColumns.length).toBeGreaterThan(20);
+  });
+
+  it('rejects the UEM "inaccurate-orders" report (looks UEM-shaped but lacks fee columns)', () => {
+    const inaccurate = `Shop name,Order ID,Workflow ID,Order date,Customer name,Issue type,Refund amount\n` +
+                       `CAO Bakery & Cafe (Quail Roost),#X,uuid,11/05/2026,Test,Missing items,5.00\n`;
+    const v = validateUemPayoutCsvHeader(inaccurate);
+    expect(v.ok).toBe(false);
+    expect(v.missingColumns).toContain('Total payout');
+    expect(v.missingColumns).toContain('Marketplace Fee');
+  });
+
+  it('rejects empty input', () => {
+    expect(validateUemPayoutCsvHeader('').ok).toBe(false);
+    expect(validateUemPayoutCsvHeader('   \n\n').ok).toBe(false);
   });
 });

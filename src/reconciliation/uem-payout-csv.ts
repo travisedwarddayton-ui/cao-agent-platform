@@ -118,6 +118,86 @@ const COL = {
   totalPayout:   'Total payout',
 } as const;
 
+// ─── Schema validation ────────────────────────────────────────────────────
+//
+// Before ANY parse / DB write, verify the file's header row matches the
+// UEM payout export shape. Catches the common mistake of dropping the
+// "inaccurate orders" report or a non-Uber CSV — both of which would
+// otherwise parse to zero groups (silent) or produce nonsense ledger
+// rows (catastrophic). All fields below appear in every UEM payout
+// export observed in production; missing any of them = not the right
+// file.
+
+const REQUIRED_COLUMNS: string[] = [
+  // Identity
+  COL.shop, COL.orderId, COL.workflowId, COL.orderDate, COL.payoutDate,
+  // Sales
+  COL.salesExcl, COL.taxSales, COL.salesIncl,
+  // NOE (order error adjustments)
+  COL.noeExcl, COL.taxNoe, COL.noeIncl,
+  // Promo / marketing
+  COL.offersIncl, COL.deliveryOffer, COL.offerRedemp, COL.bagFee,
+  COL.marketingAdj, COL.otherPay,
+  // Uber fees
+  COL.mktFee, COL.taxMktFee, COL.deliveryNet, COL.taxDelNet, COL.procFee,
+  COL.deliveryFee, COL.taxDelFee, COL.tips, COL.capital, COL.container,
+  // MFT (marketplace facilitator tax)
+  COL.mftAdj, COL.mft, COL.backupTax,
+  // Bottom line
+  COL.totalPayout,
+];
+
+export interface UemHeaderValidation {
+  ok:               boolean;
+  /** Columns from REQUIRED_COLUMNS that were NOT present in the header. */
+  missingColumns:   string[];
+  /** Headers actually observed in the file (after trim + BOM strip). */
+  observedColumns:  string[];
+  /** Cheap heuristic — file appears to be UEM-shaped (>50% of required
+   *  columns present). Used to distinguish "wrong UEM report" from
+   *  "totally unrelated CSV". */
+  appearsToBeUem:   boolean;
+}
+
+/**
+ * Validate that the supplied CSV body has a UEM payout export header row.
+ * Does NOT parse beyond the header line — fast, cheap, side-effect free.
+ *
+ * Returns ok=true only when every REQUIRED_COLUMNS entry is present. The
+ * graph refuses with `csv_wrong_columns` otherwise; the operator gets a
+ * list of missing columns so they know what report they actually dropped.
+ */
+export function validateUemPayoutCsvHeader(input: string): UemHeaderValidation {
+  // Strip BOM + take just the first non-empty line.
+  const stripped   = input.replace(/^﻿/, '');
+  const firstLine  = (stripped.split(/\r?\n/).find(line => line.trim() !== '') ?? '');
+  if (!firstLine) {
+    return { ok: false, missingColumns: REQUIRED_COLUMNS, observedColumns: [], appearsToBeUem: false };
+  }
+  // Parse only the header row through csv-parse so quoted commas + the
+  // trailing-space-in-"Total payout " quirk are handled the same way the
+  // real parser will handle them.
+  let observedColumns: string[];
+  try {
+    const headerRecords = csvParse(firstLine, {
+      columns:           false,
+      bom:               true,
+      skip_empty_lines:  true,
+      relax_column_count:true,
+      trim:              true,
+      to_line:           1,
+    }) as string[][];
+    observedColumns = headerRecords[0] ?? [];
+  } catch {
+    return { ok: false, missingColumns: REQUIRED_COLUMNS, observedColumns: [], appearsToBeUem: false };
+  }
+  const present       = new Set(observedColumns.map(c => c.trim()));
+  const missing       = REQUIRED_COLUMNS.filter(c => !present.has(c));
+  const matchedCount  = REQUIRED_COLUMNS.length - missing.length;
+  const appearsToBeUem = matchedCount >= Math.ceil(REQUIRED_COLUMNS.length / 2);
+  return { ok: missing.length === 0, missingColumns: missing, observedColumns, appearsToBeUem };
+}
+
 // ─── Public API ──────────────────────────────────────────────────────────
 
 export function parseUemPayoutCsv(input: string | Buffer): ParseUemPayoutCsvResult {
