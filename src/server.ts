@@ -83,9 +83,11 @@ process.on('unhandledRejection', (reason: any) => {
   console.error('[unhandledRejection] Non-fatal:', reason?.message ?? reason);
 });
 
-// Middleware. 2 MB limit (default is 100 KB) because the UEM storage-state
-// upload + some compliance evidence uploads exceed the default.
-app.use(express.json({ limit: '2mb' }));
+// Middleware. 15 MB limit (default is 100 KB). Needs to accommodate:
+//   - UEM storage-state upload (small, < 100 KB but past the default)
+//   - Some compliance evidence uploads (a few MB)
+//   - UEM payout CSV uploads (~1-3 MB per pay period × multiple weeks)
+app.use(express.json({ limit: '15mb' }));
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://cao:REDACTED_NEO4J_PASSWORD@localhost:27018/cao_platform?authSource=admin';
 
 const _mongoStore = MongoStore.create({

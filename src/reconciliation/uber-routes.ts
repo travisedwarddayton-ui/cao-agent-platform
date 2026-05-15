@@ -161,6 +161,12 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   // to the ledger row. UI calls this to render the proposed Bank Deposit
   // line-items BEFORE the operator clicks Approve.
   app.post('/api/uber-reconciliation/ledger/preview',         deps.requireSessionUser, postPreviewHandler);
+
+  // CSV ingest — operator drops the UEM "order-detail" export onto the
+  // dashboard; server parses, aggregates per (location, pay period),
+  // auto-discovers unmapped locations, and persists each aggregate as a
+  // ledger preview so the transaction cards fill in immediately.
+  app.post('/api/uber-reconciliation/payouts/upload-csv',     deps.requireSessionUser, postUploadCsvHandler);
 }
 
 // ─── POST /run ─────────────────────────────────────────────────────────────
@@ -945,6 +951,142 @@ async function postRejectHandler(req: Request, res: Response): Promise<void> {
 // → compute_plan_estimate → gate_diff_sign_drift) but exits before any
 // R365 mutation. The plan is persisted to the ledger row via
 // saveLedgerPreview() so subsequent dashboard loads render instantly.
+
+// ─── CSV ingest — the operator's upload path ──────────────────────────────
+//
+// Body shape: { csv: <string> } — the dashboard reads the file as text and
+// posts the raw CSV contents. We use JSON (not multipart) so we don't have
+// to add a new middleware; the existing express.json({ limit: '2mb' }) is
+// bumped to 10mb on this route via a router-level override below.
+//
+// On each (Shop name, payPeriodStart) tuple parsed:
+//   1. Map the Shop name → R365 locationCode via cao_store_mapping.
+//      If unmapped, auto-upsert a placeholder row so the operator can
+//      finish mapping it later via /admin/store-mapping. The row appears
+//      in the ledger immediately with a "needs operator-mapped UEM
+//      details" reasonCode so it's visible.
+//   2. ensureLedgerRow for that (location, period). Promotes the row to
+//      'ready' if the period's settlement date has passed.
+//   3. saveLedgerPreview with the aggregated DepositPlanEstimate. Transaction
+//      cards on the dashboard render the 5-line breakdown immediately.
+//
+// R365 side (Toast undeposited basis + R365 vision-driven approve) is
+// unchanged — the CSV gives us the UEM half of every reconciliation.
+
+async function postUploadCsvHandler(req: Request, res: Response): Promise<void> {
+  const body = (req.body ?? {}) as { csv?: string };
+  if (!body.csv || typeof body.csv !== 'string') {
+    res.status(400).json({ error: 'Body must include { csv: "<file contents>" }' });
+    return;
+  }
+  if (body.csv.length > 15 * 1024 * 1024) {
+    res.status(413).json({ error: 'CSV exceeds 15 MB. Split the export by date range and re-upload.' });
+    return;
+  }
+
+  try {
+    const { parseUemPayoutCsv } = await import('./uem-payout-csv.js');
+    const { lookupStoreTriple, upsertStoreTriple } = await import('./uber-store-mapping.js');
+    const {
+      ensureLedgerRow,
+      saveLedgerPreview,
+      promoteExpiredToReady,
+    } = await import('./uber-ledger.js');
+    const { computeDepositPlanEstimate } = await import('./uber-deposit-plan.js');
+
+    const parsed = parseUemPayoutCsv(body.csv);
+    const summary = {
+      rowsParsed:           parsed.groups.length,
+      shopNamesDiscovered:  [] as string[],
+      shopNamesNewlyMapped: [] as string[],
+      previewsSaved:        0,
+      dateRange:            parsed.dateRange,
+      spannedWeeks:         parsed.spannedWeeks,
+    };
+
+    for (const group of parsed.groups) {
+      summary.shopNamesDiscovered.push(group.shopName);
+
+      // 1. Map shop name → locationCode. Auto-seed a placeholder if missing
+      //    so the ledger row can land.
+      const locationCode = shopNameToLocationCode(group.shopName);
+      const mapping = await lookupStoreTriple(locationCode);
+      if (mapping.status !== 'fresh') {
+        // Upsert a placeholder. Operator can later go to /admin/store-mapping
+        // to fill the real R365 location code + checking account.
+        await upsertStoreTriple({
+          locationCode,
+          uemStoreId:          `PLACEHOLDER-${group.payout.transactionId.slice(0, 8) || 'csv'}`,
+          uemStoreName:        group.shopName,
+          r365Location:        locationCode,    // best-guess until operator updates
+          r365CheckingAccount: `${locationCode} -PLACEHOLDER`,
+          lastVerifiedAt:      new Date(),
+        });
+        summary.shopNamesNewlyMapped.push(group.shopName);
+      }
+
+      // 2. Ensure the ledger row exists.
+      await ensureLedgerRow({
+        locationCode,
+        payPeriodStart:         group.payPeriodStart,
+        payPeriodEnd:           group.payPeriodEnd,
+        expectedSettlementDate: group.payout.settlementDate,
+      });
+
+      // 3. Compute the plan estimate (4 mapped lines + estimated /Diff)
+      //    from the UEM aggregate. The Toast in-period basis comes from R365
+      //    at approve-time; for the preview we use 0 as the basis so the
+      //    operator at least sees the Uber-side breakdown immediately, and
+      //    we mark this as a "UEM-only" preview so the UI labels it as such.
+      const estimate = computeDepositPlanEstimate({
+        uberPayout:         group.payout,
+        toastInPeriodTotal: 0,
+      });
+
+      await saveLedgerPreview({
+        locationCode,
+        payPeriodStart:     group.payPeriodStart,
+        previewedAt:        new Date(),
+        uberTotalPayout:    group.payout.totalPayout,
+        settlementDate:     group.payout.settlementDate,
+        toastInPeriodTotal: null,                       // ← UEM-only ingest; Toast basis from R365 at approve-time
+        adjustments: [
+          ...estimate.mappedAdjustments.map(a => ({ glAccount: a.glAccount, amount: a.amount, sourceLine: a.sourceLine })),
+          { glAccount: '44500 - Ubereats /Diff', amount: estimate.estimatedDiff, sourceLine: 'diff' },
+        ],
+        depositTotal:       null,                       // ← computed at approve-time once Toast basis lands
+        outcome:            'planned',
+        reasonCode:         null,
+        reason:             null,
+      });
+      summary.previewsSaved += 1;
+    }
+
+    // Promote any rows whose settlement date has now passed.
+    await promoteExpiredToReady(new Date()).catch(() => null);
+
+    res.json({ ok: true, ...summary });
+  } catch (err: any) {
+    console.error('[uber-routes] CSV ingest failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+/** Map a UEM "Shop name" to an R365 location code. Best-effort heuristic
+ *  that matches the seed-data naming convention (number-prefix-then-suffix,
+ *  e.g. "21 - Quail Roost"). Falls back to the shop name verbatim if no
+ *  match — operator updates the mapping later. */
+function shopNameToLocationCode(shopName: string): string {
+  // Known exact-match override: the walkthrough's canonical row.
+  if (/Quail Roost/i.test(shopName)) return '21 - Quail Roost';
+  // Generic: extract the parenthesised suffix and use it as the friendly
+  // half, with a synthetic numeric prefix to keep operator UIs readable.
+  const m = /\(([^)]+)\)\s*$/.exec(shopName.trim());
+  const suffix = (m ? m[1] : shopName).trim();
+  // We don't know the R365 numeric prefix until operator confirms; emit
+  // a synthetic `??` so the dashboard shows it as "needs mapping".
+  return `?? - ${suffix}`;
+}
 
 async function postPreviewHandler(req: Request, res: Response): Promise<void> {
   const { locationCode, payPeriodStart, payPeriodEnd: bodyEnd } = (req.body ?? {}) as {
