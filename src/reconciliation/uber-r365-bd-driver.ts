@@ -29,6 +29,7 @@ import type {
   UndepositedRow,
 } from './uber-commit-types.js';
 import type { ScreenshotSink } from './vision-approve-agent.js';
+import { r365Login, dismissBlockingModals } from './dss-workflow.js';
 
 // ─── Port ──────────────────────────────────────────────────────────────────
 
@@ -256,11 +257,31 @@ export interface PlaywrightVisionR365BdDriverOptions {
 }
 
 export class PlaywrightVisionR365BdDriver implements R365BdDriver {
+  /** Tracks whether this driver instance has already logged the page into
+   *  R365. The same `page` may be reused for multiple openBankDepositForm
+   *  calls (one per location in a sequential sweep) so we only pay the
+   *  login cost once. */
+  private loggedIn = false;
+
   constructor(private readonly opts: PlaywrightVisionR365BdDriverOptions) {}
 
   async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
     const { page } = this.opts;
     logStep('openBankDepositForm', `start (location=${locationCode})`);
+
+    // Reuse the DSS-side login helper. R365's session cookie persists for
+    // the lifetime of the browser context, so logging in once per driver
+    // instance is sufficient even across multiple BD forms.
+    if (!this.loggedIn) {
+      try {
+        await r365Login(page);
+        this.loggedIn = true;
+        logStep('openBankDepositForm', 'r365 logged in');
+      } catch (err: any) {
+        throw new R365BdDriverError('r365_form_load_failed',
+          `r365Login failed: ${err?.message ?? err}`);
+      }
+    }
     // Carlos's SOP (2026-05-14 docx): "From the home screen, click create →
     // Under the banking tab, go to Deposit". We try multiple selector
     // variants for each step before giving up — Kendo / R365 UIs ship
@@ -312,6 +333,16 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
         waitUntil: 'commit',
         timeout:   60_000,
       });
+    }
+
+    // Dismiss any R365 modal that materialised during nav — "session
+    // expiring", "release notes", "Action required" etc. Reuses the DSS-side
+    // helper which iterates the known dismiss patterns + Escape fallback.
+    try {
+      const dismissed = await dismissBlockingModals(page);
+      if (dismissed.length > 0) logStep('openBankDepositForm', `dismissed modals: ${dismissed.join(', ')}`);
+    } catch (err) {
+      logStep('openBankDepositForm', `dismissBlockingModals threw (non-fatal): ${String(err)}`);
     }
     // The form title renders as "Bank Deposit - BD072305" once minted.
     // Try multiple title selectors before failing.
