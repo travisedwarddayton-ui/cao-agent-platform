@@ -257,6 +257,47 @@ async function gatePeriodBoundary(s: State): Promise<Partial<State>> {
 async function fetchUberPayout(s: State): Promise<Partial<State>> {
   emit(s, { nodeId: 'fetch_uber_payout', eventType: 'started' });
   if (!s.triple) return fail('triple_missing', 'fetch_uber_payout: triple unresolved');
+
+  // ─── CSV-derived path ─────────────────────────────────────────────
+  // If the ledger row carries a CSV-derived UberPayout (saved by the CSV
+  // ingest graph's save_previews node), use it directly. This bypasses
+  // the UemDriver entirely — the data is already canonical, and the
+  // CSV's per-order rows ARE the same payout statement UEM would surface
+  // via the vision agent. Required for Travis's reconciliation workflow
+  // where the operator drops the export and approves without a live UEM
+  // browser session.
+  //
+  // Fall-back to UemDriver when no CSV payload is on the row (e.g. rows
+  // pre-created by populateUberLedger before any CSV was ingested).
+  try {
+    const row = await getLedgerRow(s.locationCode, s.payPeriodStart);
+    const csvPayout = (row as any)?.previewUberPayoutRaw as UberPayout | null | undefined;
+    if (csvPayout && typeof csvPayout.totalPayout === 'number') {
+      // Same Σ(parts) sanity check as the UEM path — the CSV math has
+      // already been validated by the parser, but defending here makes
+      // the gate uniform regardless of source.
+      const sumOfParts = csvPayout.earnings + csvPayout.marketing + csvPayout.uberFees
+                         + csvPayout.netOrderErrorAdjustments + csvPayout.netTaxes;
+      if (Math.abs(sumOfParts - csvPayout.totalPayout) > 0.50) {
+        return fail('uem_breakdown_inconsistent',
+          `Σ(parts) = ${sumOfParts.toFixed(2)} ≠ totalPayout = ${csvPayout.totalPayout.toFixed(2)} (CSV source)`);
+      }
+      emit(s, {
+        nodeId: 'fetch_uber_payout', eventType: 'completed',
+        details: {
+          source:       'csv-ledger',
+          totalPayout:  csvPayout.totalPayout,
+          dailyDays:    csvPayout.dailyBreakdown?.length ?? null,
+        },
+      });
+      return { uberPayout: csvPayout };
+    }
+  } catch (err) {
+    // Ledger lookup failed — log + fall through to UEM driver path.
+    console.warn(`[uber-commit-graph] fetch_uber_payout: ledger lookup failed for ${s.locationCode}:${s.payPeriodStart}, falling back to UemDriver:`, err);
+  }
+
+  // ─── UEM-driver path (live or simulated) ──────────────────────────
   try {
     await s.uemDriver.selectStore({ storeId: s.triple.uemStoreId, storeName: s.triple.uemStoreName });
     await s.uemDriver.openPayoutsForPeriod({ startIso: s.payPeriodStart, endIso: s.payPeriodEnd });
@@ -269,8 +310,10 @@ async function fetchUberPayout(s: State): Promise<Partial<State>> {
       return fail('uem_breakdown_inconsistent',
         `Σ(parts) = ${sumOfParts.toFixed(2)} ≠ totalPayout = ${payout.totalPayout.toFixed(2)}`);
     }
-    emit(s, { nodeId: 'fetch_uber_payout', eventType: 'completed',
-              details: { totalPayout: payout.totalPayout, dailyDays: payout.dailyBreakdown?.length ?? null } });
+    emit(s, {
+      nodeId: 'fetch_uber_payout', eventType: 'completed',
+      details: { source: 'uem-driver', totalPayout: payout.totalPayout, dailyDays: payout.dailyBreakdown?.length ?? null },
+    });
     return { uberPayout: payout };
   } catch (err: any) {
     return fail(driverReasonCode(err), `fetch_uber_payout: ${err?.message ?? err}`);

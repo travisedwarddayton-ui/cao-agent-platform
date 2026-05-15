@@ -366,6 +366,11 @@ async function savePreviews(s: State): Promise<Partial<State>> {
         outcome:            'planned',
         reasonCode:         null,
         reason:             null,
+        // Capture the full UberPayout on the ledger row so the commit graph
+        // can read CSV-derived data in fetch_uber_payout instead of calling
+        // the UemDriver. This is what unblocks approval when the UEM live
+        // driver isn't configured.
+        uberPayoutRaw:      group.payout,
       });
       saved += 1;
     }

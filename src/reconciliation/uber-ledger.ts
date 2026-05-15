@@ -99,6 +99,13 @@ export interface UberLedgerRow {
   previewOutcome:         'planned' | 'refused' | 'escalated' | null;
   previewReasonCode:      string | null;
   previewReason:          string | null;
+  /** Full UberPayout object captured at CSV-ingest time. Lets the commit
+   *  graph's fetch_uber_payout node read from CSV-derived data instead
+   *  of re-fetching from UEM. Null when the row was populated by anything
+   *  other than CSV ingest (e.g. the populateUberLedger seeder, which
+   *  pre-creates rows BEFORE a payout has been observed). When null,
+   *  fetch_uber_payout falls back to the UemDriver. */
+  previewUberPayoutRaw?:  import('./uber-commit-types.js').UberPayout | null;
 
   createdAt:              Date;
   updatedAt:              Date;
@@ -350,6 +357,9 @@ export interface SaveLedgerPreviewInput {
   outcome:                'planned' | 'refused' | 'escalated';
   reasonCode:             string | null;
   reason:                 string | null;
+  /** Optional — full UberPayout object from CSV. Stored on the ledger so
+   *  the commit graph can read it back without re-fetching from UEM. */
+  uberPayoutRaw?:         import('./uber-commit-types.js').UberPayout | null;
 }
 
 export async function saveLedgerPreview(input: SaveLedgerPreviewInput): Promise<UberLedgerRow | null> {
@@ -368,6 +378,11 @@ export async function saveLedgerPreview(input: SaveLedgerPreviewInput): Promise<
         previewOutcome:            input.outcome,
         previewReasonCode:         input.reasonCode,
         previewReason:             input.reason,
+        // Capture the raw UberPayout when it's provided (CSV-ingest path).
+        // Use `undefined` to skip the set when the caller didn't pass it,
+        // so the existing UEM-driven preview-all-ready path doesn't clobber
+        // a previously-captured CSV payload with null.
+        ...(input.uberPayoutRaw !== undefined ? { previewUberPayoutRaw: input.uberPayoutRaw } : {}),
         updatedAt:                 new Date(),
       },
     },
