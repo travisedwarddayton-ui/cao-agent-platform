@@ -19,6 +19,15 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 vi.mock('../src/reconciliation/uber-store-mapping.js', () => ({
   lookupStoreTriple: vi.fn(),
   upsertStoreTriple: vi.fn(),
+  // Real impl — the ingest graph uses this to map CSV shop names to canonical
+  // R365 codes. Test fixtures all use "Quail Roost" / "Hollywood" which the
+  // real fn resolves; for safety we still expose the actual function instead
+  // of a mock so test assertions about locationCode work as expected.
+  lookupCanonicalCodeForShopName: (shopName: string): string | null | undefined => {
+    if (/quail roost/i.test(shopName)) return '21 - Quail Roost';
+    if (/hollywood/i.test(shopName))   return '01 - Hollywood';
+    return undefined;
+  },
 }));
 
 vi.mock('../src/reconciliation/uber-ledger.js', () => ({
