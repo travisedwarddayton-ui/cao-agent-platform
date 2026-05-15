@@ -324,6 +324,13 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     const { page } = this.opts;
     try {
       await r365Login(page);
+      // r365Login returns when the URL matches /react/** but R365's OIDC
+      // token roundtrip (identity → callback → tenant) may not have
+      // finished setting cookies yet. Wait for networkidle to give that
+      // a chance to complete; otherwise the next deep-link goto can
+      // bounce back to identity.restaurant365.com because the session
+      // cookie wasn't on the request.
+      await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
       this.loggedIn = true;
       logStep('login', 'r365 logged in');
     } catch (err: any) {
@@ -396,6 +403,31 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
         waitUntil: 'load',
         timeout:   60_000,
       });
+    }
+
+    // Self-heal: if R365 bounced us to the identity provider (the OIDC
+    // session-cookie race that the r365Login URL-wait doesn't catch),
+    // re-run login from scratch then retry the goto. The login function
+    // is idempotent against an already-authenticated page (it'll see
+    // /react/ immediately on the second pass).
+    let bouncedToLogin = /identity\.restaurant365\.com\/Account\/Login/i.test(page.url());
+    if (bouncedToLogin) {
+      logStep('openBankDepositForm', `bounced to identity provider — re-running login (url=${page.url().slice(0, 80)}…)`);
+      this.loggedIn = false;
+      await this.login();
+      // After login lands on /react/, wait for the OIDC token roundtrip
+      // to settle before the next goto.
+      await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
+      await page.goto('https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000', {
+        waitUntil: 'load',
+        timeout:   60_000,
+      });
+      bouncedToLogin = /identity\.restaurant365\.com\/Account\/Login/i.test(page.url());
+      if (bouncedToLogin) {
+        throw new R365BdDriverError('r365_form_load_failed',
+          `Bank Deposit form bounced to identity.restaurant365.com even after re-login. R365_USERNAME / R365_PASSWORD likely invalid, or the tenant rejected this account for BD scope. url=${page.url()}`);
+      }
+      logStep('openBankDepositForm', 're-login + retry succeeded');
     }
 
     // Dismiss any R365 modal that materialised during nav — "session
