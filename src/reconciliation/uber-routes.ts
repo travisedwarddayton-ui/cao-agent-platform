@@ -46,6 +46,12 @@ import {
   saveUemStorageState,
   deleteUemStorageState,
 } from './uber-uem-state-store.js';
+import {
+  startUemLogin,
+  continueUemLogin,
+  cancelUemLogin,
+  peekUemLogin,
+} from './uem-interactive-login.js';
 import { storeMappingCol } from './uber-store-mapping.js';
 import type { NodeEvent, UberReconResult } from './uber-commit-types.js';
 
@@ -121,12 +127,19 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   app.post('/api/uber-reconciliation/admin/populate-ledger', deps.requireSessionUser, postPopulateLedgerHandler);
   app.post('/api/uber-reconciliation/admin/smoke',          deps.requireSessionUser, postSmokeHandler);
 
-  // UEM storage-state — the "login" surface. Operator runs scripts/login-uem.ts
-  // on their laptop, then uploads the resulting JSON here. After a successful
-  // upload the ledger is auto-populated so the table is immediately useful.
-  app.get( '/api/uber-reconciliation/storage-state/status',   deps.requireSessionUser, getStorageStateStatusHandler);
-  app.post('/api/uber-reconciliation/storage-state/upload',   deps.requireSessionUser, postStorageStateUploadHandler);
+  // UEM storage-state — the "login" surface. Three flavors:
+  //  * Interactive login (preferred): operator types email/password in the
+  //    UI; server drives Playwright; 2FA + CAPTCHA pass through to UI.
+  //  * Direct upload (fallback for advanced operators): operator runs
+  //    scripts/login-uem.ts locally and uploads the resulting JSON.
+  // Both end up persisting the same Mongo doc.
+  app.get( '/api/uber-reconciliation/storage-state/status',     deps.requireSessionUser, getStorageStateStatusHandler);
+  app.post('/api/uber-reconciliation/storage-state/upload',     deps.requireSessionUser, postStorageStateUploadHandler);
   app.post('/api/uber-reconciliation/storage-state/disconnect', deps.requireSessionUser, postStorageStateDisconnectHandler);
+  app.post('/api/uber-reconciliation/storage-state/login-start',    deps.requireSessionUser, postLoginStartHandler);
+  app.post('/api/uber-reconciliation/storage-state/login-continue', deps.requireSessionUser, postLoginContinueHandler);
+  app.post('/api/uber-reconciliation/storage-state/login-cancel',   deps.requireSessionUser, postLoginCancelHandler);
+  app.get( '/api/uber-reconciliation/storage-state/login-peek',     deps.requireSessionUser, getLoginPeekHandler);
 
   // Operator reject — terminal-with-note transition off ready/escalated/failed.
   app.post('/api/uber-reconciliation/ledger/reject',          deps.requireSessionUser, postRejectHandler);
@@ -821,6 +834,68 @@ async function postStorageStateDisconnectHandler(_req: Request, res: Response): 
     console.error('[uber-routes] storage-state/disconnect failed:', err);
     res.status(500).json({ error: String(err?.message ?? err) });
   }
+}
+
+// ─── Interactive login (server-side Playwright) ───────────────────────────
+//
+// Replaces the operator-runs-CLI-and-uploads-JSON flow with a real login
+// form. Server launches a headless Playwright session, types the operator's
+// email + password, then returns whatever UEM requested next (2FA, CAPTCHA,
+// success, or terminal failure). The UI polls via /login-peek between user
+// inputs and submits each via /login-continue.
+
+async function postLoginStartHandler(req: Request, res: Response): Promise<void> {
+  const { email, password } = (req.body ?? {}) as { email?: string; password?: string };
+  if (!email || !password) {
+    res.status(400).json({ error: 'email and password are required' });
+    return;
+  }
+  try {
+    const snap = await startUemLogin({ email, password });
+    res.json(snap);
+  } catch (err: any) {
+    console.error('[uber-routes] login-start failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+async function postLoginContinueHandler(req: Request, res: Response): Promise<void> {
+  const { sessionId, code } = (req.body ?? {}) as { sessionId?: string; code?: string };
+  if (!sessionId || code === undefined) {
+    res.status(400).json({ error: 'sessionId and code are required' });
+    return;
+  }
+  try {
+    const snap = await continueUemLogin({ sessionId, code });
+    res.json(snap);
+  } catch (err: any) {
+    console.error('[uber-routes] login-continue failed:', err);
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
+async function postLoginCancelHandler(req: Request, res: Response): Promise<void> {
+  const { sessionId } = (req.body ?? {}) as { sessionId?: string };
+  if (!sessionId) {
+    res.status(400).json({ error: 'sessionId required' });
+    return;
+  }
+  await cancelUemLogin(sessionId);
+  res.json({ ok: true });
+}
+
+function getLoginPeekHandler(req: Request, res: Response): void {
+  const sessionId = String(req.query.sessionId || '');
+  if (!sessionId) {
+    res.status(400).json({ error: 'sessionId query param required' });
+    return;
+  }
+  const snap = peekUemLogin(sessionId);
+  if (!snap) {
+    res.status(404).json({ error: 'session not found or expired' });
+    return;
+  }
+  res.json(snap);
 }
 
 // ─── Operator reject ──────────────────────────────────────────────────────
