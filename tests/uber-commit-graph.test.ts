@@ -19,6 +19,7 @@ vi.mock('../src/reconciliation/uber-audit-store.js', () => ({
 vi.mock('../src/reconciliation/uber-ledger.js', () => ({
   ensureLedgerRow:               vi.fn().mockResolvedValue({ _id: 'x', state: 'expected' }),
   transitionLedger:              vi.fn().mockResolvedValue({ ok: true, row: { _id: 'x', state: 'running' } }),
+  getLedgerRow:                  vi.fn().mockResolvedValue(null),   // default: no row → gate proceeds
 }));
 
 import {
@@ -39,6 +40,7 @@ import {
   completeUberReconAttempt,
   getRecentLocationResiduals,
 } from '../src/reconciliation/uber-audit-store.js';
+import { getLedgerRow } from '../src/reconciliation/uber-ledger.js';
 import type { NodeEvent, StoreTriple } from '../src/reconciliation/uber-commit-types.js';
 import type { ScreenshotSink } from '../src/reconciliation/vision-approve-agent.js';
 
@@ -79,6 +81,8 @@ beforeEach(() => {
     .mockResolvedValue();
   // Default: no historical residuals → sign-check skips with insufficient_history.
   vi.mocked(getRecentLocationResiduals).mockReset().mockResolvedValue([]);
+  // Default: no ledger row exists → gate_ledger_state proceeds with '(none)'.
+  vi.mocked(getLedgerRow).mockReset().mockResolvedValue(null);
   delete process.env.UBER_DIFF_SIGN_HISTORY_N;
   delete process.env.UBER_DIFF_SIGN_MIN_MAGNITUDE;
 });
@@ -100,11 +104,12 @@ describe('runUberCommitGraph — Quail Roost canonical happy path', () => {
     const completeCall = vi.mocked(completeUberReconAttempt).mock.calls[0][1];
     expect(completeCall.status).toBe('approved');
     expect(completeCall.outcome).toBe('approved');
-    // Node trace — 15 nodes (soft cap dropped 2026-05-15; strict-zero on
-    // deposit total + sign-drift are the only gates).
+    // Node trace — 16 nodes (gate_ledger_state added 2026-05-15 to refuse
+    // re-runs against already-approved or in-flight rows).
     const nodeIds = events.filter(e => e.eventType === 'started').map(e => e.nodeId);
     expect(nodeIds).toEqual([
       'resolve_triple',
+      'gate_ledger_state',
       'gate_period_boundary',
       'fetch_uber_payout',
       'open_bd_and_fetch_undeposited',
@@ -396,6 +401,94 @@ describe('runUberCommitGraph — UEM daily-strip cross-check', () => {
     }));
     expect(result.reasonCode).not.toBe('r365_missing_in_period_days');
     delete process.env.UBER_RECON_MIN_IN_PERIOD_DAYS;
+  });
+});
+
+// ─── Ledger-state gate (the duplicate-BD safety) ──────────────────────────
+
+describe('runUberCommitGraph — gate_ledger_state', () => {
+  it('refuses with already_approved when ledger row is in approved state', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:                    '21 - Quail Roost:2026-05-04',
+      locationCode:           '21 - Quail Roost',
+      payPeriodStart:         '2026-05-04',
+      payPeriodEnd:           '2026-05-10',
+      expectedSettlementDate: '2026-05-12',
+      state:                  'approved',
+      attemptCount:           1,
+      lastRunId:              'prior-run',
+      lastRunStartedAt:       new Date(),
+      lastRunCompletedAt:     new Date(),
+      lastReasonCode:         null,
+      lastReason:             null,
+      bdNumber:               'BD072305',
+      diffAmount:             -1.88,
+      residualAccountId:      '44500 - Ubereats /Diff',
+      needsOperatorReview:    false,
+      operatorNote:           null,
+      createdAt:              new Date(),
+      updatedAt:              new Date(),
+    } as any);
+    const driver = new SimulatedR365BdDriver();
+    const result = await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('already_approved');
+    expect(result.reason).toContain('BD072305');
+    // No R365 mutation whatsoever — the form wasn't even opened.
+    expect(driver.inspect()).toBeNull();
+    // No audit-pending row was created either.
+    expect(recordUberReconAttempt).not.toHaveBeenCalled();
+  });
+
+  it('refuses with concurrent_run when ledger row is in running state', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:           '21 - Quail Roost:2026-05-04',
+      locationCode:  '21 - Quail Roost',
+      payPeriodStart: '2026-05-04',
+      state:         'running',
+      attemptCount:  1,
+      lastRunId:     'other-graph-run',
+      lastRunStartedAt: new Date(),
+    } as any);
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('concurrent_run');
+    expect(result.reason).toContain('other-graph-run');
+  });
+
+  it('proceeds when ledger row is in ready state', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:           '21 - Quail Roost:2026-05-04',
+      locationCode:  '21 - Quail Roost',
+      payPeriodStart: '2026-05-04',
+      state:         'ready',
+      attemptCount:  0,
+    } as any);
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('approved');
+  });
+
+  it('proceeds when ledger row is in escalated state (auto-retry)', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:            '21 - Quail Roost:2026-05-04',
+      locationCode:   '21 - Quail Roost',
+      payPeriodStart: '2026-05-04',
+      state:          'escalated',
+      attemptCount:   1,
+      lastReasonCode: 'diff_sign_drift',
+    } as any);
+    const result = await runUberCommitGraph(baseInput());
+    // Should not refuse at the ledger gate — proceeds and approves cleanly
+    // since the simulated drivers don't reproduce whatever caused the prior
+    // escalation. In production this run would either reproduce the
+    // sign-drift or succeed; either way it's not a duplicate-BD risk.
+    expect(result.outcome).toBe('approved');
+  });
+
+  it('proceeds when no ledger row exists yet (graph creates it downstream)', async () => {
+    vi.mocked(getLedgerRow).mockResolvedValue(null);
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('approved');
   });
 });
 

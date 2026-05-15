@@ -73,6 +73,7 @@ import {
 import {
   transitionLedger,
   ensureLedgerRow,
+  getLedgerRow,
   type UberLedgerState,
 } from './uber-ledger.js';
 
@@ -156,6 +157,48 @@ async function resolveTriple(s: State): Promise<Partial<State>> {
   }
   emit(s, { nodeId: 'resolve_triple', eventType: 'completed', details: { triple: result.triple } });
   return { triple: result.triple };
+}
+
+// ─── Node 1.5: gate_ledger_state ───────────────────────────────────────────
+//
+// Read the ledger row for (location, period) BEFORE any external system is
+// touched. Refuse on states that would create duplicate work:
+//
+//   approved  → `already_approved`  — would create a duplicate R365 BD
+//   running   → `concurrent_run`    — another graph invocation is in flight
+//
+// Pass through on states that are legitimately re-runnable:
+//
+//   (no row)         → ensure one (in `expected`); rely on downstream transition
+//   expected         → proceed (operator's running it before settlement; logged)
+//   ready            → proceed (normal case)
+//   escalated/failed → proceed (auto-retry; operator may have re-queued explicitly,
+//                      or operator may be invoking direct re-run)
+//
+// State-write happens in audit_pending (ready/expected → running). This node
+// is read-only with respect to the ledger — it only gates entry. That keeps
+// the state-machine progression atomic at audit_pending time and avoids a
+// double-transition.
+
+async function gateLedgerState(s: State): Promise<Partial<State>> {
+  emit(s, { nodeId: 'gate_ledger_state', eventType: 'started' });
+  const row = await getLedgerRow(s.locationCode, s.payPeriodStart);
+  if (!row) {
+    // No row yet — graph will create it in audit_pending. Proceed.
+    emit(s, { nodeId: 'gate_ledger_state', eventType: 'completed', details: { ledgerState: '(none)' } });
+    return {};
+  }
+  if (row.state === 'approved') {
+    return fail('already_approved',
+      `Ledger row ${s.locationCode}:${s.payPeriodStart} is already in 'approved' state (BD ${row.bdNumber ?? '?'}, /Diff $${row.diffAmount ?? '?'}). Refusing to re-run — would create duplicate R365 BD. To force a re-run, operator must manually re-queue the row from the dashboard first.`);
+  }
+  if (row.state === 'running') {
+    return fail('concurrent_run',
+      `Ledger row ${s.locationCode}:${s.payPeriodStart} is already in 'running' state (lastRunId=${row.lastRunId}, started ${row.lastRunStartedAt}). Another graph invocation is in flight — refusing to proceed to avoid duplicate work.`);
+  }
+  // expected | ready | escalated | failed — all legitimately re-runnable.
+  emit(s, { nodeId: 'gate_ledger_state', eventType: 'completed', details: { ledgerState: row.state, attemptCount: row.attemptCount } });
+  return {};
 }
 
 // ─── Node 2: gate_period_boundary ──────────────────────────────────────────
@@ -655,6 +698,7 @@ let _compiled: ReturnType<ReturnType<typeof buildGraph>['compile']> | null = nul
 function buildGraph() {
   return new StateGraph(UberState)
     .addNode('resolve_triple',                    resolveTriple)
+    .addNode('gate_ledger_state',                 gateLedgerState)
     .addNode('gate_period_boundary',              gatePeriodBoundary)
     .addNode('fetch_uber_payout',                 fetchUberPayout)
     .addNode('open_bd_and_fetch_undeposited',     openBdAndFetchUndeposited)
@@ -672,7 +716,8 @@ function buildGraph() {
     .addNode('complete_audit',                    completeAudit)
 
     .addEdge(START, 'resolve_triple')
-    .addConditionalEdges('resolve_triple',                continueOrComplete('gate_period_boundary'),          ['gate_period_boundary', 'complete_audit'])
+    .addConditionalEdges('resolve_triple',                continueOrComplete('gate_ledger_state'),             ['gate_ledger_state', 'complete_audit'])
+    .addConditionalEdges('gate_ledger_state',             continueOrComplete('gate_period_boundary'),          ['gate_period_boundary', 'complete_audit'])
     .addConditionalEdges('gate_period_boundary',          continueOrComplete('fetch_uber_payout'),             ['fetch_uber_payout', 'complete_audit'])
     .addConditionalEdges('fetch_uber_payout',             continueOrComplete('open_bd_and_fetch_undeposited'), ['open_bd_and_fetch_undeposited', 'complete_audit'])
     .addConditionalEdges('open_bd_and_fetch_undeposited', continueOrComplete('compute_plan_estimate'),         ['compute_plan_estimate', 'complete_audit'])
