@@ -28,6 +28,8 @@ export type UberReconReasonCode =
   | 'r365_missing_in_period_days'      // node 4 — fewer than 7 days in the window (data gap)
   | 'already_approved'                 // node 1.5 — ledger row is already `approved`; refusing to avoid duplicate BD
   | 'concurrent_run'                   // node 1.5 — ledger row is already `running`; another graph invocation in flight
+  | 'bd_already_exists'                // node 1.5 — ledger row carries a bdNumber even though state ≠ 'approved' (partial-failure indicator: R365 has a BD, our writeback crashed)
+  | 'already_synced_per_audit'         // node 1.5 — recon-audit collection has a prior outcome='approved' for this (location, period); refusing to avoid duplicate BD
   | 'diff_sign_drift'                  // node 6 — /Diff sign flipped vs historical pattern
   | 'audit_persist_failed_pending'     // node 7 — couldn't record the pending event
   // R365-side refusals (may leave a partial BD; recovery node will unapprove)

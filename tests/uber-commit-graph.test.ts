@@ -15,6 +15,7 @@ vi.mock('../src/reconciliation/uber-audit-store.js', () => ({
   recordUberReconAttempt:        vi.fn(),
   completeUberReconAttempt:      vi.fn(),
   getRecentLocationResiduals:    vi.fn(),
+  getUberReconHistory:           vi.fn().mockResolvedValue([]),
 }));
 vi.mock('../src/reconciliation/uber-ledger.js', () => ({
   ensureLedgerRow:               vi.fn().mockResolvedValue({ _id: 'x', state: 'expected' }),
@@ -41,6 +42,7 @@ import {
   recordUberReconAttempt,
   completeUberReconAttempt,
   getRecentLocationResiduals,
+  getUberReconHistory,
 } from '../src/reconciliation/uber-audit-store.js';
 import { getLedgerRow } from '../src/reconciliation/uber-ledger.js';
 import type { NodeEvent, StoreTriple } from '../src/reconciliation/uber-commit-types.js';
@@ -83,6 +85,9 @@ beforeEach(() => {
     .mockResolvedValue();
   // Default: no historical residuals → sign-check skips with insufficient_history.
   vi.mocked(getRecentLocationResiduals).mockReset().mockResolvedValue([]);
+  // Default: no audit history → gate_ledger_state proceeds (no prior approved
+  // reconciliation for this row).
+  vi.mocked(getUberReconHistory).mockReset().mockResolvedValue([]);
   // Default: no ledger row exists → gate_ledger_state proceeds with '(none)'.
   vi.mocked(getLedgerRow).mockReset().mockResolvedValue(null);
   delete process.env.UBER_DIFF_SIGN_HISTORY_N;
@@ -491,6 +496,105 @@ describe('runUberCommitGraph — gate_ledger_state', () => {
     vi.mocked(getLedgerRow).mockResolvedValue(null);
     const result = await runUberCommitGraph(baseInput());
     expect(result.outcome).toBe('approved');
+  });
+
+  // ─── Sync-idempotency: bdNumber + audit-history defence-in-depth ────────
+
+  it('refuses with bd_already_exists when bdNumber is set even though state is not approved', async () => {
+    // Partial-failure scenario: R365 saw an Approve click and minted BD072305,
+    // but our post-approve ledger writeback crashed. Row is still 'running'
+    // (or got reset to 'escalated') but the BD exists in R365. Re-running
+    // would create a SECOND BD — refuse.
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:                    '21 - Quail Roost:2026-05-04',
+      locationCode:           '21 - Quail Roost',
+      payPeriodStart:         '2026-05-04',
+      payPeriodEnd:           '2026-05-10',
+      expectedSettlementDate: '2026-05-12',
+      state:                  'escalated',          // ← NOT 'approved'
+      attemptCount:           1,
+      lastRunId:              'crashed-run',
+      lastRunStartedAt:       new Date(),
+      lastRunCompletedAt:     null,
+      lastReasonCode:         'audit_persist_failed_complete',
+      lastReason:             'post-approve writeback crashed',
+      bdNumber:               'BD072305',           // ← BD exists in R365
+      diffAmount:             -1.88,
+      residualAccountId:      '44500 - Ubereats /Diff',
+      needsOperatorReview:    true,
+      operatorNote:           null,
+      createdAt:              new Date(),
+      updatedAt:              new Date(),
+    } as any);
+
+    const driver = new SimulatedR365BdDriver();
+    const result = await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('bd_already_exists');
+    expect(result.reason).toContain('BD072305');
+    // No R365 mutation — form never opened.
+    expect(driver.inspect()).toBeNull();
+    expect(recordUberReconAttempt).not.toHaveBeenCalled();
+  });
+
+  it('refuses with already_synced_per_audit when audit history shows a prior approved attempt', async () => {
+    // Independent-record check: even with no ledger row (or a wiped one),
+    // if the recon-audit collection has a prior outcome='approved' for this
+    // (location, period), refuse. The audit collection is the durable
+    // evidence of what made it to R365.
+    vi.mocked(getLedgerRow).mockResolvedValue(null);     // no ledger row
+    vi.mocked(getUberReconHistory).mockResolvedValue([
+      {
+        _id:               'evt-abc',
+        runId:             'prior-run',
+        locationCode:      '21 - Quail Roost',
+        payPeriodStart:    '2026-05-04',
+        outcome:           'approved',
+        status:            'completed',
+        startedAt:         new Date('2026-05-13T10:00:00Z'),
+        completedAt:       new Date('2026-05-13T10:02:30Z'),
+        r365Bd:            { bdNumber: 'BD072305', formUrl: '...', status: 'Approved' },
+      } as any,
+    ]);
+
+    const driver = new SimulatedR365BdDriver();
+    const result = await runUberCommitGraph(baseInput({ r365Driver: driver }));
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('already_synced_per_audit');
+    expect(result.reason).toContain('BD072305');
+    expect(result.reason).toContain('evt-abc');
+    // No R365 mutation, no new audit-pending row.
+    expect(driver.inspect()).toBeNull();
+    expect(recordUberReconAttempt).not.toHaveBeenCalled();
+  });
+
+  it('proceeds when audit history has only refused/escalated attempts (no prior success)', async () => {
+    vi.mocked(getUberReconHistory).mockResolvedValue([
+      { _id: 'evt-1', outcome: 'refused',   startedAt: new Date(), completedAt: new Date() } as any,
+      { _id: 'evt-2', outcome: 'escalated', startedAt: new Date(), completedAt: new Date() } as any,
+    ]);
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('approved');     // happy path runs
+  });
+
+  it('refuses on audit history check BEFORE looking at the ledger row', async () => {
+    // Ledger row state is innocuous (ready) but audit shows prior approval.
+    // The audit-history check runs first so it wins. This is the
+    // belt-and-braces case where the ledger got corrupted/reset but the
+    // audit is intact.
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id: 'x', locationCode: '21 - Quail Roost', payPeriodStart: '2026-05-04',
+      state: 'ready', attemptCount: 0,
+    } as any);
+    vi.mocked(getUberReconHistory).mockResolvedValue([
+      { _id: 'evt-historical', outcome: 'approved',
+        r365Bd: { bdNumber: 'BD999999' },
+        startedAt: new Date(), completedAt: new Date() } as any,
+    ]);
+    const result = await runUberCommitGraph(baseInput());
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('already_synced_per_audit');
+    expect(result.reason).toContain('BD999999');
   });
 
   it('promotes expected → ready → running when operator runs before settlement-date promotion', async () => {
