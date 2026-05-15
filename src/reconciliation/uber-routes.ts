@@ -145,6 +145,11 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   // CSV and the ingest will repopulate planned previews from scratch.
   app.post('/api/uber-reconciliation/admin/reset-bad-previews',
                                                             deps.requireSessionUser, postResetBadPreviewsHandler);
+  // Hard purge — wipes uber_reconciliation_ledger + uber_csv_ingest_audit.
+  // Preserves cao_store_mapping (the canonical R365 codes from the repair).
+  // After a purge the dashboard is empty until the operator drops a CSV.
+  app.post('/api/uber-reconciliation/admin/purge-ledger',
+                                                            deps.requireSessionUser, postPurgeLedgerHandler);
 
   // UEM storage-state — the "login" surface. Three flavors:
   //  * Interactive login (preferred): operator types email/password in the
@@ -530,6 +535,34 @@ async function postPopulateLedgerHandler(req: Request, res: Response): Promise<v
  *  run a reconciliation. Returns a structured report of what's wired
  *  vs missing. Replaces the previous simulated-data smoke route per
  *  Travis's 2026-05-15 directive (no fake paths in production). */
+async function postPurgeLedgerHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    const { getDb } = await import('../db/mongo.js');
+    const db = await getDb();
+    // Drop every row in the two collections that drive the drop-CSV flow.
+    // cao_store_mapping is INTENTIONALLY preserved — those rows carry the
+    // canonical R365 codes from the placeholder-repair migration.
+    const ledgerCol = db.collection('uber_reconciliation_ledger');
+    const auditCol  = db.collection('uber_csv_ingest_audit');
+    const reconAuditCol = db.collection('uber_recon_audit');
+    const [ledgerResult, auditResult, reconResult] = await Promise.all([
+      ledgerCol.deleteMany({}),
+      auditCol.deleteMany({}),
+      reconAuditCol.deleteMany({}),
+    ]);
+    console.log(`[uber-routes] PURGE: ${ledgerResult.deletedCount} ledger, ${auditResult.deletedCount} ingest-audit, ${reconResult.deletedCount} recon-audit deleted`);
+    res.json({
+      ledgerRowsDeleted:      ledgerResult.deletedCount,
+      ingestAuditDeleted:     auditResult.deletedCount,
+      reconAuditDeleted:      reconResult.deletedCount,
+      storeMappingsPreserved: await db.collection('cao_store_mapping').countDocuments({}),
+      nextStep:               'Drop the UEM CSV onto the dashboard. The ingest graph will create fresh ledger rows with previewUberPayoutRaw populated.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
 async function postResetBadPreviewsHandler(_req: Request, res: Response): Promise<void> {
   try {
     const { getDb } = await import('../db/mongo.js');
