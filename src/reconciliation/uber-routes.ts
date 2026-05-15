@@ -31,16 +31,16 @@ import { makeScreenshotSink } from './screenshot-sink.js';
 import { runUberCommitGraph } from './uber-commit-graph.js';
 import {
   PlaywrightVisionUemDriver,
-  SimulatedUemDriver,
   NotImplementedUemDriver,
   type UemDriver,
 } from './uber-uem-driver.js';
 import {
   PlaywrightVisionR365BdDriver,
-  SimulatedR365BdDriver,
+  DryRunR365BdDriver,
   NotImplementedR365BdDriver,
   type R365BdDriver,
 } from './uber-r365-bd-driver.js';
+import { loadUemStorageState, UemStorageStateError } from './uem-login.js';
 import { storeMappingCol } from './uber-store-mapping.js';
 import type { NodeEvent, UberReconResult } from './uber-commit-types.js';
 
@@ -444,100 +444,115 @@ async function postPopulateLedgerHandler(req: Request, res: Response): Promise<v
   res.json(result);
 }
 
-/** The "one curl proves the stack is wired" route. Seeds Quail Roost
- *  mapping if absent, ensures a ledger row, runs the graph with simulated
- *  drivers, returns the full result + node events + final ledger state. */
-async function postSmokeHandler(req: Request, res: Response): Promise<void> {
-  const { upsertStoreTriple, lookupStoreTriple } = await import('./uber-store-mapping.js');
-  const { ensureLedgerRow, transitionLedger, getLedgerRow } = await import('./uber-ledger.js');
-  const { SimulatedUemDriver }     = await import('./uber-uem-driver.js');
-  const { SimulatedR365BdDriver }  = await import('./uber-r365-bd-driver.js');
-  const { runUberCommitGraph }     = await import('./uber-commit-graph.js');
+/** System-check route. Verifies the production prerequisites for running
+ *  the Uber graph in live mode — env vars present, UEM storage state
+ *  loadable, R365 login works, Mongo collections reachable. Does NOT
+ *  run a reconciliation. Returns a structured report of what's wired
+ *  vs missing. Replaces the previous simulated-data smoke route per
+ *  Travis's 2026-05-15 directive (no fake paths in production). */
+async function postSmokeHandler(_req: Request, res: Response): Promise<void> {
+  const checks: Array<{ check: string; ok: boolean; detail: string }> = [];
 
-  const QUAIL_LOCATION_CODE = '21 - Quail Roost';
-  const PERIOD_START        = '2026-05-04';
-  const PERIOD_END          = '2026-05-10';
-  const SETTLEMENT          = '2026-05-12';
-
-  // 1. Seed canonical Quail Roost mapping if absent.
-  const existing = await lookupStoreTriple(QUAIL_LOCATION_CODE);
-  let mappingAction: 'existed' | 'seeded' | 'refreshed';
-  if (existing.status === 'fresh') {
-    mappingAction = 'existed';
-  } else {
-    await upsertStoreTriple({
-      locationCode:        QUAIL_LOCATION_CODE,
-      uemStoreId:          'quail-roost-uem-id',                            // matches Simulated fixture
-      uemStoreName:        'CAO Bakery & Cafe (Quail Roost)',
-      r365Location:        QUAIL_LOCATION_CODE,
-      r365CheckingAccount: '14033 - Quail Roost -1813',
-      lastVerifiedAt:      new Date(),
-    });
-    mappingAction = existing.status === 'missing' ? 'seeded' : 'refreshed';
-  }
-
-  // 2. Ensure ledger row exists; advance to `ready` if currently `expected`.
-  await ensureLedgerRow({
-    locationCode:           QUAIL_LOCATION_CODE,
-    payPeriodStart:         PERIOD_START,
-    payPeriodEnd:           PERIOD_END,
-    expectedSettlementDate: SETTLEMENT,
+  // 1. Driver env vars.
+  const r365Mode = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  const uemMode  = (process.env.UBER_RECON_UEM_DRIVER  || 'not-implemented').toLowerCase();
+  const dryRun   = (process.env.UBER_RECON_DRY_RUN || '').toLowerCase() === 'true';
+  checks.push({
+    check:  'UBER_RECON_R365_DRIVER',
+    ok:     r365Mode === 'live',
+    detail: r365Mode === 'live' ? `live${dryRun ? ' (DRY_RUN)' : ''}` : `${r365Mode} — set to 'live' to run reconciliations`,
   });
-  const beforeRun = await getLedgerRow(QUAIL_LOCATION_CODE, PERIOD_START);
-  if (beforeRun?.state === 'expected') {
-    await transitionLedger({
-      locationCode:   QUAIL_LOCATION_CODE,
-      payPeriodStart: PERIOD_START,
-      fromState:      'expected',
-      toState:        'ready',
+  checks.push({
+    check:  'UBER_RECON_UEM_DRIVER',
+    ok:     uemMode === 'live',
+    detail: uemMode === 'live' ? 'live' : `${uemMode} — set to 'live' to run reconciliations`,
+  });
+
+  // 2. R365 credentials.
+  checks.push({
+    check:  'R365_USERNAME / R365_PASSWORD',
+    ok:     !!process.env.R365_USERNAME && !!process.env.R365_PASSWORD,
+    detail: process.env.R365_USERNAME && process.env.R365_PASSWORD
+      ? `present (username=${process.env.R365_USERNAME})`
+      : 'MISSING — required for R365 login in live mode',
+  });
+
+  // 3. UEM storage state.
+  try {
+    const state = await loadUemStorageState();
+    const uemCookies = state.cookies.filter(c => /(ubereats|uber)\.com$/i.test(c.domain));
+    checks.push({
+      check:  'UBER_UEM_STORAGE_STATE',
+      ok:     uemCookies.length > 0,
+      detail: `loaded ${state.cookies.length} cookies (${uemCookies.length} on uber.com / ubereats.com)`,
     });
-  } else if (beforeRun?.state === 'approved') {
-    // Smoke is idempotent at the ledger level — won't re-run an approved
-    // row. Caller can DELETE the ledger row in mongosh to force a re-smoke.
-    res.json({
-      mappingAction,
-      ledgerBefore: beforeRun,
-      smokeSkipped: 'ledger row is already approved; nothing to run. delete the row in mongosh to force re-smoke.',
-    });
-    return;
-  } else if (beforeRun?.state === 'escalated' || beforeRun?.state === 'failed') {
-    // Re-queue first so transition ready → running can succeed.
-    await transitionLedger({
-      locationCode:   QUAIL_LOCATION_CODE,
-      payPeriodStart: PERIOD_START,
-      fromState:      beforeRun.state,
-      toState:        'ready',
+  } catch (err: any) {
+    checks.push({
+      check:  'UBER_UEM_STORAGE_STATE',
+      ok:     false,
+      detail: `${err?.reasonCode ?? 'load_failed'} — ${err?.message ?? err}`,
     });
   }
 
-  // 3. Run the graph with simulated drivers.
-  const sink = makeScreenshotSink();
-  const user = (req as any).session?.user ?? { userId: 'smoke', name: 'smoke', email: 'smoke@cao' };
-  const nodeEvents: any[] = [];
-  const runId = randomUUID();
-  const result = await runUberCommitGraph({
-    runId,
-    locationCode:   QUAIL_LOCATION_CODE,
-    payPeriodStart: PERIOD_START,
-    payPeriodEnd:   PERIOD_END,
-    user:           { userId: user.userId, userName: user.name ?? '', userEmail: user.email ?? '' },
-    source:         'operator',
-    uemDriver:      new SimulatedUemDriver(),
-    r365Driver:     new SimulatedR365BdDriver(),
-    sink,
-    onNodeEvent:    (ev) => nodeEvents.push(ev),
+  // 4. cao_store_mapping.
+  try {
+    const { storeMappingCol } = await import('./uber-store-mapping.js');
+    const col = await storeMappingCol();
+    const count = await col.countDocuments({});
+    checks.push({
+      check:  'cao_store_mapping',
+      ok:     count > 0,
+      detail: count > 0
+        ? `${count} mapping(s) configured`
+        : 'EMPTY — seed via POST /api/uber-reconciliation/admin/store-mapping or scripts/seed-uber-store-mapping.ts',
+    });
+  } catch (err: any) {
+    checks.push({ check: 'cao_store_mapping', ok: false, detail: `mongo error: ${err?.message ?? err}` });
+  }
+
+  // 5. Ledger collection reachable.
+  try {
+    const { uberLedgerCol } = await import('./uber-ledger.js');
+    const col = await uberLedgerCol();
+    const count = await col.countDocuments({});
+    checks.push({
+      check:  'uber_reconciliation_ledger',
+      ok:     true,
+      detail: `${count} ledger row(s) (POST /admin/populate-ledger to refresh)`,
+    });
+  } catch (err: any) {
+    checks.push({ check: 'uber_reconciliation_ledger', ok: false, detail: `mongo error: ${err?.message ?? err}` });
+  }
+
+  // 6. Cron token (only relevant if cron is provisioned).
+  checks.push({
+    check:  'UBER_RECON_CRON_TOKEN',
+    ok:     !!process.env.UBER_RECON_CRON_TOKEN,
+    detail: process.env.UBER_RECON_CRON_TOKEN
+      ? 'present (Cloud Scheduler can call /cron)'
+      : 'unset — /cron will refuse all requests until set',
   });
 
-  // 4. Read back final state for the response.
-  const afterRun = await getLedgerRow(QUAIL_LOCATION_CODE, PERIOD_START);
+  const allOk        = checks.every(c => c.ok);
+  const livePathOk   = checks.slice(0, 4).every(c => c.ok);   // env + creds + UEM state + mapping
+  const advisory =
+    !checks[0].ok || !checks[1].ok
+      ? 'Drivers are not in live mode. Set UBER_RECON_R365_DRIVER=live and UBER_RECON_UEM_DRIVER=live.'
+      : !checks[2].ok
+        ? 'R365 credentials missing — graph will fail at the first navigation.'
+        : !checks[3].ok
+          ? 'UEM storage state missing — run scripts/login-uem.ts to generate it, then set UBER_UEM_STORAGE_STATE_PATH.'
+          : !checks[4].ok
+            ? 'Store mapping is empty — no locations to reconcile until seeded.'
+            : livePathOk
+              ? 'Live path is wired. The graph will attempt real reconciliations when Run All Ready is clicked.'
+              : 'Some non-critical checks failed; see details.';
 
   res.json({
-    mappingAction,
-    ledgerBefore: beforeRun,
-    ledgerAfter:  afterRun,
-    graphResult:  result,
-    nodeEvents,
-    smokeOk:      result.outcome === 'approved' && afterRun?.state === 'approved',
+    ok:       allOk,
+    livePath: livePathOk,
+    checks,
+    advisory,
   });
 }
 
@@ -552,49 +567,89 @@ interface ExecuteRunsArgs {
 }
 
 async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
-  const sink = makeScreenshotSink();
-  const mode = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
-  const useLive = mode === 'live';
+  const sink     = makeScreenshotSink();
+  const r365Mode = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  const uemMode  = (process.env.UBER_RECON_UEM_DRIVER  || 'not-implemented').toLowerCase();
+  const dryRun   = (process.env.UBER_RECON_DRY_RUN || '').toLowerCase() === 'true';
+  const useLive  = r365Mode === 'live' || uemMode === 'live';
 
-  // For 'live' mode: one shared browser across all runs (serialized via
-  // withR365Lock). For 'simulated' and 'not-implemented': no browser at all.
   await withR365Lock(`uber-recon sweep [${args.runs.length} runs]`, async () => {
-    if (useLive) {
-      const browser = await chromium.launch({
-        headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
-      });
-      try {
-        const context = await browser.newContext({
-          viewport:  { width: 1440, height: 900 },
-          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        });
-        for (const r of args.runs) {
-          const page = await context.newPage();
-          try {
-            const uemDriver  = new PlaywrightVisionUemDriver({ page });
-            const r365Driver = new PlaywrightVisionR365BdDriver({ page });
-            await runOne({
-              ...args,
-              run: r,
-              uemDriver,
-              r365Driver,
-              sink,
-            });
-          } finally {
-            await page.close().catch(() => {});
-          }
-        }
-      } finally {
-        await browser.close().catch(() => {});
-      }
-    } else {
-      // Simulated / not-implemented — no browser.
+    if (!useLive) {
+      // Both drivers not-implemented — runs will refuse cleanly at first
+      // driver call. No browser launched. This is the "fail-closed default"
+      // — operator MUST set UBER_RECON_*_DRIVER=live to do anything real.
       for (const r of args.runs) {
-        const uemDriver: UemDriver  = mode === 'simulated' ? new SimulatedUemDriver()     : new NotImplementedUemDriver();
-        const r365Driver: R365BdDriver = mode === 'simulated' ? new SimulatedR365BdDriver() : new NotImplementedR365BdDriver();
-        await runOne({ ...args, run: r, uemDriver, r365Driver, sink });
+        await runOne({
+          ...args,
+          run: r,
+          uemDriver:  new NotImplementedUemDriver(),
+          r365Driver: new NotImplementedR365BdDriver(),
+          sink,
+        });
       }
+      return;
+    }
+
+    // Live mode — load UEM storage state if UEM driver is live. Failure
+    // here surfaces as a structured error per-run so the dashboard reports
+    // it cleanly rather than crashing the whole sweep.
+    let uemStorageState: Awaited<ReturnType<typeof loadUemStorageState>> | null = null;
+    if (uemMode === 'live') {
+      try {
+        uemStorageState = await loadUemStorageState();
+        console.log(`[uber-routes] UEM storage-state loaded (${uemStorageState.cookies.length} cookies)`);
+      } catch (err) {
+        const reasonCode = err instanceof UemStorageStateError ? err.reasonCode : 'uem_storage_state_unreadable';
+        const reason     = err instanceof Error ? err.message : String(err);
+        console.error(`[uber-routes] UEM storage-state failed: ${reason}`);
+        for (const r of args.runs) {
+          pushResult(r.runId, {
+            runId:      r.runId,
+            outcome:    'refused',
+            reasonCode: reasonCode as any,
+            reason,
+            bdNumber:   null,
+            diffAmount: null,
+            durationMs: 0,
+          });
+        }
+        return;
+      }
+    }
+
+    const browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+    });
+    try {
+      const context = await browser.newContext({
+        viewport:     { width: 1440, height: 900 },
+        userAgent:    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        // Playwright accepts the storage-state object loosely; our typed
+        // UemStorageState narrows origins to optional which the SDK type
+        // declares as required. Cast through `any` to bridge.
+        storageState: uemStorageState ? (uemStorageState as any) : undefined,
+      });
+      for (const r of args.runs) {
+        const page = await context.newPage();
+        try {
+          const uemDriver: UemDriver = uemMode === 'live'
+            ? new PlaywrightVisionUemDriver({ page })
+            : new NotImplementedUemDriver();
+          let r365Driver: R365BdDriver;
+          if (r365Mode === 'live') {
+            const live = new PlaywrightVisionR365BdDriver({ page });
+            r365Driver = dryRun ? new DryRunR365BdDriver(live) : live;
+          } else {
+            r365Driver = new NotImplementedR365BdDriver();
+          }
+          await runOne({ ...args, run: r, uemDriver, r365Driver, sink });
+        } finally {
+          await page.close().catch(() => {});
+        }
+      }
+    } finally {
+      await browser.close().catch(() => {});
     }
   });
 }

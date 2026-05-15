@@ -4092,4 +4092,10 @@ app.listen(PORT, () => {
   console.log(`  Running at http://localhost:${PORT}`);
   console.log(`  Agents: bakery, bakery-sales, bakery-menu, bakery-labor, bakery-finance, email, sportsbook, executive, property, fitness`);
   console.log(`  Email system: dynamic (accounts registered on login)\n`);
+  // Uber reconciliation pre-flight — logs a loud warning if live mode is
+  // configured without the required credentials. Doesn't block boot;
+  // dashboard + agent still load so the operator can see what's missing.
+  import('./reconciliation/uem-login.js')
+    .then(({ preflightUberLiveDriverEnv }) => preflightUberLiveDriverEnv())
+    .catch((err) => console.warn(`[uber preflight] check skipped: ${String(err)}`));
 });

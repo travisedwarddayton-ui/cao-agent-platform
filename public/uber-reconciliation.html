@@ -165,7 +165,7 @@
     </div>
     <div style="display:flex; gap:10px;">
       <button class="run-button" id="run-all-btn" onclick="runAllReady()" disabled>Run All Ready</button>
-      <button class="run-button secondary" onclick="runSmokeTest()">Smoke Test</button>
+      <button class="run-button secondary" onclick="runSystemCheck()">System Check</button>
     </div>
   </div>
 
@@ -404,19 +404,18 @@ async function populateLedger() {
   refresh();
 }
 
-async function runSmokeTest() {
-  setStatus('Running smoke test (simulated drivers)…', true);
+async function runSystemCheck() {
+  setStatus('Running system check (verifying prerequisites)…', true);
   const r = await fetch('/api/uber-reconciliation/admin/smoke', { method: 'POST' });
   const data = await r.json();
-  if (data.smokeOk) {
-    showToast(`✓ Smoke passed — Quail Roost approved, BD ${data.graphResult.bdNumber}, /Diff $${data.graphResult.diffAmount.toFixed(2)}`);
-  } else if (data.smokeSkipped) {
-    showToast(`Smoke skipped — ${data.smokeSkipped}`, 'error');
-  } else {
-    showToast(`Smoke failed — outcome=${data.graphResult?.outcome} reasonCode=${data.graphResult?.reasonCode}`, 'error');
-  }
+  const lines = data.checks.map(c => `${c.ok ? '✓' : '✗'} ${c.check}: ${c.detail}`).join('\n');
+  const kind  = data.ok ? 'success' : 'error';
+  // System check report is verbose — show as a multi-line toast.
+  const summary = data.livePath
+    ? '✓ Live path is wired. Click "Run All Ready" to do real reconciliations.'
+    : '✗ Live path NOT wired. See checks below.';
+  showToast(`${summary}\n\n${lines}\n\n${data.advisory}`, kind);
   setStatus('');
-  refresh();
 }
 
 function setStatus(text, live = false) {
