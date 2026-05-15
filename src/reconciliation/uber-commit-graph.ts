@@ -273,11 +273,32 @@ async function fetchUberPayout(s: State): Promise<Partial<State>> {
     const row = await getLedgerRow(s.locationCode, s.payPeriodStart);
     const csvPayout = (row as any)?.previewUberPayoutRaw as UberPayout | null | undefined;
     if (csvPayout && typeof csvPayout.totalPayout === 'number') {
-      // Same Σ(parts) sanity check as the UEM path — the CSV math has
-      // already been validated by the parser, but defending here makes
-      // the gate uniform regardless of source.
-      const sumOfParts = csvPayout.earnings + csvPayout.marketing + csvPayout.uberFees
-                         + csvPayout.netOrderErrorAdjustments + csvPayout.netTaxes;
+      // Σ(parts) sanity check — CSV shape, NOT the UEM-vision-agent shape.
+      // The UEM path uses `netTaxes` as a roll-up that sums to totalPayout
+      // when added to (earnings, marketing, uberFees, NOE). The CSV parser
+      // populates netTaxes per Carlos's identity (taxOnEarnings + taxOnNoe
+      // + MFT ≈ 0), so that field can't be used for a sum-of-parts check
+      // here.
+      //
+      // Correct CSV identity (per uem-payout-csv.ts header comment):
+      //   totalPayout =
+      //       (earnings + taxOnEarnings)              ← Sales (incl. tax)
+      //     + netOrderErrorAdjustments                ← already incl. its tax
+      //     + marketing
+      //     + uberFees
+      //     + marketplaceFacilitatorTax
+      //     + (tips + capital + container + backupWithholding)  ← usually 0
+      //
+      // The first 5 terms are what we track; the last group is unaccounted
+      // memo material (typically zero for bakery business but allowed to
+      // drift up to a $0.50 epsilon).
+      const sumOfParts =
+          csvPayout.earnings
+        + csvPayout.taxOnEarnings
+        + csvPayout.netOrderErrorAdjustments
+        + csvPayout.marketing
+        + csvPayout.uberFees
+        + csvPayout.marketplaceFacilitatorTax;
       if (Math.abs(sumOfParts - csvPayout.totalPayout) > 0.50) {
         return fail('uem_breakdown_inconsistent',
           `Σ(parts) = ${sumOfParts.toFixed(2)} ≠ totalPayout = ${csvPayout.totalPayout.toFixed(2)} (CSV source)`);

@@ -826,6 +826,75 @@ describe('runUberCommitGraph — CSV-ledger payout source', () => {
     expect((fetched as any).details?.source).toBe('uem-driver');
   });
 
+  // Hollywood 5/11 production regression — caught 2026-05-15. The old
+  // sum-of-parts formula used `netTaxes` (Carlos's identity, ≈ 0) instead
+  // of the explicit tax fields, so high-volume CSV-derived payouts
+  // refused with uem_breakdown_inconsistent on perfectly valid data.
+  it('accepts a high-volume CSV payload where the OLD formula would refuse', async () => {
+    // Synthesized to match the Hollywood 5/11 shape: substantial earnings,
+    // realistic Uber fee + MFT magnitudes, non-zero taxOnNoeAdj. Under
+    // Carlos's identity, netTaxes = taxOnEarnings + taxOnNoeAdj + MFT.
+    // The OLD formula (earnings + marketing + uberFees + NOE + netTaxes)
+    // double-counts taxOnNoeAdj because NOE already includes it; broke at
+    // bakery scale.
+    const SHAPE = {
+      // Sales (excl. tax) — what UEM reports as "earnings"
+      earnings:                      9542.18,
+      // Tax on sales — collected by Uber from the customer
+      taxOnEarnings:                 668.95,
+      // Order error adjustments incl. tax (refunds)
+      netOrderErrorAdjustments:      -148.20,
+      // Of which:
+      taxOnNetOrderErrorAdjustments: -8.71,
+      // Marketplace facilitator tax: Uber remits this to FL DOR on
+      // operator's behalf, so it nets OUT of operator's payout
+      marketplaceFacilitatorTax:     -660.24,
+      marketing:                     -340.05,
+      uberFees:                      -2418.30,
+      // Total payout per CSV's "Total payout" column
+      totalPayout:                   6644.34,
+      settlementDate:                '2026-05-19',
+      transactionId:                 'uber-hollywood-5-11',
+      netTaxes:                      0,       // ignored by new check; Carlos identity ≈ 0
+    };
+    // Verify the test fixture is algebraically consistent under the new check:
+    // earnings + taxOnEarnings + NOE + marketing + uberFees + MFT === totalPayout
+    const expected = SHAPE.earnings + SHAPE.taxOnEarnings
+                   + SHAPE.netOrderErrorAdjustments
+                   + SHAPE.marketing + SHAPE.uberFees
+                   + SHAPE.marketplaceFacilitatorTax;
+    expect(Math.abs(expected - SHAPE.totalPayout)).toBeLessThan(0.01);
+
+    vi.mocked(getLedgerRow).mockResolvedValue({
+      _id:           '01 - Hollywood:2026-05-11',
+      locationCode:  '01 - Hollywood',
+      payPeriodStart:'2026-05-11',
+      payPeriodEnd:  '2026-05-17',
+      state:         'ready',
+      previewUberPayoutRaw: SHAPE,
+    } as any);
+    vi.mocked(lookupStoreTriple).mockResolvedValue({
+      status: 'fresh',
+      triple: {
+        uemStoreId:          'hollywood-uem-id',
+        uemStoreName:        'CAO Bakery & Cafe (Hollywood)',
+        r365Location:        '01 - Hollywood',
+        r365CheckingAccount: '14001 - Hollywood -1234',
+        lastVerifiedAt:      new Date('2026-05-01'),
+      },
+    });
+
+    const result = await runUberCommitGraph(baseInput({
+      locationCode:    '01 - Hollywood',
+      payPeriodStart:  '2026-05-11',
+      payPeriodEnd:    '2026-05-17',
+      uemDriver:       new NotImplementedUemDriver(),
+    }));
+    // Used to refuse with uem_breakdown_inconsistent under the old formula.
+    // Now passes the CSV check and proceeds to the R365 leg.
+    expect(result.reasonCode).not.toBe('uem_breakdown_inconsistent');
+  });
+
   it('refuses cleanly when CSV payload is corrupted (Σ(parts) ≠ totalPayout)', async () => {
     vi.mocked(getLedgerRow).mockResolvedValue({
       _id:           '21 - Quail Roost:2026-05-04',
