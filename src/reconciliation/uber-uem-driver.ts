@@ -230,18 +230,17 @@ export interface ResolveUemDriverOptions {
 }
 
 export function resolveUemDriver(opts: ResolveUemDriverOptions = {}): UemDriver {
+  // Production runtime: only 'live' or 'not-implemented'. The simulated
+  // driver remains in the module (used by vitest mocks via direct import)
+  // but is not selectable at runtime — Travis's directive 2026-05-15:
+  // no fake paths in production.
   const mode = (process.env.UBER_RECON_UEM_DRIVER || 'not-implemented').toLowerCase();
-  switch (mode) {
-    case 'simulated':
-      return new SimulatedUemDriver();
-    case 'live':
-      if (!opts.page) {
-        throw new UemDriverError('driver_not_configured',
-          'UBER_RECON_UEM_DRIVER=live requires a Playwright page to be passed in');
-      }
-      return new PlaywrightVisionUemDriver({ page: opts.page });
-    case 'not-implemented':
-    default:
-      return new NotImplementedUemDriver();
+  if (mode === 'live') {
+    if (!opts.page) {
+      throw new UemDriverError('driver_not_configured',
+        'UBER_RECON_UEM_DRIVER=live requires a Playwright page to be passed in');
+    }
+    return new PlaywrightVisionUemDriver({ page: opts.page });
   }
+  return new NotImplementedUemDriver();
 }

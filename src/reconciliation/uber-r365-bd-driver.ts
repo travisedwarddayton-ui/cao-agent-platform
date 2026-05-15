@@ -538,20 +538,18 @@ export interface ResolveR365BdDriverOptions {
 }
 
 export function resolveR365BdDriver(opts: ResolveR365BdDriverOptions = {}): R365BdDriver {
-  const mode    = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
-  const dryRun  = (process.env.UBER_RECON_DRY_RUN || '').toLowerCase() === 'true';
-  switch (mode) {
-    case 'simulated':
-      return new SimulatedR365BdDriver();
-    case 'live':
-      if (!opts.page) {
-        throw new R365BdDriverError('driver_not_configured',
-          'UBER_RECON_R365_DRIVER=live requires a Playwright page');
-      }
-      const live = new PlaywrightVisionR365BdDriver({ page: opts.page });
-      return dryRun ? new DryRunR365BdDriver(live) : live;
-    case 'not-implemented':
-    default:
-      return new NotImplementedR365BdDriver();
+  // Production runtime: only 'live' or 'not-implemented'. SimulatedR365BdDriver
+  // remains in the module (test infrastructure) but is not runtime-selectable
+  // per Travis's directive 2026-05-15.
+  const mode   = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  const dryRun = (process.env.UBER_RECON_DRY_RUN || '').toLowerCase() === 'true';
+  if (mode === 'live') {
+    if (!opts.page) {
+      throw new R365BdDriverError('driver_not_configured',
+        'UBER_RECON_R365_DRIVER=live requires a Playwright page');
+    }
+    const live = new PlaywrightVisionR365BdDriver({ page: opts.page });
+    return dryRun ? new DryRunR365BdDriver(live) : live;
   }
+  return new NotImplementedR365BdDriver();
 }
