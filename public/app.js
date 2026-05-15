@@ -6183,8 +6183,9 @@ async function loadUberLedger() {
         // not, the slim drop-zone at the top is the only way to land data).
         // The setup screen is no longer surfaced as a separate view —
         // dropping a CSV is the configuration step.
-        const [stResp, ledgerResp] = await Promise.all([
+        const [stResp, r365Resp, ledgerResp] = await Promise.all([
             fetch('/api/uber-reconciliation/storage-state/status'),
+            fetch('/api/uber-reconciliation/r365-storage-state/status'),
             fetch('/api/uber-reconciliation/ledger'),
         ]);
         if (stResp.status === 401 || ledgerResp.status === 401) {
@@ -6192,7 +6193,11 @@ async function loadUberLedger() {
             return;
         }
         if (!ledgerResp.ok) throw new Error(`ledger ${ledgerResp.status}`);
-        const status = stResp.ok ? await stResp.json() : { configured: false };
+        const status     = stResp.ok   ? await stResp.json()   : { configured: false };
+        const r365Status = r365Resp.ok ? await r365Resp.json() : { configured: false };
+        // Attach R365 status onto the UEM status object — renderers downstream
+        // read both for the connection-banner display.
+        status.r365 = r365Status;
         // Server returns `{ board: {...by state}, counts: {...} }`. The
         // renderers below treat their argument AS the by-state map, so
         // we unwrap here. Pre-2026-05-15 the server returned the flat map
@@ -6247,8 +6252,10 @@ function renderUberLedgerHeader(status, board) {
         return;
     }
 
-    // Non-empty: slim drop bar + connection pill side by side.
+    // Non-empty: slim drop bar + UEM + R365 connection pills side by side.
     const ageLabel = status.ageDays === null ? 'never' : status.ageDays === 0 ? 'today' : `${status.ageDays}d ago`;
+    const r365     = status.r365 || { configured: false };
+    const r365Age  = r365.ageDays === null ? 'never' : r365.ageDays === 0 ? 'today' : `${r365.ageDays}d ago`;
     host.innerHTML = `
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
           <div id="uber-dropzone-slim"
@@ -6263,10 +6270,71 @@ function renderUberLedgerHeader(status, board) {
             <input type="file" id="uber-csv-file" accept=".csv,text/csv" style="display:none" onchange="onUberFilePicked(event)" />
           </div>
           ${status.configured ? `
-            <span title="UEM session captured ${ageLabel}" style="padding:6px 12px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-size:0.74rem;font-weight:600">● Connected · ${ageLabel}</span>
+            <span title="UEM session captured ${ageLabel}" style="padding:6px 12px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-size:0.74rem;font-weight:600">● UEM · ${ageLabel}</span>
           ` : ''}
+          ${r365.configured ? `
+            <span title="R365 session captured ${r365Age}" style="padding:6px 12px;border-radius:10px;background:rgba(127,169,255,0.14);color:#7fa9ff;font-size:0.74rem;font-weight:600">● R365 · ${r365Age}</span>
+          ` : `
+            <button onclick="document.getElementById('uber-r365-file').click()"
+                    title="Upload the R365 storage-state JSON produced by scripts/login-r365.ts"
+                    style="padding:6px 12px;border-radius:10px;background:rgba(255,107,107,0.14);color:#ff6b6b;font-size:0.74rem;font-weight:700;border:1px dashed rgba(255,107,107,0.45);cursor:pointer;font-family:inherit">⚠ R365 not connected · upload cookies</button>
+            <input type="file" id="uber-r365-file" accept=".json,application/json" style="display:none" onchange="onUberR365Picked(event)" />
+          `}
         </div>
         <div id="uber-csv-status" style="font-size:0.82rem;min-height:18px;margin-bottom:6px"></div>`;
+}
+
+// ─── R365 storage-state upload ──────────────────────────────────────────
+//
+// Operator runs scripts/login-r365.ts locally → drops the resulting
+// JSON onto the "⚠ R365 not connected" button in the dashboard header.
+// The server validates + persists; subsequent commit-graph runs use the
+// cookies via merged Playwright storage state.
+
+async function onUberR365Picked(ev) {
+    const file = ev.target?.files?.[0];
+    if (!file) return;
+    showUberUploadStatus('info', `Reading <b>${escapeHtml(file.name)}</b> (${(file.size / 1024).toFixed(1)} KB)…`);
+    let text;
+    try {
+        text = await file.text();
+    } catch (err) {
+        showUberUploadStatus('error', `Could not read file: ${escapeHtml(err.message || String(err))}`);
+        return;
+    }
+    let body;
+    try {
+        body = JSON.parse(text);
+    } catch (err) {
+        showUberUploadStatus('error', `Not valid JSON: ${escapeHtml(err.message || String(err))}`);
+        return;
+    }
+    showUberUploadStatus('info', `Uploading R365 storage state to the server…`);
+    let resp, json;
+    try {
+        resp = await fetch('/api/uber-reconciliation/r365-storage-state/upload', {
+            method:      'POST',
+            headers:     { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body:        JSON.stringify({ json: body }),
+        });
+        json = await resp.json().catch(() => ({}));
+    } catch (err) {
+        showUberUploadStatus('error', `Upload failed: ${escapeHtml(err.message || String(err))}`);
+        return;
+    }
+    if (!resp.ok) {
+        const code = json?.reasonCode ? ` <span style="opacity:.7">[${escapeHtml(json.reasonCode)}]</span>` : '';
+        showUberUploadStatus('error', `Server rejected the R365 cookies:${code}<br>${escapeHtml(json.error || `HTTP ${resp.status}`)}`);
+        return;
+    }
+    const s = json.status || {};
+    showUberUploadStatus('success', `
+        <b>✓ R365 connected.</b>
+        ${s.cookieCount} cookies captured.
+        ${s.earliestExpiry ? ` · Earliest expiry: ${new Date(s.earliestExpiry).toLocaleDateString()}` : ''}
+        <br><span style="opacity:0.7">You can now approve from the ledger; runs will vision-type into R365.</span>`);
+    setTimeout(() => loadUberLedger(), 800);
 }
 
 function renderUberError(msg) {
