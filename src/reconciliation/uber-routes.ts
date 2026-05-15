@@ -876,41 +876,12 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
         storageState: mergedStorageState ? (mergedStorageState as any) : undefined,
       });
 
-      // Once-per-sweep R365 login. Same mechanism the DSS pipeline uses:
-      // navigate to R365_URL, fill username + password, click submit, wait
-      // for redirect to /react/. Cookies live on the shared context, so
-      // subsequent pages (one per run) reuse the session. No storage-state
-      // JSON, no operator file uploads — just creds in env vars.
-      //
-      // If the warm storage-state cookies were still valid, the navigate
-      // skips the login form entirely. r365Login() handles both branches.
-      if (r365Mode === 'live') {
-        try {
-          const { r365Login } = await import('./dss-workflow.js');
-          const loginPage = await context.newPage();
-          try {
-            await r365Login(loginPage);
-            console.log(`[uber-routes] R365 cred-login complete (sweep-level, ${args.runs.length} runs to share session)`);
-          } finally {
-            await loginPage.close().catch(() => {});
-          }
-        } catch (err: any) {
-          const reason = err?.message ?? String(err);
-          console.error(`[uber-routes] R365 cred-login failed: ${reason}`);
-          for (const r of args.runs) {
-            pushResult(r.runId, {
-              runId:      r.runId,
-              outcome:    'refused',
-              reasonCode: 'r365_login_failed' as any,
-              reason:     `R365 cred-login failed: ${reason}. Verify R365_USERNAME / R365_PASSWORD env vars.`,
-              bdNumber:   null,
-              diffAmount: null,
-              durationMs: 0,
-            });
-          }
-          return;
-        }
-      }
+      // R365 login is now a graph node (r365_login) — not a sweep-level
+      // pre-step. Each run's commit graph handles it idempotently via
+      // r365Driver.login() (the driver's loggedIn flag short-circuits
+      // after the first successful call on the shared context). Travis
+      // 2026-05-15: "the LangGraph is the best solution and coherent with
+      // our current solution."
 
       for (const r of args.runs) {
         const page = await context.newPage();
