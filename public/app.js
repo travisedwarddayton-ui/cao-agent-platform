@@ -421,6 +421,11 @@ function switchAgent(btn) {
 
     const agentId = btn.dataset.agent;
     currentAgent = agentId;
+
+    // The Uber agent hides the chat compose bar entirely (no chat surface);
+    // every other agent restores it so leaving Uber doesn't break chat.
+    const composeEl_top = document.getElementById('chat-form');
+    if (composeEl_top) composeEl_top.style.display = agentId === 'bakery-uber' ? 'none' : '';
     const agent = AGENTS[agentId];
 
     document.getElementById('chat-agent-icon').textContent = agent.icon;
@@ -485,7 +490,14 @@ function switchAgent(btn) {
         renderComplianceTile();
     } else if (agentId === 'bakery-uber') {
         thread.innerHTML = '';
+        // The Uber surface has no chat — it's a pure live dashboard. Wipe
+        // any persisted thread + agent state so nothing from a previous
+        // chat-agent incarnation bleeds through, and hide the chat compose
+        // bar entirely. Restored on switching to any other agent.
+        delete agentThreads[agentId];
         agentBriefed[agentId] = true;
+        const composeEl = document.getElementById('chat-form');
+        if (composeEl) composeEl.style.display = 'none';
         renderUberLedger();
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         thread.innerHTML = '';
@@ -508,12 +520,16 @@ function switchAgent(btn) {
     // we still want the past chat to show below it. hasSaved already covers
     // re-entry from the in-memory cache, so only fire when we haven't either
     // restored above or pulled from cache.
-    if (!hasSaved && liveAgents.has(agentId)) {
+    //
+    // EXCEPT bakery-uber, which has NO chat surface at all — the dashboard
+    // IS the entire view. Don't append a conversation tail below it.
+    if (!hasSaved && liveAgents.has(agentId) && agentId !== 'bakery-uber') {
         restoreConversation(agentId);
     }
 
     thread.scrollTop = thread.scrollHeight;
-    document.getElementById('chat-input').focus();
+    // The Uber surface has no chat input so the focus call is a no-op there.
+    if (agentId !== 'bakery-uber') document.getElementById('chat-input')?.focus();
 }
 
 async function requestBriefing(agentId, prompt) {
