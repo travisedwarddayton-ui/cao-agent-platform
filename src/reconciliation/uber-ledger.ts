@@ -76,6 +76,30 @@ export interface UberLedgerRow {
   /** Optional free-text note from the operator who last touched this row. */
   operatorNote:           string | null;
 
+  // ─── Preview: the proposed Bank Deposit captured by the plan-only graph ──
+  // Lets the dashboard render the 5 adjustment lines + Toast subtotal + computed
+  // Deposit Total alongside Uber's Total Payout target BEFORE the operator
+  // commits. Populated by saveLedgerPreview() after runUberPlanPreview().
+  /** When the preview was generated. Null if no preview has been run. */
+  previewedAt:            Date | null;
+  /** Uber Total Payout (the strict-zero target). */
+  previewUberTotalPayout: number | null;
+  /** Uber settlement date (BD Date will be set to this on commit). */
+  previewSettlementDate:  string | null;
+  /** Sum of the 7 (or fewer) UberEats undeposited rows in-period. Gross-of-tax. */
+  previewToastInPeriodTotal: number | null;
+  /** The 5-row adjustment plan (4 mapped + 1 /Diff). Stored as a denormalised
+   *  array because Mongo plays nicely with it and the UI just iterates. */
+  previewAdjustments:     Array<{ glAccount: string; amount: number; sourceLine: string }> | null;
+  /** Projected Deposit Total = previewToastInPeriodTotal + Σ(previewAdjustments).
+   *  Stored explicitly so the UI doesn't recompute and the strict-zero check
+   *  is stable. Should equal previewUberTotalPayout to the cent. */
+  previewDepositTotal:    number | null;
+  /** Preview-graph outcome: 'planned' / 'refused' / 'escalated'. */
+  previewOutcome:         'planned' | 'refused' | 'escalated' | null;
+  previewReasonCode:      string | null;
+  previewReason:          string | null;
+
   createdAt:              Date;
   updatedAt:              Date;
 }
@@ -138,6 +162,15 @@ export async function ensureLedgerRow(input: UpsertLedgerRowInput): Promise<Uber
     residualAccountId:      null,
     needsOperatorReview:    false,
     operatorNote:           null,
+    previewedAt:               null,
+    previewUberTotalPayout:    null,
+    previewSettlementDate:     null,
+    previewToastInPeriodTotal: null,
+    previewAdjustments:        null,
+    previewDepositTotal:       null,
+    previewOutcome:            null,
+    previewReasonCode:         null,
+    previewReason:             null,
     createdAt:              now,
     updatedAt:              now,
   };
@@ -295,6 +328,52 @@ export async function getLedgerBoard(): Promise<Record<UberLedgerState, UberLedg
 export async function getLedgerRow(locationCode: string, payPeriodStart: string): Promise<UberLedgerRow | null> {
   const col = await uberLedgerCol();
   return col.findOne({ _id: ledgerId(locationCode, payPeriodStart) });
+}
+
+// ─── Preview persistence — capture what the plan-only graph computed ──────
+//
+// Called by the routes handler after `runUberPlanPreview()` returns. The
+// preview fields are denormalised onto the ledger row so the dashboard
+// renders without joining a second collection. Does NOT touch ledger state;
+// preview is orthogonal to the state machine (a row in `escalated` can
+// still have a fresh preview that the operator inspects before re-queuing).
+
+export interface SaveLedgerPreviewInput {
+  locationCode:           string;
+  payPeriodStart:         string;
+  previewedAt:            Date;
+  uberTotalPayout:        number | null;
+  settlementDate:         string | null;
+  toastInPeriodTotal:     number | null;
+  adjustments:            Array<{ glAccount: string; amount: number; sourceLine: string }> | null;
+  depositTotal:           number | null;
+  outcome:                'planned' | 'refused' | 'escalated';
+  reasonCode:             string | null;
+  reason:                 string | null;
+}
+
+export async function saveLedgerPreview(input: SaveLedgerPreviewInput): Promise<UberLedgerRow | null> {
+  const col = await uberLedgerCol();
+  const _id = ledgerId(input.locationCode, input.payPeriodStart);
+  const result = await col.findOneAndUpdate(
+    { _id },
+    {
+      $set: {
+        previewedAt:               input.previewedAt,
+        previewUberTotalPayout:    input.uberTotalPayout,
+        previewSettlementDate:     input.settlementDate,
+        previewToastInPeriodTotal: input.toastInPeriodTotal,
+        previewAdjustments:        input.adjustments,
+        previewDepositTotal:       input.depositTotal,
+        previewOutcome:            input.outcome,
+        previewReasonCode:         input.reasonCode,
+        previewReason:             input.reason,
+        updatedAt:                 new Date(),
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  return (result as any)?.value ?? (result as UberLedgerRow | null);
 }
 
 // ─── Operator-driven transitions (re-queue / manual-approve) ───────────────
