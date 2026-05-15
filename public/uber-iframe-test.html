@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Why iframe doesn't work — live proof</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0f0404;
+      color: #f1f5f9;
+      margin: 0;
+      padding: 28px;
+      line-height: 1.55;
+    }
+    h1 { font-size: 1.4rem; margin: 0 0 8px; }
+    h2 { font-size: 1.05rem; margin: 24px 0 8px; opacity: 0.8; }
+    .panel {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 10px;
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+    .ok  { color: #00b894; }
+    .err { color: #ff6b6b; }
+    .muted { opacity: 0.55; }
+    code, pre {
+      font-family: ui-monospace, monospace;
+      font-size: 0.86rem;
+      background: rgba(0,0,0,0.35);
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+    pre { padding: 12px; overflow-x: auto; white-space: pre-wrap; }
+    iframe {
+      width: 100%;
+      height: 320px;
+      border: 1px dashed rgba(255,255,255,0.18);
+      border-radius: 8px;
+      background: #1a1a24;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid rgba(255,255,255,0.06); vertical-align: top; }
+    th { opacity: 0.55; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>Why we can't iframe Uber Eats Manager</h1>
+  <div class="muted">This page attempts the exact thing — embed UEM in an iframe and access its contents from this page's JavaScript. The browser will report what happens in real time below.</div>
+
+  <h2>Attempt 1 — Render UEM in an iframe</h2>
+  <div class="panel">
+    <iframe id="uem-frame" src="https://merchants.ubereats.com/manager/"></iframe>
+    <div id="frame-verdict" style="margin-top:12px;font-size:0.88rem"></div>
+  </div>
+
+  <h2>Attempt 2 — Read the iframe's cookies from this page's JS</h2>
+  <div class="panel">
+    <pre id="cookie-attempt">running…</pre>
+  </div>
+
+  <h2>Attempt 3 — Read the iframe's DOM (e.g. find the payouts data)</h2>
+  <div class="panel">
+    <pre id="dom-attempt">running…</pre>
+  </div>
+
+  <h2>What the browser is enforcing</h2>
+  <div class="panel">
+    <table>
+      <thead>
+        <tr><th>Layer</th><th>Mechanism</th><th>Effect</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>HTTP header from Uber</td>
+          <td><code>X-Frame-Options: SAMEORIGIN</code></td>
+          <td>Browser refuses to render at all when parent ≠ uber.com</td>
+        </tr>
+        <tr>
+          <td>Same-origin policy</td>
+          <td><code>iframe.contentDocument</code> across origins</td>
+          <td>Throws <code>SecurityError</code> — JS can't read DOM</td>
+        </tr>
+        <tr>
+          <td>Same-origin policy</td>
+          <td><code>iframe.contentWindow.document.cookie</code></td>
+          <td>Throws <code>SecurityError</code> — JS can't read cookies</td>
+        </tr>
+        <tr>
+          <td>HttpOnly flag</td>
+          <td>Session cookies marked HttpOnly</td>
+          <td>Invisible to <em>any</em> JS, even in the same origin</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="muted" style="margin-top:10px;font-size:0.78rem">
+      All four are independent. Uber would have to remove X-Frame-Options AND
+      the browser would have to drop same-origin policy AND HttpOnly cookies
+      would have to become readable for an iframe-based approach to expose
+      session data to our page.
+    </div>
+  </div>
+
+  <script>
+    const frame   = document.getElementById('uem-frame');
+    const verdict = document.getElementById('frame-verdict');
+    const cookie  = document.getElementById('cookie-attempt');
+    const dom     = document.getElementById('dom-attempt');
+
+    // Probe (1): did the iframe load at all?
+    frame.addEventListener('load', () => {
+      // Note: even a BLOCKED iframe fires "load" — but its document is empty
+      // because Chrome aborted the navigation. We test if the document is
+      // accessible to confirm.
+      setTimeout(() => {
+        try {
+          // This throws SecurityError if the iframe loaded a cross-origin doc.
+          const url = frame.contentWindow.location.href;
+          if (url === 'about:blank' || url === '') {
+            verdict.innerHTML = `<span class="err">✗ Iframe is empty — Chrome refused to render uber.com.</span><br>
+                                 Open DevTools → Console. Look for the message: <code>Refused to display 'https://merchants.ubereats.com/' in a frame because it set 'X-Frame-Options' to 'sameorigin'</code>`;
+          } else {
+            verdict.innerHTML = `<span class="ok">✓ Iframe loaded? URL = ${url}</span> — surprising; UEM normally blocks this.`;
+          }
+        } catch (e) {
+          verdict.innerHTML = `<span class="err">✗ Iframe loaded a cross-origin page (UEM origin), but we can't even read its URL.</span><br>
+                               <code>${e.name}: ${e.message}</code><br>
+                               Open DevTools → Console — you'll also see Chrome's <code>Refused to display</code> message.`;
+        }
+      }, 800);
+    });
+
+    // Probe (2): try to read the iframe's cookies.
+    setTimeout(() => {
+      try {
+        const c = frame.contentWindow.document.cookie;
+        cookie.textContent = `iframe.contentWindow.document.cookie returned: "${c}"`;
+        cookie.className = 'ok';
+      } catch (e) {
+        cookie.innerHTML = `<span class="err">✗ Cross-origin read blocked:</span>\n<code>${e.name}: ${e.message}</code>`;
+      }
+    }, 1200);
+
+    // Probe (3): try to read the iframe's DOM.
+    setTimeout(() => {
+      try {
+        const doc = frame.contentDocument;
+        if (!doc) {
+          dom.innerHTML = `<span class="err">✗ iframe.contentDocument is null — cross-origin access blocked.</span>`;
+        } else {
+          const summary = doc.querySelector('h1, h2, [class*="summary"]');
+          dom.innerHTML = `<span class="ok">✓ Got DOM. First heading: ${summary ? summary.textContent : '(none found)'}</span> — surprising.`;
+        }
+      } catch (e) {
+        dom.innerHTML = `<span class="err">✗ Cross-origin DOM access blocked:</span>\n<code>${e.name}: ${e.message}</code>`;
+      }
+    }, 1400);
+  </script>
+</body>
+</html>
