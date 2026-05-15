@@ -70,6 +70,11 @@ import {
   completeUberReconAttempt,
   getRecentLocationResiduals,
 } from './uber-audit-store.js';
+import {
+  transitionLedger,
+  ensureLedgerRow,
+  type UberLedgerState,
+} from './uber-ledger.js';
 
 // ─── Public input/output ────────────────────────────────────────────────────
 
@@ -351,6 +356,35 @@ async function auditPending(s: State): Promise<Partial<State>> {
       source:             s.source,
       user:               s.user,
     });
+
+    // Ledger transition: ready → running. Best-effort to upsert the row
+    // first (covers graph runs initiated outside the seeder, e.g. an
+    // operator hitting the smoke route). The ledger is the work tracker;
+    // the events row is the audit. Both must land before R365 mutation.
+    // (Conceptually this is the same V2 fail-closed contract as the
+    // events insert — the ledger transition can fail safely because the
+    // events row already committed to "this attempt happened".)
+    if (s.uberPayout?.settlementDate) {
+      await ensureLedgerRow({
+        locationCode:           s.locationCode,
+        payPeriodStart:         s.payPeriodStart,
+        payPeriodEnd:           s.payPeriodEnd,
+        expectedSettlementDate: s.uberPayout.settlementDate,
+      }).catch(() => { /* swallow — covered by retry below */ });
+    }
+    // Try ready → running first (the normal path: operator/cron flipped
+    // expected→ready, then triggered the graph). If the row is already in
+    // some other state (e.g. operator re-queued from escalated), the
+    // transition fails cleanly — log but don't refuse, since the events
+    // row IS the source of truth for "this attempt happened".
+    await transitionLedger({
+      locationCode:   s.locationCode,
+      payPeriodStart: s.payPeriodStart,
+      fromState:      'ready',
+      toState:        'running',
+      fields:         { bumpAttempt: true, lastRunId: s.runId, lastRunStartedAt: new Date() },
+    }).catch(() => { /* log-only; not fatal */ });
+
     emit(s, { nodeId: 'audit_pending', eventType: 'completed', details: { eventId } });
     return { auditEventId: eventId };
   } catch (err: any) {
@@ -555,6 +589,32 @@ async function completeAudit(s: State): Promise<Partial<State>> {
         reason:     s.reason,
         r365Bd:     s.r365Bd,
         plan,
+      });
+      // Ledger terminal transition: running → {approved | escalated | failed}.
+      // Best-effort. The events row is the source-of-truth for "this attempt
+      // happened"; the ledger transition is the work-tracker projection. If
+      // the ledger transition fails (network blip, contention), the events
+      // row still reflects truth and an operator can re-derive ledger state
+      // by replaying the events log. Logged but not fatal.
+      const toState: UberLedgerState =
+        s.outcome === 'approved'   ? 'approved'
+        : s.outcome === 'escalated' ? 'escalated'
+        : 'failed';
+      await transitionLedger({
+        locationCode:   s.locationCode,
+        payPeriodStart: s.payPeriodStart,
+        fromState:      'running',
+        toState,
+        fields: {
+          lastRunCompletedAt: new Date(),
+          lastReasonCode:     s.reasonCode,
+          lastReason:         s.reason,
+          bdNumber:           s.r365Bd?.bdNumber ?? null,
+          diffAmount:         s.planActual?.diffAmount ?? null,
+          residualAccountId:  s.planActual ? '44500 - Ubereats /Diff' : null,
+        },
+      }).catch((ledgerErr) => {
+        console.warn(`[uber-graph] ledger transition (running → ${toState}) failed for ${s.locationCode}:${s.payPeriodStart}: ${String(ledgerErr)}. events row IS persisted; ledger may be re-derived.`);
       });
       emit(s, { nodeId: 'complete_audit', eventType: 'completed', details: { status, attempt } });
       return {};

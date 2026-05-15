@@ -512,11 +512,12 @@ function buildOrientationContext(agent: string): string {
     case 'bakery-uber':
       return `Today: ${todayIso}. Uber pays out every Tuesday for the prior Mon→Sun. ` +
         `${dataAvailability} ` +
-        `On the user's FIRST message of a conversation, call search_uber_reconciliations (limit=50, no other filters) AND get_uber_location_mapping in parallel. ` +
-        `Lead with the headline: how many runs in the last 7 days by status (approved / refused / escalated), any \`audit_persist_failed_*\` rows (those require manual reconciliation), and any locations in the mapping table with no recent run (silent failures). ` +
-        `For any escalation/refusal, ALWAYS quote the structured reasonCode + the human-readable reason. Apply the reasonCode interpretation table from your system prompt. ` +
+        `On the user's FIRST message of a conversation, call get_uber_ledger (no filters — returns the board view) AND get_uber_location_mapping in parallel. ` +
+        `Lead with the headline from the ledger.interpretation field: how many rows in each state, what needs operator review, what's ready to run. ` +
+        `If anything is in 'escalated' or 'failed' state, name the rows and their lastReasonCode verbatim. Apply the reasonCode interpretation table from your system prompt. ` +
+        `If the user asks WHY a specific run failed (not just IF), drill into search_uber_reconciliations for the events history at that (location, payPeriodStart). ` +
         `If the user asks about /Diff drift or category mapping, call get_uber_diff_distribution (default 90-day window) and render a bar chart of per-location mean residual. ` +
-        `You never trigger reconciliations directly — point the user to the Uber Reconciliation dashboard button (POST /api/uber-reconciliation/run).`;
+        `You never trigger reconciliations directly — point the user to the Uber Reconciliation Ledger page (/uber-reconciliation.html) which has the one-click Run All Ready button. The operator's button is the source of truth for triggering work; you are the source of truth for explaining what happened.`;
     case 'bakery':
       return `Today: ${todayIso} (YYYY-MM-DD for R365; Toast uses YYYYMMDD e.g. ${today}). ` +
         `Last 7 days — R365: ${d7iso}–${todayIso} | Toast: ${d7}–${today}. Last 28 days Toast: ${d28}–${today}. ${dataAvailability} ` +

@@ -473,6 +473,21 @@ export const EMAIL_TOOLS: Tool[] = [
 
 export const UBER_TOOLS: Tool[] = [
   {
+    name: 'get_uber_ledger',
+    description: 'PRIMARY tool for "what reconciliations are pending / stuck / done" questions. Reads the uber_reconciliation_ledger collection — one row per (locationCode, payPeriodStart), mutable state machine. Returns the board grouped by state: escalated, failed, running, ready, expected, approved. Use this FIRST for any reconciliation status question. Each row includes locationCode, payPeriod, state, attemptCount, lastReasonCode, bdNumber (if approved), diffAmount, needsOperatorReview, operatorNote, expectedSettlementDate, lastRunCompletedAt.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        state:           { type: 'string', description: 'Filter to one state: expected | ready | running | approved | escalated | failed' },
+        location:        { type: 'string', description: 'Optional substring filter on locationCode.' },
+        payPeriodStart:  { type: 'string', description: 'Optional ISO YYYY-MM-DD pay-period filter.' },
+        needsOperatorReview: { type: 'boolean', description: 'Only return rows where needsOperatorReview=true (escalated + failed).' },
+        limit:           { type: 'number', description: 'Max rows (default 200, max 1000).' },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'search_uber_reconciliations',
     description: 'PRIMARY tool for Uber-payout questions. Reads the uber_reconciliation_events Mongo collection — one row per reconciliation attempt. Returns: locationCode, payPeriodStart, payPeriodEnd, status (pending|approved|refused|escalated), outcome, reasonCode, uberTransactionId, uberPayout.totalPayout, mappedLinesTotal, residualAmount (= /Diff), residualAccountId, attemptNumber, r365Bd.bdNumber, startedAt, completedAt, reason. Use for "what happened to last week\'s Uber run at Quail Roost", "show me all escalations in May", "which locations have not been reconciled yet this week", "why did Hollywood refuse", "/Diff distribution by location". Filter by locationCode, payPeriodStart, status, or date range.',
     input_schema: {
@@ -985,6 +1000,54 @@ export async function executeTool(
         totalRowsChecked: result.rows.length,
         fetchedAt:        result.fetchedAt,
       };
+    }
+
+    case 'get_uber_ledger': {
+      const { listLedger, getLedgerBoard } = await import('../reconciliation/uber-ledger.js');
+      // If no narrowing filter is provided, return the board view (grouped
+      // by state) — the operator-friendly shape. With filters, return a
+      // flat array.
+      const hasFilter = !!(input.state || input.location || input.payPeriodStart || input.needsOperatorReview !== undefined);
+      if (!hasFilter) {
+        const board = await getLedgerBoard();
+        return {
+          shape: 'board',
+          counts: {
+            expected:  board.expected.length,
+            ready:     board.ready.length,
+            running:   board.running.length,
+            approved:  board.approved.length,
+            escalated: board.escalated.length,
+            failed:    board.failed.length,
+            total:     Object.values(board).reduce((s, arr) => s + arr.length, 0),
+          },
+          board: {
+            // Operator-attention states first; approved last (terminal).
+            escalated: board.escalated,
+            failed:    board.failed,
+            running:   board.running,
+            ready:     board.ready,
+            expected:  board.expected,
+            approved:  board.approved,
+          },
+          interpretation: (board.escalated.length + board.failed.length) > 0
+            ? `${board.escalated.length + board.failed.length} row(s) need operator review (escalated or failed). ${board.ready.length} ready to run.`
+            : board.ready.length > 0
+              ? `${board.ready.length} row(s) ready to run; everything else either pending settlement or already approved.`
+              : board.expected.length > 0
+                ? `${board.expected.length} row(s) waiting for settlement date (Uber pays out weekly on Tuesdays); nothing actionable until then.`
+                : 'No reconciliations in the ledger. Operator may need to populate it via the admin route.',
+        };
+      }
+      const limit = Math.min(Math.max(Number(input.limit) || 200, 1), 1000);
+      const rows = await listLedger({
+        state:           input.state as any,
+        locationCode:    typeof input.location === 'string' ? input.location : undefined,
+        payPeriodStart:  typeof input.payPeriodStart === 'string' ? input.payPeriodStart : undefined,
+        needsOperatorReview: typeof input.needsOperatorReview === 'boolean' ? input.needsOperatorReview : undefined,
+        limit,
+      });
+      return { shape: 'flat', count: rows.length, results: rows };
     }
 
     case 'search_uber_reconciliations': {

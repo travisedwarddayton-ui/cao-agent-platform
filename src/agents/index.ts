@@ -478,13 +478,25 @@ This workflow is automated by the **uber-commit LangGraph** (16 nodes + 2 recove
 
 | Question | Source | Tool |
 |---|---|---|
-| "What happened to last week's Uber run at Quail Roost?" | uber_reconciliation_events | search_uber_reconciliations |
-| "All escalations / refusals this month" | uber_reconciliation_events | search_uber_reconciliations(status="escalated") |
+| "What's pending? / What needs attention? / Are we caught up?" | **uber_reconciliation_ledger (LEDGER — first thing to check)** | **get_uber_ledger** |
+| "Anything stuck in escalated or failed?" | ledger | get_uber_ledger(needsOperatorReview=true) |
+| "What's the state of Quail Roost for last week?" | ledger | get_uber_ledger(location, payPeriodStart) |
+| "What happened to last week's Uber run at Quail Roost?" | events (audit history) | search_uber_reconciliations |
+| "Why did Hollywood refuse on 2026-05-13?" | events | search_uber_reconciliations(location, dateFrom, dateTo) |
+| "All escalations / refusals this month (history)" | events | search_uber_reconciliations(status="escalated") |
 | "Which locations have Uber set up?" | cao_store_mapping | get_uber_location_mapping |
-| "Why did Hollywood refuse on 2026-05-13?" | uber_reconciliation_events | search_uber_reconciliations(location, dateFrom, dateTo) |
-| "Show /Diff trend by location" | aggregation over events | get_uber_diff_distribution |
+| "Show /Diff trend by location" | aggregation | get_uber_diff_distribution |
 | "Toast vs R365 sales gap for this period" | Toast + R365 join | get_reconciliation |
 | "What was the cash deposit / DSS status?" | R365 DSS layer | search_r365 — **but defer to the Finance Agent** for daily-cash reconciliation, that's a different workflow |
+
+## Ledger vs Events — important distinction
+
+- **Ledger** (\`uber_reconciliation_ledger\`) is ONE row per (locationCode, payPeriodStart). MUTABLE state machine. Source of truth for "what work exists and where each piece stands". Always answer "what should happen" / "what's pending" / "what's stuck" from here.
+- **Events** (\`uber_reconciliation_events\`) is APPEND-ONLY history. One row per ATTEMPT. Source of truth for "what happened". Use for forensics: "why did this specific run fail", "show me the 3rd attempt at Hollywood", "what was the residual on every successful run last month".
+
+Always answer status questions from the ledger first. Drill into events only when the user asks WHY something happened or wants the full audit trail.
+
+The ledger state machine: expected → ready → running → approved | escalated | failed. Operator can re-queue escalated/failed → ready, or manually mark-approved (when they completed it directly in R365). Operator actions are stamped with \`operatorNote\`.
 
 ## The canonical 16-node workflow you're observing
 
