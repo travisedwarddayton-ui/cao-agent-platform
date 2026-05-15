@@ -832,35 +832,25 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
       }
     }
 
-    // Same pattern for R365. When R365 driver is live, load the
-    // restaurant365.com cookies. Failure refuses the sweep cleanly.
+    // R365: warm storage state is a fast-path optimisation but NOT required.
+    // The canonical login is the same one the DSS pipeline uses — typing
+    // R365_USERNAME / R365_PASSWORD into the form (see r365Login() in
+    // dss-workflow.ts). Storage state being absent means "log in fresh on
+    // this sweep"; that's the operator-friendly default — no JSON uploads,
+    // no cookie ceremonies.
     let r365StorageState: Awaited<ReturnType<typeof loadR365StorageState>> | null = null;
     if (r365Mode === 'live') {
       try {
         r365StorageState = await loadR365StorageState();
-        console.log(`[uber-routes] R365 storage-state loaded (${r365StorageState.cookies.length} cookies)`);
-      } catch (err) {
-        const reasonCode = err instanceof R365StorageStateError ? err.reasonCode : 'r365_storage_state_unreadable';
-        const reason     = err instanceof Error ? err.message : String(err);
-        console.error(`[uber-routes] R365 storage-state failed: ${reason}`);
-        for (const r of args.runs) {
-          pushResult(r.runId, {
-            runId:      r.runId,
-            outcome:    'refused',
-            reasonCode: reasonCode as any,
-            reason,
-            bdNumber:   null,
-            diffAmount: null,
-            durationMs: 0,
-          });
-        }
-        return;
+        console.log(`[uber-routes] R365 warm storage-state loaded (${r365StorageState.cookies.length} cookies); will skip login if still valid`);
+      } catch {
+        // Expected on first run / after session expiry. Cred login runs below.
+        r365StorageState = null;
       }
     }
 
-    // Merge both storage states into the single Playwright context. Cookies
-    // are scoped per-domain so they don't collide; origins/localStorage are
-    // scoped per-origin similarly. If only one is loaded, we use it alone.
+    // Merge whatever storage state we have. UEM is required when uemMode=live;
+    // R365 is optional — fresh login fills the gap after context creation.
     const mergedStorageState = (uemStorageState || r365StorageState) ? {
       cookies: [
         ...(uemStorageState?.cookies  ?? []),
@@ -885,6 +875,43 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
         // declares as required. Cast through `any` to bridge.
         storageState: mergedStorageState ? (mergedStorageState as any) : undefined,
       });
+
+      // Once-per-sweep R365 login. Same mechanism the DSS pipeline uses:
+      // navigate to R365_URL, fill username + password, click submit, wait
+      // for redirect to /react/. Cookies live on the shared context, so
+      // subsequent pages (one per run) reuse the session. No storage-state
+      // JSON, no operator file uploads — just creds in env vars.
+      //
+      // If the warm storage-state cookies were still valid, the navigate
+      // skips the login form entirely. r365Login() handles both branches.
+      if (r365Mode === 'live') {
+        try {
+          const { r365Login } = await import('./dss-workflow.js');
+          const loginPage = await context.newPage();
+          try {
+            await r365Login(loginPage);
+            console.log(`[uber-routes] R365 cred-login complete (sweep-level, ${args.runs.length} runs to share session)`);
+          } finally {
+            await loginPage.close().catch(() => {});
+          }
+        } catch (err: any) {
+          const reason = err?.message ?? String(err);
+          console.error(`[uber-routes] R365 cred-login failed: ${reason}`);
+          for (const r of args.runs) {
+            pushResult(r.runId, {
+              runId:      r.runId,
+              outcome:    'refused',
+              reasonCode: 'r365_login_failed' as any,
+              reason:     `R365 cred-login failed: ${reason}. Verify R365_USERNAME / R365_PASSWORD env vars.`,
+              bdNumber:   null,
+              diffAmount: null,
+              durationMs: 0,
+            });
+          }
+          return;
+        }
+      }
+
       for (const r of args.runs) {
         const page = await context.newPage();
         try {

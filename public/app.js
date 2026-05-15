@@ -6272,14 +6272,8 @@ function renderUberLedgerHeader(status, board) {
           ${status.configured ? `
             <span title="UEM session captured ${ageLabel}" style="padding:6px 12px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-size:0.74rem;font-weight:600">● UEM · ${ageLabel}</span>
           ` : ''}
-          ${r365.configured ? `
-            <span title="R365 session captured ${r365Age}" style="padding:6px 12px;border-radius:10px;background:rgba(127,169,255,0.14);color:#7fa9ff;font-size:0.74rem;font-weight:600">● R365 · ${r365Age}</span>
-          ` : `
-            <button onclick="document.getElementById('uber-r365-file').click()"
-                    title="Upload the R365 storage-state JSON produced by scripts/login-r365.ts"
-                    style="padding:6px 12px;border-radius:10px;background:rgba(255,107,107,0.14);color:#ff6b6b;font-size:0.74rem;font-weight:700;border:1px dashed rgba(255,107,107,0.45);cursor:pointer;font-family:inherit">⚠ R365 not connected · upload cookies</button>
-            <input type="file" id="uber-r365-file" accept=".json,application/json" style="display:none" onchange="onUberR365Picked(event)" />
-          `}
+          <span title="Server logs into R365 via R365_USERNAME / R365_PASSWORD env vars (same path the DSS pipeline uses). No operator cookie upload needed."
+                style="padding:6px 12px;border-radius:10px;background:rgba(127,169,255,0.14);color:#7fa9ff;font-size:0.74rem;font-weight:600">● R365 · server creds</span>
         </div>
         <div id="uber-csv-status" style="font-size:0.82rem;min-height:18px;margin-bottom:6px"></div>`;
 }
