@@ -131,6 +131,11 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   app.post('/api/uber-reconciliation/admin/store-mapping',  deps.requireSessionUser, postUpsertMappingHandler);
   app.post('/api/uber-reconciliation/admin/populate-ledger', deps.requireSessionUser, postPopulateLedgerHandler);
   app.post('/api/uber-reconciliation/admin/smoke',          deps.requireSessionUser, postSmokeHandler);
+  // Read-only diagnostic. Returns row counts + a sample row from each of
+  // the four collections this feature touches. Used when the operator
+  // reports "ledger is empty after a successful ingest" — distinguishes
+  // "data isn't where we expect" from "data simply isn't there".
+  app.get( '/api/uber-reconciliation/admin/state',          deps.requireSessionUser, getAdminStateHandler);
 
   // UEM storage-state — the "login" surface. Three flavors:
   //  * Interactive login (preferred): operator types email/password in the
@@ -502,6 +507,34 @@ async function postPopulateLedgerHandler(req: Request, res: Response): Promise<v
  *  run a reconciliation. Returns a structured report of what's wired
  *  vs missing. Replaces the previous simulated-data smoke route per
  *  Travis's 2026-05-15 directive (no fake paths in production). */
+async function getAdminStateHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    const { getDb } = await import('../db/mongo.js');
+    const db = await getDb();
+    const collections = ['uber_csv_ingest_audit', 'uber_ledger', 'cao_store_mapping', 'uber_recon_audit'];
+    const result: Record<string, any> = { dbName: db.databaseName };
+    for (const name of collections) {
+      const col = db.collection(name);
+      const count = await col.countDocuments({});
+      // Last 3 docs by updatedAt|lastSeenAt|createdAt — whichever exists.
+      const sample = await col
+        .find({})
+        .sort({ updatedAt: -1, lastSeenAt: -1, createdAt: -1 })
+        .limit(3)
+        .toArray();
+      // Mongo _id values may be Buffers or ObjectIds — coerce to string for JSON.
+      const trimmed = sample.map(d => {
+        const { _id, ...rest } = d;
+        return { _id: String(_id), ...rest };
+      });
+      result[name] = { count, sample: trimmed };
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: String(err?.message ?? err) });
+  }
+}
+
 async function postSmokeHandler(_req: Request, res: Response): Promise<void> {
   const checks: Array<{ check: string; ok: boolean; detail: string }> = [];
 
