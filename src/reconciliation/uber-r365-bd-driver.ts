@@ -387,10 +387,13 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     }
 
     if (!trailOk) {
-      // Click trail failed — fall back to direct-URL nav.
+      // Click trail failed — fall back to direct-URL nav. waitUntil 'load'
+      // (not 'commit') because R365 is a SPA — 'commit' returns the moment
+      // the URL changes, BEFORE any React content renders, which means the
+      // subsequent title read sees an empty string.
       logStep('openBankDepositForm', 'falling back to direct-URL nav');
       await page.goto('https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000', {
-        waitUntil: 'commit',
+        waitUntil: 'load',
         timeout:   60_000,
       });
     }
@@ -404,22 +407,60 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     } catch (err) {
       logStep('openBankDepositForm', `dismissBlockingModals threw (non-fatal): ${String(err)}`);
     }
-    // The form title renders as "Bank Deposit - BD072305" once minted.
-    // Try multiple title selectors before failing.
-    let title = '';
-    for (const sel of ['h1', '[data-testid="bd-form-title"]', '.form-title', 'header h2']) {
+
+    // Wait for the React form to actually render. We watch for any of:
+    //   - a Checking Account input (the first field Carlos fills)
+    //   - a known form-region heading
+    //   - the URL hash mutating from 00000000-... to a real GUID (= BD minted)
+    // Whichever fires first wins. 30s is generous; production logins
+    // typically render <2s post-load.
+    try {
+      await Promise.race([
+        page.waitForSelector('input[name*="CheckingAccount"], input[aria-label*="Checking"], input[name*="GLAccount"]', { timeout: 30_000 }),
+        page.waitForFunction(
+          () => !location.hash.includes('00000000-0000-0000-0000-000000000000') && /BankDeposit/i.test(location.hash),
+          { timeout: 30_000 },
+        ),
+        page.waitForSelector('text=/Bank Deposit/i', { timeout: 30_000 }),
+      ]);
+    } catch (err: any) {
+      logStep('openBankDepositForm', `form-render wait timed out: ${err?.message ?? err}`);
+    }
+
+    // BD number — try multiple sources in order of reliability:
+    //   1. URL hash — R365 redirects to /#/form/BankDepositForm/<guid>?bdNumber=BD072305
+    //      OR mutates the hash to embed the new doc identifier.
+    //   2. Form title selectors (legacy path; may match if the chrome shipped a stable id).
+    //   3. Any element whose text matches /BD\d{6,}/ (page-level regex sweep).
+    let bdNumber: string | null = null;
+    const urlCandidate = /\bBD\d{6,}\b/.exec(page.url())?.[0];
+    if (urlCandidate) {
+      bdNumber = urlCandidate;
+      logStep('openBankDepositForm', `BD number from URL: ${bdNumber}`);
+    }
+    if (!bdNumber) {
+      // Legacy title path
+      for (const sel of ['h1', '[data-testid="bd-form-title"]', '.form-title', 'header h2', 'header h1']) {
+        try {
+          const txt = await page.locator(sel).first().innerText({ timeout: 4_000 });
+          const m = /BD\d{6,}/.exec(txt);
+          if (m) { bdNumber = m[0]; logStep('openBankDepositForm', `BD number from ${sel}: ${bdNumber}`); break; }
+        } catch { /* try next */ }
+      }
+    }
+    if (!bdNumber) {
+      // Last-resort: scan the entire visible page text.
       try {
-        title = await page.locator(sel).first().innerText({ timeout: 10_000 });
-        if (title) break;
-      } catch { /* try next */ }
+        const allText = await page.locator('body').innerText({ timeout: 4_000 });
+        const m = /\bBD\d{6,}\b/.exec(allText);
+        if (m) { bdNumber = m[0]; logStep('openBankDepositForm', `BD number from body text scan: ${bdNumber}`); }
+      } catch { /* fall through */ }
     }
-    const match = /BD\d{6,}/.exec(title);
-    if (!match) {
-      logStep('openBankDepositForm', `no BD title found; raw="${title.slice(0, 80)}"`);
+    if (!bdNumber) {
+      logStep('openBankDepositForm', `no BD number found via URL/title/body; url="${page.url()}"`);
       throw new R365BdDriverError('r365_form_load_failed',
-        `Bank Deposit form did not mint a BD number (title="${title.slice(0, 80)}")`);
+        `Bank Deposit form opened but no BD number was discoverable (url=${page.url()}). The form likely did not mint a doc id — check if R365 prompted for additional input.`);
     }
-    const bdNumber = match[0];
     logStep('openBankDepositForm', `minted ${bdNumber}`);
     return {
       bdNumber,
