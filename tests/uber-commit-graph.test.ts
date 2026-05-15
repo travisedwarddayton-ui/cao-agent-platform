@@ -24,6 +24,7 @@ vi.mock('../src/reconciliation/uber-ledger.js', () => ({
 
 import {
   runUberCommitGraph,
+  runUberPlanPreview,
   type UberCommitGraphInput,
 } from '../src/reconciliation/uber-commit-graph.js';
 import {
@@ -576,5 +577,38 @@ describe('runUberCommitGraph — UEM breakdown self-check', () => {
     expect(result.outcome).toBe('refused');
     expect(result.reasonCode).toBe('uem_breakdown_inconsistent');
     expect(recordUberReconAttempt).not.toHaveBeenCalled();
+  });
+});
+
+describe('runUberPlanPreview — read-only graph', () => {
+  it('computes the plan estimate WITHOUT writing to R365 or audit store', async () => {
+    const r365Driver = new SimulatedR365BdDriver(DEFAULT_R365_FIXTURES);
+    const result = await runUberPlanPreview(baseInput({ r365Driver }));
+    expect(result.outcome).toBe('planned');
+    expect(result.uberPayout).toBeTruthy();
+    expect(result.toastInPeriodTotal).toBeGreaterThan(0);
+    expect(result.planEstimate).toBeTruthy();
+    expect(result.planEstimate!.mappedAdjustments).toHaveLength(4);
+    expect(result.previewedAt).toBeTruthy();
+    // No audit-store writes during a preview.
+    expect(recordUberReconAttempt).not.toHaveBeenCalled();
+    expect(completeUberReconAttempt).not.toHaveBeenCalled();
+    // No R365 mutations either — the form was opened (read path) but no
+    // fields were typed, no rows ticked, no adjustments added.
+    const state = r365Driver.inspect();
+    expect(state).toBeTruthy();
+    expect(state!.checkingAccount).toBeNull();
+    expect(state!.location).toBeNull();
+    expect(state!.adjustments).toHaveLength(0);
+    expect(state!.tickedRowIds.size).toBe(0);
+    expect(state!.bd.status).toBe('Unapproved');
+  });
+
+  it('returns refused with reasonCode when a gate short-circuits', async () => {
+    vi.mocked(lookupStoreTriple).mockResolvedValueOnce({ status: 'stale', triple: null });
+    const result = await runUberPlanPreview(baseInput());
+    expect(result.outcome).toBe('refused');
+    expect(result.reasonCode).toBe('triple_missing');
+    expect(result.planEstimate).toBeNull();
   });
 });

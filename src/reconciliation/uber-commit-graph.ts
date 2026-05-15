@@ -788,6 +788,129 @@ export async function runUberCommitGraph(input: UberCommitGraphInput): Promise<U
   void planFinal;
 }
 
+// ─── Preview-only graph (no R365 mutation) ─────────────────────────────────
+//
+// Runs the read path: resolve_triple → gate_ledger_state → gate_period_boundary
+// → fetch_uber_payout → open_bd_and_fetch_undeposited → compute_plan_estimate
+// → gate_diff_sign_drift → END.
+//
+// The R365 BD form is OPENED (so the operator's actual checking account /
+// undeposited grid drive the plan) but no field is typed, no row ticked, no
+// adjustment added, no approve clicked. Safe to run on demand from the UI
+// every time the operator wants a fresh preview.
+//
+// Used by the dashboard to render the proposed Bank Deposit's line-items
+// (5 mapped adjustments + Toast subtotal + computed /Diff + Deposit Total)
+// BEFORE the operator clicks Approve. Once they approve, the full graph
+// runs (which re-fetches and re-validates — the preview is just for the
+// human's eyes).
+
+let _compiledPreview: ReturnType<ReturnType<typeof buildPreviewGraph>['compile']> | null = null;
+
+function buildPreviewGraph() {
+  // Same nodes as buildGraph(), but every edge that would lead to a write
+  // (audit_pending / bd_*) goes to END instead. Two routing helpers below
+  // jump to END on early failure or on completion of the last read node.
+  const continueOrEnd = (next: string) =>
+    (s: State): string => (s.outcome != null ? END : next);
+
+  return new StateGraph(UberState)
+    .addNode('resolve_triple',                resolveTriple)
+    .addNode('gate_ledger_state',             gateLedgerState)
+    .addNode('gate_period_boundary',          gatePeriodBoundary)
+    .addNode('fetch_uber_payout',             fetchUberPayout)
+    .addNode('open_bd_and_fetch_undeposited', openBdAndFetchUndeposited)
+    .addNode('compute_plan_estimate',         computePlanEstimate)
+    .addNode('gate_diff_sign_drift',          gateDiffSignDrift)
+
+    .addEdge(START, 'resolve_triple')
+    .addConditionalEdges('resolve_triple',                continueOrEnd('gate_ledger_state'),             ['gate_ledger_state', END])
+    .addConditionalEdges('gate_ledger_state',             continueOrEnd('gate_period_boundary'),          ['gate_period_boundary', END])
+    .addConditionalEdges('gate_period_boundary',          continueOrEnd('fetch_uber_payout'),             ['fetch_uber_payout', END])
+    .addConditionalEdges('fetch_uber_payout',             continueOrEnd('open_bd_and_fetch_undeposited'), ['open_bd_and_fetch_undeposited', END])
+    .addConditionalEdges('open_bd_and_fetch_undeposited', continueOrEnd('compute_plan_estimate'),         ['compute_plan_estimate', END])
+    .addConditionalEdges('compute_plan_estimate',         continueOrEnd('gate_diff_sign_drift'),          ['gate_diff_sign_drift', END])
+    .addEdge('gate_diff_sign_drift', END);
+}
+
+export interface UberPlanPreview {
+  runId:               string;
+  /** 'planned' on a clean read path; 'refused' or 'escalated' if any gate
+   *  short-circuited. Mirrors UberReconOutcome semantics so the UI can use
+   *  the same code paths. */
+  outcome:             'planned' | 'refused' | 'escalated';
+  reasonCode:          UberReconReasonCode | null;
+  reason:              string | null;
+  /** Captured at preview time. */
+  uberPayout:          UberPayout | null;
+  toastInPeriodTotal:  number | null;
+  /** The 4 mapped adjustments + the ESTIMATED /Diff residual (computed
+   *  arithmetically, before the live R365 mutation pass). Operator approves
+   *  based on this; the executor re-derives /Diff from R365's running total. */
+  planEstimate:        DepositPlanEstimate | null;
+  /** R365 Bank Deposit ref captured when the form was opened — has bdNumber
+   *  + location + status='Unapproved'. We DO NOT actually save the BD; this
+   *  is just what the form showed during preview. */
+  r365BdRef:           R365BankDepositRef | null;
+  /** ISO timestamp of when this preview was captured. The ledger row uses
+   *  this to decide "stale vs fresh". */
+  previewedAt:         string;
+  durationMs:          number;
+}
+
+export async function runUberPlanPreview(input: UberCommitGraphInput): Promise<UberPlanPreview> {
+  if (!_compiledPreview) _compiledPreview = buildPreviewGraph().compile();
+  const startedAt = Date.now();
+  const runId = input.runId || randomUUID();
+
+  const final = await _compiledPreview.invoke({
+    runId,
+    locationCode:    input.locationCode,
+    payPeriodStart:  input.payPeriodStart,
+    payPeriodEnd:    input.payPeriodEnd,
+    user:            input.user,
+    source:          input.source,
+    uemDriver:       input.uemDriver,
+    r365Driver:      input.r365Driver,
+    sink:            input.sink,
+    onNodeEvent:     input.onNodeEvent,
+    triple:          null,
+    uberPayout:      null,
+    undepositedRows: null,
+    toastInPeriodTotal: null,
+    planEstimate:    null,
+    planActual:      null,
+    auditEventId:    null,
+    r365Bd:          null,
+    liveTotalBeforeDiff:     null,
+    preApproveDepositTotal:  null,
+    postApproveDepositTotal: null,
+    outcome:         null,
+    reasonCode:      null,
+    reason:          null,
+  } as State);
+
+  // Map graph outcome → preview outcome.
+  let outcome: 'planned' | 'refused' | 'escalated';
+  if (final.outcome === 'escalated')      outcome = 'escalated';
+  else if (final.reasonCode != null)      outcome = 'refused';
+  else if (final.planEstimate != null)    outcome = 'planned';
+  else                                    outcome = 'refused';
+
+  return {
+    runId,
+    outcome,
+    reasonCode:         final.reasonCode,
+    reason:             final.reason,
+    uberPayout:         final.uberPayout,
+    toastInPeriodTotal: final.toastInPeriodTotal,
+    planEstimate:       final.planEstimate,
+    r365BdRef:          final.r365Bd,
+    previewedAt:        new Date().toISOString(),
+    durationMs:         Date.now() - startedAt,
+  };
+}
+
 // ─── Utilities ────────────────────────────────────────────────────────────
 
 function parseISO(iso: string): Date | null {

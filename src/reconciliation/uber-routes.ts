@@ -28,7 +28,7 @@ import { chromium } from 'playwright';
 
 import { withR365Lock }    from '../r365/lock.js';
 import { makeScreenshotSink } from './screenshot-sink.js';
-import { runUberCommitGraph } from './uber-commit-graph.js';
+import { runUberCommitGraph, runUberPlanPreview } from './uber-commit-graph.js';
 import {
   PlaywrightVisionUemDriver,
   NotImplementedUemDriver,
@@ -130,6 +130,11 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
 
   // Operator reject — terminal-with-note transition off ready/escalated/failed.
   app.post('/api/uber-reconciliation/ledger/reject',          deps.requireSessionUser, postRejectHandler);
+
+  // Preview — run the read-only nodes of the LangGraph and persist the plan
+  // to the ledger row. UI calls this to render the proposed Bank Deposit
+  // line-items BEFORE the operator clicks Approve.
+  app.post('/api/uber-reconciliation/ledger/preview',         deps.requireSessionUser, postPreviewHandler);
 }
 
 // ─── POST /run ─────────────────────────────────────────────────────────────
@@ -843,6 +848,196 @@ async function postRejectHandler(req: Request, res: Response): Promise<void> {
   }
   res.json({ row: result.row });
 }
+
+// ─── Preview — run the read-only graph, persist plan to ledger ────────────
+//
+// Triggered by the dashboard when the operator wants to see the proposed
+// Bank Deposit's line-items before approving. Runs the SAME nodes as the
+// full graph (resolve_triple → fetch_uber_payout → open_bd_and_fetch_undeposited
+// → compute_plan_estimate → gate_diff_sign_drift) but exits before any
+// R365 mutation. The plan is persisted to the ledger row via
+// saveLedgerPreview() so subsequent dashboard loads render instantly.
+
+async function postPreviewHandler(req: Request, res: Response): Promise<void> {
+  const { locationCode, payPeriodStart, payPeriodEnd: bodyEnd } = (req.body ?? {}) as {
+    locationCode?:   string;
+    payPeriodStart?: string;
+    payPeriodEnd?:   string;
+  };
+  if (!locationCode || !payPeriodStart) {
+    res.status(400).json({ error: 'locationCode + payPeriodStart required' });
+    return;
+  }
+
+  const resolved = resolvePayPeriod({ payPeriodStart, payPeriodEnd: bodyEnd });
+  if ('error' in resolved) {
+    res.status(400).json({ error: resolved.error });
+    return;
+  }
+  const pps = resolved.payPeriodStart;
+  const ppe = resolved.payPeriodEnd;
+  const user = (req as any).sessionUser ?? { userId: 'preview', userName: 'preview', userEmail: 'preview@cao.local' };
+
+  try {
+    await runPreviewOne({
+      locationCode,
+      payPeriodStart: pps,
+      payPeriodEnd:   ppe,
+      user,
+      source:         'operator',
+    });
+  } catch (err) {
+    console.error('[uber-routes] preview failed:', err);
+    res.status(500).json({ error: String((err as any)?.message ?? err) });
+    return;
+  }
+
+  // Return the freshly-saved ledger row so the UI can render immediately
+  // without re-fetching the full ledger.
+  const { getLedgerRow } = await import('./uber-ledger.js');
+  const row = await getLedgerRow(locationCode, pps);
+  res.json({ row });
+}
+
+async function runPreviewOne(args: {
+  locationCode:   string;
+  payPeriodStart: string;
+  payPeriodEnd:   string;
+  user:           { userId: string; userName: string; userEmail: string };
+  source:         'cron' | 'operator' | 'replay';
+}): Promise<void> {
+  const { saveLedgerPreview } = await import('./uber-ledger.js');
+  const sink     = makeScreenshotSink();
+  const r365Mode = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  const uemMode  = (process.env.UBER_RECON_UEM_DRIVER  || 'not-implemented').toLowerCase();
+  const useLive  = r365Mode === 'live' || uemMode === 'live';
+
+  await withR365Lock(`uber-preview ${args.locationCode}:${args.payPeriodStart}`, async () => {
+    if (!useLive) {
+      // Both drivers are not-implemented — preview will refuse cleanly at
+      // the first driver call. Persist the refusal so the UI can surface
+      // "driver not configured" without re-running.
+      const preview = await runUberPlanPreview({
+        ...args,
+        runId:      randomUUID(),
+        uemDriver:  new NotImplementedUemDriver(),
+        r365Driver: new NotImplementedR365BdDriver(),
+        sink,
+      });
+      await saveLedgerPreview({
+        locationCode:       args.locationCode,
+        payPeriodStart:     args.payPeriodStart,
+        previewedAt:        new Date(preview.previewedAt),
+        uberTotalPayout:    preview.uberPayout?.totalPayout ?? null,
+        settlementDate:     preview.uberPayout?.settlementDate ?? null,
+        toastInPeriodTotal: preview.toastInPeriodTotal,
+        adjustments:        preview.planEstimate
+          ? [
+              ...preview.planEstimate.mappedAdjustments.map(a => ({ glAccount: a.glAccount, amount: a.amount, sourceLine: a.sourceLine })),
+              { glAccount: '44500 - Ubereats /Diff', amount: preview.planEstimate.estimatedDiff, sourceLine: 'diff' },
+            ]
+          : null,
+        depositTotal:       preview.planEstimate
+          ? (preview.toastInPeriodTotal ?? 0) + preview.planEstimate.mappedAdjustments.reduce((s, a) => s + a.amount, 0) + preview.planEstimate.estimatedDiff
+          : null,
+        outcome:    preview.outcome,
+        reasonCode: preview.reasonCode,
+        reason:     preview.reason,
+      });
+      return;
+    }
+
+    // Live path: same driver-resolution as the run path, but DRY_RUN is
+    // ignored — preview is intrinsically read-only on R365.
+    let uemStorageState: Awaited<ReturnType<typeof loadUemStorageState>> | null = null;
+    if (uemMode === 'live') {
+      try {
+        uemStorageState = await loadUemStorageState();
+      } catch (err) {
+        const reasonCode = err instanceof UemStorageStateError ? err.reasonCode : 'uem_storage_state_unreadable';
+        const reason     = err instanceof Error ? err.message : String(err);
+        await saveLedgerPreview({
+          locationCode:       args.locationCode,
+          payPeriodStart:     args.payPeriodStart,
+          previewedAt:        new Date(),
+          uberTotalPayout:    null,
+          settlementDate:     null,
+          toastInPeriodTotal: null,
+          adjustments:        null,
+          depositTotal:       null,
+          outcome:            'refused',
+          reasonCode,
+          reason,
+        });
+        return;
+      }
+    }
+
+    const browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+    });
+    try {
+      const context = await browser.newContext({
+        viewport:     { width: 1440, height: 900 },
+        userAgent:    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        storageState: uemStorageState ? (uemStorageState as any) : undefined,
+      });
+      const page = await context.newPage();
+      try {
+        const uemDriver: UemDriver = uemMode === 'live'
+          ? new PlaywrightVisionUemDriver({ page })
+          : new NotImplementedUemDriver();
+        const r365Driver: R365BdDriver = r365Mode === 'live'
+          ? new PlaywrightVisionR365BdDriver({ page })
+          : new NotImplementedR365BdDriver();
+
+        const preview = await runUberPlanPreview({
+          ...args,
+          runId:      randomUUID(),
+          uemDriver,
+          r365Driver,
+          sink,
+        });
+
+        // Persist whatever we got — even a refusal carries reasonCode for
+        // the UI to render an actionable error message.
+        const totalAdjusted = preview.planEstimate
+          ? preview.planEstimate.mappedAdjustments.reduce((s, a) => s + a.amount, 0) + preview.planEstimate.estimatedDiff
+          : 0;
+        const depositTotal = preview.planEstimate
+          ? round2((preview.toastInPeriodTotal ?? 0) + totalAdjusted)
+          : null;
+
+        await saveLedgerPreview({
+          locationCode:       args.locationCode,
+          payPeriodStart:     args.payPeriodStart,
+          previewedAt:        new Date(preview.previewedAt),
+          uberTotalPayout:    preview.uberPayout?.totalPayout ?? null,
+          settlementDate:     preview.uberPayout?.settlementDate ?? null,
+          toastInPeriodTotal: preview.toastInPeriodTotal,
+          adjustments:        preview.planEstimate
+            ? [
+                ...preview.planEstimate.mappedAdjustments.map(a => ({ glAccount: a.glAccount, amount: a.amount, sourceLine: a.sourceLine })),
+                { glAccount: '44500 - Ubereats /Diff', amount: preview.planEstimate.estimatedDiff, sourceLine: 'diff' },
+              ]
+            : null,
+          depositTotal,
+          outcome:    preview.outcome,
+          reasonCode: preview.reasonCode,
+          reason:     preview.reason,
+        });
+      } finally {
+        await page.close().catch(() => {});
+        await context.close().catch(() => {});
+      }
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  });
+}
+
+function round2(n: number): number { return Math.round(n * 100) / 100; }
 
 // ─── Test hooks ───────────────────────────────────────────────────────────
 
