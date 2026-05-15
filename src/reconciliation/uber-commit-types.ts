@@ -26,6 +26,8 @@ export type UberReconReasonCode =
   | 'uem_breakdown_inconsistent'       // node 3 — Σ(parts) ≠ totalPayout (Uber schema drifted)
   | 'r365_no_undeposited_rows'         // node 4 — empty grid (Toast import didn't run)
   | 'r365_missing_in_period_days'      // node 4 — fewer than 7 days in the window (data gap)
+  | 'already_approved'                 // node 1.5 — ledger row is already `approved`; refusing to avoid duplicate BD
+  | 'concurrent_run'                   // node 1.5 — ledger row is already `running`; another graph invocation in flight
   | 'diff_sign_drift'                  // node 6 — /Diff sign flipped vs historical pattern
   | 'audit_persist_failed_pending'     // node 7 — couldn't record the pending event
   // R365-side refusals (may leave a partial BD; recovery node will unapprove)
