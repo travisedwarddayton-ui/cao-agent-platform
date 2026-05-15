@@ -246,3 +246,61 @@ describe('board + list views', () => {
     expect(stuck[0].state).toBe('failed');
   });
 });
+
+describe('operatorReject', () => {
+  it('rejects a ready row → failed with operator_rejected reasonCode', async () => {
+    const { operatorReject } = await import('../src/reconciliation/uber-ledger.js');
+    await ensureLedgerRow(QUAIL);
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'expected', toState: 'ready' });
+    const r = await operatorReject({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, operatorNote: 'store closed this week' });
+    expect(r.ok).toBe(true);
+    expect(r.row!.state).toBe('failed');
+    expect(r.row!.lastReasonCode).toBe('operator_rejected');
+    expect(r.row!.operatorNote).toBe('store closed this week');
+    expect(r.row!.needsOperatorReview).toBe(true);
+  });
+
+  it('rejects an escalated row → failed', async () => {
+    const { operatorReject } = await import('../src/reconciliation/uber-ledger.js');
+    await ensureLedgerRow(QUAIL);
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'expected', toState: 'ready' });
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'ready', toState: 'running', fields: { bumpAttempt: true } });
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'running', toState: 'escalated', fields: { lastReasonCode: 'diff_sign_drift' } });
+    const r = await operatorReject({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, operatorNote: 'confirmed wrong; do not run' });
+    expect(r.ok).toBe(true);
+    expect(r.row!.state).toBe('failed');
+    expect(r.row!.lastReasonCode).toBe('operator_rejected');
+  });
+
+  it('refuses to reject a running row (would race the graph)', async () => {
+    const { operatorReject } = await import('../src/reconciliation/uber-ledger.js');
+    await ensureLedgerRow(QUAIL);
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'expected', toState: 'ready' });
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'ready', toState: 'running', fields: { bumpAttempt: true } });
+    const r = await operatorReject({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, operatorNote: 'whoops' });
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe('illegal_transition');
+  });
+
+  it('refuses to reject an approved row (terminal)', async () => {
+    const { operatorReject } = await import('../src/reconciliation/uber-ledger.js');
+    await ensureLedgerRow(QUAIL);
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'expected', toState: 'ready' });
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'ready', toState: 'running', fields: { bumpAttempt: true } });
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'running', toState: 'approved' });
+    const r = await operatorReject({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, operatorNote: 'no' });
+    expect(r.ok).toBe(false);
+    expect(r.reason).toBe('illegal_transition');
+  });
+
+  it('refreshes the note on an already-failed row (idempotent)', async () => {
+    const { operatorReject } = await import('../src/reconciliation/uber-ledger.js');
+    await ensureLedgerRow(QUAIL);
+    await transitionLedger({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, fromState: 'expected', toState: 'ready' });
+    await operatorReject({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, operatorNote: 'first note' });
+    const r = await operatorReject({ locationCode: QUAIL.locationCode, payPeriodStart: QUAIL.payPeriodStart, operatorNote: 'updated note' });
+    expect(r.ok).toBe(true);
+    expect(r.row!.state).toBe('failed');
+    expect(r.row!.operatorNote).toBe('updated note');
+  });
+});

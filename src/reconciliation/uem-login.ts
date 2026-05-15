@@ -50,11 +50,27 @@ export class UemStorageStateError extends Error {
   }
 }
 
-/** Load the UEM Playwright storage state from env (path or inline JSON).
- *  Throws UemStorageStateError if neither is set or the file is malformed.
- *  Does NOT verify that the session is still valid — that's caught when
- *  the first UEM request hits the network. */
+/** Load the UEM Playwright storage state. Resolution order:
+ *    1. Mongo — uploaded via the dashboard "Connect to UEM" file picker. The
+ *       canonical production source once an operator has logged in once.
+ *    2. UBER_UEM_STORAGE_STATE_JSON env (inline) — local dev / small secret.
+ *    3. UBER_UEM_STORAGE_STATE_PATH env (file) — file-volume mount on Cloud
+ *       Run when secrets exceed env-var size limits.
+ *  Throws UemStorageStateError if none is available or the source is
+ *  malformed. Does NOT verify that the session is still valid — that's
+ *  caught when the first UEM request hits the network. */
 export async function loadUemStorageState(): Promise<UemStorageState> {
+  // 1. Mongo (operator-uploaded via the dashboard).
+  try {
+    const { readUemStorageStateFromMongo } = await import('./uber-uem-state-store.js');
+    const fromMongo = await readUemStorageStateFromMongo();
+    if (fromMongo) return fromMongo;
+  } catch (err) {
+    // Mongo unavailable at boot — fall through to env. Logged for visibility.
+    console.warn(`[uem-login] Mongo storage-state read failed (falling back to env): ${String(err)}`);
+  }
+
+  // 2 / 3. Env-var fallbacks.
   const inline = process.env.UBER_UEM_STORAGE_STATE_JSON;
   const path   = process.env.UBER_UEM_STORAGE_STATE_PATH;
 
@@ -66,11 +82,11 @@ export async function loadUemStorageState(): Promise<UemStorageState> {
       raw = await fs.readFile(path, 'utf8');
     } catch (err: any) {
       throw new UemStorageStateError('uem_storage_state_unreadable',
-        `UBER_UEM_STORAGE_STATE_PATH=${path} could not be read: ${err?.message ?? err}. Re-generate via: npx tsx scripts/login-uem.ts`);
+        `UBER_UEM_STORAGE_STATE_PATH=${path} could not be read: ${err?.message ?? err}. Re-generate via: npx tsx scripts/login-uem.ts and upload through the dashboard.`);
     }
   } else {
     throw new UemStorageStateError('uem_storage_state_missing',
-      'UBER_RECON_UEM_DRIVER=live requires either UBER_UEM_STORAGE_STATE_PATH or UBER_UEM_STORAGE_STATE_JSON. Generate the storage state via: npx tsx scripts/login-uem.ts');
+      'UEM is not connected. Generate a storage-state JSON via `npx tsx scripts/login-uem.ts` on your laptop, then upload it on the Uber agent screen.');
   }
 
   let parsed: unknown;
@@ -112,8 +128,13 @@ export function preflightUberLiveDriverEnv(): { ok: boolean; errors: string[] } 
     if (!process.env.R365_PASSWORD) errors.push('UBER_RECON_R365_DRIVER=live but R365_PASSWORD is not set');
   }
   if (uemMode === 'live') {
+    // Storage state can come from Mongo (operator-uploaded via the dashboard)
+    // OR from env. Pre-flight only catches the env path because it runs
+    // synchronously at boot before Mongo is guaranteed reachable. If neither
+    // env source is set, log an informational note — the dashboard upload
+    // path still works, but the operator must complete it before /run.
     if (!process.env.UBER_UEM_STORAGE_STATE_PATH && !process.env.UBER_UEM_STORAGE_STATE_JSON) {
-      errors.push('UBER_RECON_UEM_DRIVER=live but neither UBER_UEM_STORAGE_STATE_PATH nor UBER_UEM_STORAGE_STATE_JSON is set');
+      errors.push('UBER_RECON_UEM_DRIVER=live and no UBER_UEM_STORAGE_STATE_PATH / _JSON env set — operator must upload storage state on the dashboard (or set the env var)');
     }
   }
   if (errors.length > 0) {
