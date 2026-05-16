@@ -405,31 +405,6 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
       });
     }
 
-    // Self-heal: if R365 bounced us to the identity provider (the OIDC
-    // session-cookie race that the r365Login URL-wait doesn't catch),
-    // re-run login from scratch then retry the goto. The login function
-    // is idempotent against an already-authenticated page (it'll see
-    // /react/ immediately on the second pass).
-    let bouncedToLogin = /identity\.restaurant365\.com\/Account\/Login/i.test(page.url());
-    if (bouncedToLogin) {
-      logStep('openBankDepositForm', `bounced to identity provider — re-running login (url=${page.url().slice(0, 80)}…)`);
-      this.loggedIn = false;
-      await this.login();
-      // After login lands on /react/, wait for the OIDC token roundtrip
-      // to settle before the next goto.
-      await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
-      await page.goto('https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000', {
-        waitUntil: 'load',
-        timeout:   60_000,
-      });
-      bouncedToLogin = /identity\.restaurant365\.com\/Account\/Login/i.test(page.url());
-      if (bouncedToLogin) {
-        throw new R365BdDriverError('r365_form_load_failed',
-          `Bank Deposit form bounced to identity.restaurant365.com even after re-login. R365_USERNAME / R365_PASSWORD likely invalid, or the tenant rejected this account for BD scope. url=${page.url()}`);
-      }
-      logStep('openBankDepositForm', 're-login + retry succeeded');
-    }
-
     // Dismiss any R365 modal that materialised during nav — "session
     // expiring", "release notes", "Action required" etc. Reuses the DSS-side
     // helper which iterates the known dismiss patterns + Escape fallback.
@@ -440,23 +415,59 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
       logStep('openBankDepositForm', `dismissBlockingModals threw (non-fatal): ${String(err)}`);
     }
 
-    // Wait for the React form to actually render. We watch for any of:
-    //   - a Checking Account input (the first field Carlos fills)
-    //   - a known form-region heading
-    //   - the URL hash mutating from 00000000-... to a real GUID (= BD minted)
-    // Whichever fires first wins. 30s is generous; production logins
-    // typically render <2s post-load.
-    try {
-      await Promise.race([
-        page.waitForSelector('input[name*="CheckingAccount"], input[aria-label*="Checking"], input[name*="GLAccount"]', { timeout: 30_000 }),
-        page.waitForFunction(
-          () => !location.hash.includes('00000000-0000-0000-0000-000000000000') && /BankDeposit/i.test(location.hash),
-          { timeout: 30_000 },
-        ),
-        page.waitForSelector('text=/Bank Deposit/i', { timeout: 30_000 }),
-      ]);
-    } catch (err: any) {
-      logStep('openBankDepositForm', `form-render wait timed out: ${err?.message ?? err}`);
+    // Race: form-render vs identity-bounce vs timeout. The bounce to
+    // identity.restaurant365.com fires AFTER 'load' (it's a SPA-driven
+    // 401-then-redirect), so a single point check before this race is
+    // too early. Polling the URL inside Promise.race catches whichever
+    // wins.
+    const raceFormRenderOrBounce = async (timeoutMs = 30_000): Promise<'rendered' | 'bounced' | 'timeout'> => {
+      try {
+        return await Promise.race([
+          page.waitForSelector('input[name*="CheckingAccount"], input[aria-label*="Checking"], input[name*="GLAccount"]', { timeout: timeoutMs })
+            .then(() => 'rendered' as const),
+          page.waitForFunction(
+            () => !location.hash.includes('00000000-0000-0000-0000-000000000000') && /BankDeposit/i.test(location.hash),
+            { timeout: timeoutMs },
+          ).then(() => 'rendered' as const),
+          page.waitForSelector('text=/Bank Deposit/i', { timeout: timeoutMs }).then(() => 'rendered' as const),
+          page.waitForFunction(
+            () => /identity\.restaurant365\.com\/Account\/Login/i.test(location.href),
+            { timeout: timeoutMs, polling: 500 },
+          ).then(() => 'bounced' as const),
+        ]);
+      } catch {
+        return 'timeout';
+      }
+    };
+
+    let raceResult = await raceFormRenderOrBounce();
+    logStep('openBankDepositForm', `form-render race result: ${raceResult} (url=${page.url().slice(0, 80)})`);
+
+    if (raceResult === 'bounced') {
+      // Self-heal: re-run login, then retry the BD form goto + race.
+      // The login function now awaits networkidle so the OIDC cookie
+      // is set before we navigate again.
+      logStep('openBankDepositForm', 'bounced to identity provider — re-running login + retrying');
+      this.loggedIn = false;
+      await this.login();
+      await page.goto('https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000', {
+        waitUntil: 'load',
+        timeout:   60_000,
+      });
+      try {
+        const dismissed = await dismissBlockingModals(page);
+        if (dismissed.length > 0) logStep('openBankDepositForm', `dismissed modals (retry): ${dismissed.join(', ')}`);
+      } catch { /* non-fatal */ }
+      raceResult = await raceFormRenderOrBounce();
+      logStep('openBankDepositForm', `post-self-heal race result: ${raceResult} (url=${page.url().slice(0, 80)})`);
+      if (raceResult === 'bounced') {
+        throw new R365BdDriverError('r365_form_load_failed',
+          `Bank Deposit form bounced to identity.restaurant365.com even after re-login retry. R365_USERNAME / R365_PASSWORD likely invalid, the OIDC tenant is misconfigured, or the tenant rejected this account for BD scope. url=${page.url()}`);
+      }
+      if (raceResult === 'timeout') {
+        throw new R365BdDriverError('r365_form_load_failed',
+          `Bank Deposit form did not render within 30s after re-login retry. url=${page.url()}`);
+      }
     }
 
     // BD number — try multiple sources in order of reliability:
