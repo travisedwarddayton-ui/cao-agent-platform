@@ -148,7 +148,11 @@ export async function r365Login(page: Page): Promise<void> {
   // out at 30s while the form was fully rendered with a visible "Log in"
   // button. Match either shape (preserves the original tenant-page path).
   await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Log In")').first().click({ timeout: 60000 });
-  await page.waitForURL('**/react/**', { timeout: 120000 });
+  // OIDC post-submit chain: identity.restaurant365.com → form_post →
+  // caobakerycafe.restaurant365.com/NetCore/signin-oidc → /react/home.
+  // Each hop adds latency; observed >120s on Cloud Run egress today. 240s
+  // matches the waitForSelector budget — gives a single hop ~2 min worst-case.
+  await page.waitForURL('**/react/**', { timeout: 240000 });
 }
 
 // ─── Autonomous browser loop ──────────────────────────────────────────────────
