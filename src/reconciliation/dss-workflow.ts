@@ -142,7 +142,12 @@ export async function r365Login(page: Page): Promise<void> {
   await page.waitForSelector('input[type="password"]', { state: 'attached', timeout: 240000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME);
   await page.fill('input[type="password"]', PASSWORD);
-  await page.click('button[type="submit"]');
+  // R365 now serves auth via its OIDC IdP at identity.restaurant365.com.
+  // That form's submit button doesn't carry type="submit" — Travis 2026-05-16
+  // diagnostic at 20:38:40 showed `button[type="submit"]` selector timing
+  // out at 30s while the form was fully rendered with a visible "Log in"
+  // button. Match either shape (preserves the original tenant-page path).
+  await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Log In")').first().click({ timeout: 60000 });
   await page.waitForURL('**/react/**', { timeout: 120000 });
 }
 
