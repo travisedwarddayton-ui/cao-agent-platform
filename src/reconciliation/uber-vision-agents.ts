@@ -687,3 +687,85 @@ export async function scrapeR365BdList(args: {
     return out;
   });
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Open a new Bank Deposit form (vision-driven Create → Banking → Deposit)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// R365's hash-based deep-link URLs no longer route to the BD form. The
+// only reliable way to open a fresh BD is the menu trail Carlos uses:
+// click "Create" (top-right of the page), hover/click "Banking" in the
+// dropdown, then click "Deposit" / "Bank Deposit" in the submenu. The
+// selectors for these buttons drift between R365 releases, so we drive
+// the trail via vision agent — Claude reads the screenshot and clicks
+// by pixel.
+//
+// Success criterion: after the trail, a Bank Deposit form is rendered
+// (the "Checking Account" or "GL Account" autocomplete is visible). The
+// agent reports done(status="opened") then; the caller reads the BD
+// number off the URL or page text.
+
+export interface VisionOpenBdOptions {
+  page:        Page;
+  sink:        ScreenshotSink;
+  runId:       string;
+  /** Optional homepage URL — agent navigates here first if not already loaded. */
+  homeUrl?:    string;
+  maxSteps?:   number;
+  anthropic?:  Anthropic;
+}
+
+export type VisionOpenBdResult =
+  | { status: 'opened'; steps: VisionStep[] }
+  | { status: 'failed'; reason: string; steps: VisionStep[] };
+
+const SYSTEM_PROMPT_OPEN_BD = `You are a control agent driving Restaurant365 (R365) to open a new Bank Deposit form.
+
+OBJECTIVE: From the R365 home page, click "Create" (top-right area), then "Banking", then "Deposit" (or "Bank Deposit"). When the Bank Deposit form is visible (header reads "Bank Deposit", a Checking Account autocomplete is present, and the URL contains "/BankDeposit" or similar), call done(status="opened").
+
+CRITICAL RULES:
+1. The "Create" button is typically in the top-right of the R365 chrome. It may render as a "+ Create" button, a plus icon, or labelled with words like "New" / "Add". Click it FIRST.
+2. After clicking Create, a dropdown menu appears. Look for "Banking" (a tab or category header). Click it.
+3. The Banking submenu lists multiple items — look for "Deposit" or "Bank Deposit". Click the one that's specifically for deposits.
+4. The form will navigate (URL changes, page reloads). Wait ~1 second after each click for the SPA to react before the next click.
+5. The form is "open" when you see a Bank Deposit page with empty fields for Checking Account, Location, Date, and Deposit Total.
+6. If a modal blocks the menu ("Session expiring", "Release notes", "Action required") — click any "Close", "Dismiss", "X", or press Escape via wait_ms first if you must (no key tool — just click the close button).
+7. If you cannot find Create → Banking → Deposit after 6 attempts, call done(status="failed", reason="<what you saw>").
+8. Always include a one-sentence text observation describing what you see before each click.`;
+
+const TOOL_DONE_OPEN_BD: Anthropic.Tool = {
+  name: 'done',
+  description: 'Finish only after the Bank Deposit form is visibly rendered (Checking Account field present) — or when you have determined the menu trail is impossible.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['opened', 'failed'] },
+      reason: { type: 'string' },
+    },
+    required: ['status'],
+  },
+};
+
+export async function runVisionOpenBd(opts: VisionOpenBdOptions): Promise<VisionOpenBdResult> {
+  // Optional pre-nav. The driver typically navigates to /react/home before
+  // calling us; this is a belt-and-braces guard for callers that don't.
+  if (opts.homeUrl) {
+    await opts.page.goto(opts.homeUrl, { waitUntil: 'load', timeout: 60_000 }).catch(() => {});
+  }
+  const result = await runVisionLoop({
+    page:      opts.page,
+    context:   { date: 'bd-open', location: opts.runId },
+    sink:      opts.sink,
+    dryRun:    false,
+    maxSteps:  opts.maxSteps ?? 12,
+    model:     DEFAULT_MODEL,
+    anthropic: opts.anthropic ?? defaultAnthropic(),
+    systemPrompt:  SYSTEM_PROMPT_OPEN_BD,
+    tools:         [CLICK_TOOL, WAIT_TOOL, TOOL_DONE_OPEN_BD],
+    validDoneStatuses: new Set(['opened', 'failed']),
+    fallbackStatus:    'failed',
+    screenshotTag:     'open-bd',
+  });
+  if (result.status === 'opened') return { status: 'opened', steps: result.steps };
+  return { status: 'failed', reason: result.reason ?? 'unknown', steps: result.steps };
+}
