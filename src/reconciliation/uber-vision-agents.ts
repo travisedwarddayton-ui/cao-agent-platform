@@ -157,25 +157,25 @@ async function runVisionCaptureLoop(opts: CaptureLoopOptions): Promise<CaptureLo
     const stepStart = Date.now();
     console.log(`[vision-loop ${tag}] step ${stepIndex}/${opts.maxSteps} screenshot…`);
 
-    // Halt any in-flight navigation BEFORE screenshotting. R365's OIDC
-    // redirect chain (caobakerycafe → /#/user/login → identity.r365.com)
-    // keeps the page in a "still navigating" state long after the form is
-    // fully rendered; page.screenshot then waits for that to settle and
-    // hits the default 30s timeout. The post-failure catch block already
-    // calls window.stop() (uber-vision-agents.ts:497) — doing it preemptively
-    // here is the fix. Hollywood 23:16:52 failed twice on this exact path.
-    await opts.page.evaluate(() => { try { window.stop(); } catch {} }).catch(() => {});
-
     // 60s screenshot timeout (default 30s was too tight for R365's egress
-    // from Cloud Run us-east4). Wrapped in try/catch so failures surface
-    // with screenshot vs. sink vs. anthropic granularity instead of being
-    // a silent gap in the logs.
+    // from Cloud Run us-east4). If it fails — usually because an in-flight
+    // navigation is preventing the snap — REACTIVELY call window.stop()
+    // and retry once. Calling window.stop() PREEMPTIVELY (prior bug
+    // 23:30:52 Hollywood) halts R365's still-in-progress OIDC redirect and
+    // freezes the page at the root URL forever, so it must only fire on
+    // demonstrated need.
     let shot: Buffer;
     try {
       shot = await opts.page.screenshot({ type: 'png', fullPage: false, timeout: 60_000 });
     } catch (err: any) {
-      console.log(`[vision-loop ${tag}] step ${stepIndex} SCREENSHOT FAILED: ${err?.message ?? err}`);
-      return { status: opts.fallbackStatus, reason: `screenshot failed step ${stepIndex}: ${err?.message ?? err}`, steps, inputTokens, outputTokens };
+      console.log(`[vision-loop ${tag}] step ${stepIndex} screenshot timed out (${err?.message ?? err}); calling window.stop() and retrying once…`);
+      try {
+        await opts.page.evaluate(() => { try { window.stop(); } catch {} });
+        shot = await opts.page.screenshot({ type: 'png', fullPage: false, timeout: 60_000 });
+      } catch (err2: any) {
+        console.log(`[vision-loop ${tag}] step ${stepIndex} SCREENSHOT FAILED after window.stop retry: ${err2?.message ?? err2}`);
+        return { status: opts.fallbackStatus, reason: `screenshot failed step ${stepIndex}: ${err2?.message ?? err2}`, steps, inputTokens, outputTokens };
+      }
     }
     const fname = `${opts.context.date}-${opts.context.location.replace(/\s+/g, '_')}-${opts.screenshotTag}-step${stepIndex}.png`;
     let uri: string;
@@ -521,6 +521,30 @@ export async function runVisionLogin(opts: VisionLoginOptions): Promise<VisionLo
     // times out. window.stop() halts in-flight fetches so the vision loop
     // can screenshot whatever DOM has rendered so far.
     await opts.page.evaluate(() => { try { window.stop(); } catch {} }).catch(() => {});
+  }
+
+  // Block until R365's OIDC redirect chain reaches the IdP form. R365 chains
+  // caobakerycafe.r365.com → /#/user/login → identity.r365.com/Account/Login;
+  // from Cloud Run egress the full chain can take 30-120s. Without this wait,
+  // the vision loop screenshots blank intermediate pages and burns its step
+  // budget. URL-equivalent of the bakery scraper's `waitForSelector('input
+  // [type="password"]', 120s)` — we cannot use selectors per the vision-only
+  // directive, but waiting for the URL to land on the canonical IdP host
+  // is a navigation-state check, not a DOM read.
+  try {
+    await opts.page.waitForURL(
+      (u) => {
+        const s = u.toString();
+        return /identity\.restaurant365\.com/.test(s) || /\/Account\/Login/.test(s);
+      },
+      { timeout: 120_000 },
+    );
+    console.log(`[runVisionLogin] IdP redirect landed; url=${opts.page.url().slice(0, 100)}`);
+  } catch (err: any) {
+    // Soft-fail: if the IdP redirect never lands, let vision try to figure
+    // out whatever's on screen rather than blocking the whole flow. R365
+    // may serve a different login surface than the canonical OIDC IdP.
+    console.log(`[runVisionLogin] waitForURL(IdP) timed out (continuing — vision will adapt): ${err?.message ?? err}`);
   }
 
   const systemPrompt = SYSTEM_PROMPT_LOGIN
