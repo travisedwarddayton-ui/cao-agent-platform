@@ -336,21 +336,17 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
       const { runR365LoginGraph } = await import('./uber-r365-login-graph.js');
       const result = await runR365LoginGraph({
         page:         this.opts.page,
-        sink:         this.defaultSink,
-        loginUrl:     R365_LOGIN_URL,
-        username:     R365_USERNAME,
-        password:     R365_PASSWORD,
         runId:        this.opts.loginRunId ?? 'r365-login',
         locationCode: this.opts.loginLocationCode ?? 'uber',
       });
       if (result.outcome !== 'logged_in') {
-        logStep('login', `R365LoginGraph FAILED outcome=${result.outcome} reasonCode=${result.reasonCode} attempts=${result.attempts} detectedUi=${result.detectedUi} visionSteps=${result.visionSteps.length}`);
+        logStep('login', `R365LoginGraph FAILED outcome=${result.outcome} reasonCode=${result.reasonCode} attempts=${result.attempts}`);
         logStep('login', `R365LoginGraph reason="${(result.reason ?? '').slice(0, 400)}"`);
         throw new R365BdDriverError('r365_login_failed',
           `R365LoginGraph: ${result.reasonCode}: ${result.reason}`);
       }
       this.loggedIn = true;
-      logStep('login', `logged in (url=${result.finalUrl.slice(0, 100)}, attempts=${result.attempts}, detectedUi=${result.detectedUi}, visionSteps=${result.visionSteps.length})`);
+      logStep('login', `logged in (url=${result.finalUrl.slice(0, 100)}, attempts=${result.attempts})`);
       // Now that R365 has logged in on a clean context, give the route layer
       // a chance to inject UEM cookies for later UEM navigation. Swallow
       // failures — UEM cookies are non-essential if the run only needs R365.
