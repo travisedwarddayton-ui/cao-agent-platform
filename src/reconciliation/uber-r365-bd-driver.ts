@@ -37,7 +37,11 @@ import type {
   UndepositedRow,
 } from './uber-commit-types.js';
 import type { ScreenshotSink } from './vision-approve-agent.js';
-import { r365Login } from './dss-workflow.js';
+// r365Login(page) from dss-workflow.ts (selector-based) was previously
+// imported here. Travis switched the Uber driver to vision-agent login
+// 2026-05-17 because R365 serves multiple login UI variants and selector
+// matching kept missing the new variant. The bakery DSS pipeline still
+// uses r365Login from dss-workflow.ts — that pipeline is untouched.
 
 // ─── R365 URLs (the ONLY URLs the driver may navigate to) ──────────────────
 
@@ -313,26 +317,40 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     this.defaultSink = opts.sink ?? NO_OP_SINK;
   }
 
-  /** Drive the R365 login form using the bakery DSS pipeline's proven helper.
+  /** Drive the R365 login form via vision agent — Travis 2026-05-16/17:
+   *  "Or the vision API can just see the page and login..."
    *
-   *  The "vision-only for R365" directive applies to surfaces where R365
-   *  churns the UI — the BD form chrome, the Create → Banking → Deposit
-   *  menu trail, the Approve dropdown, the Kendo Undeposited Payments grid.
-   *  The login form is the entry point and has stable standards-HTML
-   *  (input[type="password"], button[type="submit"]); the DSS pipeline has
-   *  driven it via selectors in production daily for months without churn.
-   *  Reusing that proven path avoids reinventing a stable layer and avoids
-   *  the bot-fingerprint risk of synthesised mouse/keyboard events on the
-   *  auth handshake. Vision agents kick in for every step AFTER login.
+   *  R365 has been serving multiple login UI variants today (OIDC IdP form
+   *  at identity.restaurant365.com, legacy hash-route SPA at
+   *  caobakerycafe.restaurant365.com/#/user/login). Selector-based login
+   *  matches one variant and breaks on the other; each variant has
+   *  different input attributes (type, name, autocomplete). Vision agent
+   *  sidesteps the entire selector-variant problem — it sees whatever
+   *  R365 serves and types the username/password into the visible fields,
+   *  clicks the visible "Log in" / "Sign In" button, waits for the home
+   *  dashboard chrome to appear. Same fingerprint as a human looking at
+   *  the page.
    *
    *  Idempotent — the loggedIn flag short-circuits subsequent calls. */
   async login(): Promise<void> {
     if (this.loggedIn) return;
-    logStep('login', `start (url=${R365_LOGIN_URL}) via bakery r365Login()`);
+    logStep('login', `start (url=${R365_LOGIN_URL}) via vision agent`);
     try {
-      await r365Login(this.opts.page);
+      const { runVisionLogin } = await import('./uber-vision-agents.js');
+      const out = await runVisionLogin({
+        page:     this.opts.page,
+        loginUrl: R365_LOGIN_URL,
+        username: R365_USERNAME,
+        password: R365_PASSWORD,
+        sink:     this.defaultSink,
+        runId:    'r365-login',
+        maxSteps: 20,
+      });
+      if (out.status !== 'logged_in') {
+        throw new Error(`Vision-agent login failed: ${out.reason}. steps=${out.steps.length}`);
+      }
       this.loggedIn = true;
-      logStep('login', `logged in (post-url=${this.opts.page.url().slice(0, 100)})`);
+      logStep('login', `logged in (post-url=${this.opts.page.url().slice(0, 100)}, steps=${out.steps.length})`);
       // Now that R365 has logged in on a clean context, give the route layer
       // a chance to inject UEM cookies for later UEM navigation. Swallow
       // failures — UEM cookies are non-essential if the run only needs R365.
@@ -360,15 +378,40 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
         const inputCount = await page.evaluate(
           () => document.querySelectorAll('input').length
         ).catch(() => 0);
+        // Per-input markup — tells us the EXACT selectors R365 uses for the
+        // username/password/checkbox/hidden fields on whichever login UI it
+        // served us. Replaces the prior selector-guessing iterations.
+        const inputs = await page.evaluate(() => {
+          return Array.from(document.querySelectorAll('input')).map((el, i) => ({
+            i,
+            type: el.getAttribute('type'),
+            name: el.getAttribute('name'),
+            id:   el.getAttribute('id'),
+            autocomplete: el.getAttribute('autocomplete'),
+            placeholder:  el.getAttribute('placeholder'),
+            ariaLabel:    el.getAttribute('aria-label'),
+            visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length),
+          }));
+        }).catch(() => []);
+        // Form action / method — sometimes the form posts to an explicit URL
+        // we could navigate to instead of clicking the button.
+        const forms = await page.evaluate(() => {
+          return Array.from(document.querySelectorAll('form')).map(f => ({
+            action: f.getAttribute('action'),
+            method: f.getAttribute('method'),
+          }));
+        }).catch(() => []);
         logStep('login', `PAGE_STATE url=${url}`);
         logStep('login', `PAGE_STATE title="${title}"`);
         logStep('login', `PAGE_STATE hasPasswordInput=${hasPasswordInput} inputCount=${inputCount}`);
+        logStep('login', `PAGE_STATE inputs=${JSON.stringify(inputs)}`);
+        logStep('login', `PAGE_STATE forms=${JSON.stringify(forms)}`);
         logStep('login', `PAGE_STATE body="${String(body).replace(/\s+/g, ' ').slice(0, 600)}"`);
       } catch (diagErr: any) {
         logStep('login', `PAGE_STATE capture failed: ${diagErr?.message ?? diagErr}`);
       }
       throw new R365BdDriverError('r365_login_failed',
-        `r365Login (bakery path) threw: ${err?.message ?? err}`);
+        `vision-agent login threw: ${err?.message ?? err}`);
     }
   }
 
