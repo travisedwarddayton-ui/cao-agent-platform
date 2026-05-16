@@ -323,6 +323,15 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
       runId:    'r365-login',
     });
     if (out.status !== 'logged_in') {
+      // Surface every step's tool + params so the failure mode is visible in
+      // Cloud Run logs without needing to dig into the Mongo audit. The vision
+      // loop is non-deterministic; the only way to debug prompts is to see
+      // exactly which clicks/types the agent emitted and where it gave up.
+      logStep('login', `FAILED status=${out.status} steps=${out.steps.length} reason=${out.reason ?? '(none)'}`);
+      for (const s of out.steps) {
+        const p = s.params ? JSON.stringify(s.params).slice(0, 200) : '';
+        logStep('login', `  step ${s.index}: ${s.tool} ${p} :: ${(s.reasoning || '').slice(0, 200)}`);
+      }
       throw new R365BdDriverError('r365_login_failed',
         `Vision-agent login failed: ${out.reason}. steps=${out.steps.length}`);
     }
