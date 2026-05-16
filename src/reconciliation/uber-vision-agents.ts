@@ -472,10 +472,18 @@ const TOOL_DONE_LOGIN: Anthropic.Tool = {
 export async function runVisionLogin(opts: VisionLoginOptions): Promise<VisionLoginResult> {
   console.log(`[runVisionLogin] goto ${opts.loginUrl}…`);
   try {
-    await opts.page.goto(opts.loginUrl, { waitUntil: 'load', timeout: 60_000 });
+    // 'commit' returns on response headers — R365's SPA bundle never fires
+    // the 'load' event reliably from Cloud Run egress. Same pattern as the
+    // production bakery scraper at src/r365/scraper.ts:159.
+    await opts.page.goto(opts.loginUrl, { waitUntil: 'commit', timeout: 120_000 });
     console.log(`[runVisionLogin] goto landed; url=${opts.page.url().slice(0, 100)}`);
   } catch (err: any) {
     console.log(`[runVisionLogin] goto threw (continuing): ${err?.message ?? err}`);
+    // After a goto failure the page may still be in a pending-navigation
+    // state; page.screenshot then blocks waiting for that to settle and
+    // times out. window.stop() halts in-flight fetches so the vision loop
+    // can screenshot whatever DOM has rendered so far.
+    await opts.page.evaluate(() => { try { window.stop(); } catch {} }).catch(() => {});
   }
 
   const systemPrompt = SYSTEM_PROMPT_LOGIN
