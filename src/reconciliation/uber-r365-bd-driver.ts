@@ -306,6 +306,11 @@ export interface PlaywrightVisionR365BdDriverOptions {
    *  so UEM navigation works without polluting the context during R365 auth.
    *  Errors are swallowed by the caller — UEM cookies are a best-effort add. */
   onPostLogin?: () => Promise<void>;
+  /** Pass-through to the R365LoginGraph's runId — recorded in r365_login_audit
+   *  so login attempts correlate with the parent commit/scan graph runs. */
+  loginRunId?: string;
+  /** Pass-through to the R365LoginGraph's locationCode for the audit doc. */
+  loginLocationCode?: string;
 }
 
 export class PlaywrightVisionR365BdDriver implements R365BdDriver {
@@ -317,40 +322,35 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     this.defaultSink = opts.sink ?? NO_OP_SINK;
   }
 
-  /** Drive the R365 login form via vision agent — Travis 2026-05-16/17:
-   *  "Or the vision API can just see the page and login..."
-   *
-   *  R365 has been serving multiple login UI variants today (OIDC IdP form
-   *  at identity.restaurant365.com, legacy hash-route SPA at
-   *  caobakerycafe.restaurant365.com/#/user/login). Selector-based login
-   *  matches one variant and breaks on the other; each variant has
-   *  different input attributes (type, name, autocomplete). Vision agent
-   *  sidesteps the entire selector-variant problem — it sees whatever
-   *  R365 serves and types the username/password into the visible fields,
-   *  clicks the visible "Log in" / "Sign In" button, waits for the home
-   *  dashboard chrome to appear. Same fingerprint as a human looking at
-   *  the page.
+  /** Drive R365 login via the R365LoginGraph — a LangGraph engineered
+   *  to the same conventions as the bakery DSS commit graph (Travis
+   *  directive 2026-05-17). Strict per-node failure contract, pre-action
+   *  Mongo audit, terminal audit persistence, vision-default body with
+   *  refresh-and-retry recovery edge.
    *
    *  Idempotent — the loggedIn flag short-circuits subsequent calls. */
   async login(): Promise<void> {
     if (this.loggedIn) return;
-    logStep('login', `start (url=${R365_LOGIN_URL}) via vision agent`);
+    logStep('login', `start (url=${R365_LOGIN_URL}) via R365LoginGraph`);
     try {
-      const { runVisionLogin } = await import('./uber-vision-agents.js');
-      const out = await runVisionLogin({
-        page:     this.opts.page,
-        loginUrl: R365_LOGIN_URL,
-        username: R365_USERNAME,
-        password: R365_PASSWORD,
-        sink:     this.defaultSink,
-        runId:    'r365-login',
-        maxSteps: 20,
+      const { runR365LoginGraph } = await import('./uber-r365-login-graph.js');
+      const result = await runR365LoginGraph({
+        page:         this.opts.page,
+        sink:         this.defaultSink,
+        loginUrl:     R365_LOGIN_URL,
+        username:     R365_USERNAME,
+        password:     R365_PASSWORD,
+        runId:        this.opts.loginRunId ?? 'r365-login',
+        locationCode: this.opts.loginLocationCode ?? 'uber',
       });
-      if (out.status !== 'logged_in') {
-        throw new Error(`Vision-agent login failed: ${out.reason}. steps=${out.steps.length}`);
+      if (result.outcome !== 'logged_in') {
+        logStep('login', `R365LoginGraph FAILED outcome=${result.outcome} reasonCode=${result.reasonCode} attempts=${result.attempts} detectedUi=${result.detectedUi} visionSteps=${result.visionSteps.length}`);
+        logStep('login', `R365LoginGraph reason="${(result.reason ?? '').slice(0, 400)}"`);
+        throw new R365BdDriverError('r365_login_failed',
+          `R365LoginGraph: ${result.reasonCode}: ${result.reason}`);
       }
       this.loggedIn = true;
-      logStep('login', `logged in (post-url=${this.opts.page.url().slice(0, 100)}, steps=${out.steps.length})`);
+      logStep('login', `logged in (url=${result.finalUrl.slice(0, 100)}, attempts=${result.attempts}, detectedUi=${result.detectedUi}, visionSteps=${result.visionSteps.length})`);
       // Now that R365 has logged in on a clean context, give the route layer
       // a chance to inject UEM cookies for later UEM navigation. Swallow
       // failures — UEM cookies are non-essential if the run only needs R365.
