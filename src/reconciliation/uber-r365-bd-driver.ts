@@ -314,14 +314,25 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     if (this.loggedIn) return;
     logStep('login', `start (url=${R365_LOGIN_URL})`);
     const { runVisionLogin } = await import('./uber-vision-agents.js');
-    const out = await runVisionLogin({
-      page:     this.opts.page,
-      loginUrl: R365_LOGIN_URL,
-      username: R365_USERNAME,
-      password: R365_PASSWORD,
-      sink:     this.defaultSink,
-      runId:    'r365-login',
-    });
+    let out: Awaited<ReturnType<typeof runVisionLogin>>;
+    try {
+      out = await runVisionLogin({
+        page:     this.opts.page,
+        loginUrl: R365_LOGIN_URL,
+        username: R365_USERNAME,
+        password: R365_PASSWORD,
+        sink:     this.defaultSink,
+        runId:    'r365-login',
+      });
+    } catch (err: any) {
+      // runVisionLogin can throw if a Playwright primitive (goto/screenshot/
+      // click/type) fails outside the loop's try/catch boundaries. Surface
+      // the exception to stdout so it lands in Cloud Run logs.
+      logStep('login', `THREW: ${err?.message ?? err}`);
+      if (err?.stack) logStep('login', `STACK: ${String(err.stack).slice(0, 600)}`);
+      throw new R365BdDriverError('r365_login_failed',
+        `Vision-agent login threw: ${err?.message ?? err}`);
+    }
     if (out.status !== 'logged_in') {
       // Surface every step's tool + params so the failure mode is visible in
       // Cloud Run logs without needing to dig into the Mongo audit. The vision

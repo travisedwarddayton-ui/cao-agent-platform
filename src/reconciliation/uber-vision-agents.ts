@@ -144,11 +144,17 @@ async function runVisionCaptureLoop(opts: CaptureLoopOptions): Promise<CaptureLo
   let inputTokens = 0;
   let outputTokens = 0;
   const allTools = [...opts.actionTools, ...opts.captureTools.map(c => c.tool), opts.doneTool];
+  const tag = opts.screenshotTag;
+
+  console.log(`[vision-loop ${tag}] start maxSteps=${opts.maxSteps} tools=[${allTools.map(t => t.name).join(',')}]`);
 
   for (let stepIndex = 1; stepIndex <= opts.maxSteps; stepIndex++) {
+    const stepStart = Date.now();
+    console.log(`[vision-loop ${tag}] step ${stepIndex}/${opts.maxSteps} screenshot…`);
     const shot = await opts.page.screenshot({ type: 'png', fullPage: false });
     const fname = `${opts.context.date}-${opts.context.location.replace(/\s+/g, '_')}-${opts.screenshotTag}-step${stepIndex}.png`;
     const uri = await opts.sink.save(fname, shot);
+    console.log(`[vision-loop ${tag}] step ${stepIndex} screenshot=${shot.length}B url=${opts.page.url().slice(0, 80)} anthropic-call…`);
 
     messages.push({
       role: 'user',
@@ -160,19 +166,24 @@ async function runVisionCaptureLoop(opts: CaptureLoopOptions): Promise<CaptureLo
 
     let resp: Anthropic.Message;
     try {
+      // 45s timeout per Anthropic call — vision-tool calls historically run
+      // 2-8s; anything past 45s is a hung connection and we'd rather fail
+      // the agent than block the LangGraph indefinitely.
       resp = await opts.anthropic.messages.create({
         model:      opts.model,
         max_tokens: 1024,
         tools:      allTools,
         system: [{ type: 'text', text: opts.systemPrompt, cache_control: { type: 'ephemeral' } }],
         messages,
-      });
+      }, { timeout: 45_000 });
     } catch (err: any) {
+      console.log(`[vision-loop ${tag}] step ${stepIndex} ANTHROPIC FAILED: ${err?.message ?? err}`);
       return { status: opts.fallbackStatus, reason: `Anthropic API error step ${stepIndex}: ${err.message ?? err}`, steps, inputTokens, outputTokens };
     }
 
     inputTokens  += resp.usage.input_tokens;
     outputTokens += resp.usage.output_tokens;
+    console.log(`[vision-loop ${tag}] step ${stepIndex} anthropic ok in=${resp.usage.input_tokens} out=${resp.usage.output_tokens} dt=${Date.now() - stepStart}ms`);
 
     const textBlock    = resp.content.find((b): b is Anthropic.TextBlock    => b.type === 'text');
     const toolUseBlock = resp.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
@@ -197,8 +208,12 @@ async function runVisionCaptureLoop(opts: CaptureLoopOptions): Promise<CaptureLo
     if (toolUseBlock.name === opts.doneTool.name) {
       const input  = toolUseBlock.input as { status?: string; reason?: string };
       const status = input.status && opts.validDoneStatuses.has(input.status) ? input.status : opts.fallbackStatus;
+      console.log(`[vision-loop ${tag}] step ${stepIndex} DONE status=${status} reason="${(input.reason ?? '').slice(0, 200)}"`);
       return { status, reason: input.reason, steps, inputTokens, outputTokens };
     }
+
+    const paramSummary = JSON.stringify(toolUseBlock.input ?? {}).slice(0, 160);
+    console.log(`[vision-loop ${tag}] step ${stepIndex} tool=${toolUseBlock.name} params=${paramSummary} :: ${reasoning.slice(0, 160)}`);
 
     // Capture tool dispatch.
     const capture = opts.captureTools.find(c => c.tool.name === toolUseBlock.name);
@@ -455,7 +470,13 @@ const TOOL_DONE_LOGIN: Anthropic.Tool = {
 };
 
 export async function runVisionLogin(opts: VisionLoginOptions): Promise<VisionLoginResult> {
-  await opts.page.goto(opts.loginUrl, { waitUntil: 'load', timeout: 60_000 }).catch(() => {});
+  console.log(`[runVisionLogin] goto ${opts.loginUrl}…`);
+  try {
+    await opts.page.goto(opts.loginUrl, { waitUntil: 'load', timeout: 60_000 });
+    console.log(`[runVisionLogin] goto landed; url=${opts.page.url().slice(0, 100)}`);
+  } catch (err: any) {
+    console.log(`[runVisionLogin] goto threw (continuing): ${err?.message ?? err}`);
+  }
 
   const systemPrompt = SYSTEM_PROMPT_LOGIN
     .replace('USERNAME', JSON.stringify(opts.username))
