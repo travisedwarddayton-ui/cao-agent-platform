@@ -139,13 +139,15 @@ export async function r365Login(page: Page): Promise<void> {
   // (~150-180s observed). Bumping waits to 240s rides out the slow window
   // without changing any behavior on fast windows.
   await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
-  // Wait for VISIBLE, not just attached — the 21:06:33Z run showed input
-  // attached early but page.fill timed out at its default 30s because the
-  // input wasn't yet actionable. Visible is the right gate for fill().
-  // 240s budget accommodates today's slow SPA bundle on Cloud Run egress.
+  // Wait for VISIBLE — 240s budget accommodates Cloud Run egress latency.
+  // page.fill uses { force: true } because the OIDC IdP's React hydration
+  // causes a brief non-actionable window even after the input is visible
+  // (run 21:32:52Z hit page.fill timeout at 30s even with state:'visible').
+  // force:true bypasses the actionability check; the form is in the DOM
+  // and visible by this point, so typing into it is safe.
   await page.waitForSelector('input[type="password"]', { state: 'visible', timeout: 240000 });
-  await page.fill('input[type="text"], input[type="email"]', USERNAME);
-  await page.fill('input[type="password"]', PASSWORD);
+  await page.fill('input[type="text"], input[type="email"]', USERNAME, { force: true });
+  await page.fill('input[type="password"]', PASSWORD, { force: true });
   // R365 now serves auth via its OIDC IdP at identity.restaurant365.com.
   // That form's submit button doesn't carry type="submit" — Travis 2026-05-16
   // diagnostic at 20:38:40 showed `button[type="submit"]` selector timing
