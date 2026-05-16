@@ -147,6 +147,22 @@ async function navToLogin(s: State): Promise<Partial<State>> {
     // 'load' reliably from Cloud Run egress. Same pattern as the production
     // bakery scraper at src/r365/scraper.ts:159.
     await s.page.goto(s.loginUrl, { waitUntil: 'commit', timeout: 120_000 });
+
+    // Settle: give R365's SPA + the OIDC redirect chain (root →
+    // /#/user/login → identity.restaurant365.com/Account/Login) time to
+    // finish rendering before vision_login takes its first screenshot.
+    // Without this, the screenshot is a ~7KB white frame and Anthropic
+    // can't decide what to do, then times out.
+    //
+    // Aligned with the bakery flow's patience profile — dss-workflow.ts
+    // r365Login waits up to 240s for the password input to be visible.
+    // We're vision-only so we can't wait on a selector, but networkidle
+    // (500ms quiet window) is the page-level equivalent. 60s ceiling
+    // matches the lower bound of bakery's selector wait. Catch so a
+    // never-idle SPA doesn't block — vision can still drive whatever's
+    // rendered.
+    await s.page.waitForLoadState('networkidle', { timeout: 60_000 }).catch(() => {});
+
     logStep('nav_to_login', `landed url=${s.page.url().slice(0, 120)}`);
     return {};
   } catch (err: any) {
@@ -264,7 +280,9 @@ async function recoverRefresh(s: State): Promise<Partial<State>> {
   logStep('recover_refresh', `attempts so far=${s.attempts}`);
   try {
     await s.page.reload({ waitUntil: 'commit', timeout: 120_000 });
-    await s.page.evaluate(() => { try { window.stop(); } catch {} }).catch(() => {});
+    // Same settle profile as nav_to_login — give the redirect chain time
+    // to land before the retry attempt screenshots.
+    await s.page.waitForLoadState('networkidle', { timeout: 60_000 }).catch(() => {});
     // Clear the outcome so the cycle back through vision_login isn't
     // short-circuited by the previous failure. Increment attempts.
     return {

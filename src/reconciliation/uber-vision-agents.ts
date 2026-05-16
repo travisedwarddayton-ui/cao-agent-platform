@@ -171,16 +171,22 @@ async function runVisionCaptureLoop(opts: CaptureLoopOptions): Promise<CaptureLo
 
     let resp: Anthropic.Message;
     try {
-      // 45s timeout per Anthropic call — vision-tool calls historically run
-      // 2-8s; anything past 45s is a hung connection and we'd rather fail
-      // the agent than block the LangGraph indefinitely.
+      // 90s timeout per Anthropic call — aligned with the bakery flow's
+      // patience profile (dss-workflow.ts r365Login waits up to 240s for
+      // R365's password form). Vision-tool calls historically run 2-8s
+      // happy-path, but Cloud Run → Anthropic latency spikes can push a
+      // single call past 45s without indicating a hang. 90s is the
+      // smallest ceiling that won't truncate a legitimately slow call.
+      // SDK-level retries are disabled (maxRetries:0) so this 90s is the
+      // hard per-call budget; the LangGraph's recover_refresh owns the
+      // higher-level retry.
       resp = await opts.anthropic.messages.create({
         model:      opts.model,
         max_tokens: 1024,
         tools:      allTools,
         system: [{ type: 'text', text: opts.systemPrompt, cache_control: { type: 'ephemeral' } }],
         messages,
-      }, { timeout: 45_000 });
+      }, { timeout: 90_000 });
     } catch (err: any) {
       console.log(`[vision-loop ${tag}] step ${stepIndex} ANTHROPIC FAILED: ${err?.message ?? err}`);
       return { status: opts.fallbackStatus, reason: `Anthropic API error step ${stepIndex}: ${err.message ?? err}`, steps, inputTokens, outputTokens };
