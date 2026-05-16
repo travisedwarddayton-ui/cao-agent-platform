@@ -124,14 +124,16 @@ function isoToBusinessDate(iso: string): number {
 // ─── Login helper (shared between workflow and approve) ───────────────────────
 
 export async function r365Login(page: Page): Promise<void> {
-  // Wait strategy matches the bakery POLLER (src/r365/scraper.ts:159-164),
-  // which logged in successfully on Cloud Run at 2026-05-16T18:38:14Z and
-  // synced 492 rows. The older domcontentloaded+60s config never fired
-  // DOMContentLoaded within 60s under current R365 SPA bundle latency from
-  // Cloud Run egress; commit returns on response headers, and the
-  // password-input selector wait is the real readiness gate.
+  // Wait strategy: 'commit' returns on response headers; password-input
+  // selector wait is the real readiness gate. Evidence from the failure at
+  // 2026-05-16T20:00:48Z showed hasPasswordInput=true / inputCount=4 in the
+  // DOM but waitForSelector(default state='visible') timed out at 120s —
+  // i.e. the SPA bundle attached the form into the DOM but hadn't made it
+  // visible by 120s. Switching to state:'attached' returns as soon as the
+  // form attaches; fill()'s built-in actionability check (default state:
+  // 'visible' for editable) still gates on real readiness.
   await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
-  await page.waitForSelector('input[type="password"]', { timeout: 120000 });
+  await page.waitForSelector('input[type="password"]', { state: 'attached', timeout: 120000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME);
   await page.fill('input[type="password"]', PASSWORD);
   await page.click('button[type="submit"]');
