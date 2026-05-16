@@ -297,6 +297,11 @@ export interface PlaywrightVisionR365BdDriverOptions {
    *  graph nodes pass their own sink down via the runId-scoped methods that
    *  accept one (approve, scrapeBankDepositsList). */
   sink?: ScreenshotSink;
+  /** Called once after the FIRST successful R365 login. Used by the route
+   *  layer to inject UEM cookies onto the (until-now clean) browser context
+   *  so UEM navigation works without polluting the context during R365 auth.
+   *  Errors are swallowed by the caller — UEM cookies are a best-effort add. */
+  onPostLogin?: () => Promise<void>;
 }
 
 export class PlaywrightVisionR365BdDriver implements R365BdDriver {
@@ -328,6 +333,13 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
       await r365Login(this.opts.page);
       this.loggedIn = true;
       logStep('login', `logged in (post-url=${this.opts.page.url().slice(0, 100)})`);
+      // Now that R365 has logged in on a clean context, give the route layer
+      // a chance to inject UEM cookies for later UEM navigation. Swallow
+      // failures — UEM cookies are non-essential if the run only needs R365.
+      if (this.opts.onPostLogin) {
+        try { await this.opts.onPostLogin(); }
+        catch (err: any) { logStep('login', `onPostLogin failed (non-fatal): ${err?.message ?? err}`); }
+      }
     } catch (err: any) {
       logStep('login', `THREW: ${err?.message ?? err}`);
       if (err?.stack) logStep('login', `STACK: ${String(err.stack).slice(0, 600)}`);

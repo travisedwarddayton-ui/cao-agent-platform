@@ -982,35 +982,53 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
     r365StorageState = null;
     void r365Mode; // intentionally unused for storage-state purposes
 
-    // Merge only UEM storage state. UEM is required when uemMode=live (no
-    // auto-login for UEM). R365 cookies are deliberately omitted so the
-    // context starts clean for the bakery r365Login() handshake.
-    const mergedStorageState = uemStorageState ? {
-      cookies: [...(uemStorageState.cookies  ?? [])],
-      origins: [...(uemStorageState.origins  ?? [])],
-    } : undefined;
-
+    // Match the production-validated DSS context shape exactly
+    // (src/reconciliation/approve-via-vision.ts:121-129):
+    // launch a clean browser context with NO preloaded storage state,
+    // then r365Login() runs the bakery's selector-based handshake on it.
+    // That is the proven path that's been logging in to R365 from Cloud
+    // Run daily. Travis 2026-05-16 verified manual login works with the
+    // hardcoded defaults; the only divergence between DSS (works) and
+    // Uber (was failing at page.goto) was the Uber context preloading
+    // UEM cookies + localStorage. R365 has no business with UEM state
+    // at the goto(R365_URL) step; that pre-load was the bug.
+    //
+    // UEM auth is restored AFTER the first R365 login completes by
+    // injecting UEM cookies onto the same context (see below). This
+    // preserves UEM functionality (when uemMode=live and a UEM payouts
+    // navigation is actually needed) without polluting the context
+    // during R365 navigation.
     const browser = await chromium.launch({
       headless: true,
       args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
     });
     try {
       const context = await browser.newContext({
-        viewport:     { width: 1440, height: 900 },
-        userAgent:    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        // Playwright accepts the storage-state object loosely; our typed
-        // *StorageState narrows origins to optional which the SDK type
-        // declares as required. Cast through `any` to bridge.
-        storageState: mergedStorageState ? (mergedStorageState as any) : undefined,
+        viewport:  { width: 1440, height: 900 },
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       });
 
-      // R365 login is now a graph node (r365_login) — not a sweep-level
-      // pre-step. Each run's commit graph handles it idempotently via
-      // r365Driver.login() (the driver's loggedIn flag short-circuits
-      // after the first successful call on the shared context). Travis
-      // 2026-05-15: "the LangGraph is the best solution and coherent with
-      // our current solution."
+      // Track whether UEM cookies have been injected so we only do it once
+      // even though `r365Driver.login()` may be called per-run by the graph.
+      let uemCookiesInjected = false;
+      async function injectUemCookiesAfterR365Login(): Promise<void> {
+        if (uemCookiesInjected || !uemStorageState) return;
+        try {
+          if (uemStorageState.cookies?.length) {
+            await context.addCookies(uemStorageState.cookies as any);
+          }
+          uemCookiesInjected = true;
+          console.log(`[uber-routes] UEM cookies injected (${uemStorageState.cookies?.length ?? 0}) after R365 login`);
+        } catch (err: any) {
+          console.warn(`[uber-routes] UEM cookie injection failed (non-fatal): ${err?.message ?? err}`);
+        }
+      }
 
+      // R365 login is a graph node (r365_login). Each run's commit graph
+      // handles it idempotently via r365Driver.login() — the driver's
+      // loggedIn flag short-circuits after the first successful call on
+      // the shared context. Travis 2026-05-15: "the LangGraph is the best
+      // solution and coherent with our current solution."
       for (const r of args.runs) {
         const page = await context.newPage();
         try {
@@ -1019,7 +1037,10 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
             : new NotImplementedUemDriver();
           let r365Driver: R365BdDriver;
           if (r365Mode === 'live') {
-            const live = new PlaywrightVisionR365BdDriver({ page });
+            const live = new PlaywrightVisionR365BdDriver({
+              page,
+              onPostLogin: injectUemCookiesAfterR365Login,
+            });
             r365Driver = dryRun ? new DryRunR365BdDriver(live) : live;
           } else {
             r365Driver = new NotImplementedR365BdDriver();
