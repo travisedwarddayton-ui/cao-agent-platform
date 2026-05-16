@@ -343,6 +343,30 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     } catch (err: any) {
       logStep('login', `THREW: ${err?.message ?? err}`);
       if (err?.stack) logStep('login', `STACK: ${String(err.stack).slice(0, 600)}`);
+      // Capture what R365 actually served to headless Chrome. Tells us
+      // whether we got a Cloudflare challenge, an error page, a blank SPA
+      // shell, or the login form (in which case selectors are off). Diagnostic
+      // only — doesn't change r365Login itself, just observes its outcome.
+      try {
+        const page = this.opts.page;
+        const url   = page.url();
+        const title = await page.title().catch(() => '?');
+        const body  = await page.evaluate(
+          () => document.body?.innerText?.slice(0, 800) ?? ''
+        ).catch(() => '?');
+        const hasPasswordInput = await page.evaluate(
+          () => !!document.querySelector('input[type="password"]')
+        ).catch(() => false);
+        const inputCount = await page.evaluate(
+          () => document.querySelectorAll('input').length
+        ).catch(() => 0);
+        logStep('login', `PAGE_STATE url=${url}`);
+        logStep('login', `PAGE_STATE title="${title}"`);
+        logStep('login', `PAGE_STATE hasPasswordInput=${hasPasswordInput} inputCount=${inputCount}`);
+        logStep('login', `PAGE_STATE body="${String(body).replace(/\s+/g, ' ').slice(0, 600)}"`);
+      } catch (diagErr: any) {
+        logStep('login', `PAGE_STATE capture failed: ${diagErr?.message ?? diagErr}`);
+      }
       throw new R365BdDriverError('r365_login_failed',
         `r365Login (bakery path) threw: ${err?.message ?? err}`);
     }
