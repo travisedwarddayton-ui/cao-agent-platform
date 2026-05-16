@@ -124,12 +124,20 @@ function isoToBusinessDate(iso: string): number {
 // ─── Login helper (shared between workflow and approve) ───────────────────────
 
 export async function r365Login(page: Page): Promise<void> {
-  await page.goto(R365_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForSelector('input[type="password"]', { timeout: 30000 });
+  // Use 'commit' (response headers arrived) instead of 'domcontentloaded' so
+  // we don't wait for R365's heavy SPA bundle from Cloud Run. The scraper
+  // team learned (src/r365/scraper.ts:156-164) that R365's SPA can take
+  // 60s+ to fire DOMContentLoaded over Cloud Run egress; waiting for the
+  // password input selector is the right gate, not DOMContentLoaded.
+  // Travis 2026-05-16: the Uber pipeline hit a 60s page.goto timeout when
+  // this helper still used the older config; aligning to the proven scraper
+  // pattern fixes that and benefits every r365Login caller (9 sites).
+  await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
+  await page.waitForSelector('input[type="password"]', { timeout: 120000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME);
   await page.fill('input[type="password"]', PASSWORD);
   await page.click('button[type="submit"]');
-  await page.waitForURL('**/react/**', { timeout: 60000 });
+  await page.waitForURL('**/react/**', { timeout: 90000 });
 }
 
 // ─── Autonomous browser loop ──────────────────────────────────────────────────
