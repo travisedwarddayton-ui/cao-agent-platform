@@ -125,6 +125,7 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   app.post('/api/uber-reconciliation/run',                deps.requireSessionUser, postRunHandler);
   app.get( '/api/uber-reconciliation/stream',                                      getStreamHandler);
   app.post('/api/uber-reconciliation/cron',                                        postCronHandler);
+  app.post('/api/uber-reconciliation/admin/run-one',                               postRunOneHandler);
   app.get( '/api/uber-reconciliation/recent',             deps.requireSessionUser, getRecentHandler);
 
   // Ledger — operator dashboard read + write.
@@ -303,6 +304,53 @@ async function postCronHandler(req: Request, res: Response): Promise<void> {
     payPeriodEnd:   period.payPeriodEnd,
     user:           { userId: 'cron', userName: 'cron', userEmail: 'cron@cao' },
     source:         'cron',
+  });
+}
+
+// ─── POST /admin/run-one ───────────────────────────────────────────────────
+//
+// Operator-loop trigger — fires ONE (locationCode, payPeriod) reconciliation
+// without a browser session. Auth: `x-admin-token` header must match the
+// `UBER_RECON_ADMIN_TOKEN` env var. Lets the Claude session drive its own
+// monitor-and-fix loop without needing Travis to click Approve each cycle.
+//
+// Body: { locationCode: string, payPeriodStart?: string }
+// (payPeriodStart defaults to the last completed Mon→Sun period.)
+async function postRunOneHandler(req: Request, res: Response): Promise<void> {
+  const expected = process.env.UBER_RECON_ADMIN_TOKEN;
+  const presented = req.header('x-admin-token');
+  if (!expected || !presented || expected !== presented) {
+    res.status(401).json({ error: 'invalid admin token' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as { locationCode?: string; payPeriodStart?: string };
+  if (!body.locationCode) {
+    res.status(400).json({ error: 'locationCode required' });
+    return;
+  }
+
+  const period = resolvePayPeriod({ payPeriodStart: body.payPeriodStart });
+  if ('error' in period) {
+    res.status(400).json({ error: period.error });
+    return;
+  }
+
+  const runId = randomUUID();
+  const runs = [{ runId, locationCode: body.locationCode }];
+
+  res.json({
+    runs,
+    payPeriodStart: period.payPeriodStart,
+    payPeriodEnd:   period.payPeriodEnd,
+  });
+
+  void executeRunsSequentially({
+    runs,
+    payPeriodStart: period.payPeriodStart,
+    payPeriodEnd:   period.payPeriodEnd,
+    user:           { userId: 'admin-token', userName: 'admin', userEmail: 'admin@cao' },
+    source:         'operator',
   });
 }
 
