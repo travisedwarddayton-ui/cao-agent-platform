@@ -153,10 +153,16 @@ export async function r365Login(page: Page): Promise<void> {
   // button. Match either shape (preserves the original tenant-page path).
   await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Log In")').first().click({ timeout: 60000 });
   // OIDC post-submit chain: identity.restaurant365.com → form_post →
-  // caobakerycafe.restaurant365.com/NetCore/signin-oidc → /react/home.
-  // Each hop adds latency; observed >120s on Cloud Run egress today. 240s
-  // matches the waitForSelector budget — gives a single hop ~2 min worst-case.
-  await page.waitForURL('**/react/**', { timeout: 240000 });
+  // caobakerycafe.restaurant365.com/#/default?...&oidc_completed=true →
+  // /react/home. Diagnostic at 2026-05-16T20:53:40Z proved that
+  // `oidc_completed=true` appears in the URL once auth is complete; the
+  // final hash→react hop can take >240s on slow Cloud Run egress windows.
+  // Accept EITHER pattern as login success — auth is done by either signal,
+  // and the LangGraph's next node will page.goto explicitly anyway.
+  await page.waitForURL(u => {
+    const url = String(u);
+    return url.includes('/react/') || url.includes('oidc_completed=true');
+  }, { timeout: 240000 });
 }
 
 // ─── Autonomous browser loop ──────────────────────────────────────────────────
