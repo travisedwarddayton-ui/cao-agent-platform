@@ -319,6 +319,17 @@ const afterDetect = (s: State): string => {
   return 'vision_login';
 };
 
+// vision_login failure is a transient class (Anthropic timeout, network blip).
+// Treat it the same as verify_logged_in failure — refresh + retry once, then
+// give up. Without this branch, attempt 1 of vision_login lands directly in
+// complete_login_audit and the "retry once" Travis asked for never happens.
+const afterVision = (s: State): string => {
+  if (s.outcome === 'failed') {
+    return s.attempts < 2 ? 'recover_refresh' : 'complete_login_audit';
+  }
+  return 'verify_logged_in';
+};
+
 const afterVerify = (s: State): string => {
   if (s.outcome === 'logged_in') return 'complete_login_audit';
   if (s.attempts < 2) return 'recover_refresh';
@@ -350,7 +361,7 @@ export function buildGraph() {
     .addConditionalEdges('record_login_pending', continueOrAbort('nav_to_login'),    ['nav_to_login', 'complete_login_audit'])
     .addConditionalEdges('nav_to_login',         continueOrAbort('detect_login_ui'), ['detect_login_ui', 'complete_login_audit'])
     .addConditionalEdges('detect_login_ui',      afterDetect,                        ['verify_logged_in', 'vision_login', 'complete_login_audit'])
-    .addConditionalEdges('vision_login',         continueOrAbort('verify_logged_in'), ['verify_logged_in', 'complete_login_audit'])
+    .addConditionalEdges('vision_login',         afterVision,                        ['verify_logged_in', 'recover_refresh', 'complete_login_audit'])
     .addConditionalEdges('verify_logged_in',     afterVerify,                        ['complete_login_audit', 'recover_refresh'])
     .addConditionalEdges('recover_refresh',      afterRecover,                       ['vision_login', 'complete_login_audit'])
     .addEdge('complete_login_audit', END);

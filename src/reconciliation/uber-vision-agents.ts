@@ -58,7 +58,12 @@ function defaultAnthropic(): Anthropic {
     if (!process.env.ANTHROPIC_API_KEY) {
       throw new Error('ANTHROPIC_API_KEY is required for uber-vision-agents');
     }
-    _anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+    // maxRetries: 0 — the SDK defaults to 2 retries on timeout. That stacks
+    // 3× the 45s per-call timeout into a ~2.3-minute hang before the vision
+    // loop sees the failure. Retries are owned by the LangGraph (recover_refresh
+    // for login, retry nodes elsewhere) so disabling them here keeps fail-fast
+    // semantics and lets the graph make the recovery decision with intent.
+    _anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, maxRetries: 0 });
   }
   return _anthropic;
 }
