@@ -402,13 +402,29 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
       // `#/form/BankDepositForm/00000000-...` no longer routes (R365
       // migrated from hash routing to history routing). Vision-agent
       // navigation is now the canonical fallback.
-      logStep('openBankDepositForm', 'falling back to vision-agent Create→Banking→Deposit');
+      //
+      // Pre-flight: if the page bounced to identity.restaurant365.com
+      // (OIDC race), re-login first. The vision agent would otherwise
+      // see the login form and call done(status="failed") immediately.
+      if (/identity\.restaurant365\.com/i.test(page.url())) {
+        logStep('openBankDepositForm', `bounced to identity before vision-agent — re-logging in (url=${page.url().slice(0, 80)})`);
+        this.loggedIn = false;
+        await this.login();
+        await page.goto('https://caobakerycafe.restaurant365.com/react/home', { waitUntil: 'load', timeout: 60_000 }).catch(() => {});
+        await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+      }
+      logStep('openBankDepositForm', `falling back to vision-agent Create→Banking→Deposit (current url=${page.url().slice(0, 80)})`);
       const { runVisionOpenBd } = await import('./uber-vision-agents.js');
       const visionOut = await runVisionOpenBd({
         page,
         sink:    NO_OP_SINK,
         runId:   `open-bd-${locationCode}`,
       });
+      // Log the vision-agent outcome with steps + reason BEFORE throwing,
+      // so Cloud Run logs surface the diagnostic detail (the audit-side
+      // reason is the only other place it lands, harder to reach from a
+      // browser tail).
+      logStep('openBankDepositForm', `vision-agent result: status=${visionOut.status} steps=${visionOut.steps.length} reason=${('reason' in visionOut ? visionOut.reason : '(none)').slice(0, 200)}`);
       if (visionOut.status !== 'opened') {
         throw new R365BdDriverError('r365_form_load_failed',
           `Vision-agent menu trail failed: ${visionOut.reason}. url=${page.url()}`);
