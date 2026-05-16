@@ -132,12 +132,18 @@ export async function r365Login(page: Page): Promise<void> {
   // visible by 120s. Switching to state:'attached' returns as soon as the
   // form attaches; fill()'s built-in actionability check (default state:
   // 'visible' for editable) still gates on real readiness.
+  // Diagnostic from 2026-05-16T20:14Z proved the form DID arrive (body
+  // text = "Log in to Caobakerycafe..."), but post-OIDC at
+  // identity.restaurant365.com. The previous 120s wait was just under
+  // today's OIDC-redirect + SPA-bootstrap latency from Cloud Run egress
+  // (~150-180s observed). Bumping waits to 240s rides out the slow window
+  // without changing any behavior on fast windows.
   await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
-  await page.waitForSelector('input[type="password"]', { state: 'attached', timeout: 120000 });
+  await page.waitForSelector('input[type="password"]', { state: 'attached', timeout: 240000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME);
   await page.fill('input[type="password"]', PASSWORD);
   await page.click('button[type="submit"]');
-  await page.waitForURL('**/react/**', { timeout: 90000 });
+  await page.waitForURL('**/react/**', { timeout: 120000 });
 }
 
 // ─── Autonomous browser loop ──────────────────────────────────────────────────
