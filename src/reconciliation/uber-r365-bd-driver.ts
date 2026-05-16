@@ -370,7 +370,9 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
 
     let trailOk = true;
     try {
-      await page.goto('https://caobakerycafe.restaurant365.com/#/react/home', { waitUntil: 'load', timeout: 60_000 });
+      await page.goto('https://caobakerycafe.restaurant365.com/react/home', { waitUntil: 'load', timeout: 60_000 });
+      // Wait for the home dashboard to settle before clicking the Create menu.
+      await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
       trailOk = trailOk && await clickFirstMatching('Create button', [
         'button:has-text("Create")',
         '[aria-label="Create"]',
@@ -394,15 +396,24 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     }
 
     if (!trailOk) {
-      // Click trail failed — fall back to direct-URL nav. waitUntil 'load'
-      // (not 'commit') because R365 is a SPA — 'commit' returns the moment
-      // the URL changes, BEFORE any React content renders, which means the
-      // subsequent title read sees an empty string.
-      logStep('openBankDepositForm', 'falling back to direct-URL nav');
-      await page.goto('https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000', {
-        waitUntil: 'load',
-        timeout:   60_000,
+      // Selector trail failed — use the vision agent to drive
+      // Create → Banking → Deposit by pixel. Resilient to R365 UI drift;
+      // costs ~$0.05 per call. Diagnosed 2026-05-16: the deep-link URL
+      // `#/form/BankDepositForm/00000000-...` no longer routes (R365
+      // migrated from hash routing to history routing). Vision-agent
+      // navigation is now the canonical fallback.
+      logStep('openBankDepositForm', 'falling back to vision-agent Create→Banking→Deposit');
+      const { runVisionOpenBd } = await import('./uber-vision-agents.js');
+      const visionOut = await runVisionOpenBd({
+        page,
+        sink:    NO_OP_SINK,
+        runId:   `open-bd-${locationCode}`,
       });
+      if (visionOut.status !== 'opened') {
+        throw new R365BdDriverError('r365_form_load_failed',
+          `Vision-agent menu trail failed: ${visionOut.reason}. url=${page.url()}`);
+      }
+      logStep('openBankDepositForm', `vision agent reached BD form (steps=${visionOut.steps.length})`);
     }
 
     // Dismiss any R365 modal that materialised during nav — "session
