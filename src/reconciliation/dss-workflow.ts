@@ -139,7 +139,11 @@ export async function r365Login(page: Page): Promise<void> {
   // (~150-180s observed). Bumping waits to 240s rides out the slow window
   // without changing any behavior on fast windows.
   await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
-  await page.waitForSelector('input[type="password"]', { state: 'attached', timeout: 240000 });
+  // Wait for VISIBLE, not just attached — the 21:06:33Z run showed input
+  // attached early but page.fill timed out at its default 30s because the
+  // input wasn't yet actionable. Visible is the right gate for fill().
+  // 240s budget accommodates today's slow SPA bundle on Cloud Run egress.
+  await page.waitForSelector('input[type="password"]', { state: 'visible', timeout: 240000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME);
   await page.fill('input[type="password"]', PASSWORD);
   // R365 now serves auth via its OIDC IdP at identity.restaurant365.com.
