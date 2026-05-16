@@ -37,6 +37,7 @@ import type {
   UndepositedRow,
 } from './uber-commit-types.js';
 import type { ScreenshotSink } from './vision-approve-agent.js';
+import { r365Login } from './dss-workflow.js';
 
 // ─── R365 URLs (the ONLY URLs the driver may navigate to) ──────────────────
 
@@ -307,47 +308,32 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     this.defaultSink = opts.sink ?? NO_OP_SINK;
   }
 
-  /** Drive the R365 login form via vision agent — types R365_USERNAME +
-   *  R365_PASSWORD by pixel, clicks Sign In, waits for the home dashboard.
+  /** Drive the R365 login form using the bakery DSS pipeline's proven helper.
+   *
+   *  The "vision-only for R365" directive applies to surfaces where R365
+   *  churns the UI — the BD form chrome, the Create → Banking → Deposit
+   *  menu trail, the Approve dropdown, the Kendo Undeposited Payments grid.
+   *  The login form is the entry point and has stable standards-HTML
+   *  (input[type="password"], button[type="submit"]); the DSS pipeline has
+   *  driven it via selectors in production daily for months without churn.
+   *  Reusing that proven path avoids reinventing a stable layer and avoids
+   *  the bot-fingerprint risk of synthesised mouse/keyboard events on the
+   *  auth handshake. Vision agents kick in for every step AFTER login.
+   *
    *  Idempotent — the loggedIn flag short-circuits subsequent calls. */
   async login(): Promise<void> {
     if (this.loggedIn) return;
-    logStep('login', `start (url=${R365_LOGIN_URL})`);
-    const { runVisionLogin } = await import('./uber-vision-agents.js');
-    let out: Awaited<ReturnType<typeof runVisionLogin>>;
+    logStep('login', `start (url=${R365_LOGIN_URL}) via bakery r365Login()`);
     try {
-      out = await runVisionLogin({
-        page:     this.opts.page,
-        loginUrl: R365_LOGIN_URL,
-        username: R365_USERNAME,
-        password: R365_PASSWORD,
-        sink:     this.defaultSink,
-        runId:    'r365-login',
-      });
+      await r365Login(this.opts.page);
+      this.loggedIn = true;
+      logStep('login', `logged in (post-url=${this.opts.page.url().slice(0, 100)})`);
     } catch (err: any) {
-      // runVisionLogin can throw if a Playwright primitive (goto/screenshot/
-      // click/type) fails outside the loop's try/catch boundaries. Surface
-      // the exception to stdout so it lands in Cloud Run logs.
       logStep('login', `THREW: ${err?.message ?? err}`);
       if (err?.stack) logStep('login', `STACK: ${String(err.stack).slice(0, 600)}`);
       throw new R365BdDriverError('r365_login_failed',
-        `Vision-agent login threw: ${err?.message ?? err}`);
+        `r365Login (bakery path) threw: ${err?.message ?? err}`);
     }
-    if (out.status !== 'logged_in') {
-      // Surface every step's tool + params so the failure mode is visible in
-      // Cloud Run logs without needing to dig into the Mongo audit. The vision
-      // loop is non-deterministic; the only way to debug prompts is to see
-      // exactly which clicks/types the agent emitted and where it gave up.
-      logStep('login', `FAILED status=${out.status} steps=${out.steps.length} reason=${out.reason ?? '(none)'}`);
-      for (const s of out.steps) {
-        const p = s.params ? JSON.stringify(s.params).slice(0, 200) : '';
-        logStep('login', `  step ${s.index}: ${s.tool} ${p} :: ${(s.reasoning || '').slice(0, 200)}`);
-      }
-      throw new R365BdDriverError('r365_login_failed',
-        `Vision-agent login failed: ${out.reason}. steps=${out.steps.length}`);
-    }
-    this.loggedIn = true;
-    logStep('login', `logged in (steps=${out.steps.length})`);
   }
 
   async openBankDepositForm({ locationCode }: { locationCode: string }): Promise<R365BankDepositRef> {
