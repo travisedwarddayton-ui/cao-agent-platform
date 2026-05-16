@@ -153,7 +153,10 @@ export async function r365Login(page: Page): Promise<void> {
   // diagnostic at 20:38:40 showed `button[type="submit"]` selector timing
   // out at 30s while the form was fully rendered with a visible "Log in"
   // button. Match either shape (preserves the original tenant-page path).
-  await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Log In")').first().click({ timeout: 60000 });
+  // force:true to bypass the same React-hydration actionability race that
+  // we saw on page.fill (run 21:46:52Z hit click timeout at 60s while body
+  // text confirmed the "Log in" button was visible on the page).
+  await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Log In")').first().click({ timeout: 60000, force: true });
   // OIDC post-submit chain: identity.restaurant365.com → form_post →
   // caobakerycafe.restaurant365.com/#/default?...&oidc_completed=true →
   // /react/home. Diagnostic at 2026-05-16T20:53:40Z proved that
