@@ -124,42 +124,12 @@ function isoToBusinessDate(iso: string): number {
 // ─── Login helper (shared between workflow and approve) ───────────────────────
 
 export async function r365Login(page: Page): Promise<void> {
-  // Use 'commit' (response headers arrived) instead of 'domcontentloaded' so
-  // we don't wait for R365's heavy SPA bundle from Cloud Run. The scraper
-  // team learned (src/r365/scraper.ts:156-164) that R365's SPA can take
-  // 60s+ to fire DOMContentLoaded over Cloud Run egress; waiting for the
-  // password input selector is the right gate, not DOMContentLoaded.
-  // Per-step page.url() logging so that when login fails (R365 has been
-  // degraded all day 2026-05-16, every path including bakery scraper),
-  // Cloud Run logs alone are enough to identify where it got stuck:
-  // login form? OIDC interstitial? account/login redirect? MFA page?
-  console.log(`[r365Login] goto ${R365_URL}…`);
-  await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
-  console.log(`[r365Login] post-goto url=${page.url()}`);
-  await page.waitForSelector('input[type="password"]', { timeout: 120000 });
-  console.log(`[r365Login] password input rendered; url=${page.url()}`);
+  await page.goto(R365_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForSelector('input[type="password"]', { timeout: 30000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME);
   await page.fill('input[type="password"]', PASSWORD);
   await page.click('button[type="submit"]');
-  console.log(`[r365Login] submitted; url=${page.url()}`);
-  // Watch for navigation away from the login form. If the URL never matches
-  // `**/react/**`, log every URL change during the wait so we can see whether
-  // the page is stuck on the login form (creds rejected), bouncing through
-  // identity.restaurant365.com (OIDC), or hitting an MFA challenge.
-  let lastUrl = page.url();
-  const urlPoll = setInterval(() => {
-    const u = page.url();
-    if (u !== lastUrl) { console.log(`[r365Login] url change: ${u}`); lastUrl = u; }
-  }, 1500);
-  try {
-    await page.waitForURL('**/react/**', { timeout: 90000 });
-    console.log(`[r365Login] DONE at url=${page.url()}`);
-  } catch (err: any) {
-    console.log(`[r365Login] waitForURL FAILED; final url=${page.url()}; title="${await page.title().catch(() => '?')}"; bodyText="${(await page.evaluate(() => document.body?.innerText?.slice(0, 400) ?? '').catch(() => '?')).replace(/\s+/g, ' ')}"`);
-    throw err;
-  } finally {
-    clearInterval(urlPoll);
-  }
+  await page.waitForURL('**/react/**', { timeout: 60000 });
 }
 
 // ─── Autonomous browser loop ──────────────────────────────────────────────────
