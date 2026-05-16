@@ -972,27 +972,22 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
     // this sweep"; that's the operator-friendly default — no JSON uploads,
     // no cookie ceremonies.
     let r365StorageState: Awaited<ReturnType<typeof loadR365StorageState>> | null = null;
-    if (r365Mode === 'live') {
-      try {
-        r365StorageState = await loadR365StorageState();
-        console.log(`[uber-routes] R365 warm storage-state loaded (${r365StorageState.cookies.length} cookies); will skip login if still valid`);
-      } catch {
-        // Expected on first run / after session expiry. Cred login runs below.
-        r365StorageState = null;
-      }
-    }
+    // R365 storage-state is INTENTIONALLY NOT loaded. Travis 2026-05-16:
+    // stale R365 cookies caused page.goto(R365_URL) to hang in an OIDC
+    // redirect chain — never fired DOMContentLoaded, timed out at 60s. The
+    // bakery DSS pipeline launches a clean context and runs r365Login() fresh
+    // each time; that's the deterministic path and Uber follows it now. The
+    // r365Driver.login() node in the commit graph handles the credential
+    // login idempotently (loggedIn flag short-circuits subsequent calls).
+    r365StorageState = null;
+    void r365Mode; // intentionally unused for storage-state purposes
 
-    // Merge whatever storage state we have. UEM is required when uemMode=live;
-    // R365 is optional — fresh login fills the gap after context creation.
-    const mergedStorageState = (uemStorageState || r365StorageState) ? {
-      cookies: [
-        ...(uemStorageState?.cookies  ?? []),
-        ...(r365StorageState?.cookies ?? []),
-      ],
-      origins: [
-        ...(uemStorageState?.origins  ?? []),
-        ...(r365StorageState?.origins ?? []),
-      ],
+    // Merge only UEM storage state. UEM is required when uemMode=live (no
+    // auto-login for UEM). R365 cookies are deliberately omitted so the
+    // context starts clean for the bakery r365Login() handshake.
+    const mergedStorageState = uemStorageState ? {
+      cookies: [...(uemStorageState.cookies  ?? [])],
+      origins: [...(uemStorageState.origins  ?? [])],
     } : undefined;
 
     const browser = await chromium.launch({
