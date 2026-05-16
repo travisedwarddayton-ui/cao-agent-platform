@@ -156,9 +156,35 @@ async function runVisionCaptureLoop(opts: CaptureLoopOptions): Promise<CaptureLo
   for (let stepIndex = 1; stepIndex <= opts.maxSteps; stepIndex++) {
     const stepStart = Date.now();
     console.log(`[vision-loop ${tag}] step ${stepIndex}/${opts.maxSteps} screenshot…`);
-    const shot = await opts.page.screenshot({ type: 'png', fullPage: false });
+
+    // Halt any in-flight navigation BEFORE screenshotting. R365's OIDC
+    // redirect chain (caobakerycafe → /#/user/login → identity.r365.com)
+    // keeps the page in a "still navigating" state long after the form is
+    // fully rendered; page.screenshot then waits for that to settle and
+    // hits the default 30s timeout. The post-failure catch block already
+    // calls window.stop() (uber-vision-agents.ts:497) — doing it preemptively
+    // here is the fix. Hollywood 23:16:52 failed twice on this exact path.
+    await opts.page.evaluate(() => { try { window.stop(); } catch {} }).catch(() => {});
+
+    // 60s screenshot timeout (default 30s was too tight for R365's egress
+    // from Cloud Run us-east4). Wrapped in try/catch so failures surface
+    // with screenshot vs. sink vs. anthropic granularity instead of being
+    // a silent gap in the logs.
+    let shot: Buffer;
+    try {
+      shot = await opts.page.screenshot({ type: 'png', fullPage: false, timeout: 60_000 });
+    } catch (err: any) {
+      console.log(`[vision-loop ${tag}] step ${stepIndex} SCREENSHOT FAILED: ${err?.message ?? err}`);
+      return { status: opts.fallbackStatus, reason: `screenshot failed step ${stepIndex}: ${err?.message ?? err}`, steps, inputTokens, outputTokens };
+    }
     const fname = `${opts.context.date}-${opts.context.location.replace(/\s+/g, '_')}-${opts.screenshotTag}-step${stepIndex}.png`;
-    const uri = await opts.sink.save(fname, shot);
+    let uri: string;
+    try {
+      uri = await opts.sink.save(fname, shot);
+    } catch (err: any) {
+      console.log(`[vision-loop ${tag}] step ${stepIndex} SINK FAILED: ${err?.message ?? err}`);
+      return { status: opts.fallbackStatus, reason: `sink.save failed step ${stepIndex}: ${err?.message ?? err}`, steps, inputTokens, outputTokens };
+    }
     console.log(`[vision-loop ${tag}] step ${stepIndex} screenshot=${shot.length}B url=${opts.page.url().slice(0, 80)} anthropic-call…`);
 
     messages.push({

@@ -102,6 +102,17 @@ const LoginState = Annotation.Root({
   pageStateAtFail: Annotation<any>(),
   finalUrl:        Annotation<string>(),
 
+  // Audit trail of every attempt. recover_refresh wipes outcome/reason on
+  // the way back to vision_login so the cycle isn't short-circuited; this
+  // accumulator preserves the per-attempt failure reasons so they survive
+  // into the final audit doc and aren't lost when only the last attempt's
+  // reason is visible. Source of truth for "why did attempt 1 fail?" in
+  // post-mortem reads.
+  priorAttempts: Annotation<Array<{ attempt: number; reasonCode: LoginFailReason | 'logged_in'; reason: string }>>({
+    reducer: (curr, next) => [...(curr ?? []), ...(next ?? [])],
+    default: () => [],
+  }),
+
   // Outcome (set ONLY by terminal/decision nodes — strict contract)
   outcome:    Annotation<LoginOutcome | null>(),
   reasonCode: Annotation<LoginFailReason | 'logged_in' | null>(),
@@ -221,20 +232,28 @@ async function visionLoginNode(s: State): Promise<Partial<State>> {
       maxSteps: 20,
     });
     if (out.status !== 'logged_in') {
+      const reason = `vision_login attempt ${s.attempts}: ${out.reason ?? 'unknown'} (steps=${out.steps.length})`;
+      // Emit the failure reason to stdout immediately so it survives
+      // recover_refresh's state wipe. Without this log, attempt-1 reasons
+      // were invisible in Cloud Run logs — only the final attempt's
+      // reason made it into the audit doc.
+      logStep('vision_login', `FAILED ${reason}`);
       return {
         visionRun:  { status: out.status, reason: out.reason, steps: out.steps },
         outcome:    'failed',
         reasonCode: 'login_vision_failed',
-        reason:     `vision_login attempt ${s.attempts}: ${out.reason ?? 'unknown'} (steps=${out.steps.length})`,
+        reason,
       };
     }
     return { visionRun: { status: out.status, steps: out.steps } };
   } catch (err: any) {
+    const reason = `vision_login threw on attempt ${s.attempts}: ${err?.message ?? err}`;
+    logStep('vision_login', `THREW ${reason}`);
     return {
       visionRun:  { status: 'failed', reason: String(err?.message ?? err), steps: [] },
       outcome:    'failed',
       reasonCode: 'login_vision_failed',
-      reason:     `vision_login threw on attempt ${s.attempts}: ${err?.message ?? err}`,
+      reason,
     };
   }
 }
@@ -277,31 +296,49 @@ async function verifyLoggedIn(s: State): Promise<Partial<State>> {
 }
 
 async function recoverRefresh(s: State): Promise<Partial<State>> {
-  logStep('recover_refresh', `attempts so far=${s.attempts}`);
+  logStep('recover_refresh', `attempts so far=${s.attempts} priorReason="${(s.reason ?? '').slice(0, 200)}"`);
+  // Snapshot the prior attempt's failure into priorAttempts BEFORE we wipe
+  // outcome/reason/reasonCode for the retry cycle. Otherwise the attempt-1
+  // failure reason is permanently lost.
+  const priorAttempt = (s.reasonCode && s.reason)
+    ? [{ attempt: s.attempts, reasonCode: s.reasonCode, reason: s.reason }]
+    : [];
   try {
     await s.page.reload({ waitUntil: 'commit', timeout: 120_000 });
     // Same settle profile as nav_to_login — give the redirect chain time
     // to land before the retry attempt screenshots.
     await s.page.waitForLoadState('networkidle', { timeout: 60_000 }).catch(() => {});
+    // Halt any still-pending navigations so the next screenshot doesn't
+    // hit Playwright's "page is still navigating" guard. The 23:16:52
+    // Hollywood failure was page.screenshot timing out at 30s on a page
+    // mid-OIDC-redirect; window.stop() prevents that recurrence.
+    await s.page.evaluate(() => { try { window.stop(); } catch {} }).catch(() => {});
     // Clear the outcome so the cycle back through vision_login isn't
     // short-circuited by the previous failure. Increment attempts.
     return {
-      outcome:    null,
-      reasonCode: null,
-      reason:     null,
-      attempts:   s.attempts + 1,
+      priorAttempts: priorAttempt,
+      outcome:       null,
+      reasonCode:    null,
+      reason:        null,
+      attempts:      s.attempts + 1,
     };
   } catch (err: any) {
     return {
-      outcome:    'failed',
-      reasonCode: 'login_recovery_failed',
-      reason:     `recover_refresh threw: ${err?.message ?? err}`,
+      priorAttempts: priorAttempt,
+      outcome:       'failed',
+      reasonCode:    'login_recovery_failed',
+      reason:        `recover_refresh threw: ${err?.message ?? err}`,
     };
   }
 }
 
 async function completeLoginAuditNode(s: State): Promise<Partial<State>> {
-  logStep('complete_login_audit', `outcome=${s.outcome ?? 'failed'} reasonCode=${s.reasonCode ?? '(none)'} attempts=${s.attempts}`);
+  logStep('complete_login_audit', `outcome=${s.outcome ?? 'failed'} reasonCode=${s.reasonCode ?? '(none)'} attempts=${s.attempts} priorAttempts=${(s.priorAttempts ?? []).length}`);
+  // Emit each prior attempt's reason to stdout so the full attempt history
+  // is recoverable from Cloud Run logs without reading the Mongo audit.
+  for (const p of s.priorAttempts ?? []) {
+    logStep('complete_login_audit', `priorAttempt[${p.attempt}] reasonCode=${p.reasonCode} reason="${p.reason.slice(0, 200)}"`);
+  }
   if (s.loginAuditId) {
     try {
       await completeLoginAudit({
@@ -314,6 +351,7 @@ async function completeLoginAuditNode(s: State): Promise<Partial<State>> {
         reason:          s.reason ?? null,
         visionSteps:     s.visionRun?.steps?.length ?? 0,
         pageStateAtFail: s.pageStateAtFail ?? null,
+        priorAttempts:   s.priorAttempts ?? [],
       });
     } catch (err: any) {
       // Audit persistence failure must not mask the actual login outcome.
@@ -407,6 +445,7 @@ export async function runR365LoginGraph(input: LoginGraphInput): Promise<LoginGr
     outcome:         null,
     reasonCode:      null,
     reason:          null,
+    priorAttempts:   [],
   };
 
   const final = await _compiled.invoke(initial);

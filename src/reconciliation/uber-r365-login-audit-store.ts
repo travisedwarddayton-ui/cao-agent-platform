@@ -38,6 +38,11 @@ export interface LoginAuditDoc {
   reason?:         string | null;
   visionSteps?:    number;
   pageStateAtFail?: any;
+  /** Per-attempt failure history. Without this, recover_refresh wipes the
+   *  prior attempt's reason from state and only the final attempt's reason
+   *  reaches the audit — making post-mortems on intermittent failures
+   *  impossible. */
+  priorAttempts?: Array<{ attempt: number; reasonCode: string; reason: string }>;
 }
 
 const COLLECTION = 'r365_login_audit';
@@ -84,6 +89,7 @@ export async function completeLoginAudit(args: {
   reason?:         string | null;
   visionSteps?:    number;
   pageStateAtFail?: any;
+  priorAttempts?:  Array<{ attempt: number; reasonCode: string; reason: string }>;
 }): Promise<void> {
   let oid: ObjectId;
   try { oid = new ObjectId(args.auditEventId); } catch { return; }
@@ -101,6 +107,7 @@ export async function completeLoginAudit(args: {
         ...(args.reason          != null && { reason:          args.reason }),
         ...(args.visionSteps     != null && { visionSteps:     args.visionSteps }),
         ...(args.pageStateAtFail != null && { pageStateAtFail: args.pageStateAtFail }),
+        ...(args.priorAttempts   != null && args.priorAttempts.length > 0 && { priorAttempts: args.priorAttempts }),
       },
     },
   );
