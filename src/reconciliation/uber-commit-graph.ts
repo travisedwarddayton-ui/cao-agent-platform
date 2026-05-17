@@ -919,7 +919,10 @@ const afterVerifyPost             = (s: State): string => (s.outcome === 'approv
 
 let _compiled: ReturnType<ReturnType<typeof buildGraph>['compile']> | null = null;
 
-function buildGraph() {
+// Exported so scripts/test-uber-flow.ts (and the quality-gate LangGraph) can
+// introspect node count + edges without running the graph. Mirrors the bakery
+// commit graph's `buildGraph()` export.
+export function buildGraph() {
   return new StateGraph(UberState)
     .addNode('resolve_triple',                    resolveTriple)
     .addNode('gate_ledger_state',                 gateLedgerState)
