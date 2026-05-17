@@ -629,7 +629,14 @@ const TOOL_DONE_OPEN_BD: Anthropic.Tool = {
 
 export async function runVisionOpenBd(opts: VisionOpenBdOptions): Promise<VisionOpenBdResult> {
   if (opts.homeUrl) {
-    await opts.page.goto(opts.homeUrl, { waitUntil: 'load', timeout: 60_000 }).catch(() => {});
+    // R365 SPA never fires 'load' reliably from Cloud Run egress (same issue
+    // the bakery scraper uses 'commit' for, src/r365/scraper.ts:159). With
+    // 'load' the goto silently times out at 60s, leaving the page in a
+    // half-navigated state and the first screenshot then hangs forever.
+    // Mirror the bakery: 'commit' + 120s + networkidle settle.
+    await opts.page.goto(opts.homeUrl, { waitUntil: 'commit', timeout: 120_000 }).catch(() => {});
+    await opts.page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
+    await opts.page.waitForTimeout(2_000);
   }
 
   let capturedBd: string | null = null;
@@ -1309,7 +1316,12 @@ const TOOL_DONE_BD_LIST: Anthropic.Tool = {
 
 export async function runVisionScrapeBdList(opts: VisionScrapeBdListOptions): Promise<VisionScrapeBdListResult> {
   if (opts.homeUrl) {
-    await opts.page.goto(opts.homeUrl, { waitUntil: 'load', timeout: 60_000 }).catch(() => {});
+    // Same R365 SPA load-event problem as runVisionOpenBd. See comment there
+    // (~line 632) — 'load' doesn't fire reliably, screenshots then hang.
+    // Mirror the bakery: 'commit' + 120s + networkidle settle + 2s grace.
+    await opts.page.goto(opts.homeUrl, { waitUntil: 'commit', timeout: 120_000 }).catch(() => {});
+    await opts.page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
+    await opts.page.waitForTimeout(2_000);
   }
 
   const rows: ScrapedBdRow[] = [];
