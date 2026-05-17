@@ -61,6 +61,60 @@ import {
 import { storeMappingCol, getStoreMappingCount, seedDefaultCaoMappings } from './uber-store-mapping.js';
 import type { NodeEvent, UberReconResult } from './uber-commit-types.js';
 
+// ─── Browser-launch retry loop ─────────────────────────────────────────────
+//
+// `chromium.launch` on Cloud Run intermittently hangs past Playwright's 180s
+// internal timeout. Observed on 2026-05-17:
+//   - 09:42:54  bakery-poller       — browserType.launch: Timeout 180000ms
+//   - 09:49:07  uber-recon Hollywood — browserType.launch: Timeout 180000ms
+//   - other earlier runs same day succeeded in ~50-80s
+//
+// The infra flake is bimodal: launch either lands in <2 min or never. Each
+// failed attempt is therefore a wasted ~3 min if we don't retry. This helper
+// gives the Uber recon sweep up to 3 attempts before refusing the run, which
+// is the difference between "infra flake silently kills our run" and "infra
+// flake is paid for with a few minutes of latency."
+//
+// Bounded: 3 attempts × 180s = 9 min worst case, with 2s + 5s backoff
+// between failures. No exponential growth — each attempt is full-budget.
+
+async function launchBrowserWithRetry(opts: {
+  args:                 string[];
+  maxAttempts?:         number;
+  perAttemptTimeoutMs?: number;
+  label?:               string;
+}): Promise<import('playwright').Browser> {
+  const maxAttempts = opts.maxAttempts        ?? 3;
+  const timeout     = opts.perAttemptTimeoutMs ?? 180_000;
+  const label       = opts.label              ?? 'launch';
+  const errors: string[] = [];
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const t0 = Date.now();
+    console.log(`[${label}] chromium.launch attempt ${attempt}/${maxAttempts} (timeout=${timeout}ms)`);
+    try {
+      const browser = await chromium.launch({
+        headless: true,
+        args:     opts.args,
+        timeout,
+      });
+      const elapsed = Date.now() - t0;
+      console.log(`[${label}] chromium.launch OK on attempt ${attempt} (${elapsed}ms)`);
+      return browser;
+    } catch (err: any) {
+      const elapsed = Date.now() - t0;
+      const msg = String(err?.message ?? err).slice(0, 200);
+      errors.push(`attempt ${attempt} (${elapsed}ms): ${msg}`);
+      console.warn(`[${label}] chromium.launch attempt ${attempt}/${maxAttempts} FAILED in ${elapsed}ms: ${msg}`);
+      if (attempt < maxAttempts) {
+        const backoffMs = attempt === 1 ? 2_000 : 5_000;
+        console.warn(`[${label}] backing off ${backoffMs}ms before retry…`);
+        await new Promise(r => setTimeout(r, backoffMs));
+      }
+    }
+  }
+  throw new Error(`chromium.launch failed after ${maxAttempts} attempts:\n${errors.join('\n')}`);
+}
+
 // ─── Live event bus (in-process, per runId) ────────────────────────────────
 //
 // A run that's currently executing pushes NodeEvent objects into a queue
@@ -998,9 +1052,9 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
     // preserves UEM functionality (when uemMode=live and a UEM payouts
     // navigation is actually needed) without polluting the context
     // during R365 navigation.
-    const browser = await chromium.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+    const browser = await launchBrowserWithRetry({
+      args:  ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+      label: 'uber-recon launch',
     });
     try {
       const context = await browser.newContext({

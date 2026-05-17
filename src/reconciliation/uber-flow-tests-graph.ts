@@ -359,6 +359,44 @@ async function gateNodeCount19(s: State): Promise<Partial<State>> {
   }
 }
 
+// Gate 9.5: The Uber recon sweep MUST launch chromium via the retry helper,
+// not a raw `chromium.launch()`. Cloud Run intermittently fails Playwright's
+// internal 180s launch timeout — without retry, every flake kills the run
+// silently with no graph traces. Observed twice on 2026-05-17.
+
+async function gateBrowserLaunchUsesRetry(s: State): Promise<Partial<State>> {
+  const src = readSrc(s.projectRoot, 'src/reconciliation/uber-routes.ts');
+  if (!src) return fail('browser_launch_uses_retry', 'uber-routes.ts not found');
+
+  if (!/function launchBrowserWithRetry\(/.test(src)) {
+    return fail('browser_launch_uses_retry',
+      'launchBrowserWithRetry helper is missing from uber-routes.ts');
+  }
+  // The Uber recon executor (the `executeRunsSequentially` neighborhood) must
+  // launch via the retry helper, not a raw chromium.launch.
+  // Find the function body that handles per-run execution and check the
+  // launch site within it.
+  const execBlock = /async function executeRunsSequentially[\s\S]*?^}\n/m.exec(src);
+  if (execBlock) {
+    if (/chromium\.launch\s*\(/.test(execBlock[0]) && !/launchBrowserWithRetry\s*\(/.test(execBlock[0])) {
+      return fail('browser_launch_uses_retry',
+        'executeRunsSequentially calls chromium.launch directly — must use launchBrowserWithRetry');
+    }
+    if (!/launchBrowserWithRetry\s*\(/.test(execBlock[0])) {
+      return fail('browser_launch_uses_retry',
+        'executeRunsSequentially does not call launchBrowserWithRetry — Cloud Run launch flakes will silently kill runs');
+    }
+  } else {
+    // Fall back: ensure SOME usage of launchBrowserWithRetry exists.
+    if (!/\blaunchBrowserWithRetry\s*\(/.test(src)) {
+      return fail('browser_launch_uses_retry',
+        'launchBrowserWithRetry is defined but never called');
+    }
+  }
+  return pass('browser_launch_uses_retry',
+    'uber-recon sweep launches chromium via launchBrowserWithRetry');
+}
+
 // Gate 10: The R365BdDriver interface must declare the methods the commit
 // graph relies on. Catches accidental driver-surface breakage that would
 // fail at runtime instead of compile-time.
@@ -440,6 +478,7 @@ export function buildGraph() {
     .addNode('gate_diff_residual_is_last',       gateDiffResidualIsLast)
     .addNode('gate_complete_audit_is_terminal',  gateCompleteAuditIsTerminal)
     .addNode('gate_node_count_19',               gateNodeCount19)
+    .addNode('gate_browser_launch_uses_retry',   gateBrowserLaunchUsesRetry)
     .addNode('gate_r365_driver_interface_stable', gateR365DriverInterfaceStable)
     .addNode('summarize_results',                summarizeResults)
 
@@ -452,7 +491,8 @@ export function buildGraph() {
     .addEdge('gate_strict_zero_epsilon',        'gate_diff_residual_is_last')
     .addEdge('gate_diff_residual_is_last',      'gate_complete_audit_is_terminal')
     .addEdge('gate_complete_audit_is_terminal', 'gate_node_count_19')
-    .addEdge('gate_node_count_19',              'gate_r365_driver_interface_stable')
+    .addEdge('gate_node_count_19',              'gate_browser_launch_uses_retry')
+    .addEdge('gate_browser_launch_uses_retry',  'gate_r365_driver_interface_stable')
     .addEdge('gate_r365_driver_interface_stable','summarize_results')
     .addEdge('summarize_results', END);
 }
