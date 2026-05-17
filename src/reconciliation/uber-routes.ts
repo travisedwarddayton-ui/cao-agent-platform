@@ -78,6 +78,53 @@ import type { NodeEvent, UberReconResult } from './uber-commit-types.js';
 // Bounded: 3 attempts × 180s = 9 min worst case, with 2s + 5s backoff
 // between failures. No exponential growth — each attempt is full-budget.
 
+// Reap stray chromium processes + Playwright profile directories that the
+// previous failed launch left behind. node:20-slim has no procps (no pkill),
+// so we enumerate /proc natively. Cheap (~50ms) and lossless — only kills
+// processes whose cmdline matches chrome-headless-shell/chromium.
+//
+// Evidence: instance d923d1f4 on 2026-05-17 accumulated 9 browser-launch
+// failures over 7.5 hours on a single Cloud Run instance. Logs show chromium
+// child processes continued emitting stderr AFTER Playwright's launch threw,
+// meaning Playwright's own cleanup missed them. The leak is what makes the
+// next launch on the same instance time out too. Reaping between retries
+// breaks the chain.
+
+async function reapStrayChromium(label: string): Promise<void> {
+  // 1) Kill stray chromium processes
+  try {
+    const { readdirSync, readFileSync } = await import('fs');
+    const pids = readdirSync('/proc').filter(n => /^\d+$/.test(n));
+    let killed = 0;
+    for (const pid of pids) {
+      try {
+        const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        if (/chrome-headless-shell|chromium/.test(cmdline)) {
+          try {
+            process.kill(Number(pid), 'SIGKILL');
+            killed++;
+          } catch { /* process already gone */ }
+        }
+      } catch { /* pid disappeared between readdir and readFile */ }
+    }
+    if (killed > 0) console.log(`[${label}] reaped ${killed} stray chromium process(es)`);
+  } catch (err: any) {
+    console.warn(`[${label}] chromium process reap failed (non-fatal): ${err?.message ?? err}`);
+  }
+
+  // 2) Remove leftover Playwright profile directories (/tmp/playwright_chromiumdev_profile-*)
+  try {
+    const { readdirSync, rmSync } = await import('fs');
+    const dirs = readdirSync('/tmp').filter(n => n.startsWith('playwright_chromiumdev_profile-'));
+    for (const d of dirs) {
+      try { rmSync(`/tmp/${d}`, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    if (dirs.length > 0) console.log(`[${label}] removed ${dirs.length} stale profile dir(s)`);
+  } catch (err: any) {
+    console.warn(`[${label}] profile dir cleanup failed (non-fatal): ${err?.message ?? err}`);
+  }
+}
+
 async function launchBrowserWithRetry(opts: {
   args:                 string[];
   maxAttempts?:         number;
@@ -106,6 +153,10 @@ async function launchBrowserWithRetry(opts: {
       errors.push(`attempt ${attempt} (${elapsed}ms): ${msg}`);
       console.warn(`[${label}] chromium.launch attempt ${attempt}/${maxAttempts} FAILED in ${elapsed}ms: ${msg}`);
       if (attempt < maxAttempts) {
+        // Reap stray chromium processes + profile dirs from the failed attempt
+        // BEFORE backing off. The backoff gives the OS time to actually reclaim
+        // the resources the reap freed.
+        await reapStrayChromium(label);
         const backoffMs = attempt === 1 ? 2_000 : 5_000;
         console.warn(`[${label}] backing off ${backoffMs}ms before retry…`);
         await new Promise(r => setTimeout(r, backoffMs));

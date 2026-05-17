@@ -374,8 +374,6 @@ async function gateBrowserLaunchUsesRetry(s: State): Promise<Partial<State>> {
   }
   // The Uber recon executor (the `executeRunsSequentially` neighborhood) must
   // launch via the retry helper, not a raw chromium.launch.
-  // Find the function body that handles per-run execution and check the
-  // launch site within it.
   const execBlock = /async function executeRunsSequentially[\s\S]*?^}\n/m.exec(src);
   if (execBlock) {
     if (/chromium\.launch\s*\(/.test(execBlock[0]) && !/launchBrowserWithRetry\s*\(/.test(execBlock[0])) {
@@ -387,7 +385,6 @@ async function gateBrowserLaunchUsesRetry(s: State): Promise<Partial<State>> {
         'executeRunsSequentially does not call launchBrowserWithRetry — Cloud Run launch flakes will silently kill runs');
     }
   } else {
-    // Fall back: ensure SOME usage of launchBrowserWithRetry exists.
     if (!/\blaunchBrowserWithRetry\s*\(/.test(src)) {
       return fail('browser_launch_uses_retry',
         'launchBrowserWithRetry is defined but never called');
@@ -395,6 +392,51 @@ async function gateBrowserLaunchUsesRetry(s: State): Promise<Partial<State>> {
   }
   return pass('browser_launch_uses_retry',
     'uber-recon sweep launches chromium via launchBrowserWithRetry');
+}
+
+// Gate 9.6: launchBrowserWithRetry must reap stray chromium processes between
+// attempts. Without this, the leak that caused instance d923d1f4 to fail 9
+// times over 7.5 hours can recur — retrying without cleaning up the prior
+// attempt's resources just hits the same time-out again.
+
+async function gateLaunchReapsBetweenAttempts(s: State): Promise<Partial<State>> {
+  const src = readSrc(s.projectRoot, 'src/reconciliation/uber-routes.ts');
+  if (!src) return fail('launch_reaps_between_attempts', 'uber-routes.ts not found');
+
+  if (!/function reapStrayChromium\(/.test(src)) {
+    return fail('launch_reaps_between_attempts',
+      'reapStrayChromium helper is missing from uber-routes.ts');
+  }
+  // The reaper must be called inside the retry loop's catch block (i.e.,
+  // between failed attempt N and attempt N+1).
+  const retryFn = /async function launchBrowserWithRetry[\s\S]*?^}\n/m.exec(src);
+  if (!retryFn) {
+    return fail('launch_reaps_between_attempts',
+      'launchBrowserWithRetry function body not found');
+  }
+  if (!/await reapStrayChromium\s*\(/.test(retryFn[0])) {
+    return fail('launch_reaps_between_attempts',
+      'launchBrowserWithRetry does not invoke reapStrayChromium between attempts — the leak that degrades Cloud Run instances will recur');
+  }
+  // The reaper must do BOTH things: kill processes AND clear /tmp profiles.
+  const reaperFn = /async function reapStrayChromium[\s\S]*?^}\n/m.exec(src);
+  if (!reaperFn) {
+    return fail('launch_reaps_between_attempts',
+      'reapStrayChromium function body not found');
+  }
+  const r = reaperFn[0];
+  const killsProcs = /process\.kill\s*\(/.test(r) && /(chrome-headless-shell|chromium)/.test(r);
+  const cleansTmp  = /playwright_chromiumdev_profile/.test(r) && /(rmSync|rm\b)/.test(r);
+  if (!killsProcs) {
+    return fail('launch_reaps_between_attempts',
+      'reapStrayChromium does not call process.kill on chromium/chrome-headless-shell processes');
+  }
+  if (!cleansTmp) {
+    return fail('launch_reaps_between_attempts',
+      'reapStrayChromium does not remove /tmp/playwright_chromiumdev_profile-* directories');
+  }
+  return pass('launch_reaps_between_attempts',
+    'launchBrowserWithRetry reaps chromium processes + profile dirs between attempts');
 }
 
 // Gate 10: The R365BdDriver interface must declare the methods the commit
@@ -479,6 +521,7 @@ export function buildGraph() {
     .addNode('gate_complete_audit_is_terminal',  gateCompleteAuditIsTerminal)
     .addNode('gate_node_count_19',               gateNodeCount19)
     .addNode('gate_browser_launch_uses_retry',   gateBrowserLaunchUsesRetry)
+    .addNode('gate_launch_reaps_between_attempts', gateLaunchReapsBetweenAttempts)
     .addNode('gate_r365_driver_interface_stable', gateR365DriverInterfaceStable)
     .addNode('summarize_results',                summarizeResults)
 
@@ -492,7 +535,8 @@ export function buildGraph() {
     .addEdge('gate_diff_residual_is_last',      'gate_complete_audit_is_terminal')
     .addEdge('gate_complete_audit_is_terminal', 'gate_node_count_19')
     .addEdge('gate_node_count_19',              'gate_browser_launch_uses_retry')
-    .addEdge('gate_browser_launch_uses_retry',  'gate_r365_driver_interface_stable')
+    .addEdge('gate_browser_launch_uses_retry',  'gate_launch_reaps_between_attempts')
+    .addEdge('gate_launch_reaps_between_attempts', 'gate_r365_driver_interface_stable')
     .addEdge('gate_r365_driver_interface_stable','summarize_results')
     .addEdge('summarize_results', END);
 }
