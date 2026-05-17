@@ -257,6 +257,17 @@ function continueOrAbort(next: string) {
     (s.outcome === 'failed') ? 'complete_login_audit' : next;
 }
 
+// r365_login failure (e.g. waitForSelector timeout) is the dominant
+// failure class today — R365 intermittently refuses to render the form
+// within 240s from Cloud Run egress. Route failure into recover_refresh
+// so attempts<2 actually gets the retry, same as verify_logged_in does.
+const afterLogin = (s: State): string => {
+  if (s.outcome === 'failed') {
+    return s.attempts < 2 ? 'recover_refresh' : 'complete_login_audit';
+  }
+  return 'verify_logged_in';
+};
+
 const afterVerify = (s: State): string => {
   if (s.outcome === 'logged_in') return 'complete_login_audit';
   if (s.attempts < 2) return 'recover_refresh';
@@ -284,7 +295,7 @@ export function buildGraph() {
 
     .addEdge(START, 'record_login_pending')
     .addConditionalEdges('record_login_pending', continueOrAbort('r365_login'),       ['r365_login',       'complete_login_audit'])
-    .addConditionalEdges('r365_login',           continueOrAbort('verify_logged_in'), ['verify_logged_in', 'complete_login_audit'])
+    .addConditionalEdges('r365_login',           afterLogin,                          ['verify_logged_in', 'recover_refresh', 'complete_login_audit'])
     .addConditionalEdges('verify_logged_in',     afterVerify,                         ['complete_login_audit', 'recover_refresh'])
     .addConditionalEdges('recover_refresh',      afterRecover,                        ['r365_login', 'complete_login_audit'])
     .addEdge('complete_login_audit', END);
