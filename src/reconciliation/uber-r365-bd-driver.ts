@@ -306,11 +306,6 @@ export interface PlaywrightVisionR365BdDriverOptions {
    *  so UEM navigation works without polluting the context during R365 auth.
    *  Errors are swallowed by the caller — UEM cookies are a best-effort add. */
   onPostLogin?: () => Promise<void>;
-  /** Pass-through to the R365LoginGraph's runId — recorded in r365_login_audit
-   *  so login attempts correlate with the parent commit/scan graph runs. */
-  loginRunId?: string;
-  /** Pass-through to the R365LoginGraph's locationCode for the audit doc. */
-  loginLocationCode?: string;
 }
 
 export class PlaywrightVisionR365BdDriver implements R365BdDriver {
@@ -322,31 +317,22 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     this.defaultSink = opts.sink ?? NO_OP_SINK;
   }
 
-  /** Drive R365 login via the R365LoginGraph — a LangGraph engineered
-   *  to the same conventions as the bakery DSS commit graph (Travis
-   *  directive 2026-05-17). Strict per-node failure contract, pre-action
-   *  Mongo audit, terminal audit persistence, vision-default body with
-   *  refresh-and-retry recovery edge.
+  /** Drive R365 login via the bakery's proven `r365Login(page)` from
+   *  `dss-workflow.ts` — the same function the DSS approve flow has used
+   *  in production daily for months. Selector-based against the OIDC IdP
+   *  with the bakery's 240s patience profile. Travis directive 2026-05-17:
+   *  copy the bakery login flow for the Uber flow. No wrapper, no LangGraph,
+   *  no separate audit collection — identical to the bakery's call site.
    *
    *  Idempotent — the loggedIn flag short-circuits subsequent calls. */
   async login(): Promise<void> {
     if (this.loggedIn) return;
-    logStep('login', `start (url=${R365_LOGIN_URL}) via R365LoginGraph`);
+    logStep('login', `start (url=${R365_LOGIN_URL}) via bakery r365Login()`);
     try {
-      const { runR365LoginGraph } = await import('./uber-r365-login-graph.js');
-      const result = await runR365LoginGraph({
-        page:         this.opts.page,
-        runId:        this.opts.loginRunId ?? 'r365-login',
-        locationCode: this.opts.loginLocationCode ?? 'uber',
-      });
-      if (result.outcome !== 'logged_in') {
-        logStep('login', `R365LoginGraph FAILED outcome=${result.outcome} reasonCode=${result.reasonCode} attempts=${result.attempts}`);
-        logStep('login', `R365LoginGraph reason="${(result.reason ?? '').slice(0, 400)}"`);
-        throw new R365BdDriverError('r365_login_failed',
-          `R365LoginGraph: ${result.reasonCode}: ${result.reason}`);
-      }
+      const { r365Login } = await import('./dss-workflow.js');
+      await r365Login(this.opts.page);
       this.loggedIn = true;
-      logStep('login', `logged in (url=${result.finalUrl.slice(0, 100)}, attempts=${result.attempts})`);
+      logStep('login', `logged in (url=${this.opts.page.url().slice(0, 100)})`);
       // Now that R365 has logged in on a clean context, give the route layer
       // a chance to inject UEM cookies for later UEM navigation. Swallow
       // failures — UEM cookies are non-essential if the run only needs R365.
@@ -356,58 +342,8 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
       }
     } catch (err: any) {
       logStep('login', `THREW: ${err?.message ?? err}`);
-      if (err?.stack) logStep('login', `STACK: ${String(err.stack).slice(0, 600)}`);
-      // Capture what R365 actually served to headless Chrome. Tells us
-      // whether we got a Cloudflare challenge, an error page, a blank SPA
-      // shell, or the login form (in which case selectors are off). Diagnostic
-      // only — doesn't change r365Login itself, just observes its outcome.
-      try {
-        const page = this.opts.page;
-        const url   = page.url();
-        const title = await page.title().catch(() => '?');
-        const body  = await page.evaluate(
-          () => document.body?.innerText?.slice(0, 800) ?? ''
-        ).catch(() => '?');
-        const hasPasswordInput = await page.evaluate(
-          () => !!document.querySelector('input[type="password"]')
-        ).catch(() => false);
-        const inputCount = await page.evaluate(
-          () => document.querySelectorAll('input').length
-        ).catch(() => 0);
-        // Per-input markup — tells us the EXACT selectors R365 uses for the
-        // username/password/checkbox/hidden fields on whichever login UI it
-        // served us. Replaces the prior selector-guessing iterations.
-        const inputs = await page.evaluate(() => {
-          return Array.from(document.querySelectorAll('input')).map((el, i) => ({
-            i,
-            type: el.getAttribute('type'),
-            name: el.getAttribute('name'),
-            id:   el.getAttribute('id'),
-            autocomplete: el.getAttribute('autocomplete'),
-            placeholder:  el.getAttribute('placeholder'),
-            ariaLabel:    el.getAttribute('aria-label'),
-            visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length),
-          }));
-        }).catch(() => []);
-        // Form action / method — sometimes the form posts to an explicit URL
-        // we could navigate to instead of clicking the button.
-        const forms = await page.evaluate(() => {
-          return Array.from(document.querySelectorAll('form')).map(f => ({
-            action: f.getAttribute('action'),
-            method: f.getAttribute('method'),
-          }));
-        }).catch(() => []);
-        logStep('login', `PAGE_STATE url=${url}`);
-        logStep('login', `PAGE_STATE title="${title}"`);
-        logStep('login', `PAGE_STATE hasPasswordInput=${hasPasswordInput} inputCount=${inputCount}`);
-        logStep('login', `PAGE_STATE inputs=${JSON.stringify(inputs)}`);
-        logStep('login', `PAGE_STATE forms=${JSON.stringify(forms)}`);
-        logStep('login', `PAGE_STATE body="${String(body).replace(/\s+/g, ' ').slice(0, 600)}"`);
-      } catch (diagErr: any) {
-        logStep('login', `PAGE_STATE capture failed: ${diagErr?.message ?? diagErr}`);
-      }
       throw new R365BdDriverError('r365_login_failed',
-        `vision-agent login threw: ${err?.message ?? err}`);
+        `r365Login threw: ${err?.message ?? err}`);
     }
   }
 

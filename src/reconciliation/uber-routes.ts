@@ -1040,8 +1040,6 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
             const live = new PlaywrightVisionR365BdDriver({
               page,
               onPostLogin:       injectUemCookiesAfterR365Login,
-              loginRunId:        r.runId,
-              loginLocationCode: r.locationCode,
             });
             r365Driver = dryRun ? new DryRunR365BdDriver(live) : live;
           } else {
