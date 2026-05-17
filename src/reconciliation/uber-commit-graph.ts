@@ -304,33 +304,22 @@ async function gateExistingBdInR365(s: State): Promise<Partial<State>> {
     const row = await getLedgerRow(s.locationCode, s.payPeriodStart);
     const settlementDate = row?.expectedSettlementDate ?? null;
     if (!settlementDate) {
-      // No ledger row / no settlement date known → can't query the cache
-      // by the right key. Don't block; downstream nodes will populate it.
       emit(s, { nodeId: 'gate_existing_bd_in_r365', eventType: 'skipped',
                 details: { reason: 'no-settlement-date-on-ledger' } });
       return {};
     }
 
+    // Cache-read only. The inline R365 scan (which used to fire here when the
+    // cache was stale) is REMOVED — it was a 24-min vision-scrape that
+    // dominated every reconciliation run. Per the original design comment in
+    // uber-r365-bd-cache.ts: "the cache is one Mongo read; the scan graph
+    // repopulates it on a 10-minute TTL or on an explicit operator click."
+    // The scan is meant to run out-of-band, not inline. The Mongo
+    // gate_ledger_state already prevents the automation from creating its
+    // own duplicates; this cache only catches BDs Carlos creates manually
+    // outside the automation — defense-in-depth, not critical path.
     const { findExistingBdForPeriod, readR365BdCache } = await import('./uber-r365-bd-cache.js');
-    let cache = await readR365BdCache().catch(() => null);
-
-    // Inline scan if cache is stale or missing. Skipped when the R365 driver
-    // doesn't support live scrape (NotImplemented / Simulated in tests).
-    if ((!cache || !cache.fresh) && s.r365Driver) {
-      try {
-        const { runUberR365BdScanGraph } = await import('./uber-r365-bd-scan-graph.js');
-        await runUberR365BdScanGraph({
-          r365Driver: s.r365Driver,
-          sink:       s.sink,
-          runId:      `${s.runId}-inline-scan`,
-        });
-        cache = await readR365BdCache().catch(() => null);
-      } catch (err: any) {
-        // Inline scan failed — don't refuse the commit on a cache-fetch
-        // problem. Log and proceed; we have other layers of dedupe.
-        console.warn(`[uber-commit-graph] inline R365 BD scan failed (non-fatal): ${err?.message ?? err}`);
-      }
-    }
+    const cache = await readR365BdCache().catch(() => null);
 
     const existing = await findExistingBdForPeriod(s.locationCode, settlementDate).catch(() => null);
     if (existing && existing.status === 'Approved') {
@@ -338,14 +327,20 @@ async function gateExistingBdInR365(s: State): Promise<Partial<State>> {
         `R365 already has an Approved Bank Deposit for ${s.locationCode} on ${settlementDate}: ${existing.bdNumber} (deposit total $${existing.depositTotal.toFixed(2)}, checking account ${existing.checkingAccount}). Refusing to re-run — would create a duplicate BD. R-UBER-7 invariant.`);
     }
     if (existing && existing.status === 'Unapproved') {
-      // Warn but proceed — operator may want to discard the draft or
-      // finalize it in R365. Either way, this run won't create a
-      // duplicate of an APPROVED BD.
       emit(s, {
         nodeId: 'gate_existing_bd_in_r365', eventType: 'completed',
         details: { warn: 'unapproved-draft-exists', bdNumber: existing.bdNumber },
       });
       return {};
+    }
+    // No cache OR cache is stale OR no matching BD found. Proceed.
+    // If `cache?.fresh === false` the operator should manually trigger
+    // POST /api/uber-reconciliation/admin/scan-r365-bds to refresh — or
+    // the future XHR-intercept reader will populate it on a schedule.
+    if (!cache) {
+      console.warn(`[uber-commit-graph] R365 BD cache is empty — proceeding on Mongo-ledger dedupe only. Trigger a manual scan to enable R365-side duplicate detection.`);
+    } else if (!cache.fresh) {
+      console.warn(`[uber-commit-graph] R365 BD cache is stale (age ${(cache.ageMs / 60_000).toFixed(1)}min) — proceeding on Mongo-ledger dedupe only.`);
     }
     emit(s, {
       nodeId: 'gate_existing_bd_in_r365', eventType: 'completed',
