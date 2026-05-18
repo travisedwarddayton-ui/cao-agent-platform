@@ -31,7 +31,16 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
   verifyCustomerWithSelfHeal:   vi.fn().mockRejectedValue(new Error('verifyCustomerWithSelfHeal not mocked for this test')),
   isLoggedOutSignature:         (err: any) => String(err?.message ?? err).includes('#username'),
   isAuthLatchTrippedSignature:  (err: any) => String(err?.message ?? err).includes('auth_failure_latch_tripped'),
-  shouldRetryIwcsCall:          (err: any) => !String(err?.message ?? err).includes('auth_failure_latch_tripped'),
+  isStorefrontAuthFailedSignature: (err: any) => {
+    const m = String(err?.message ?? err);
+    return /Incorrect user name or password/.test(m) && /text=PR-ST-IWCS/.test(m);
+  },
+  shouldRetryIwcsCall: (err: any) => {
+    const m = String(err?.message ?? err);
+    if (m.includes('auth_failure_latch_tripped')) return false;
+    if (/Incorrect user name or password/.test(m) && /text=PR-ST-IWCS/.test(m)) return false;
+    return true;
+  },
 }));
 
 import { runDepositIngestGraph } from '../src/winin/deposit-ingest-graph.js';

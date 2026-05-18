@@ -61,7 +61,7 @@ import { routeDepositEmail } from './source-router.js';
 import { parseDepositEmail } from './parser.js';
 import { getProposal, submitProposal, submitProposalAwaitingLookup } from './store.js';
 import { retryWithBackoff } from './retry.js';
-import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall, isAuthLatchTrippedSignature } from './iwcs-driver.js';
+import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall, isAuthLatchTrippedSignature, isStorefrontAuthFailedSignature } from './iwcs-driver.js';
 import type { ParseResult } from './parser.js';
 import type { DepositSource } from './types.js';
 import type { WalletReceipt } from './iwcs-driver.js';
@@ -288,7 +288,13 @@ async function verifyCustomerAtIngest(s: State): Promise<Partial<State>> {
     // Tag latch state explicitly so the dashboard can surface it
     // distinctly from generic sidecar failures.
     const msg = err?.message ?? String(err);
-    const prefix = isAuthLatchTrippedSignature(err) ? '[AUTH_LATCH_TRIPPED] ' : '';
+    // Two dedicated tags so the dashboard can surface these distinctly from
+    // generic sidecar failures. Latch = needs sidecar restart;
+    // storefront-auth = needs Secret Manager rotation. Both are non-retryable
+    // and the dashboard should NOT show a "retry" affordance for them.
+    let prefix = '';
+    if (isAuthLatchTrippedSignature(err))      prefix = '[AUTH_LATCH_TRIPPED] ';
+    else if (isStorefrontAuthFailedSignature(err)) prefix = '[STOREFRONT_AUTH_FAILED] ';
     return {
       walletLookup:      null,
       walletLookupError: `${prefix}${msg}`,

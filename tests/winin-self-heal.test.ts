@@ -14,7 +14,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { IwcsDriver, WalletReceipt, IwcsFullLoginReceipt } from '../src/winin/iwcs-driver.js';
-import { verifyCustomerWithSelfHeal, isLoggedOutSignature, isAuthLatchTrippedSignature, shouldRetryIwcsCall } from '../src/winin/iwcs-driver.js';
+import { verifyCustomerWithSelfHeal, isLoggedOutSignature, isAuthLatchTrippedSignature, isStorefrontAuthFailedSignature, shouldRetryIwcsCall } from '../src/winin/iwcs-driver.js';
 
 // The wrapper accepts an injected driver (default = resolveIwcsDriver())
 // so we don't need vi.mock acrobatics — just hand in a fake.
@@ -67,6 +67,18 @@ const genericError = new Error('ECONNREFUSED 10.128.0.2:8080');
 
 const authLatchError = new Error(
   'sidecar /verify: HTTP 503 {"detail":"auth_failure_latch_tripped at 2026-05-14T19:18:15Z: iwcs-full-login: StoreFront phase: Error: It looks like you are using Playwright Sync API inside the asyncio loop."}',
+);
+
+// The shape we get back from /iwcs-full-login (and downstream /verify
+// which depends on a warm session) when the StoreFront login form
+// itself rejected the bot's submission. The sidecar dumps the page's
+// innerText to its stderr-then-info-log, so the "Incorrect user name
+// or password" string lands in the error message alongside the
+// wait_for_selector("text=PR-ST-IWCS") timeout (the actual exception).
+// Travis 2026-05-18: emerged when winin-citrix-password rotated from
+// Tori.5995 to Grace.5995 server-side without our env knowing.
+const storefrontAuthFailedError = new Error(
+  'sidecar /iwcs-full-login: HTTP 503 {"detail":"StoreFront login failed: TimeoutError: Page.wait_for_selector: Timeout 15000ms exceeded.\\nCall log:\\n  - waiting for locator(\\"text=PR-ST-IWCS\\") to be visible\\n--- page.innerText (first 4000 chars) ---\\nUser name:\\nPassword:\\nIncorrect user name or password\\nLog On\\n"}',
 );
 
 beforeEach(() => {
@@ -132,9 +144,43 @@ describe('isAuthLatchTrippedSignature', () => {
   });
 });
 
+// ─── isStorefrontAuthFailedSignature ──────────────────────────────────────
+
+describe('isStorefrontAuthFailedSignature', () => {
+  it('matches the sidecar 503 with the StoreFront "Incorrect user name or password" page', () => {
+    expect(isStorefrontAuthFailedSignature(storefrontAuthFailedError)).toBe(true);
+  });
+
+  it('does NOT match the latch signature (different recovery — restart vs rotate)', () => {
+    expect(isStorefrontAuthFailedSignature(authLatchError)).toBe(false);
+  });
+
+  it('does NOT match the logged-out signature (different recovery — relogin vs rotate)', () => {
+    expect(isStorefrontAuthFailedSignature(loggedOutError)).toBe(false);
+  });
+
+  it('does NOT match a "Incorrect user name or password" string without the PR-ST-IWCS tile timeout', () => {
+    // Defensive — the conjunction is what proves it's the StoreFront
+    // form that rejected, vs some other Citrix subsystem.
+    const partial = new Error('sidecar: Incorrect user name or password');
+    expect(isStorefrontAuthFailedSignature(partial)).toBe(false);
+  });
+
+  it('does NOT match undefined / null', () => {
+    expect(isStorefrontAuthFailedSignature(undefined)).toBe(false);
+    expect(isStorefrontAuthFailedSignature(null)).toBe(false);
+  });
+});
+
 describe('shouldRetryIwcsCall', () => {
-  it('returns false on the latch signature (= "do not retry")', () => {
+  it('returns false on the latch signature (= "do not retry, restart needed")', () => {
     expect(shouldRetryIwcsCall(authLatchError)).toBe(false);
+  });
+
+  it('returns false on the StoreFront-auth-failed signature (= "do not retry, rotate cred")', () => {
+    // Critical bound — every retry adds an AD bad-password event for
+    // cdevarona. 5+ retries can compound lockout. Fast-fail.
+    expect(shouldRetryIwcsCall(storefrontAuthFailedError)).toBe(false);
   });
 
   it('returns true for retryable errors (logged-out, network, generic)', () => {
@@ -204,6 +250,35 @@ describe('verifyCustomerWithSelfHeal', () => {
     await expect(verifyHeal('7875551234')).rejects.toThrow(loggedOutError);
 
     expect(mockDriver.verifyCustomer).toHaveBeenCalledTimes(1);
+    expect(mockDriver.iwcsFullLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it('fast-fails on StoreFront-auth-failed signature WITHOUT calling iwcsFullLogin (it would hit the same stale password)', async () => {
+    // Critical for not compounding AD lockout: when /verify surfaces
+    // the StoreFront-auth-failed signature, every /iwcs-full-login retry
+    // would submit the same stale password and add another bad-password
+    // event. Surface immediately so the audit captures
+    // storefront_auth_failed and ops can rotate the secret.
+    vi.mocked(mockDriver.verifyCustomer).mockRejectedValueOnce(storefrontAuthFailedError);
+
+    await expect(verifyHeal('7875551234')).rejects.toThrow(storefrontAuthFailedError);
+
+    expect(mockDriver.verifyCustomer).toHaveBeenCalledTimes(1);
+    expect(mockDriver.iwcsFullLogin).not.toHaveBeenCalled();
+  });
+
+  it('surfaces the LOGIN error when iwcsFullLogin itself trips StoreFront-auth-failed', async () => {
+    // Scenario: /verify hit a logged-out signature so we tried
+    // /iwcs-full-login to recover, but the relogin attempt itself
+    // showed the StoreFront cred is stale. Surface the LOGIN error
+    // (not the original verify logged-out) because ops needs to
+    // rotate the secret, not chase the verify symptom.
+    vi.mocked(mockDriver.verifyCustomer).mockRejectedValueOnce(loggedOutError);
+    vi.mocked(mockDriver.iwcsFullLogin).mockRejectedValueOnce(storefrontAuthFailedError);
+
+    await expect(verifyHeal('7875551234')).rejects.toThrow(storefrontAuthFailedError);
+
+    expect(mockDriver.verifyCustomer).toHaveBeenCalledTimes(1);   // no retry
     expect(mockDriver.iwcsFullLogin).toHaveBeenCalledTimes(1);
   });
 

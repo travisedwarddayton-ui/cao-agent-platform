@@ -44,6 +44,16 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
   executeDeposit:  vi.fn(),
   issueVoucher:    vi.fn(),
   roleCheck:       vi.fn(),
+  // Matches the real implementation closely enough for the graph's
+  // error-routing branch: any error message containing BOTH "Incorrect
+  // user name or password" AND the PR-ST-IWCS tile-timeout text gets
+  // routed to the storefront_auth_failed reasonCode. The default test
+  // errors (network ECONNREFUSED etc.) never match so existing tests
+  // still flow through the citrix_connect_failed path.
+  isStorefrontAuthFailedSignature: (err: any) => {
+    const m = String(err?.message ?? err);
+    return /Incorrect user name or password/.test(m) && /text=PR-ST-IWCS/.test(m);
+  },
 }));
 
 vi.mock('../src/winin/store.js', () => ({
