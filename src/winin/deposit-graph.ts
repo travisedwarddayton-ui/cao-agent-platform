@@ -43,6 +43,7 @@ import {
   healthz,
   verifyCustomer,
   executeDeposit,
+  isStorefrontAuthFailedSignature,
 } from './iwcs-driver.js';
 import { recordExecution } from './store.js';
 import { getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
@@ -437,6 +438,16 @@ async function citrixConnectNode(_s: State): Promise<Partial<State>> {
     }
     return {};
   } catch (err: any) {
+    // StoreFront cred stale — distinct reasonCode so ops sees the
+    // actionable "rotate winin-citrix-password" message instead of
+    // chasing a generic connectivity error.
+    if (isStorefrontAuthFailedSignature(err)) {
+      return {
+        outcome:    'failed',
+        reasonCode: 'storefront_auth_failed',
+        reason:     `Citrix StoreFront rejected the bot credential ("Incorrect user name or password"). Rotate winin-citrix-password in Secret Manager (project=spring-iris-316216) and update /etc/winin-worker/env on winin-vpn-gw, then restart winin-worker.service. Do NOT retry without rotating — every attempt adds an AD bad-password event against cdevarona.`,
+      };
+    }
     return {
       outcome:    'failed',
       reasonCode: 'citrix_connect_failed',
@@ -468,6 +479,13 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
       { ...retryIwcsRead(), label: `verify_customer ${s.candidate.customer_phone}` },
     );
   } catch (err: any) {
+    if (isStorefrontAuthFailedSignature(err)) {
+      return {
+        outcome:    'failed',
+        reasonCode: 'storefront_auth_failed',
+        reason:     `Citrix StoreFront rejected the bot credential during /verify ("Incorrect user name or password"). Rotate winin-citrix-password in Secret Manager (project=spring-iris-316216) and update /etc/winin-worker/env on winin-vpn-gw, then restart winin-worker.service.`,
+      };
+    }
     return {
       outcome:    'failed',
       reasonCode: 'citrix_connect_failed',

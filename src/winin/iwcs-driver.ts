@@ -420,6 +420,24 @@ export const listRecentDeposits = (opts: { sinceDays: number }) => resolveIwcsDr
 //      any code path still using CitrixClient.
 const LOGGED_OUT_SIGNATURE = /waiting for locator\(["']#username["']\)|Page\.fill: Timeout.*#username|IWCS session not warm/;
 const AUTH_LATCH_SIGNATURE = /auth_failure_latch_tripped/;
+// StoreFront cred is stale/rotated. The sidecar's storefront_login.py
+// subprocess dumps the page's innerText to stderr on tile-not-found
+// (which is the actual failure shape — wait_for_selector("text=PR-ST-IWCS")
+// times out because the page is still the StoreFront login form with
+// the literal error text "Incorrect user name or password"). The sidecar
+// 503's the request and that combined signature lands in our error message.
+//
+// We need BOTH substrings to match because either alone is ambiguous:
+//   • "Incorrect user name or password" — could conceivably be in a
+//     generic Citrix error page for other auth subsystems
+//   • PR-ST-IWCS tile timeout — could be a UI rename or upsell modal
+// The conjunction proves we got past wait_for_selector having seen the
+// StoreFront login form refuse our submission.
+// `\\?` tolerates the optional backslash escape when the sidecar's 503
+// `detail` field is JSON-encoded (`\"text=PR-ST-IWCS\"`) vs raw (bare `"`
+// or `'`) — both forms reach this matcher depending on whether the TS
+// layer parsed the JSON before wrapping or not.
+const STOREFRONT_AUTH_FAILED_SIGNATURE = /(Incorrect user name or password[\s\S]*waiting for locator\(\\?["']text=PR-ST-IWCS\\?["']\)|waiting for locator\(\\?["']text=PR-ST-IWCS\\?["']\)[\s\S]*Incorrect user name or password)/;
 
 /** Returns true iff the error's message indicates the sidecar's Citrix
  *  session is stuck on the IWCS login form. Used by the self-healing
@@ -447,12 +465,36 @@ export function isAuthLatchTrippedSignature(err: unknown): boolean {
   return AUTH_LATCH_SIGNATURE.test(msg);
 }
 
+/** Returns true iff the sidecar's storefront_login.py subprocess hit
+ *  the StoreFront login form's "Incorrect user name or password" error
+ *  (i.e. the env-stored Citrix StoreFront credential is stale or rotated).
+ *
+ *  When this is tripped:
+ *    • Retries are wasted — every attempt submits the same stale password
+ *      and adds another bad-password event against the AD account, risking
+ *      compounding lockout
+ *    • /iwcs-full-login is what surfaced the signature — calling it again
+ *      will make it worse
+ *    • Only credential rotation (update Secret Manager winin-citrix-password +
+ *      /etc/winin-worker/env on the sidecar VM) can clear it
+ *
+ *  Travis 2026-05-18: emerged when winin-citrix-password (Tori.5995) went
+ *  stale and was rotated to Grace.5995 server-side without our Secret
+ *  Manager / env knowing. This signature lets the LangGraph fail-fast with
+ *  an actionable reasonCode instead of looping retries that compound lockout. */
+export function isStorefrontAuthFailedSignature(err: unknown): boolean {
+  const msg = String((err as any)?.message ?? err);
+  return STOREFRONT_AUTH_FAILED_SIGNATURE.test(msg);
+}
+
 /** Predicate suitable for retryWithBackoff's `shouldRetry` option. Returns
- *  false (= "don't retry, surface immediately") on the latch signature,
- *  true otherwise. Used by every IWCS-touching retry call site so a tripped
- *  latch fails fast across the entire stack. */
+ *  false (= "don't retry, surface immediately") on signatures that no amount
+ *  of retrying can fix — auth latch tripped (needs sidecar restart) or
+ *  StoreFront cred stale (needs credential rotation). True otherwise.
+ *  Used by every IWCS-touching retry call site so dead-end failures
+ *  fast-fail across the entire stack instead of burning 90s × N. */
 export function shouldRetryIwcsCall(err: unknown): boolean {
-  return !isAuthLatchTrippedSignature(err);
+  return !isAuthLatchTrippedSignature(err) && !isStorefrontAuthFailedSignature(err);
 }
 
 /** Verify a customer with one automatic re-login attempt on the
@@ -480,6 +522,10 @@ export async function verifyCustomerWithSelfHeal(
     // in the first place). Surface immediately so the caller's outer
     // retry layer can fast-fail on shouldRetry too.
     if (isAuthLatchTrippedSignature(err)) throw err;
+    // StoreFront cred stale — /iwcs-full-login would hit the same wrong
+    // password and add another AD bad-password event. Fast-fail with
+    // the original error so the audit captures storefront_auth_failed.
+    if (isStorefrontAuthFailedSignature(err)) throw err;
     // Logged-out signature → try one /iwcs-full-login then retry.
     if (!isLoggedOutSignature(err)) throw err;
     let loginOk = false;
@@ -492,6 +538,10 @@ export async function verifyCustomerWithSelfHeal(
       // LATCH error rather than the original verify error, because the
       // latch is the actual operational state ops needs to see.
       if (isAuthLatchTrippedSignature(loginErr)) throw loginErr;
+      // Same logic for storefront-auth-failed: if the relogin itself
+      // surfaced stale-cred, surface that — ops needs to rotate the
+      // secret, not chase the verify symptom.
+      if (isStorefrontAuthFailedSignature(loginErr)) throw loginErr;
       // Don't surface other re-login errors; the caller cares about
       // the verify failure.
     }

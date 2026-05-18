@@ -104,7 +104,23 @@ def main() -> int:
                     pass
 
                 # Find + click the IWCS tile, capturing the .ica download.
-                page.wait_for_selector("text=PR-ST-IWCS", state="visible", timeout=15_000)
+                try:
+                    page.wait_for_selector("text=PR-ST-IWCS", state="visible", timeout=15_000)
+                except Exception:
+                    # Diagnostic: dump what the page actually shows. The tile
+                    # name may have drifted or a modal may be covering it.
+                    # Best-effort — never let the diagnostic raise.
+                    try:
+                        page.screenshot(path="/tmp/storefront-debug.png", full_page=True)
+                    except Exception as e2:
+                        print(f"diag screenshot failed: {e2}", file=sys.stderr)
+                    try:
+                        body_txt = page.evaluate("() => document.body && document.body.innerText || ''")
+                        print(f"--- page.innerText (first 4000 chars) ---\n{body_txt[:4000]}", file=sys.stderr)
+                        print(f"--- page.url={page.url} ---", file=sys.stderr)
+                    except Exception as e3:
+                        print(f"diag innerText failed: {e3}", file=sys.stderr)
+                    raise
                 page.locator("text=PR-ST-IWCS").first.click()
                 page.wait_for_selector("text=Open", state="visible", timeout=5_000)
 

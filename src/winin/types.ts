@@ -88,6 +88,13 @@ export type WininDepositReason =
   // iwcs_launch_failed — the Python sidecar handles all three internally).
   | 'citrix_connect_failed'
 
+  // StoreFront credential is stale/rotated — sidecar's storefront_login.py
+  // got "Incorrect user name or password" on the StoreFront login form
+  // submission. Ops must rotate winin-citrix-password in Secret Manager
+  // and update /etc/winin-worker/env on the sidecar VM. NOT retryable —
+  // every retry adds an AD bad-password event, risks compounding lockout.
+  | 'storefront_auth_failed'
+
   // Customer verification (lookup + compliance gate)
   | 'customer_not_found'             // sidecar returned customer=null
   | 'compliance_refused'             // G-6: sidecar's wallet_compliance_block returned a reason
