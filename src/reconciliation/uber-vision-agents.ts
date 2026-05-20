@@ -41,11 +41,14 @@ import type { AdjustmentRow, UberPayout, UndepositedRow } from './uber-commit-ty
 
 const DEFAULT_MODEL              = 'claude-sonnet-4-6';
 const DEFAULT_MAX_STEPS_SCRAPE   = 4;
-const DEFAULT_MAX_STEPS_FIELD    = 6;
+const DEFAULT_MAX_STEPS_FIELD    = 12;
 const DEFAULT_MAX_STEPS_APPROVE  = 6;
 const DEFAULT_MAX_STEPS_LOGIN    = 8;
 const DEFAULT_MAX_STEPS_OPEN_BD  = 14;
-const DEFAULT_MAX_STEPS_UNDEP    = 8;
+// 2026-05-19: bumped 8→16. With scroll added the agent now needs:
+//   click filter (1) + scroll-find UberEats (1-3) + check box (1) + uncheck
+//   others (1-2) + apply (1) + read N rows + done (1). 8 wasn't enough.
+const DEFAULT_MAX_STEPS_UNDEP    = 16;
 const DEFAULT_MAX_STEPS_TICK     = 14;
 const DEFAULT_MAX_STEPS_ADJ      = 10;
 const DEFAULT_MAX_STEPS_TOTAL    = 3;
@@ -98,6 +101,24 @@ const KEY_TOOL: Anthropic.Tool = {
       key: { type: 'string', enum: ['Enter', 'Tab', 'Escape', 'Backspace', 'ArrowDown', 'ArrowUp', 'Delete'] },
     },
     required: ['key'],
+  },
+};
+// 2026-05-19: Added after Pinecrest's undeposited-scrape failed because the
+// vision agent hallucinated a `scroll` tool. R365's Payment-Method filter
+// popup commonly has 8+ tender types (DoorDash, Deposit 1 Amount, Cash, …)
+// and UberEats lives off-screen on many bakeries — agents need real scroll
+// to find it. Implements page.mouse.wheel() relative to (x,y) hover point.
+const SCROLL_TOOL: Anthropic.Tool = {
+  name: 'scroll',
+  description: 'Scroll the page or a scrollable element at (x,y) by `pixels` along the vertical axis. Positive pixels scroll DOWN, negative scrolls UP. Mouse moves to (x,y) first, then wheel-scrolls — useful for scrolling INSIDE a popup/dropdown/grid rather than the whole page. Typical pixels=200-400 per call. Clamped to ±2000.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      x:      { type: 'number' },
+      y:      { type: 'number' },
+      pixels: { type: 'number', description: 'Vertical scroll amount in pixels. Positive=down, negative=up.' },
+    },
+    required: ['x', 'y', 'pixels'],
   },
 };
 
@@ -222,107 +243,163 @@ async function runVisionCaptureLoop(opts: CaptureLoopOptions): Promise<CaptureLo
     outputTokens += resp.usage.output_tokens;
     console.log(`[vision-loop ${tag}] step ${stepIndex} anthropic ok in=${resp.usage.input_tokens} out=${resp.usage.output_tokens} dt=${Date.now() - stepStart}ms`);
 
-    const textBlock    = resp.content.find((b): b is Anthropic.TextBlock    => b.type === 'text');
-    const toolUseBlock = resp.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
-    const reasoning    = textBlock?.text?.trim() ?? '';
+    const textBlock     = resp.content.find((b): b is Anthropic.TextBlock => b.type === 'text');
+    const toolUseBlocks = resp.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
+    const reasoning     = textBlock?.text?.trim() ?? '';
 
-    if (!toolUseBlock) {
+    if (toolUseBlocks.length === 0) {
       return { status: opts.fallbackStatus, reason: `Step ${stepIndex}: no tool_use. Text="${reasoning.slice(0, 200)}"`, steps, inputTokens, outputTokens };
     }
 
-    const step: VisionStep = {
-      index:         stepIndex,
-      tool:          toolUseBlock.name as VisionStep['tool'],
-      params:        (toolUseBlock.input as Record<string, unknown>) ?? {},
-      reasoning,
-      screenshotUri: uri,
-      executedAt:    new Date().toISOString(),
-    };
-    steps.push(step);
+    // 2026-05-18 cycle 16: agents (especially scrape_undeposited reporting
+    // many rows in one turn) call multiple tools per response. Anthropic's
+    // strict invariant: every tool_use block in an assistant message must
+    // be answered by a tool_result block in the NEXT user message. Earlier
+    // implementation only processed the first tool_use, orphaning the rest
+    // and crashing the next API call with HTTP 400. Process ALL tool_uses
+    // sequentially, collect every tool_result, and emit them together.
     messages.push({ role: 'assistant', content: resp.content });
 
-    // Terminal: done.
-    if (toolUseBlock.name === opts.doneTool.name) {
-      const input  = toolUseBlock.input as { status?: string; reason?: string };
-      const status = input.status && opts.validDoneStatuses.has(input.status) ? input.status : opts.fallbackStatus;
-      console.log(`[vision-loop ${tag}] step ${stepIndex} DONE status=${status} reason="${(input.reason ?? '').slice(0, 200)}"`);
-      return { status, reason: input.reason, steps, inputTokens, outputTokens };
-    }
+    const toolResults: Anthropic.MessageParam['content'] = [];
+    let doneResult: { status: string; reason?: string } | null = null;
 
-    const paramSummary = JSON.stringify(toolUseBlock.input ?? {}).slice(0, 160);
-    console.log(`[vision-loop ${tag}] step ${stepIndex} tool=${toolUseBlock.name} params=${paramSummary} :: ${reasoning.slice(0, 160)}`);
+    for (const toolUseBlock of toolUseBlocks) {
+      const step: VisionStep = {
+        index:         stepIndex,
+        tool:          toolUseBlock.name as VisionStep['tool'],
+        params:        (toolUseBlock.input as Record<string, unknown>) ?? {},
+        reasoning,
+        screenshotUri: uri,
+        executedAt:    new Date().toISOString(),
+      };
+      steps.push(step);
 
-    // Capture tool dispatch.
-    const capture = opts.captureTools.find(c => c.tool.name === toolUseBlock.name);
-    if (capture) {
-      let result: string;
-      try {
-        result = capture.handle((toolUseBlock.input as Record<string, unknown>) ?? {});
-      } catch (err: any) {
-        return { status: opts.fallbackStatus, reason: `capture(${toolUseBlock.name}) threw: ${err?.message ?? err}`, steps, inputTokens, outputTokens };
+      const paramSummary = JSON.stringify(toolUseBlock.input ?? {}).slice(0, 160);
+      console.log(`[vision-loop ${tag}] step ${stepIndex} tool=${toolUseBlock.name} params=${paramSummary} :: ${reasoning.slice(0, 160)}`);
+
+      // Terminal: done. Record but still emit a tool_result so the assistant
+      // message stays well-formed; we return after the loop.
+      if (toolUseBlock.name === opts.doneTool.name) {
+        const input  = toolUseBlock.input as { status?: string; reason?: string };
+        const status = input.status && opts.validDoneStatuses.has(input.status) ? input.status : opts.fallbackStatus;
+        console.log(`[vision-loop ${tag}] step ${stepIndex} DONE status=${status} reason="${(input.reason ?? '').slice(0, 200)}"`);
+        doneResult = { status, reason: input.reason };
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: 'done acknowledged' });
+        continue;
       }
-      messages.push({
-        role: 'user',
-        content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result }],
-      });
-      continue;
-    }
 
-    // Action: click.
-    if (toolUseBlock.name === 'click') {
-      const input = toolUseBlock.input as { x?: number; y?: number };
-      const x = Number(input.x), y = Number(input.y);
-      let result: string;
-      if (!Number.isFinite(x) || !Number.isFinite(y)) result = 'error: bad coords';
-      else {
-        try { await opts.page.mouse.click(x, y); await opts.page.waitForTimeout(600); result = `clicked (${x},${y})`; }
-        catch (err: any) { result = `click threw: ${err.message ?? err}`; }
-      }
-      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result }] });
-      continue;
-    }
-
-    // Action: type — triple-click + keyboard.type, no selectors.
-    if (toolUseBlock.name === 'type') {
-      const input = toolUseBlock.input as { x?: number; y?: number; value?: string };
-      const x = Number(input.x), y = Number(input.y);
-      const val = String(input.value ?? '');
-      let result: string;
-      if (!Number.isFinite(x) || !Number.isFinite(y)) result = 'error: bad coords';
-      else if (val.length === 0 || val.length > 64) result = `error: value length ${val.length} not in [1, 64]`;
-      else {
+      // Capture tool dispatch.
+      const capture = opts.captureTools.find(c => c.tool.name === toolUseBlock.name);
+      if (capture) {
+        let result: string;
         try {
-          await opts.page.mouse.click(x, y, { clickCount: 3 });
-          await opts.page.waitForTimeout(150);
-          await opts.page.keyboard.type(val);
-          await opts.page.waitForTimeout(400);
-          result = `typed "${val}" at (${x},${y})`;
-        } catch (err: any) { result = `type threw: ${err.message ?? err}`; }
+          result = capture.handle((toolUseBlock.input as Record<string, unknown>) ?? {});
+        } catch (err: any) {
+          return { status: opts.fallbackStatus, reason: `capture(${toolUseBlock.name}) threw: ${err?.message ?? err}`, steps, inputTokens, outputTokens };
+        }
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result });
+        continue;
       }
-      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result }] });
-      continue;
+
+      // Action: click.
+      if (toolUseBlock.name === 'click') {
+        const input = toolUseBlock.input as { x?: number; y?: number };
+        const x = Number(input.x), y = Number(input.y);
+        let result: string;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) result = 'error: bad coords';
+        else {
+          try { await opts.page.mouse.click(x, y); await opts.page.waitForTimeout(600); result = `clicked (${x},${y})`; }
+          catch (err: any) { result = `click threw: ${err.message ?? err}`; }
+        }
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result });
+        continue;
+      }
+
+      // Action: type — triple-click + keyboard.type, no selectors.
+      if (toolUseBlock.name === 'type') {
+        const input = toolUseBlock.input as { x?: number; y?: number; value?: string };
+        const x = Number(input.x), y = Number(input.y);
+        const val = String(input.value ?? '');
+        let result: string;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) result = 'error: bad coords';
+        else if (val.length === 0 || val.length > 64) result = `error: value length ${val.length} not in [1, 64]`;
+        else {
+          try {
+            await opts.page.mouse.click(x, y, { clickCount: 3 });
+            await opts.page.waitForTimeout(150);
+            await opts.page.keyboard.type(val);
+            await opts.page.waitForTimeout(400);
+            result = `typed "${val}" at (${x},${y})`;
+          } catch (err: any) { result = `type threw: ${err.message ?? err}`; }
+        }
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result });
+        continue;
+      }
+
+      // Action: key press.
+      if (toolUseBlock.name === 'key') {
+        const input = toolUseBlock.input as { key?: string };
+        const key = String(input.key ?? '');
+        let result: string;
+        try { await opts.page.keyboard.press(key); await opts.page.waitForTimeout(400); result = `pressed ${key}`; }
+        catch (err: any) { result = `key threw: ${err.message ?? err}`; }
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result });
+        continue;
+      }
+
+      // Action: wait_ms.
+      if (toolUseBlock.name === 'wait_ms') {
+        const ms = Math.max(0, Math.min(2000, Number((toolUseBlock.input as any).ms) || 0));
+        await opts.page.waitForTimeout(ms);
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: `waited ${ms}ms` });
+        continue;
+      }
+
+      // Action: scroll. page.mouse.wheel() at the hover point. Allows the
+      // agent to scroll INSIDE a popup/dropdown/grid rather than the whole
+      // page — critical for R365 filter popups where the desired tender
+      // type (e.g. UberEats) lives below the fold.
+      if (toolUseBlock.name === 'scroll') {
+        const input = toolUseBlock.input as { x?: number; y?: number; pixels?: number };
+        const x      = Number(input.x);
+        const y      = Number(input.y);
+        const pixels = Math.max(-2000, Math.min(2000, Number(input.pixels) || 0));
+        let result: string;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) result = 'error: bad coords';
+        else if (pixels === 0)                          result = 'error: pixels must be non-zero';
+        else {
+          try {
+            await opts.page.mouse.move(x, y);
+            await opts.page.mouse.wheel(0, pixels);
+            await opts.page.waitForTimeout(400);
+            result = `scrolled (${x},${y}) by ${pixels}px`;
+          } catch (err: any) { result = `scroll threw: ${err.message ?? err}`; }
+        }
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result });
+        continue;
+      }
+
+      // Unknown tool — record an error tool_result to keep invariants but
+      // we'll bail after this batch.
+      toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: `error: unknown tool ${toolUseBlock.name}`, is_error: true });
     }
 
-    // Action: key press.
-    if (toolUseBlock.name === 'key') {
-      const input = toolUseBlock.input as { key?: string };
-      const key = String(input.key ?? '');
-      let result: string;
-      try { await opts.page.keyboard.press(key); await opts.page.waitForTimeout(400); result = `pressed ${key}`; }
-      catch (err: any) { result = `key threw: ${err.message ?? err}`; }
-      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: result }] });
-      continue;
+    messages.push({ role: 'user', content: toolResults });
+
+    if (doneResult) {
+      return { status: doneResult.status, reason: doneResult.reason, steps, inputTokens, outputTokens };
     }
 
-    // Action: wait_ms.
-    if (toolUseBlock.name === 'wait_ms') {
-      const ms = Math.max(0, Math.min(2000, Number((toolUseBlock.input as any).ms) || 0));
-      await opts.page.waitForTimeout(ms);
-      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: `waited ${ms}ms` }] });
-      continue;
+    // If a batch contained an unknown tool but no done(), surface that now —
+    // we already wrote tool_results so invariants are intact, but continuing
+    // is pointless.
+    const unknown = toolUseBlocks.find(t =>
+      t.name !== opts.doneTool.name &&
+      !opts.captureTools.find(c => c.tool.name === t.name) &&
+      !['click','type','key','wait_ms'].includes(t.name));
+    if (unknown) {
+      return { status: opts.fallbackStatus, reason: `unknown tool: ${unknown.name}`, steps, inputTokens, outputTokens };
     }
-
-    return { status: opts.fallbackStatus, reason: `unknown tool: ${toolUseBlock.name}`, steps, inputTokens, outputTokens };
   }
 
   return { status: opts.fallbackStatus, reason: `step cap (${opts.maxSteps}) reached without done()`, steps, inputTokens, outputTokens };
@@ -589,20 +666,54 @@ export type VisionOpenBdResult =
   | { status: 'opened'; bdNumber: string; steps: VisionStep[] }
   | { status: 'failed'; reason: string;   steps: VisionStep[] };
 
-const SYSTEM_PROMPT_OPEN_BD = `You are a control agent driving Restaurant365 (R365) to open a new Bank Deposit form.
+const SYSTEM_PROMPT_OPEN_BD = `You are a control agent verifying that a Restaurant365 (R365) Bank Deposit form is rendered.
 
-OBJECTIVE: From the R365 home page, click "Create" (top-right), then "Banking", then "Deposit" / "Bank Deposit". When the form is rendered (header reads "Bank Deposit" and a BD number like "BD072305" is visible), call report_bd_number({bdNumber}) and then done(status="opened").
+CONTEXT — the driver navigated the browser directly to the deep-link URL
+\`https://caobakerycafe.restaurant365.com/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000\`
+and waited 5s for the legacy hash router to render the BD form. The form
+loads with auto-minted BD number and defaults populated. Verified working
+locally via scripts/probe-bd-form.ts on 2026-05-18.
 
-CRITICAL RULES:
-1. The "Create" button is in the top-right of the R365 chrome. It may render as "+ Create", a plus icon, or labelled "New" / "Add". Click it FIRST.
-2. After clicking Create, a dropdown appears. Look for "Banking". Click it.
-3. The Banking submenu lists items — look for "Deposit" / "Bank Deposit". Click it.
-4. The SPA navigates and the form loads — use wait_ms(1500) after each click.
-5. The form is "open" when you see Checking Account / Location / Date fields empty AND a BD number like "BD\\d{6,}" is visible in the header / title / breadcrumb / URL bar.
-6. Call report_bd_number with the exact BD number string you see (e.g. "BD072305"). Then call done(status="opened").
-7. If a modal blocks the menu ("Session expiring", "Release notes", "Action required"), click its close / Dismiss / X button or press Escape via key("Escape").
-8. If after 12 attempts the form does not open OR no BD number is visible, call done(status="failed", reason="<what you saw>").
-9. Always include a one-sentence text observation BEFORE each tool call.`;
+OBJECTIVE: confirm the BD form is fully rendered, read the auto-minted BD
+number from the page header, call report_bd_number, then done(status="opened").
+
+WHAT THE RENDERED FORM LOOKS LIKE (verified frame_011 + local probe):
+  - Browser URL: /#/form/BankDepositForm/<uuid>
+  - Header text CENTERED at the top: "Bank Deposit - BD######"
+    (six-digit BD number, e.g. "Bank Deposit - BD072406")
+  - "Unapproved" status label just below the header
+  - Top-left action buttons: Save | Approve | Action
+  - Form rows:
+      Number (e.g. BD072406, read-only) · Date (today's date)
+      Checking Account dropdown (may be pre-populated with user's default,
+        e.g. "10002 - Bird Road Operating")
+      Location dropdown (may be pre-populated with user's default,
+        e.g. "1 - Bird Road")
+      Check Memo (empty)
+  - Tabs row: "Undeposited Payments" (active, blue underline) | "Adjustments"
+  - Undeposited Payments grid with columns: Date, Amount, Transaction,
+    Location, Payment Method, Received From, Exclude
+    (grid may show 0-30+ rows depending on the user's default location).
+  - Bottom totals: "Undeposited Payments Total 0.00" and "Deposit Total 0.00"
+    (totals stay 0.00 until rows are ticked).
+
+ACTIONS YOU CAN TAKE:
+1. wait_ms(2000) if the page still looks blank or partially rendered.
+   The driver waited 5s pre-handoff, but a cold session may need more.
+2. If a modal blocks ("Session expiring", "Release notes"), close via X
+   or key("Escape").
+3. DO NOT click anywhere on the form chrome — your only job is to verify
+   the rendered state and read the BD number. Field-filling is handled
+   by downstream vision agents (set_field, tick_undeposited, etc.).
+
+DONE CRITERIA:
+- Header text matches /Bank Deposit\\s*-\\s*BD\\d{6,}/ → extract the
+  BD number, call report_bd_number({bdNumber}), then done(status="opened").
+- If after 6 wait_ms steps the BD header never appears OR the URL has
+  drifted away from \`/#/form/BankDepositForm/\` → done(status="failed",
+  reason="<what you saw, current URL if visible>").
+
+Always include a one-sentence observation BEFORE each tool call.`;
 
 const TOOL_REPORT_BD_NUMBER: Anthropic.Tool = {
   name: 'report_bd_number',
@@ -693,28 +804,42 @@ export type VisionSetBdFieldResult =
   | { status: 'failed'; reason: string; steps: VisionStep[] };
 
 const FIELD_PROMPTS: Record<BdFieldName, string> = {
-  'checking-account': `OBJECTIVE: Type the value VAL into the "Checking Account" autocomplete field of the R365 Bank Deposit form, then click the matching dropdown item so the value binds.
+  'checking-account': `OBJECTIVE: Set the "Checking Account" Kendo dropdown of the R365 Bank Deposit form to VAL.
+
+R365 Kendo dropdowns require clicking the DROPDOWN ARROW (▼ chevron at the
+RIGHT edge of the field, ~20px wide button) to open. Clicking the text
+area alone often does NOT open the dropdown.
 
 RULES:
-1. Find the input labelled "Checking Account *" near the top of the form. Click it.
-2. Call type(x, y, value=VAL_PREFIX) where VAL_PREFIX is the FIRST 3-5 characters of VAL — triggers autocomplete without overwhelming it.
-3. WAIT for the dropdown to render (wait_ms(800)), then CLICK the dropdown item that contains the full VAL string.
-4. Verify the bound chip displays the full VAL before calling done(status="set").
-5. If after 3 attempts the dropdown doesn't render or the value can't be bound, call done(status="failed").`,
+1. Find the field labelled "Checking Account *". Click the DOWN-ARROW chevron at the RIGHT edge of the field (NOT the text portion). The dropdown panel should appear below the field.
+2. wait_ms(800) for the dropdown items to render.
+3. Type the FIRST 3-5 characters of VAL via type(x, y, value=PREFIX) into the field to filter the list.
+4. wait_ms(800) for the filtered list to settle.
+5. CLICK the dropdown item that contains the full VAL string. The dropdown closes and the chip shows VAL.
+6. Verify the bound chip displays VAL, then call done(status="set").
+7. If after 9 steps the dropdown doesn't render or the value can't be bound, call done(status="failed", reason="<what you saw>").`,
 
-  'location': `OBJECTIVE: Set the "Location" dropdown of the R365 Bank Deposit form to VAL.
+  'location': `OBJECTIVE: Set the "Location" Kendo dropdown of the R365 Bank Deposit form to VAL.
+
+R365 Kendo dropdowns require clicking the DROPDOWN ARROW (▼ chevron at the
+RIGHT edge of the field, ~20px wide button) to open. Clicking the text
+area alone often does NOT open the dropdown (cycle-19 evidence: clicking
+the field text at x=1285 didn't open the dropdown; clicking the chevron
+at x=1406 did open it).
 
 RULES:
-1. Click the field labelled "Location *".
-2. Type the FIRST 2 digits of the location code (e.g. "21") via type(x, y, value=...).
-3. wait_ms(800) for the dropdown.
-4. Click the dropdown item that contains VAL exactly.
-5. Verify the binding before done(status="set").`,
+1. Find the field labelled "Location *" (top-right of the form). Click the DOWN-ARROW chevron at the RIGHT edge of the field (NOT the text portion). The dropdown panel appears below.
+2. wait_ms(1500) for the dropdown items to fully render — the list may take longer than other Kendo dropdowns because R365 enumerates ALL locations the user can see.
+3. Type the FIRST 2-3 digits of the location code (e.g. "01" for "01 - Hollywood") via type(x, y, value=PREFIX) — text typing filters the visible list.
+4. wait_ms(800) for the filtered list.
+5. CLICK the dropdown item that contains VAL exactly.
+6. Verify the bound chip shows VAL, then call done(status="set").
+7. If after 10 steps the binding hasn't happened, call done(status="failed", reason="<current field text + what you saw>").`,
 
   'date': `OBJECTIVE: Set the "Date" field of the R365 Bank Deposit form to VAL (ISO YYYY-MM-DD).
 
 RULES:
-1. Click the Date field. It is the second-from-top input.
+1. Click the Date field. It is the second-from-top input on the left side.
 2. The field expects MM/DD/YYYY. Convert VAL to that format.
 3. type(x, y, value=MM/DD/YYYY) — the type tool triple-clicks to select existing text first.
 4. Press key("Tab") to commit. Verify the field re-renders the same date before done(status="set").`,
@@ -786,14 +911,16 @@ CRITICAL RULES:
 1. The Undeposited Payments grid is in the lower half of the form. Its header columns are: checkbox / Date / Amount / Payment Method / Reference.
 2. If the grid does NOT already show only UberEats rows, apply the filter:
    a. Click the funnel/filter icon in the "Payment Method" column header.
-   b. In the popup, click the UberEats checkbox and uncheck any other tender.
-   c. Click "Filter" / "Apply".
+   b. The filter popup typically lists many tender types (DoorDash, Cash, Deposit 1 Amount, UberEats, etc.) — often MORE than fit on screen. If UberEats is not visible in the popup, use scroll(x, y, pixels) WITHIN the popup (positive pixels = down, ~200-400 per call) to find it. The popup itself is scrollable; do not scroll the page background.
+   c. In the popup, click the UberEats checkbox and uncheck any other tender.
+   d. Click "Filter" / "Apply".
 3. For each visible row, read its Date (rendered MM/DD/YYYY) and Amount (rendered as "$XX.XX" or "XX.XX" possibly with commas) and call report_row({date: "YYYY-MM-DD", amount: <number>}).
 4. The grid may show 0 rows (empty state — "No records to display"). In that case, call done(status="scraped") with no report_row calls.
-5. Do NOT click any checkboxes — that mutates the form. Only read.
+5. Do NOT click any checkboxes on grid ROWS — that mutates the form. Only read row contents. Filter-popup checkboxes ARE allowed.
 6. If the form's grid is not visible or unreachable, call done(status="failed").
 7. After all visible UberEats rows are reported, call done(status="scraped").
-8. Always include a one-sentence observation BEFORE each tool call.`;
+8. Always include a one-sentence observation BEFORE each tool call.
+9. Available tools: click, type, wait_ms, key, scroll, report_row, done. Do NOT call any other tool name — unknown tool calls abort the run.`;
 
 const TOOL_REPORT_ROW: Anthropic.Tool = {
   name: 'report_row',
@@ -838,7 +965,7 @@ export async function runVisionScrapeUndeposited(opts: VisionScrapeUndepositedOp
     model: DEFAULT_MODEL,
     anthropic: opts.anthropic ?? defaultAnthropic(),
     systemPrompt: SYSTEM_PROMPT_SCRAPE_UNDEP,
-    actionTools: [CLICK_TOOL, WAIT_TOOL, KEY_TOOL],
+    actionTools: [CLICK_TOOL, TYPE_TOOL, WAIT_TOOL, KEY_TOOL, SCROLL_TOOL],
     captureTools: [{
       tool: TOOL_REPORT_ROW,
       handle: (input) => {
@@ -862,6 +989,132 @@ export async function runVisionScrapeUndeposited(opts: VisionScrapeUndepositedOp
   });
 
   if (out.status === 'scraped') return { status: 'scraped', rows, steps: out.steps };
+  return { status: 'failed', reason: out.reason ?? 'unknown', steps: out.steps };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5b. Discover dropdown options (vision)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// One-shot tool for the operator-config flow: given an open R365 Bank Deposit
+// form and a search fragment, opens either the Location or Checking Account
+// Kendo dropdown, types the fragment as a filter, and reports every visible
+// option string back via the report_option capture tool.
+//
+// Used by /admin/discover-r365-mappings to populate the 10 `?? -` placeholder
+// `cao_store_mapping` rows with their real R365 numeric prefix + account name
+// without the operator having to look them up manually in R365.
+
+export type DiscoverField = 'location' | 'checking-account';
+
+export interface VisionDiscoverDropdownOptions {
+  page:       Page;
+  field:      DiscoverField;
+  /** Search fragment to type into the filter input — typically the first
+   *  3-5 letters of the location name (e.g. "Bird" for Bird Road). */
+  filter:     string;
+  sink:       ScreenshotSink;
+  runId:      string;
+  maxSteps?:  number;
+  anthropic?: Anthropic;
+}
+
+export type VisionDiscoverDropdownResult =
+  | { status: 'discovered'; options: string[]; steps: VisionStep[] }
+  | { status: 'failed';     reason: string;    steps: VisionStep[] };
+
+const DISCOVER_FIELD_PROMPTS: Record<DiscoverField, string> = {
+  'location': `OBJECTIVE: Open the "Location" Kendo dropdown of the R365 Bank Deposit form, filter it by FILTER, and report every visible option via report_option(value).
+
+R365 Kendo dropdowns require clicking the DOWN-ARROW chevron at the RIGHT edge of the field (~20px wide button), NOT the text portion.
+
+RULES:
+1. Find the field labelled "Location *" in the form (top-right area). Click the chevron at the right edge to open the dropdown panel.
+2. wait_ms(1500) for the panel to render.
+3. type(x, y, value=FILTER) into the search input at the top of the panel — this filters the list. The variable FILTER is provided below.
+4. wait_ms(800) for the filter to settle.
+5. For EVERY visible option in the filtered list (typically formatted "NN - <Name>" or just "<Name>"), call report_option({value: "<exact text>"}). One call per option. Read the text exactly as rendered — preserve the numeric prefix, spaces, and any suffix.
+6. If the panel shows "No items" or zero entries after filtering, call done(status="discovered") with no report_option calls.
+7. After every visible option has been reported, call done(status="discovered").
+8. If the dropdown won't open, the panel never renders, or the form is unreachable, call done(status="failed", reason="<what you saw>").
+
+FILTER = "FILTER_VALUE"`,
+
+  'checking-account': `OBJECTIVE: Open the "Checking Account" Kendo dropdown of the R365 Bank Deposit form, filter it by FILTER, and report every visible option via report_option(value).
+
+R365 Kendo dropdowns require clicking the DOWN-ARROW chevron at the RIGHT edge of the field (~20px wide button), NOT the text portion.
+
+RULES:
+1. Find the field labelled "Checking Account *". Click the chevron at the right edge to open the dropdown panel.
+2. wait_ms(1500) for the panel to render — the Checking Account list is long (every bank account across every location), so first paint may lag.
+3. type(x, y, value=FILTER) into the search input at the top of the panel to filter. The variable FILTER is provided below.
+4. wait_ms(800) for the filter to settle.
+5. For EVERY visible option in the filtered list (typically formatted "NNNNN - <Name> -<lastFour>" — e.g. "14033 - Quail Roost -1813"), call report_option({value: "<exact text>"}). One call per option. Preserve the prefix digits, spaces, hyphens, and last-four suffix exactly as rendered.
+6. If the panel shows "No items" or zero entries after filtering, call done(status="discovered") with no report_option calls.
+7. After every visible option has been reported, call done(status="discovered").
+8. If the dropdown won't open, the panel never renders, or the form is unreachable, call done(status="failed", reason="<what you saw>").
+
+FILTER = "FILTER_VALUE"`,
+};
+
+const TOOL_REPORT_OPTION: Anthropic.Tool = {
+  name: 'report_option',
+  description: 'Report one option visible in the currently-open + filtered R365 Kendo dropdown panel. Call ONCE per visible item, with the value rendered exactly as shown on screen.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      value: { type: 'string', description: 'The exact text of one visible dropdown option.' },
+    },
+    required: ['value'],
+  },
+};
+
+const TOOL_DONE_DISCOVER: Anthropic.Tool = {
+  name: 'done',
+  description: 'Call after every visible filtered option has been reported via report_option, OR call with status="failed" if the dropdown could not be opened/filtered.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['discovered', 'failed'] },
+      reason: { type: 'string' },
+    },
+    required: ['status'],
+  },
+};
+
+const DEFAULT_MAX_STEPS_DISCOVER = 18;
+
+export async function runVisionDiscoverDropdown(opts: VisionDiscoverDropdownOptions): Promise<VisionDiscoverDropdownResult> {
+  const options: string[] = [];
+  const systemPrompt = DISCOVER_FIELD_PROMPTS[opts.field].replace(/FILTER_VALUE/g, opts.filter);
+
+  const out = await runVisionCaptureLoop({
+    page:      opts.page,
+    context:   { date: 'discover', location: `${opts.field}-${opts.filter}` },
+    sink:      opts.sink,
+    maxSteps:  opts.maxSteps ?? DEFAULT_MAX_STEPS_DISCOVER,
+    model:     DEFAULT_MODEL,
+    anthropic: opts.anthropic ?? defaultAnthropic(),
+    systemPrompt,
+    actionTools: [CLICK_TOOL, TYPE_TOOL, WAIT_TOOL, KEY_TOOL],
+    captureTools: [{
+      tool: TOOL_REPORT_OPTION,
+      handle: (input) => {
+        const value = String((input as any).value ?? '').trim();
+        if (!value) throw new Error('report_option.value must be a non-empty string');
+        // Dedupe — Anthropic occasionally double-reports the same row when the
+        // dropdown re-renders mid-loop.
+        if (!options.includes(value)) options.push(value);
+        return `option ${options.length} captured: ${value}`;
+      },
+    }],
+    doneTool: TOOL_DONE_DISCOVER,
+    validDoneStatuses: new Set(['discovered', 'failed']),
+    fallbackStatus: 'failed',
+    screenshotTag: `discover-${opts.field}`,
+  });
+
+  if (out.status === 'discovered') return { status: 'discovered', options, steps: out.steps };
   return { status: 'failed', reason: out.reason ?? 'unknown', steps: out.steps };
 }
 

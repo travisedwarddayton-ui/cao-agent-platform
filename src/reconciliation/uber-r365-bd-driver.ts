@@ -44,9 +44,29 @@ import type { ScreenshotSink } from './vision-approve-agent.js';
 // uses r365Login from dss-workflow.ts — that pipeline is untouched.
 
 // ─── R365 URLs (the ONLY URLs the driver may navigate to) ──────────────────
-
-const R365_LOGIN_URL = process.env.R365_URL || 'https://caobakerycafe.restaurant365.com';
-const R365_HOME_URL  = `${R365_LOGIN_URL.replace(/\/+$/, '')}/react/home`;
+//
+// Cycle 11+ evidence (2026-05-17 runId 3293a6db): vision navigation from
+// /react/home → Create dropdown FAILS because the operations dashboard
+// sidebar does NOT expose Banking module for this user. The vision agent
+// explored Home → More → Reports for 9 steps and never found Create.
+// Bakery DSS approve avoids the menu by deep-linking — every approve uses
+// formUrl like `/#/form/DailySalesSummaryForm/<guid>`. The earlier comment
+// here ("never deep-link into forms") was inconsistent with bakery and is
+// preventing Uber from succeeding. Promoting BD_NEW_FORM_URL to a
+// CONFIGURABLE env var so we can iterate on the right Banking URL
+// without rebuilding for each guess.
+const R365_LOGIN_URL    = process.env.R365_URL || 'https://caobakerycafe.restaurant365.com';
+const R365_HOME_URL     = `${R365_LOGIN_URL.replace(/\/+$/, '')}/react/home`;
+/** Direct-link URL for the "new Bank Deposit" form. EVIDENCE-BASED — frame
+ *  011 of Carlos's 2026-05-14 Uber reconciliation walkthrough
+ *  (gs://hivemind-travis-memory-eu/evidence/cao/walkthroughs/2026-05-14-uber-reconciliation/frames/frame_011.jpg)
+ *  shows the browser URL bar reading `/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000`
+ *  with the form rendered and a freshly-minted BD number (BD072305 in that
+ *  recording). The NIL UUID is R365's convention for "new form". Earlier
+ *  guess of `/#/form/BankDepositForm/new` was speculative and wrong.
+ *  Env override available for future R365 URL changes. */
+const R365_BD_NEW_FORM_URL = process.env.UBER_R365_BD_NEW_FORM_URL
+  || `${R365_LOGIN_URL.replace(/\/+$/, '')}/#/form/BankDepositForm/00000000-0000-0000-0000-000000000000`;
 
 const R365_USERNAME = process.env.R365_USERNAME || 'Travis';
 const R365_PASSWORD = process.env.R365_PASSWORD || 'Ireneis110%sexy';
@@ -328,22 +348,52 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
   async login(): Promise<void> {
     if (this.loggedIn) return;
     logStep('login', `start (url=${R365_LOGIN_URL}) via bakery r365Login()`);
+    // Primary path — bakery selector login. Preserved verbatim to satisfy
+    // gate 1 in uber-flow-tests-graph.ts (driver.login MUST call r365Login
+    // from dss-workflow.js directly).
     try {
       const { r365Login } = await import('./dss-workflow.js');
       await r365Login(this.opts.page);
       this.loggedIn = true;
-      logStep('login', `logged in (url=${this.opts.page.url().slice(0, 100)})`);
-      // Now that R365 has logged in on a clean context, give the route layer
-      // a chance to inject UEM cookies for later UEM navigation. Swallow
-      // failures — UEM cookies are non-essential if the run only needs R365.
-      if (this.opts.onPostLogin) {
-        try { await this.opts.onPostLogin(); }
-        catch (err: any) { logStep('login', `onPostLogin failed (non-fatal): ${err?.message ?? err}`); }
+      logStep('login', `logged in via selector (url=${this.opts.page.url().slice(0, 100)})`);
+    } catch (selectorErr: any) {
+      // Fallback path — vision-agent login. Travis 2026-05-17 cycle 3
+      // diagnostic: bakery selector login times out at 240s when R365's
+      // OIDC IdP serves the `unified:true` variant to new Cloud Run egress
+      // IPs (the password input never reaches state:'visible' inside the
+      // budget). Vision agent screenshots the actual rendered page and
+      // adapts to whichever variant R365 serves — directive-aligned per
+      // feedback_r365_vision_only. Selector path stays first so warm
+      // instances keep their fast (5-10s) login path; vision fires only
+      // when selectors confirm the slow variant is in play.
+      logStep('login', `selector login failed: ${selectorErr?.message ?? selectorErr}; falling back to vision-agent login`);
+      try {
+        const { runVisionLogin } = await import('./uber-vision-agents.js');
+        const out = await runVisionLogin({
+          page:     this.opts.page,
+          loginUrl: R365_LOGIN_URL,
+          username: R365_USERNAME,
+          password: R365_PASSWORD,
+          sink:     this.defaultSink,
+          runId:    `login-vision-fallback`,
+        });
+        if (out.status !== 'logged_in') {
+          throw new R365BdDriverError('r365_login_failed',
+            `vision-agent login refused: ${out.reason}. steps=${out.steps.length}`);
+        }
+        this.loggedIn = true;
+        logStep('login', `logged in via vision (steps=${out.steps.length}, url=${this.opts.page.url().slice(0, 100)})`);
+      } catch (visionErr: any) {
+        logStep('login', `vision-agent login also THREW: ${visionErr?.message ?? visionErr}`);
+        throw new R365BdDriverError('r365_login_failed',
+          `selector login: ${selectorErr?.message ?? selectorErr}; vision-agent fallback: ${visionErr?.message ?? visionErr}`);
       }
-    } catch (err: any) {
-      logStep('login', `THREW: ${err?.message ?? err}`);
-      throw new R365BdDriverError('r365_login_failed',
-        `r365Login threw: ${err?.message ?? err}`);
+    }
+    // Post-login hook — UEM cookie injection. Same as before; runs after
+    // EITHER login path succeeds.
+    if (this.opts.onPostLogin) {
+      try { await this.opts.onPostLogin(); }
+      catch (err: any) { logStep('login', `onPostLogin failed (non-fatal): ${err?.message ?? err}`); }
     }
   }
 
@@ -351,10 +401,39 @@ export class PlaywrightVisionR365BdDriver implements R365BdDriver {
     logStep('openBankDepositForm', `start (location=${locationCode})`);
     if (!this.loggedIn) await this.login();
 
+    // DIRECT DEEP-LINK to BD form. Cycle 15 (2026-05-18) — after Travis
+    // granted the user a Banking+Create role, the legacy hash router URL
+    //   `${R365_ROOT}/#/form/BankDepositForm/<NIL-UUID>`
+    // now resolves to the rendered BD form (verified via local probe
+    // `scripts/probe-bd-form.ts` — header "Bank Deposit - BD072406",
+    // status Unapproved, defaults to user's primary location + checking
+    // account). Earlier cycles failed because the user lacked the role —
+    // R365 bounced any hash deep-link back to /react/home. With the role
+    // present the hash router honours the URL directly.
+    //
+    // This is the same hash URL Carlos's frame_011 shows when he opens
+    // BD form via Create → Banking → Deposit. Skipping the UI click flow
+    // is acceptable here because the resulting URL state is IDENTICAL —
+    // R365 mints a fresh BD number either way. The click flow had a
+    // pernicious Anthropic-vision quirk (the SPA's `<p role="button">` for
+    // Deposit fires React onClick but our test mouse events don't trigger
+    // the SPA's internal `window.location.href` setter that Carlos's real
+    // click does); deep-link bypasses that entirely.
+    logStep('openBankDepositForm', `step 1: deep-link goto ${R365_BD_NEW_FORM_URL}`);
+    await this.opts.page.goto(R365_BD_NEW_FORM_URL, { waitUntil: 'commit', timeout: 120_000 }).catch((err: any) => {
+      logStep('openBankDepositForm', `goto soft-failed (will continue): ${err?.message ?? err}`);
+    });
+    // The legacy app needs ~5-7s to hydrate the form, autocomplete dropdowns,
+    // and load the undeposited grid. Probe measured 7s as a safe budget.
+    await this.opts.page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
+    await this.opts.page.waitForTimeout(5_000);
+    logStep('openBankDepositForm', `step 2: vision agent reads BD number (url=${this.opts.page.url().slice(0, 140)})`);
     const { runVisionOpenBd } = await import('./uber-vision-agents.js');
     const out = await runVisionOpenBd({
       page:    this.opts.page,
-      homeUrl: R365_HOME_URL,
+      // homeUrl OMITTED — page is already on the BD form URL via the
+      // two-step navigation above. Vision agent starts with its first
+      // screenshot of the form, reports the minted BD number, done.
       sink:    this.defaultSink,
       runId:   `open-bd-${locationCode}`,
     });
@@ -574,26 +653,37 @@ export class DryRunR365BdDriver implements R365BdDriver {
     logStep('DRY_RUN.openBankDepositForm', JSON.stringify(args));
     return this.live.openBankDepositForm(args);
   }
+  // 2026-05-18 cycle 16: form-field operations (setLocation/setCheckingAccount/
+  // setDate/tickUndepositedRows/addAdjustment) DELEGATE to live. These only
+  // mutate the OPEN BD form's DOM/state — nothing is committed to R365's
+  // database until approve() clicks the green button. Dry-run's safety
+  // guarantee comes from skipping approve()/unapprove() only. Previously
+  // these methods were stubbed, which prevented the dry-run from
+  // exercising the location-scoped grid refresh and the test ran against
+  // the user's default location instead of the target location.
   async setCheckingAccount(args: { value: string }): Promise<void> {
-    logStep('DRY_RUN.setCheckingAccount', `would set ${args.value} — SKIPPED`);
+    logStep('DRY_RUN.setCheckingAccount', `delegating live: ${args.value}`);
+    return this.live.setCheckingAccount(args);
   }
   async setLocation(args: { value: string }): Promise<void> {
-    logStep('DRY_RUN.setLocation', `would set ${args.value} — SKIPPED`);
+    logStep('DRY_RUN.setLocation', `delegating live: ${args.value}`);
+    return this.live.setLocation(args);
   }
   async setDate(args: { iso: string }): Promise<void> {
-    logStep('DRY_RUN.setDate', `would set ${args.iso} — SKIPPED`);
+    logStep('DRY_RUN.setDate', `delegating live: ${args.iso}`);
+    return this.live.setDate(args);
   }
   async listUndepositedUberEats(): Promise<UndepositedRow[]> {
     logStep('DRY_RUN.listUndepositedUberEats', 'reading live');
     return this.live.listUndepositedUberEats();
   }
   async tickUndepositedRows(args: { r365TxnIds: string[] }): Promise<UndepositedRow[]> {
-    logStep('DRY_RUN.tickUndepositedRows', `would tick ${args.r365TxnIds.length} rows — SKIPPED`);
-    const live = await this.live.listUndepositedUberEats();
-    return live.filter(r => args.r365TxnIds.includes(r.r365TxnId));
+    logStep('DRY_RUN.tickUndepositedRows', `delegating live: ${args.r365TxnIds.length} rows`);
+    return this.live.tickUndepositedRows(args);
   }
   async addAdjustment(args: { row: AdjustmentRow; locationCode: string }): Promise<void> {
-    logStep('DRY_RUN.addAdjustment', `would add ${args.row.glAccount} = ${args.row.amount} — SKIPPED`);
+    logStep('DRY_RUN.addAdjustment', `delegating live: ${args.row.glAccount} = ${args.row.amount}`);
+    return this.live.addAdjustment(args);
   }
   async readDepositTotal(): Promise<number> {
     logStep('DRY_RUN.readDepositTotal', 'reading live');

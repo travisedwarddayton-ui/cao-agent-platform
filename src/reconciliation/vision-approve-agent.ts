@@ -332,10 +332,14 @@ export async function runVisionLoop(opts: VisionLoopOptions): Promise<VisionLoop
   let totalOutput = 0;
   let totalCache  = 0;
 
+  const tag = opts.screenshotTag;
   for (let stepIndex = 1; stepIndex <= opts.maxSteps; stepIndex++) {
+    const stepStart = Date.now();
+    console.log(`[vision-loop ${tag}] step ${stepIndex}/${opts.maxSteps} screenshot…`);
     const shot  = await opts.page.screenshot({ type: 'png', fullPage: false });
     const fname = `${opts.context.date}-${opts.context.location.replace(/\s+/g, '_')}-${opts.screenshotTag}-step${stepIndex}.png`;
     const uri   = await opts.sink.save(fname, shot);
+    console.log(`[vision-loop ${tag}] step ${stepIndex} screenshot=${shot.length}B url=${opts.page.url().slice(0, 80)} anthropic-call…`);
 
     messages.push({
       role: 'user',
@@ -357,109 +361,129 @@ export async function runVisionLoop(opts: VisionLoopOptions): Promise<VisionLoop
         messages,
       });
     } catch (err: any) {
+      console.log(`[vision-loop ${tag}] step ${stepIndex} ANTHROPIC FAILED: ${err?.message ?? err}`);
       return loopFinalize(opts.fallbackStatus, `Anthropic API error on step ${stepIndex}: ${err.message ?? err}`, steps, totalInput, totalOutput, totalCache, startedAt);
     }
 
     totalInput  += resp.usage.input_tokens;
     totalOutput += resp.usage.output_tokens;
     totalCache  += (resp.usage as any).cache_read_input_tokens ?? 0;
+    console.log(`[vision-loop ${tag}] step ${stepIndex} anthropic ok in=${resp.usage.input_tokens} out=${resp.usage.output_tokens} dt=${Date.now() - stepStart}ms`);
 
-    const textBlock    = resp.content.find((b): b is Anthropic.TextBlock    => b.type === 'text');
-    const toolUseBlock = resp.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
-    const reasoning    = textBlock?.text?.trim() ?? '';
+    const textBlock     = resp.content.find((b): b is Anthropic.TextBlock => b.type === 'text');
+    const toolUseBlocks = resp.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
+    const reasoning     = textBlock?.text?.trim() ?? '';
 
-    if (!toolUseBlock) {
+    if (toolUseBlocks.length === 0) {
+      console.log(`[vision-loop ${tag}] step ${stepIndex} no tool_use. Text="${reasoning.slice(0, 200)}"`);
       return loopFinalize(opts.fallbackStatus, `Step ${stepIndex}: model returned no tool_use block. Text: ${reasoning.slice(0, 200) || '(empty)'}`, steps, totalInput, totalOutput, totalCache, startedAt);
     }
 
-    const step: VisionStep = {
-      index:         stepIndex,
-      tool:          toolUseBlock.name as VisionStep['tool'],
-      params:        (toolUseBlock.input as Record<string, unknown>) ?? {},
-      reasoning,
-      screenshotUri: uri,
-      executedAt:    new Date().toISOString(),
-    };
-    steps.push(step);
+    // 2026-05-18 cycle 19: refactored to process ALL tool_use blocks in a
+    // response (multi-tool batches are common — agent may report several
+    // rows or take multiple actions per turn). Anthropic strict invariant:
+    // every tool_use needs a tool_result in the NEXT user message. Earlier
+    // single-tool implementation orphaned the rest and crashed the next
+    // API call with HTTP 400.
     messages.push({ role: 'assistant', content: resp.content });
 
-    if (toolUseBlock.name === 'done') {
-      const input  = toolUseBlock.input as { status?: string; reason?: string };
-      const status = (input.status && opts.validDoneStatuses.has(input.status)) ? input.status : opts.fallbackStatus;
-      return loopFinalize(status, input.reason, steps, totalInput, totalOutput, totalCache, startedAt);
-    }
+    const toolResults: any[] = [];
+    let doneStatus: string | null = null;
+    let doneReason: string | undefined;
 
-    if (toolUseBlock.name === 'click') {
-      const input = toolUseBlock.input as { x?: number; y?: number };
-      const x = Number(input.x);
-      const y = Number(input.y);
-      let toolResultText: string;
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        toolResultText = `error: invalid coordinates x=${input.x} y=${input.y}`;
-      } else if (opts.dryRun) {
-        toolResultText = `dryRun=true; would have clicked (${x}, ${y}). UI not advanced.`;
-      } else {
-        try {
-          await opts.page.mouse.click(x, y);
-          await opts.page.waitForTimeout(POST_CLICK_SETTLE_MS);
-          toolResultText = `clicked (${x}, ${y}); UI settled ${POST_CLICK_SETTLE_MS}ms`;
-        } catch (err: any) {
-          toolResultText = `click(${x}, ${y}) threw: ${err.message ?? err}`;
-        }
+    for (const toolUseBlock of toolUseBlocks) {
+      const step: VisionStep = {
+        index:         stepIndex,
+        tool:          toolUseBlock.name as VisionStep['tool'],
+        params:        (toolUseBlock.input as Record<string, unknown>) ?? {},
+        reasoning,
+        screenshotUri: uri,
+        executedAt:    new Date().toISOString(),
+      };
+      steps.push(step);
+      const paramSummary = JSON.stringify(toolUseBlock.input ?? {}).slice(0, 160);
+      console.log(`[vision-loop ${tag}] step ${stepIndex} tool=${toolUseBlock.name} params=${paramSummary} :: ${reasoning.slice(0, 160)}`);
+
+      if (toolUseBlock.name === 'done') {
+        const input  = toolUseBlock.input as { status?: string; reason?: string };
+        const status = (input.status && opts.validDoneStatuses.has(input.status)) ? input.status : opts.fallbackStatus;
+        doneStatus = status;
+        doneReason = input.reason;
+        console.log(`[vision-loop ${tag}] step ${stepIndex} DONE status=${status} reason="${(input.reason ?? '').slice(0, 200)}"`);
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: 'done acknowledged' });
+        continue;
       }
-      messages.push({
-        role: 'user',
-        content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: toolResultText }],
-      });
-      continue;
-    }
 
-    if (toolUseBlock.name === 'type') {
-      const input = toolUseBlock.input as { x?: number; y?: number; value?: string };
-      const x   = Number(input.x);
-      const y   = Number(input.y);
-      const val = String(input.value ?? '');
-      let toolResultText: string;
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        toolResultText = `error: invalid coordinates x=${input.x} y=${input.y}`;
-      } else if (val.length === 0 || val.length > 32) {
-        toolResultText = `error: value length ${val.length} not in [1, 32]`;
-      } else if (opts.dryRun) {
-        toolResultText = `dryRun=true; would have typed "${val}" at (${x}, ${y}). UI not advanced.`;
-      } else {
-        try {
-          // Triple-click to select the whole input — works on text inputs
-          // across browsers; it's the keyboard-event-emitting equivalent
-          // of Kendo's "select all". Then `keyboard.type` dispatches real
-          // key events so dirty-checks fire.
-          await opts.page.mouse.click(x, y, { clickCount: 3 });
-          await opts.page.waitForTimeout(150);
-          await opts.page.keyboard.type(val);
-          await opts.page.waitForTimeout(POST_CLICK_SETTLE_MS);
-          toolResultText = `typed "${val}" at (${x}, ${y}); UI settled ${POST_CLICK_SETTLE_MS}ms`;
-        } catch (err: any) {
-          toolResultText = `type(${x}, ${y}, "${val}") threw: ${err.message ?? err}`;
+      if (toolUseBlock.name === 'click') {
+        const input = toolUseBlock.input as { x?: number; y?: number };
+        const x = Number(input.x);
+        const y = Number(input.y);
+        let toolResultText: string;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          toolResultText = `error: invalid coordinates x=${input.x} y=${input.y}`;
+        } else if (opts.dryRun) {
+          toolResultText = `dryRun=true; would have clicked (${x}, ${y}). UI not advanced.`;
+        } else {
+          try {
+            await opts.page.mouse.click(x, y);
+            await opts.page.waitForTimeout(POST_CLICK_SETTLE_MS);
+            toolResultText = `clicked (${x}, ${y}); UI settled ${POST_CLICK_SETTLE_MS}ms`;
+          } catch (err: any) {
+            toolResultText = `click(${x}, ${y}) threw: ${err.message ?? err}`;
+          }
         }
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: toolResultText });
+        continue;
       }
-      messages.push({
-        role: 'user',
-        content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: toolResultText }],
-      });
-      continue;
+
+      if (toolUseBlock.name === 'type') {
+        const input = toolUseBlock.input as { x?: number; y?: number; value?: string };
+        const x   = Number(input.x);
+        const y   = Number(input.y);
+        const val = String(input.value ?? '');
+        let toolResultText: string;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          toolResultText = `error: invalid coordinates x=${input.x} y=${input.y}`;
+        } else if (val.length === 0 || val.length > 32) {
+          toolResultText = `error: value length ${val.length} not in [1, 32]`;
+        } else if (opts.dryRun) {
+          toolResultText = `dryRun=true; would have typed "${val}" at (${x}, ${y}). UI not advanced.`;
+        } else {
+          try {
+            await opts.page.mouse.click(x, y, { clickCount: 3 });
+            await opts.page.waitForTimeout(150);
+            await opts.page.keyboard.type(val);
+            await opts.page.waitForTimeout(POST_CLICK_SETTLE_MS);
+            toolResultText = `typed "${val}" at (${x}, ${y}); UI settled ${POST_CLICK_SETTLE_MS}ms`;
+          } catch (err: any) {
+            toolResultText = `type(${x}, ${y}, "${val}") threw: ${err.message ?? err}`;
+          }
+        }
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: toolResultText });
+        continue;
+      }
+
+      if (toolUseBlock.name === 'wait_ms') {
+        const input = toolUseBlock.input as { ms?: number };
+        const ms = Math.max(0, Math.min(MAX_WAIT_MS, Number(input.ms) || 0));
+        await opts.page.waitForTimeout(ms);
+        toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: `waited ${ms}ms` });
+        continue;
+      }
+
+      toolResults.push({ type: 'tool_result', tool_use_id: toolUseBlock.id, content: `error: unknown tool ${toolUseBlock.name}`, is_error: true });
     }
 
-    if (toolUseBlock.name === 'wait_ms') {
-      const input = toolUseBlock.input as { ms?: number };
-      const ms = Math.max(0, Math.min(MAX_WAIT_MS, Number(input.ms) || 0));
-      await opts.page.waitForTimeout(ms);
-      messages.push({
-        role: 'user',
-        content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: `waited ${ms}ms` }],
-      });
-      continue;
+    messages.push({ role: 'user', content: toolResults });
+
+    if (doneStatus) {
+      return loopFinalize(doneStatus, doneReason, steps, totalInput, totalOutput, totalCache, startedAt);
     }
 
-    return loopFinalize(opts.fallbackStatus, `unknown tool: ${toolUseBlock.name}`, steps, totalInput, totalOutput, totalCache, startedAt);
+    const unknown = toolUseBlocks.find(t => !['done','click','type','wait_ms'].includes(t.name));
+    if (unknown) {
+      return loopFinalize(opts.fallbackStatus, `unknown tool: ${unknown.name}`, steps, totalInput, totalOutput, totalCache, startedAt);
+    }
   }
 
   return loopFinalize(opts.fallbackStatus, `step cap (${opts.maxSteps}) reached without done()`, steps, totalInput, totalOutput, totalCache, startedAt);

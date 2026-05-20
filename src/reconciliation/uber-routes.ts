@@ -231,6 +231,15 @@ export function registerUberRoutes(app: Application, deps: UberRoutesDeps): void
   app.get( '/api/uber-reconciliation/stream',                                      getStreamHandler);
   app.post('/api/uber-reconciliation/cron',                                        postCronHandler);
   app.post('/api/uber-reconciliation/admin/run-one',                               postRunOneHandler);
+  app.post('/api/uber-reconciliation/admin/clear-bd-number',                       postClearBdNumberHandler);
+  app.post('/api/uber-reconciliation/admin/upsert-mapping-token',                  postUpsertMappingTokenHandler);
+  app.post('/api/uber-reconciliation/admin/void-audit',                            postVoidAuditHandler);
+  // Token-auth one-shot: drives the vision agent through R365's Location +
+  // Checking Account Kendo dropdowns once per name in the request body,
+  // captures every visible option, returns them. Operator (or this Claude
+  // session) feeds the result into /admin/upsert-mapping-token to replace
+  // PLACEHOLDER `cao_store_mapping` fields with real R365 codes.
+  app.post('/api/uber-reconciliation/admin/discover-r365-mappings',                postDiscoverR365MappingsHandler);
   app.get( '/api/uber-reconciliation/recent',             deps.requireSessionUser, getRecentHandler);
 
   // Ledger — operator dashboard read + write.
@@ -457,6 +466,240 @@ async function postRunOneHandler(req: Request, res: Response): Promise<void> {
     user:           { userId: 'admin-token', userName: 'admin', userEmail: 'admin@cao' },
     source:         'operator',
   });
+}
+
+// ─── POST /admin/clear-bd-number ───────────────────────────────────────────
+//
+// Reset a ledger row's bdNumber so gate_ledger_state stops refusing with
+// `bd_already_exists`. The gate refuses when bdNumber is set on a non-
+// approved row (partial-failure indicator). In dry-run testing the
+// bdNumber gets written from a previous open_bd that never committed —
+// R365 may or may not have persisted that draft. This endpoint clears
+// the field and resets state to 'ready' so the next admin/run-one can
+// proceed. Auth: x-admin-token. NOT for production use — operator should
+// use the dashboard's manual unapprove + requeue flow.
+//
+// Body: { locationCode: string, payPeriodStart: string }
+async function postClearBdNumberHandler(req: Request, res: Response): Promise<void> {
+  const expected = process.env.UBER_RECON_ADMIN_TOKEN;
+  const presented = req.header('x-admin-token');
+  if (!expected || !presented || expected !== presented) {
+    res.status(401).json({ error: 'invalid admin token' });
+    return;
+  }
+  const body = (req.body ?? {}) as { locationCode?: string; payPeriodStart?: string };
+  if (!body.locationCode || !body.payPeriodStart) {
+    res.status(400).json({ error: 'locationCode + payPeriodStart required' });
+    return;
+  }
+  try {
+    const { uberLedgerCol } = await import('./uber-ledger.js');
+    const col = await uberLedgerCol();
+    const r = await col.updateOne(
+      { locationCode: body.locationCode, payPeriodStart: body.payPeriodStart },
+      { $set: { bdNumber: null, state: 'ready', lastReasonCode: null, lastReason: null }, $unset: { bdId: '' } },
+    );
+    console.log(`[uber-routes] clear-bd-number for ${body.locationCode}:${body.payPeriodStart} matched=${r.matchedCount} modified=${r.modifiedCount}`);
+    res.json({ matched: r.matchedCount, modified: r.modifiedCount });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message ?? String(err) });
+  }
+}
+
+// ─── POST /admin/upsert-mapping-token ─────────────────────────────────────
+//
+// Same as /admin/store-mapping but auth'd via x-admin-token so we can fix
+// placeholder mappings without a browser session. Useful when the
+// auto-seeded `?? - X -PLACEHOLDER` rows need to be replaced with real
+// R365 values from outside the dashboard.
+async function postUpsertMappingTokenHandler(req: Request, res: Response): Promise<void> {
+  const expected = process.env.UBER_RECON_ADMIN_TOKEN;
+  const presented = req.header('x-admin-token');
+  if (!expected || !presented || expected !== presented) {
+    res.status(401).json({ error: 'invalid admin token' });
+    return;
+  }
+  const body = (req.body ?? {}) as {
+    locationCode?:        string;
+    uemStoreId?:          string;
+    uemStoreName?:        string;
+    r365Location?:        string;
+    r365CheckingAccount?: string;
+  };
+  const required: (keyof typeof body)[] = ['locationCode', 'uemStoreId', 'uemStoreName', 'r365Location', 'r365CheckingAccount'];
+  for (const k of required) {
+    if (typeof body[k] !== 'string' || !body[k]) {
+      res.status(400).json({ error: `Missing required field: ${k}` });
+      return;
+    }
+  }
+  try {
+    const { upsertStoreTriple } = await import('./uber-store-mapping.js');
+    await upsertStoreTriple({
+      locationCode:        body.locationCode!,
+      uemStoreId:          body.uemStoreId!,
+      uemStoreName:        body.uemStoreName!,
+      r365Location:        body.r365Location!,
+      r365CheckingAccount: body.r365CheckingAccount!,
+      lastVerifiedAt:      new Date(),
+    });
+    res.json({ ok: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message ?? String(err) });
+  }
+}
+
+// ─── POST /admin/void-audit ────────────────────────────────────────────────
+//
+// Void the prior approved reconciliation audit entries for a (locationCode,
+// payPeriod) so gate_ledger_state stops refusing with
+// `already_synced_per_audit`. The audit collection
+// `uber_reconciliation_events` records every reconciliation outcome; once
+// a prior run completes with outcome='approved' the gate refuses the next
+// run to prevent duplicate BD posts. After a dry-run that recorded
+// outcome='approved' (without actually posting to R365) the operator
+// needs to void those audit entries before a live re-run can proceed.
+// Auth: x-admin-token. NOT for production routine use.
+//
+// Body: { locationCode: string, payPeriodStart: string }
+async function postVoidAuditHandler(req: Request, res: Response): Promise<void> {
+  const expected = process.env.UBER_RECON_ADMIN_TOKEN;
+  const presented = req.header('x-admin-token');
+  if (!expected || !presented || expected !== presented) {
+    res.status(401).json({ error: 'invalid admin token' });
+    return;
+  }
+  const body = (req.body ?? {}) as { locationCode?: string; payPeriodStart?: string };
+  if (!body.locationCode || !body.payPeriodStart) {
+    res.status(400).json({ error: 'locationCode + payPeriodStart required' });
+    return;
+  }
+  try {
+    const { getDb } = await import('../db/mongo.js');
+    const db = await getDb();
+    const r = await db.collection('uber_reconciliation_events').updateMany(
+      { locationCode: body.locationCode, payPeriodStart: body.payPeriodStart, outcome: 'approved' },
+      { $set: { outcome: 'voided', voidedAt: new Date(), voidedReason: 'admin-token void for re-run' } },
+    );
+    console.log(`[uber-routes] void-audit for ${body.locationCode}:${body.payPeriodStart} matched=${r.matchedCount} modified=${r.modifiedCount}`);
+    res.json({ matched: r.matchedCount, modified: r.modifiedCount });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message ?? String(err) });
+  }
+}
+
+// ─── POST /admin/discover-r365-mappings ────────────────────────────────────
+//
+// Token-auth one-shot discovery flow. Launches Playwright, logs into R365,
+// opens a single new Bank Deposit form, then for each requested location
+// name drives the vision agent twice — once against the Location dropdown,
+// once against the Checking Account dropdown — capturing every visible
+// option for each. Closes the form WITHOUT saving so no draft BD is left
+// behind.
+//
+// Body: { names: string[] } — the search fragments to filter each dropdown
+//   by, e.g. ["Bird Road","Coral Way","Tampa"]. One fragment per location.
+//   For best results pass the canonical R365 display name (which R365 will
+//   substring-match) — for ambiguous prefixes (e.g. "Coral" returns both
+//   Coral Way + Coral Gables) the agent reports every match and the caller
+//   disambiguates after.
+//
+// Response: { results: { [name]: {
+//     location:        { status, options: string[],  reason? },
+//     checkingAccount: { status, options: string[],  reason? },
+//   }}, durationMs, formUrl }
+//
+// Auth: `x-admin-token: <UBER_RECON_ADMIN_TOKEN>`.
+async function postDiscoverR365MappingsHandler(req: Request, res: Response): Promise<void> {
+  const expected  = process.env.UBER_RECON_ADMIN_TOKEN;
+  const presented = req.header('x-admin-token');
+  if (!expected || !presented || expected !== presented) {
+    res.status(401).json({ error: 'invalid admin token' });
+    return;
+  }
+  const body = (req.body ?? {}) as { names?: unknown };
+  const names = Array.isArray(body.names) ? body.names.filter(n => typeof n === 'string' && n.trim().length > 0).map(n => String(n).trim()) : [];
+  if (names.length === 0) {
+    res.status(400).json({ error: 'body.names must be a non-empty string[]' });
+    return;
+  }
+  const r365Mode = (process.env.UBER_RECON_R365_DRIVER || 'not-implemented').toLowerCase();
+  if (r365Mode !== 'live') {
+    res.status(400).json({ error: `UBER_RECON_R365_DRIVER=${r365Mode}; discovery needs 'live'.` });
+    return;
+  }
+
+  const sink   = makeScreenshotSink();
+  const runId  = randomUUID();
+  const started = Date.now();
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+  const results: Record<string, {
+    location:        { status: string; options: string[]; reason?: string };
+    checkingAccount: { status: string; options: string[]; reason?: string };
+  }> = {};
+  let formUrl = '';
+
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+    });
+    const context = await browser.newContext({
+      viewport:  { width: 1440, height: 900 },
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    });
+    const page = await context.newPage();
+    const driver = new PlaywrightVisionR365BdDriver({ page, sink });
+
+    console.log(`[discover-r365-mappings] runId=${runId} login start, ${names.length} names`);
+    await driver.login();
+    console.log(`[discover-r365-mappings] runId=${runId} login ok, opening BD form`);
+    // We pass an arbitrary recognizable locationCode to satisfy the contract;
+    // the form is never saved, so this value is cosmetic only.
+    const bdRef = await driver.openBankDepositForm({ locationCode: 'DISCOVERY' });
+    formUrl = bdRef.formUrl;
+    console.log(`[discover-r365-mappings] runId=${runId} form open ${bdRef.bdNumber} ${formUrl.slice(0, 120)}`);
+
+    const { runVisionDiscoverDropdown } = await import('./uber-vision-agents.js');
+    for (const name of names) {
+      // Use a SHORT filter fragment — typically the first word — to avoid
+      // R365's Kendo filter being too restrictive (e.g. "Bird Road" with
+      // both words may not match if R365 stores it as "Bird Road Cafe").
+      const filter = name.split(/\s+/)[0]!;
+
+      console.log(`[discover-r365-mappings] [${name}] discovering location options (filter="${filter}")`);
+      const locOut = await runVisionDiscoverDropdown({
+        page, field: 'location', filter, sink, runId: `${runId}-${name}-loc`,
+      });
+      console.log(`[discover-r365-mappings] [${name}] location ${locOut.status}: ${locOut.status === 'discovered' ? `${locOut.options.length} options` : locOut.reason}`);
+
+      console.log(`[discover-r365-mappings] [${name}] discovering checking-account options (filter="${filter}")`);
+      const acctOut = await runVisionDiscoverDropdown({
+        page, field: 'checking-account', filter, sink, runId: `${runId}-${name}-acct`,
+      });
+      console.log(`[discover-r365-mappings] [${name}] checking-account ${acctOut.status}: ${acctOut.status === 'discovered' ? `${acctOut.options.length} options` : acctOut.reason}`);
+
+      results[name] = {
+        location:        locOut.status === 'discovered'
+          ? { status: 'discovered', options: locOut.options }
+          : { status: 'failed',     options: [], reason: locOut.reason },
+        checkingAccount: acctOut.status === 'discovered'
+          ? { status: 'discovered', options: acctOut.options }
+          : { status: 'failed',     options: [], reason: acctOut.reason },
+      };
+    }
+
+    await page.close().catch(() => {});
+    const durationMs = Date.now() - started;
+    console.log(`[discover-r365-mappings] runId=${runId} done in ${durationMs}ms`);
+    res.json({ results, durationMs, formUrl, runId });
+  } catch (err: any) {
+    const durationMs = Date.now() - started;
+    console.error(`[discover-r365-mappings] runId=${runId} failed after ${durationMs}ms:`, err);
+    res.status(500).json({ error: String(err?.message ?? err), results, durationMs, runId });
+  } finally {
+    await browser?.close().catch(() => {});
+  }
 }
 
 // ─── GET /stream ───────────────────────────────────────────────────────────
@@ -1087,75 +1330,98 @@ async function executeRunsSequentially(args: ExecuteRunsArgs): Promise<void> {
     r365StorageState = null;
     void r365Mode; // intentionally unused for storage-state purposes
 
-    // Match the production-validated DSS context shape exactly
-    // (src/reconciliation/approve-via-vision.ts:121-129):
-    // launch a clean browser context with NO preloaded storage state,
-    // then r365Login() runs the bakery's selector-based handshake on it.
-    // That is the proven path that's been logging in to R365 from Cloud
-    // Run daily. Travis 2026-05-16 verified manual login works with the
-    // hardcoded defaults; the only divergence between DSS (works) and
-    // Uber (was failing at page.goto) was the Uber context preloading
-    // UEM cookies + localStorage. R365 has no business with UEM state
-    // at the goto(R365_URL) step; that pre-load was the bug.
+    // ─── COPY OF BAKERY DSS APPROVE FLOW (server.ts:1294-1356) ─────────────
+    // Travis directive 2026-05-17: "if you simply copy the flow and edit it,
+    // then we can solve the login flow." Bakery DSS approve was proven again
+    // 15:08-15:10Z today on cao-agent-platform/us-east4 — logged in, navigated
+    // to DSS form, typed, attempted approve (rejected for missing GL accounts,
+    // a data condition; the login + navigation + form load all worked).
     //
-    // UEM auth is restored AFTER the first R365 login completes by
-    // injecting UEM cookies onto the same context (see below). This
-    // preserves UEM functionality (when uemMode=live and a UEM payouts
-    // navigation is actually needed) without polluting the context
-    // during R365 navigation.
-    const browser = await launchBrowserWithRetry({
-      args:  ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
-      label: 'uber-recon launch',
+    // Copying that handler's exact shape:
+    //   • chromium.launch direct (no retry wrapper)
+    //   • ONE page for the whole sweep (not per-run)
+    //   • r365Login PRE-graph, immediately after newPage (not buried inside
+    //     a graph node 4+ levels deep behind 15s of Mongo gates)
+    //   • Pass the logged-in page to each run; driver.login() short-circuits
+    //     on the shared loggedIn page since the driver checks page.url()
+    //     before re-running the OIDC handshake
+    const browser = await chromium.launch({
+      headless: true,
+      args:     ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
     });
-    try {
-      const context = await browser.newContext({
-        viewport:  { width: 1440, height: 900 },
-        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      });
+    const context = await browser.newContext({
+      // 1456x816 viewport. Cycle 15 (2026-05-18 runId 20474cfb) confirmed
+      // a vision-coordinate scaling bug: at 1920x1080 viewport, the PNG
+      // screenshot is 2.07 MP which Anthropic auto-resizes to ~1.19 MP
+      // (≈1456x816) before sending to the model. Claude returns click
+      // coords in the resized 1456x816 space, but page.mouse.click()
+      // dispatches them in the page's 1920x1080 coord space — every
+      // click lands ~32% short of its visual target (Claude said
+      // "image is 1456x816" in step 11 reasoning).
+      // Fix: shrink viewport to 1456x816 so screenshot stays under the
+      // Anthropic resize threshold (1456*816 = 1.19 MP). Now Claude sees
+      // the image at native resolution and coords map 1:1 to page space.
+      // Visual landmarks in the prompts (frame_005 of Carlos's walkthrough)
+      // are described in PROPORTIONAL terms ("right-of-search left-of-help"),
+      // not absolute pixels, so layout reflow at the smaller width is fine.
+      viewport:  { width: 1456, height: 816 },
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    });
+    const page = await context.newPage();
 
-      // Track whether UEM cookies have been injected so we only do it once
-      // even though `r365Driver.login()` may be called per-run by the graph.
-      let uemCookiesInjected = false;
-      async function injectUemCookiesAfterR365Login(): Promise<void> {
-        if (uemCookiesInjected || !uemStorageState) return;
-        try {
-          if (uemStorageState.cookies?.length) {
-            await context.addCookies(uemStorageState.cookies as any);
-          }
-          uemCookiesInjected = true;
-          console.log(`[uber-routes] UEM cookies injected (${uemStorageState.cookies?.length ?? 0}) after R365 login`);
-        } catch (err: any) {
-          console.warn(`[uber-routes] UEM cookie injection failed (non-fatal): ${err?.message ?? err}`);
+    // Track whether UEM cookies have been injected so we only do it once
+    // across the sweep, even though we now have one shared page.
+    let uemCookiesInjected = false;
+    async function injectUemCookiesAfterR365Login(): Promise<void> {
+      if (uemCookiesInjected || !uemStorageState) return;
+      try {
+        if (uemStorageState.cookies?.length) {
+          await context.addCookies(uemStorageState.cookies as any);
         }
+        uemCookiesInjected = true;
+        console.log(`[uber-routes] UEM cookies injected (${uemStorageState.cookies?.length ?? 0}) after R365 login`);
+      } catch (err: any) {
+        console.warn(`[uber-routes] UEM cookie injection failed (non-fatal): ${err?.message ?? err}`);
       }
+    }
 
-      // R365 login is a graph node (r365_login). Each run's commit graph
-      // handles it idempotently via r365Driver.login() — the driver's
-      // loggedIn flag short-circuits after the first successful call on
-      // the shared context. Travis 2026-05-15: "the LangGraph is the best
-      // solution and coherent with our current solution."
+    try {
+      // PRE-GRAPH login: mirror server.ts:1306 exactly. After this returns,
+      // `page` is sitting on /react/home and any subsequent driver.login()
+      // call short-circuits via the loggedIn flag.
+      console.log(`[uber-recon] pre-graph: calling r365Login() on shared page (mirroring server.ts:1306)`);
+      const tLogin = Date.now();
+      const { r365Login } = await import('./dss-workflow.js');
+      await r365Login(page);
+      console.log(`[uber-recon] pre-graph: r365Login OK in ${Date.now() - tLogin}ms; url=${page.url().slice(0, 100)}`);
+      await injectUemCookiesAfterR365Login();
+
       for (const r of args.runs) {
-        const page = await context.newPage();
-        try {
-          const uemDriver: UemDriver = uemMode === 'live'
-            ? new PlaywrightVisionUemDriver({ page })
-            : new NotImplementedUemDriver();
-          let r365Driver: R365BdDriver;
-          if (r365Mode === 'live') {
-            const live = new PlaywrightVisionR365BdDriver({
-              page,
-              onPostLogin:       injectUemCookiesAfterR365Login,
-            });
-            r365Driver = dryRun ? new DryRunR365BdDriver(live) : live;
-          } else {
-            r365Driver = new NotImplementedR365BdDriver();
-          }
-          await runOne({ ...args, run: r, uemDriver, r365Driver, sink });
-        } finally {
-          await page.close().catch(() => {});
+        console.log(`[uber-recon] run ${r.runId} (${r.locationCode}): constructing drivers on already-logged-in page…`);
+        const uemDriver: UemDriver = uemMode === 'live'
+          ? new PlaywrightVisionUemDriver({ page })
+          : new NotImplementedUemDriver();
+        let r365Driver: R365BdDriver;
+        if (r365Mode === 'live') {
+          const live = new PlaywrightVisionR365BdDriver({
+            page,
+            onPostLogin: injectUemCookiesAfterR365Login,
+          });
+          // Mark the driver as already-logged-in since we did the login
+          // above on the shared page. The driver's login() short-circuits
+          // on this flag without re-attempting OIDC.
+          (live as any).loggedIn = true;
+          r365Driver = dryRun ? new DryRunR365BdDriver(live) : live;
+        } else {
+          r365Driver = new NotImplementedR365BdDriver();
         }
+        console.log(`[uber-recon] run ${r.runId}: drivers constructed (uem=${uemMode}, r365=${r365Mode}, dryRun=${dryRun}); entering runUberCommitGraph…`);
+        const tGraph = Date.now();
+        await runOne({ ...args, run: r, uemDriver, r365Driver, sink });
+        console.log(`[uber-recon] run ${r.runId}: runUberCommitGraph returned (${Date.now() - tGraph}ms)`);
       }
     } finally {
+      await page.close().catch(() => {});
       await browser.close().catch(() => {});
     }
   });

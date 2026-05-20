@@ -150,8 +150,11 @@ function driverReasonCode(err: unknown): UberReconReasonCode {
 // ─── Node 1: resolve_triple ────────────────────────────────────────────────
 
 async function resolveTriple(s: State): Promise<Partial<State>> {
+  console.log(`[uber-graph] node 1/19 resolve_triple: start (location=${s.locationCode})`);
   emit(s, { nodeId: 'resolve_triple', eventType: 'started' });
+  const t0 = Date.now();
   const result = await lookupStoreTriple(s.locationCode);
+  console.log(`[uber-graph] node 1/19 resolve_triple: lookupStoreTriple returned in ${Date.now() - t0}ms (status=${result.status})`);
   if (result.status !== 'fresh' || !result.triple) {
     return fail('triple_missing',
       `Store-mapping lookup for "${s.locationCode}" returned status=${result.status}.`);
@@ -453,6 +456,16 @@ async function openBdAndFetchUndeposited(s: State): Promise<Partial<State>> {
   if (!s.triple) return fail('triple_missing', 'open_bd: triple unresolved');
   try {
     const bd = await s.r365Driver.openBankDepositForm({ locationCode: s.triple.r365Location });
+    // 2026-05-18 cycle 16: the BD form opens with the LOGIN USER's default
+    // location (Bird Road for the Travis user), NOT the locationCode passed.
+    // R365's deep-link doesn't accept location in the URL — it must be set
+    // via the form's Location dropdown after render. Inject setLocation
+    // here BEFORE the undeposited-grid scrape because the grid is location-
+    // scoped: scraping before the location is set returns rows for the
+    // wrong location and the later strict-zero check fails. Carlos's SOP
+    // ("Select the location and bank account" between Open Deposit and
+    // Filter) confirms this is the correct order.
+    await s.r365Driver.setLocation({ value: s.triple.r365Location });
     const rows = await s.r365Driver.listUndepositedUberEats();
     const annotated = rows.map((r): UndepositedRow => ({
       ...r,
@@ -835,17 +848,69 @@ async function autoUnapprove(s: State): Promise<Partial<State>> {
 
 // ─── Terminal: complete_audit ──────────────────────────────────────────────
 
+// 2026-05-19: ledger transition lifted OUT of the auditEventId guard. The
+// previous shape only transitioned the ledger when an audit event existed,
+// but refusals at the FIRST nine gates (resolve_triple … gate_diff_sign_drift)
+// happen BEFORE audit_pending mints the event. The ledger row therefore
+// stayed in 'ready' indefinitely, looking like fresh work on every dashboard
+// refresh (15 rows observed today: r365_undeposited_scrape_failed,
+// uem_breakdown_inconsistent, r365_location_set_failed — none persisted to
+// ledger). Now: audit-event persistence is best-effort and gated on
+// auditEventId, but the ledger transition ALWAYS runs.
 async function completeAudit(s: State): Promise<Partial<State>> {
   emit(s, { nodeId: 'complete_audit', eventType: 'started' });
-  if (!s.auditEventId) {
-    emit(s, { nodeId: 'complete_audit', eventType: 'skipped' });
-    return {};
-  }
+
   const status = s.outcome === 'approved' ? 'approved'
               : s.outcome === 'escalated' ? 'escalated'
               : 'refused';
   // Use the actual plan if we got past node 10, else the estimate.
   const plan = s.planActual ?? s.planEstimate ?? null;
+  const toState: UberLedgerState =
+    s.outcome === 'approved'   ? 'approved'
+    : s.outcome === 'escalated' ? 'escalated'
+    : 'failed';
+  const transitionFields = {
+    lastRunCompletedAt: new Date(),
+    lastReasonCode:     s.reasonCode,
+    lastReason:         s.reason,
+    bdNumber:           s.r365Bd?.bdNumber ?? null,
+    diffAmount:         s.planActual?.diffAmount ?? null,
+    residualAccountId:  s.planActual ? '44500 - Ubereats /Diff' : null,
+  };
+
+  // ─── 1. LEDGER TRANSITION (always runs) ───
+  // Try the legal fromStates in the order they could legitimately be.
+  // running: normal path (passed audit_pending).
+  // ready: refused at a gate after gate_ledger_state but before audit_pending.
+  // expected: operator clicked Approve on a future period — refused at
+  //   gate_period_boundary or fetch_uber_payout before audit_pending's
+  //   expected→ready promotion ran.
+  // escalated/failed: re-run from a prior failed attempt that refused
+  //   again at an early gate; we still want to overwrite lastReason*.
+  const fromStateCandidates: UberLedgerState[] = ['running', 'ready', 'expected', 'escalated', 'failed'];
+  let transitionLanded = false;
+  for (const fromState of fromStateCandidates) {
+    if (fromState === toState && toState === 'failed') continue;  // no-op self-transition
+    const result = await transitionLedger({
+      locationCode:   s.locationCode,
+      payPeriodStart: s.payPeriodStart,
+      fromState,
+      toState,
+      fields:         transitionFields,
+    }).catch(() => null);
+    if (result && result.ok) { transitionLanded = true; break; }
+  }
+  if (!transitionLanded) {
+    console.warn(`[uber-graph] ledger transition to ${toState} failed for ${s.locationCode}:${s.payPeriodStart} (tried all fromStates).`);
+  } else {
+    console.log(`[uber-graph] ledger transition OK ${s.locationCode}:${s.payPeriodStart} → ${toState} (reason=${s.reasonCode ?? '-'})`);
+  }
+
+  // ─── 2. AUDIT-EVENT PERSISTENCE (only if audit_pending minted one) ───
+  if (!s.auditEventId) {
+    emit(s, { nodeId: 'complete_audit', eventType: 'completed', details: { status, auditPersisted: false, ledgerTransitioned: transitionLanded } });
+    return {};
+  }
   let lastErr: unknown = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -857,33 +922,7 @@ async function completeAudit(s: State): Promise<Partial<State>> {
         r365Bd:     s.r365Bd,
         plan,
       });
-      // Ledger terminal transition: running → {approved | escalated | failed}.
-      // Best-effort. The events row is the source-of-truth for "this attempt
-      // happened"; the ledger transition is the work-tracker projection. If
-      // the ledger transition fails (network blip, contention), the events
-      // row still reflects truth and an operator can re-derive ledger state
-      // by replaying the events log. Logged but not fatal.
-      const toState: UberLedgerState =
-        s.outcome === 'approved'   ? 'approved'
-        : s.outcome === 'escalated' ? 'escalated'
-        : 'failed';
-      await transitionLedger({
-        locationCode:   s.locationCode,
-        payPeriodStart: s.payPeriodStart,
-        fromState:      'running',
-        toState,
-        fields: {
-          lastRunCompletedAt: new Date(),
-          lastReasonCode:     s.reasonCode,
-          lastReason:         s.reason,
-          bdNumber:           s.r365Bd?.bdNumber ?? null,
-          diffAmount:         s.planActual?.diffAmount ?? null,
-          residualAccountId:  s.planActual ? '44500 - Ubereats /Diff' : null,
-        },
-      }).catch((ledgerErr) => {
-        console.warn(`[uber-graph] ledger transition (running → ${toState}) failed for ${s.locationCode}:${s.payPeriodStart}: ${String(ledgerErr)}. events row IS persisted; ledger may be re-derived.`);
-      });
-      emit(s, { nodeId: 'complete_audit', eventType: 'completed', details: { status, attempt } });
+      emit(s, { nodeId: 'complete_audit', eventType: 'completed', details: { status, auditPersisted: true, ledgerTransitioned: transitionLanded, attempt } });
       return {};
     } catch (err) {
       lastErr = err;

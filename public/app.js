@@ -7001,14 +7001,49 @@ function renderUberSummary(board) {
             <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">${label}</div>
             <div style="font-size:1.1rem;font-weight:800;font-variant-numeric:tabular-nums;color:${color}">${value}</div>
         </div>`;
+    // 2026-05-18: "Approve all" counts EVERY row whose per-row Approve
+    // button is enabled — that's ready + expected + escalated + failed,
+    // minus any with an existing Approved BD in R365 (R-UBER-7). The
+    // per-row Approve button uses the same rule (`!existingApproved`),
+    // so the bulk count perfectly mirrors what the operator sees as
+    // green buttons. The previous "ready only" semantics confused users
+    // because previewed/zero-variance 'expected' rows show enabled
+    // Approve buttons (auto-promotion to 'ready' hadn't fired yet) but
+    // weren't counted.
+    // 2026-05-18: exclude `?? - <name>` rows from the approvable count and
+    // from "Approve all". These are auto-seeded placeholders whose R365
+    // location prefix + checking account haven't been mapped yet — running
+    // the graph against PLACEHOLDER fields just burns vision-agent steps and
+    // produces a confusing "failed BD#####" card for the operator. They
+    // render under a dedicated "Needs R365 config" banner instead.
+    const approvable = []
+        .concat(board.ready     || [])
+        .concat(board.expected  || [])
+        .concat(board.escalated || [])
+        .concat(board.failed    || [])
+        .filter(r => !(r.existingBdInR365 && r.existingBdInR365.status === 'Approved'))
+        .filter(r => !isUberRowUnconfigured(r));
+    const approvableCount = approvable.length;
+    const canApproveAll  = approvableCount > 0;
+    const approveAllBtn  = `
+        <button type="button"
+                ${canApproveAll ? '' : 'disabled'}
+                onclick="approveAllReadyUber()"
+                title="${canApproveAll
+                    ? `Run the full reconciliation graph for all ${approvableCount} approvable row(s). Each takes ~6 min and posts a real BD in R365. The worker processes them sequentially.`
+                    : 'No approvable rows (all already approved, running, or duplicates of existing R365 BDs)'}"
+                style="flex:0 0 auto;padding:10px 18px;background:${canApproveAll ? '#00b894' : 'rgba(255,255,255,0.06)'};color:${canApproveAll ? '#052e16' : 'rgba(255,255,255,0.35)'};border:none;border-radius:10px;font-weight:800;font-size:0.85rem;cursor:${canApproveAll ? 'pointer' : 'not-allowed'};white-space:nowrap">
+            ✓ Approve all${canApproveAll ? ` (${approvableCount})` : ''}
+        </button>`;
     host.innerHTML = `
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:stretch">
             ${tile('Ready',     counts.ready,     counts.ready     > 0 ? '#7fa9ff' : 'rgba(255,255,255,0.4)')}
             ${tile('Running',   counts.running,   counts.running   > 0 ? '#f0a500' : 'rgba(255,255,255,0.4)')}
             ${tile('Escalated', counts.escalated, counts.escalated > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.4)')}
             ${tile('Failed',    counts.failed,    counts.failed    > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.4)')}
             ${tile('Approved',  counts.approved,  '#00b894')}
             ${tile('Expected',  counts.expected,  'rgba(255,255,255,0.5)')}
+            ${approveAllBtn}
         </div>`;
 }
 
@@ -7025,7 +7060,24 @@ function renderUberSummary(board) {
 // fires off the read-only graph. Approve runs the full graph (which
 // re-fetches and re-verifies — preview is just for the human's eyes).
 
+// One-time CSS injection for the .uber-spin rotating glyph used by every
+// Uber-action button in its "Submitting…" state. Injecting from JS instead
+// of dashboard.html keeps the styling co-located with the code that emits
+// the class.
+let _uberSpinCssInjected = false;
+function ensureUberSpinCss() {
+    if (_uberSpinCssInjected) return;
+    _uberSpinCssInjected = true;
+    const style = document.createElement('style');
+    style.textContent = `
+        @keyframes uber-spin-kf { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        .uber-spin { animation: uber-spin-kf 1s linear infinite; transform-origin: center; }
+    `;
+    document.head.appendChild(style);
+}
+
 function renderUberTable(board) {
+    ensureUberSpinCss();
     const host = document.getElementById('uber-table-wrap');
     if (!host) return;
 
@@ -7048,21 +7100,28 @@ function renderUberTable(board) {
 
 function renderUberTransactionCard(row) {
     const key = `${row.locationCode}:${row.payPeriodStart}`;
+    // Auto-cleanup: once the server has flipped the row to 'running'
+    // (graph in flight) or 'approved' (done), any pending optimistic-UI
+    // lock can be released — the card no longer renders the Approve
+    // button anyway, so the lock would just leak otherwise.
+    if (_uberPendingActions.has(key) && (row.state === 'running' || row.state === 'approved')) {
+        _uberPendingActions.delete(key);
+    }
     const pending = _uberPendingActions.has(key);
     const stateBadge = uberStateBadge(row.state);
 
-    // ─── Header — location + period + state ───
+    // ─── Header — location + period + state (NO buttons here) ───
+    // 2026-05-18: long location names like "99 - 116 West Hallandale Beach Blvd"
+    // forced the inline action buttons in this row to wrap into a strange
+    // position (the flex space-between blew out at narrow widths). Moving
+    // the actions to a dedicated footer below the body keeps button placement
+    // consistent across every row, regardless of location-name length.
     const header = `
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
             <span style="font-size:0.95rem;font-weight:700">${escapeHtml(row.locationCode)}</span>
             <span style="font-size:0.78rem;opacity:0.65;font-variant-numeric:tabular-nums">${escapeHtml(row.payPeriodStart)} → ${escapeHtml(row.payPeriodEnd)}</span>
             ${stateBadge}
             ${row.bdNumber ? `<span style="font-size:0.74rem;opacity:0.55">BD ${escapeHtml(row.bdNumber)}</span>` : ''}
-          </div>
-          <div style="display:flex;gap:6px;align-items:center">
-            ${uberCardActions(row, pending, key)}
-          </div>
         </div>`;
 
     // ─── Notes (escalation reason, operator note) — always visible if present ───
@@ -7071,12 +7130,19 @@ function renderUberTransactionCard(row) {
     // ─── Transaction body — the 5-line breakdown or a "Compute preview" CTA ───
     const body = uberCardBody(row, pending);
 
+    // ─── Footer — action buttons (right-aligned, wraps to a new line cleanly) ───
+    const actionsHtml = uberCardActions(row, pending, key);
+    const footer = actionsHtml.trim()
+        ? `<div style="margin-top:12px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.06);display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">${actionsHtml}</div>`
+        : '';
+
     return `
         <div data-uber-row-key="${escapeHtml(key)}"
              style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:14px 18px">
             ${header}
             ${notes ? `<div style="margin-bottom:12px">${notes}</div>` : ''}
             ${body}
+            ${footer}
         </div>`;
 }
 
@@ -7103,12 +7169,37 @@ function uberCardNotes(row) {
         : '';
 }
 
+// 2026-05-18: A row is "unconfigured" when its locationCode still uses
+// the `?? - <name>` placeholder prefix — that means CSV ingest auto-seeded
+// it but the operator hasn't supplied the R365 location numeric prefix +
+// real checking account name. Running the LangGraph against PLACEHOLDER
+// fields wastes vision-agent steps and produces user-hostile failure
+// cards ("?? - Flagler failed BD072407"). These rows are gated out of
+// Approve / Approve-all and surface their own "Needs R365 config" CTA.
+function isUberRowUnconfigured(row) {
+    return typeof row?.locationCode === 'string' && row.locationCode.startsWith('?? - ');
+}
+
 function uberCardActions(row, pending, key) {
+    // The `data-uber-action` attribute lets approveUberRow() target the
+    // Approve button by selector for optimistic UI (immediate disable +
+    // spinner + "Submitting…" label on click, before the network round-
+    // trip completes — without it the user can double-click while the
+    // fetch is in flight).
     const btn = (label, onclick, bg, fg, opts = {}) => `
         <button onclick="${onclick}"
                 ${opts.disabled ? 'disabled' : ''}
+                ${opts.action ? `data-uber-action="${opts.action}"` : ''}
                 title="${opts.title || ''}"
-                style="padding:6px 14px;border-radius:6px;border:none;cursor:${opts.disabled ? 'not-allowed' : 'pointer'};font-weight:700;font-size:0.78rem;font-family:inherit;background:${bg};color:${fg};${opts.disabled ? 'opacity:0.3;cursor:not-allowed' : ''}">${pending ? '…' : label}</button>`;
+                style="padding:6px 14px;border-radius:6px;border:none;cursor:${opts.disabled ? 'not-allowed' : 'pointer'};font-weight:700;font-size:0.78rem;font-family:inherit;background:${bg};color:${fg};${opts.disabled ? 'opacity:0.3;cursor:not-allowed' : ''}">${pending ? '<span class="uber-spin" style="display:inline-block">⟳</span> Submitting…' : label}</button>`;
+
+    if (isUberRowUnconfigured(row)) {
+        // Show a single "Needs R365 config" pill with a tooltip listing
+        // exactly what's missing. No Approve button — the LangGraph would
+        // just fail at bd_fill_basics with a PLACEHOLDER autocomplete error.
+        return `<span title="Auto-seeded from UEM CSV. R365 numeric location prefix + real checking account name must be filled in via /admin/store-mapping before this row can be reconciled."
+                      style="font-size:0.74rem;padding:4px 10px;border-radius:6px;background:rgba(240,165,0,0.18);color:#f0a500;font-weight:700;letter-spacing:0.03em">⚙ Needs R365 config</span>`;
+    }
 
     if (row.state === 'running') {
         return `<span style="font-size:0.74rem;opacity:0.7">graph in flight…</span>`;
@@ -7128,15 +7219,27 @@ function uberCardActions(row, pending, key) {
         'rgba(255,255,255,0.08)', 'rgba(255,255,255,0.85)',
         { disabled: pending, title: hasPreview ? 'Re-run the preview against current UEM/R365 data' : 'Fetch UEM + R365 and compute the proposed line-items' });
 
+    // 2026-05-18: dropped the `!hasPreview` gate. Hollywood live run
+    // 3db9030b proved the LangGraph end-to-end without a precomputed
+    // preview — compute_plan_estimate runs inside the graph.
+    //
+    // Approve is enabled whenever the underlying graph would actually
+    // do useful work — i.e. the row is not currently running, not
+    // already approved, and R365 doesn't already have an Approved BD
+    // for the period (R-UBER-7 duplicate-prevention). State labels
+    // like 'expected' / 'escalated' / 'failed' don't gate the click;
+    // the LangGraph's own gates are the source of truth. Previous
+    // attempt to gate on state=='ready' incorrectly disabled green
+    // previewed-strict-zero rows whose auto-promotion job hadn't
+    // fired yet.
     const approveBtn = btn('Approve & post', `approveUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
         '#00b894', '#052e16',
         {
-            disabled: pending || !hasPreview || existingApproved,
+            disabled: pending || existingApproved,
+            action:   'approve',
             title: existingApproved
                 ? `R365 already has Approved BD ${row.existingBdInR365.bdNumber} for this period. Re-running would create a duplicate (R-UBER-7).`
-                : hasPreview
-                    ? 'Post this Bank Deposit to R365'
-                    : 'Compute preview first so you can see what would be posted',
+                : 'Run full reconciliation: opens BD form, ticks undeposited rows, adds adjustments + /Diff, posts to R365 (~6 min)',
         });
 
     const rejectBtn = btn('Reject', `rejectUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
@@ -7333,7 +7436,34 @@ async function approveUberRow(encodedLoc, payPeriodStart) {
     const key = `${locationCode}:${payPeriodStart}`;
     if (_uberPendingActions.has(key)) return;
     _uberPendingActions.add(key);
+
+    // Optimistic UI — change the DOM IMMEDIATELY so the user gets visual
+    // confirmation before the fetch round-trip. Dim the card, disable every
+    // button, transform the Approve button into a spinner + "Submitting…"
+    // label. The pending key STAYS in _uberPendingActions until the next
+    // loadUberLedger() returns the row in 'running' or 'approved' state —
+    // that's what stops the user from re-clicking during the ~2-4 second
+    // window between submit and the next poll.
+    const cardSelector = `[data-uber-row-key="${key.replace(/"/g, '\\"')}"]`;
+    const cardEl = document.querySelector(cardSelector);
+    if (cardEl) {
+        cardEl.style.opacity     = '0.75';
+        cardEl.style.transition  = 'opacity 0.15s ease';
+        cardEl.querySelectorAll('button').forEach(b => {
+            b.disabled        = true;
+            b.style.cursor    = 'not-allowed';
+            b.style.opacity   = b.style.opacity || '0.55';
+        });
+        const approveBtnEl = cardEl.querySelector('[data-uber-action="approve"]');
+        if (approveBtnEl) {
+            approveBtnEl.innerHTML       = '<span class="uber-spin" style="display:inline-block">⟳</span> Submitting…';
+            approveBtnEl.style.opacity   = '0.9';
+            approveBtnEl.style.background = '#047857';
+        }
+    }
+
     showUberUploadStatus('info', `Submitting reconciliation for <b>${escapeHtml(locationCode)}</b> · ${escapeHtml(payPeriodStart)}…`);
+    let ok = false;
     try {
         // Trigger the run for just this row. Server resolves the rest of the
         // period boundaries from the ledger entry.
@@ -7349,12 +7479,20 @@ async function approveUberRow(encodedLoc, payPeriodStart) {
             showUberUploadStatus('error', `Approve failed: ${escapeHtml(body.error || `HTTP ${resp.status}`)}`);
             return;
         }
+        ok = true;
         const runId = body.runs?.[0]?.runId || '?';
-        showUberUploadStatus('success', `✓ Reconciliation queued · runId <code>${escapeHtml(runId.slice(0, 8))}…</code> · the row will transition to <b>running</b> on the next 4-second poll. If drivers aren't live, expect <code>driver_not_configured</code>.`);
+        showUberUploadStatus('success', `✓ Reconciliation queued · runId <code>${escapeHtml(runId.slice(0, 8))}…</code> · the row will transition to <b>running</b> on the next 4-second poll.`);
     } catch (err) {
         showUberUploadStatus('error', `Approve crashed: ${escapeHtml(err.message || String(err))}`);
     } finally {
-        _uberPendingActions.delete(key);
+        // On error: release the pending lock so the user can retry. The card
+        // visual is restored by the natural re-render in loadUberLedger.
+        // On success: KEEP the key in _uberPendingActions until the row
+        // transitions out of 'ready'/'expected' state — that's what prevents
+        // double-submit during the brief window before the server flips the
+        // ledger row to 'running'. The auto-cleanup happens in
+        // renderUberTransactionCard the moment the row is no longer ready.
+        if (!ok) _uberPendingActions.delete(key);
         loadUberLedger();
     }
 }
@@ -7439,6 +7577,68 @@ async function runAllReadyUber() {
         loadUberLedger();
     } catch (err) {
         alert(`Run all ready failed: ${err.message || err}`);
+    }
+}
+
+// "Approve all" — operates on the same set the per-row Approve button
+// counts: ready + expected + escalated + failed rows that don't already
+// have an Approved BD in R365. Uses /api/uber-reconciliation/run with
+// the full locationCode list per pay period so the worker processes them
+// sequentially (one at a time, ~6 min each).
+async function approveAllReadyUber() {
+    try {
+        const lr = await fetch('/api/uber-reconciliation/ledger');
+        if (!lr.ok) { alert(`Couldn't read ledger to confirm count: ${lr.status}`); return; }
+        const json  = await lr.json();
+        const board = (json && json.board) ? json.board : json;
+        const approvable = []
+            .concat(board.ready     || [])
+            .concat(board.expected  || [])
+            .concat(board.escalated || [])
+            .concat(board.failed    || [])
+            .filter(r => !(r.existingBdInR365 && r.existingBdInR365.status === 'Approved'));
+        if (approvable.length === 0) { alert('No approvable rows.'); return; }
+        const rowsLabel = approvable.map(r => `• ${r.locationCode} · ${r.payPeriodStart} (${r.state})`).join('\n');
+        if (!confirm(`Approve all ${approvable.length} row(s)? This posts a real Bank Deposit in R365 for each.\n\n${rowsLabel}\n\nEach row takes ~6 min and is processed sequentially.`)) return;
+        showUberUploadStatus('info', `Submitting <b>${approvable.length}</b> reconciliation(s) to the worker queue…`);
+
+        // Mark all selected rows as optimistically-pending so their per-row
+        // cards immediately reflect "Submitting…" without waiting for the
+        // network round-trip.
+        for (const r of approvable) _uberPendingActions.add(`${r.locationCode}:${r.payPeriodStart}`);
+        loadUberLedger();
+
+        // Group by pay period (mirrors the server's grouping in
+        // postRunReadyHandler) and submit each batch through /run, which
+        // accepts a list of locationCodes per period.
+        const byPeriod = new Map();
+        for (const r of approvable) {
+            if (!byPeriod.has(r.payPeriodStart)) byPeriod.set(r.payPeriodStart, []);
+            byPeriod.get(r.payPeriodStart).push(r.locationCode);
+        }
+        const queuedRuns = [];
+        for (const [payPeriodStart, locationCodes] of byPeriod) {
+            try {
+                const resp = await fetch('/api/uber-reconciliation/run', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'same-origin',
+                    body: JSON.stringify({ locationCodes, payPeriodStart }),
+                });
+                const body = await resp.json().catch(() => ({}));
+                if (!resp.ok) {
+                    showUberUploadStatus('error', `Period ${payPeriodStart}: ${escapeHtml(body.error || `HTTP ${resp.status}`)}`);
+                    continue;
+                }
+                queuedRuns.push(...(body.runs || []));
+            } catch (err) {
+                showUberUploadStatus('error', `Period ${payPeriodStart} crashed: ${escapeHtml(err.message || String(err))}`);
+            }
+        }
+        showUberUploadStatus('success', `✓ <b>${queuedRuns.length}</b> of <b>${approvable.length}</b> reconciliation(s) queued. Rows will transition to <b>running</b> as the worker picks them up (one at a time, ~6 min each).`);
+        loadUberLedger();
+    } catch (err) {
+        showUberUploadStatus('error', `Approve all failed: ${escapeHtml(err.message || String(err))}`);
     }
 }
 

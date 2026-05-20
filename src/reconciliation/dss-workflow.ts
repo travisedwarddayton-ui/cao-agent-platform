@@ -124,50 +124,45 @@ function isoToBusinessDate(iso: string): number {
 // ─── Login helper (shared between workflow and approve) ───────────────────────
 
 export async function r365Login(page: Page): Promise<void> {
-  // Wait strategy: 'commit' returns on response headers; password-input
-  // selector wait is the real readiness gate. Evidence from the failure at
-  // 2026-05-16T20:00:48Z showed hasPasswordInput=true / inputCount=4 in the
-  // DOM but waitForSelector(default state='visible') timed out at 120s —
-  // i.e. the SPA bundle attached the form into the DOM but hadn't made it
-  // visible by 120s. Switching to state:'attached' returns as soon as the
-  // form attaches; fill()'s built-in actionability check (default state:
-  // 'visible' for editable) still gates on real readiness.
-  // Diagnostic from 2026-05-16T20:14Z proved the form DID arrive (body
-  // text = "Log in to Caobakerycafe..."), but post-OIDC at
-  // identity.restaurant365.com. The previous 120s wait was just under
-  // today's OIDC-redirect + SPA-bootstrap latency from Cloud Run egress
-  // (~150-180s observed). Bumping waits to 240s rides out the slow window
-  // without changing any behavior on fast windows.
+  // Travis directive 2026-05-17 cycle 8: my prior copy of scraper.ts:158-165
+  // REGRESSED on the click — used `page.click('button[type=submit]')` with
+  // default 30s timeout and no force:true. Empirically that fails on cold
+  // containers because React/Kendo hydration leaves the submit button
+  // non-interactive for the first ~30s while the SPA bundles attach handlers.
+  // The bakery scraper itself hits this same failure (15:45:22Z Scrape error:
+  // page.click: Timeout 30000ms exceeded; 15:49:53Z uber unhandledRejection
+  // same trace). The pre-2026-05-17 dss-workflow version had `{force:true,
+  // timeout:60000}` exactly to ride out this window. Restoring it here while
+  // keeping the scraper's simpler waitForSelector (default state, 120s).
+  console.log('[r365Login] Logging in...');
   await page.goto(R365_URL, { waitUntil: 'commit', timeout: 120000 });
-  // Wait for VISIBLE — 240s budget accommodates Cloud Run egress latency.
-  // page.fill uses { force: true } because the OIDC IdP's React hydration
-  // causes a brief non-actionable window even after the input is visible
-  // (run 21:32:52Z hit page.fill timeout at 30s even with state:'visible').
-  // force:true bypasses the actionability check; the form is in the DOM
-  // and visible by this point, so typing into it is safe.
-  await page.waitForSelector('input[type="password"]', { state: 'visible', timeout: 240000 });
+  await page.waitForSelector('input[type="password"]', { timeout: 120000 });
   await page.fill('input[type="text"], input[type="email"]', USERNAME, { force: true });
   await page.fill('input[type="password"]', PASSWORD, { force: true });
-  // R365 now serves auth via its OIDC IdP at identity.restaurant365.com.
-  // That form's submit button doesn't carry type="submit" — Travis 2026-05-16
-  // diagnostic at 20:38:40 showed `button[type="submit"]` selector timing
-  // out at 30s while the form was fully rendered with a visible "Log in"
-  // button. Match either shape (preserves the original tenant-page path).
-  // force:true to bypass the same React-hydration actionability race that
-  // we saw on page.fill (run 21:46:52Z hit click timeout at 60s while body
-  // text confirmed the "Log in" button was visible on the page).
-  await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Log In")').first().click({ timeout: 60000, force: true });
-  // OIDC post-submit chain: identity.restaurant365.com → form_post →
-  // caobakerycafe.restaurant365.com/#/default?...&oidc_completed=true →
-  // /react/home. Diagnostic at 2026-05-16T20:53:40Z proved that
-  // `oidc_completed=true` appears in the URL once auth is complete; the
-  // final hash→react hop can take >240s on slow Cloud Run egress windows.
-  // Accept EITHER pattern as login success — auth is done by either signal,
-  // and the LangGraph's next node will page.goto explicitly anyway.
+  // R365 OIDC IdP serves a submit button that may not carry type="submit"
+  // on the unified variant. Multi-text locator covers both shapes. force:true
+  // bypasses the React-hydration actionability race that the old 30s
+  // page.click() consistently lost.
+  await page.locator('button[type="submit"], button:has-text("Log in"), button:has-text("Log In")').first().click({ force: true, timeout: 60000 });
+  // TWO-STAGE wait — cycle 10 evidence: matching '**/react/**' only
+  // (cycle 9 fix) timed out at 120s because slow OIDC chain from this
+  // egress can take >120s to redirect /#/default → /react/home. Matching
+  // oidc_completed=true alone (pre-cycle-9) returned too early and left
+  // the page mid-redirect, breaking openBankDepositForm's vision agent
+  // with "Something Went Wrong". Solution: confirm OIDC done first (any
+  // signal, 240s budget — auth IS done by then), then SETTLE on /react/
+  // canonical URL with a short follow-up wait (soft-fail if already there).
   await page.waitForURL(u => {
     const url = String(u);
     return url.includes('/react/') || url.includes('oidc_completed=true');
   }, { timeout: 240000 });
+  // Stage 2: settle on the canonical /react/ URL so the next operation
+  // (vision agent navigating menus, or page.goto to a form URL) sees a
+  // fully-bootstrapped SPA chrome. Soft-fail — if we're already on
+  // /react/, this returns immediately; otherwise gives the post-OIDC
+  // hash→react hop up to 60s to land.
+  await page.waitForURL('**/react/**', { timeout: 60_000 }).catch(() => {});
+  console.log(`[r365Login] Logged in at: ${page.url()}`);
 }
 
 // ─── Autonomous browser loop ──────────────────────────────────────────────────
