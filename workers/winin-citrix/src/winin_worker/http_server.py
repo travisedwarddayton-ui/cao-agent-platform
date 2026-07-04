@@ -812,7 +812,12 @@ def voucher(
     """Issue a voucher (Manage Vouchers → Add new). Post-deposit;
     semantic failures stay in the response body. The customer must
     already be in IWCS context from a prior /verify or /deposit on
-    this same warm session (CitrixClient.issue_voucher's invariant)."""
+    this same warm session (voucher_subgraph's invariant).
+
+    2026-07-04: native LangGraph path. Mirrors /deposit — drives
+    voucher_subgraph over the warm Xvfb :99 wfica session via
+    native_executor, instead of the legacy vision CitrixClient.issue_voucher
+    (that assumed the dead Playwright-HTML5 receiver). Same wire contract."""
     _check_auth(authorization)
     AuthFailureLatch.check()
     cfg = _get_config()
@@ -823,46 +828,33 @@ def voucher(
             error="execute disabled — WININ_EXECUTE_ENABLED is false on the sidecar",
         )
 
-    def _do() -> object:
-        client = _build_client_in_pw_thread()
-        return client.issue_voucher(
-            req.phone, req.voucher_type, req.amount,
-            description=req.description,
-            note=req.note,
-            screenshot=req.screenshot,
+    page = XvfbPage(display=":99", viewport=(1920, 1080))
+
+    # The warm IWCS session (established by /iwcs-full-login) is the source of
+    # truth. The voucher leg assumes the customer is already in context from
+    # the prior /deposit on this same session; refuse if IWCS isn't painted.
+    titles = page.list_windows()
+    if not any("Integrated Wallet" in t for t in titles):
+        log.warning("voucher: IWCS not visible on Xvfb (windows=%s)", titles)
+        raise HTTPException(
+            status_code=503,
+            detail="IWCS session not warm — call /iwcs-full-login first (windows=%s)" % titles,
         )
 
-    try:
-        outcome = _pw_call(_do)   # type: ignore[assignment]
-    except WriteOperationDisabled as err:
-        return VoucherResponse(
-            phone=req.phone, voucher_type=req.voucher_type, amount=req.amount,
-            submitted=False, confirmation_text=None, evidence_path=None,
-            error=f"write disabled: {err}",
-        )
-    except ValueError as err:
-        raise HTTPException(status_code=400, detail=str(err)) from err
-    except CitrixLoginError as err:
-        AuthFailureLatch.trip("voucher", str(err))
-        raise HTTPException(status_code=503, detail=f"auth failure on /voucher; worker disabled until restart: {err}") from err
-    except CitrixError as err:
-        log.warning("voucher: CitrixError for phone=%s type=%s: %s",
-                    req.phone, req.voucher_type, err)
-        raise HTTPException(status_code=502, detail=f"citrix error: {err}") from err
-    except Exception as err:
-        log.exception("voucher: unexpected error for phone=%s type=%s: %s",
-                      req.phone, req.voucher_type, err)
-        raise HTTPException(status_code=500, detail=f"internal error: {err}") from err
+    from .native_executor import run_voucher_native
 
-    return VoucherResponse(
-        phone=outcome.phone,
-        voucher_type=outcome.voucher_type,
-        amount=outcome.amount,
-        submitted=outcome.submitted,
-        confirmation_text=outcome.confirmation_text,
-        evidence_path=str(outcome.evidence_path) if outcome.evidence_path else None,
-        error=outcome.error,
+    out = run_voucher_native(
+        phone=req.phone,
+        voucher_type=req.voucher_type,
+        amount=req.amount,
+        note=req.note,
+        description=req.description,
+        page=page,
+        # The endpoint is only reached for a posted first deposit (TS gates it);
+        # pass the signal so voucher_subgraph's first-deposit gate stays honest.
+        is_first_deposit=True,
     )
+    return VoucherResponse(**out)
 
 
 @app.post("/role-check", response_model=RoleCheckResponse)
