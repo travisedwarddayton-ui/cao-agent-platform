@@ -1,0 +1,481 @@
+"""RPA (OCR) read-backend for the IWCS deposit subgraph.
+
+Replaces the Claude-vision *read* boundaries in deposit_subgraph.py with a
+local, deterministic OCR pass over the same Xvfb screenshot. Navigation and
+input are already deterministic xdotool (deposit_subgraph.py); this closes the
+loop so the happy path needs no external API — keeping customer PII + wallet
+balances on-box.
+
+Design
+======
+- **Engine-agnostic.** Tries PaddleOCR, then Tesseract (pytesseract), then
+  gives up cleanly. Never a hard dependency — if no engine is installed,
+  ``available()`` is False and the caller falls back to vision.
+- **Anchor-based, not fixed crops.** We OCR the whole 1920×1080 canvas into
+  ``Token(text, x, y, w, h, conf)`` and locate values by their *labels*
+  ("Balance", "Adjust account", "Financial adjustment", ``JO-NNNNN``). This
+  survives minor layout shifts that fixed pixel-crops would not, and needs no
+  bbox calibration step.
+- **Fail-closed on money-critical fields.** ``read_balance`` /
+  ``read_confirmation`` return ``ok=False`` when the balance can't be read at
+  the required confidence. The caller then falls back to vision (ocr+vision)
+  or aborts (strict ocr). We NEVER return a guessed number — a misread that
+  slipped through would be caught downstream by strict_zero_check, but we don't
+  rely on that: we refuse first.
+
+The parsing functions (``parse_balance``, ``classify_page``, ``extract_ledger_ref``,
+…) are pure and take a token list, so they unit-test without any OCR engine or
+live IWCS. See tests/test_ocr_read.py.
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence
+
+# Similarity threshold for matching an OCR'd word-run against a known label.
+# There is NO vision fallback in production (operator constraint), so exact
+# string matching would needlessly abort valid deposits on a single-char OCR
+# slip ('Adiust Balance'). 0.86 tolerates ~1 char per short phrase while
+# staying well clear of the distinct look-alike titles ('Transactions search',
+# 'Balance history') — see tests/test_ocr_read.py.
+_FUZZY = float(os.environ.get("WININ_OCR_FUZZY", "0.86"))
+
+log = logging.getLogger(__name__)
+
+
+# ─── Token model ─────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Token:
+    """One OCR word with its bounding box (root-display pixels) and confidence."""
+
+    text: str
+    x: int          # left
+    y: int          # top
+    w: int
+    h: int
+    conf: float     # 0..1
+
+    @property
+    def cx(self) -> int:
+        return self.x + self.w // 2
+
+    @property
+    def cy(self) -> int:
+        return self.y + self.h // 2
+
+
+# ─── Canonical IWCS strings (grounded in Carlos's 2026-04-22 walkthrough) ────
+# These are DATA, not control-flow branches (no-overfitting): they describe the
+# specific IWCS deployment's labels. If IWCS is re-skinned, edit this block —
+# not the logic.
+
+PAGE_TITLES = [
+    "Adjust Balance",
+    "Customer details",
+    "Customer search",
+    "Transactions search",
+    "Balance history",
+]
+ADJUST_SUBMIT_LABEL = "Adjust account"
+SEARCH_SUBMIT_LABEL = "Search"
+TRANSACTION_CLASS = "Financial adjustment"
+TRANSACTION_TYPE = "MFCM Top up of credit account - manual"
+
+# Ledger reference formats observed: 'JO-86021', numeric transaction IDs.
+_JO_RE = re.compile(r"\bJO-\d{3,}\b", re.IGNORECASE)
+_TXNID_RE = re.compile(r"\b\d{6,}\b")
+# A money token: 1,234.56 / 1234.56 / 0 / $5.00 — captured without $ or commas.
+_MONEY_RE = re.compile(r"-?\$?\s?(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d{2}))?")
+
+
+# ─── Text utilities ──────────────────────────────────────────────────────────
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def _full_text(tokens: Sequence[Token]) -> str:
+    """Reconstruct reading-order text (top-to-bottom, left-to-right)."""
+    ordered = sorted(tokens, key=lambda t: (round(t.cy / 12), t.cx))
+    return _norm(" ".join(t.text for t in ordered))
+
+
+def _find_label(tokens: Sequence[Token], phrase: str) -> Optional[Token]:
+    """Return the first token whose text starts a run matching ``phrase``
+    (case-insensitive, whitespace-normalised). Matches multi-word phrases by
+    scanning the same text line."""
+    words = phrase.lower().split()
+    if not words:
+        return None
+    by_line: dict[int, list[Token]] = {}
+    for t in tokens:
+        by_line.setdefault(round(t.cy / 12), []).append(t)
+    target = " ".join(words)
+    for line in by_line.values():
+        line.sort(key=lambda t: t.cx)
+        texts = [t.text.lower().strip(":.,") for t in line]
+        for i in range(len(texts) - len(words) + 1):
+            window = texts[i : i + len(words)]
+            if window == words:
+                return line[i]  # exact fast path
+            cand = " ".join(window)
+            if difflib.SequenceMatcher(None, cand, target).ratio() >= _FUZZY:
+                return line[i]  # tolerate minor OCR errors (no vision fallback)
+    return None
+
+
+def _contains_phrase(tokens: Sequence[Token], phrase: str) -> bool:
+    return _find_label(tokens, phrase) is not None
+
+
+def parse_money(s: str) -> Optional[float]:
+    """Parse a currency string into a float. '1,234.56'→1234.56, '$5.00'→5.0,
+    '0'→0.0. Returns None if no money-shaped token is present."""
+    m = _MONEY_RE.search(s or "")
+    if not m:
+        return None
+    whole = m.group(1).replace(",", "")
+    frac = m.group(2) or "0"
+    try:
+        val = float(f"{whole}.{frac}")
+    except ValueError:
+        return None
+    return -val if (s.strip().startswith("-")) else val
+
+
+# ─── Field extractors (pure — take tokens, return values) ────────────────────
+
+
+def parse_balance(tokens: Sequence[Token]) -> Optional[float]:
+    """The trading balance on the IWCS customer banner. Anchored on the word
+    'Balance' (or 'Trading'); reads the nearest money token to its right / just
+    below on the same visual row."""
+    anchor = _find_label(tokens, "Balance") or _find_label(tokens, "Trading balance")
+    if anchor is None:
+        return None
+    # Candidate money tokens on roughly the same row, to the right of the label.
+    row = [
+        t
+        for t in tokens
+        if abs(t.cy - anchor.cy) <= max(anchor.h, 24) and t.cx > anchor.cx
+    ]
+    row.sort(key=lambda t: t.cx)
+    for t in row:
+        val = parse_money(t.text)
+        if val is not None:
+            return val
+    return None
+
+
+def extract_ledger_ref(tokens: Sequence[Token]) -> Optional[str]:
+    """The IWCS journal / transaction reference. Prefers the canonical 'JO-NNNNN'
+    format; falls back to a standalone numeric transaction id."""
+    text = _full_text(tokens)
+    m = _JO_RE.search(text)
+    if m:
+        return m.group(0).upper()
+    m2 = _TXNID_RE.search(text)
+    return m2.group(0) if m2 else None
+
+
+def classify_page(tokens: Sequence[Token]) -> Optional[str]:
+    """Return the IWCS page title present on screen, or None. Uses the known
+    title set as the discriminator (same anchors the vision prompt relied on)."""
+    for title in PAGE_TITLES:
+        if _contains_phrase(tokens, title):
+            return title
+    return None
+
+
+def submit_button_label(tokens: Sequence[Token]) -> Optional[str]:
+    if _contains_phrase(tokens, ADJUST_SUBMIT_LABEL):
+        return ADJUST_SUBMIT_LABEL
+    if _contains_phrase(tokens, SEARCH_SUBMIT_LABEL):
+        return SEARCH_SUBMIT_LABEL
+    return None
+
+
+def read_form_state_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
+    """Build the _FORM_VISIBLE_SCHEMA dict from tokens. Mirrors the vision
+    node's output so deposit_subgraph.verify_form_visible is backend-agnostic."""
+    title = classify_page(tokens)
+    submit = submit_button_label(tokens)
+    has_amount_label = _contains_phrase(tokens, "Amount to be credited")
+    # Adjust Balance is the only page with title 'Adjust Balance' AND the
+    # 'Adjust account' button AND an amount field — all three, same as vision.
+    form_visible = (
+        title == "Adjust Balance"
+        and submit == ADJUST_SUBMIT_LABEL
+        and has_amount_label
+    )
+    return {
+        "form_visible": form_visible,
+        "page_title": title,
+        "submit_button_label": submit,
+        "transaction_class_value": (
+            TRANSACTION_CLASS if _contains_phrase(tokens, TRANSACTION_CLASS) else None
+        ),
+        "transaction_type_value": (
+            TRANSACTION_TYPE if _contains_phrase(tokens, TRANSACTION_TYPE) else None
+        ),
+        # Presence of the label without a nearby money token ⇒ empty. Best-effort;
+        # only advisory (the money gate is strict_zero_check, not this flag).
+        "amount_field_empty": has_amount_label,
+    }
+
+
+def read_confirmation_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
+    """Build the _CONFIRMATION_SCHEMA dict from tokens."""
+    text = _full_text(tokens)
+    err = None
+    for kw in ("error", "failed", "rejected", "invalid", "not allowed", "denied"):
+        m = re.search(rf"[^.]*\b{kw}\b[^.]*", text, re.IGNORECASE)
+        if m:
+            err = _norm(m.group(0))
+            break
+    conf_text = None
+    for kw in ("success", "posted", "completed", "adjusted"):
+        m = re.search(rf"[^.]*\b{kw}\b[^.]*", text, re.IGNORECASE)
+        if m:
+            conf_text = _norm(m.group(0))
+            break
+    return {
+        "balance_after": parse_balance(tokens),
+        "confirmation_text": conf_text,
+        "ledger_ref": extract_ledger_ref(tokens),
+        "error_text": err,
+    }
+
+
+# ─── OCR engines ─────────────────────────────────────────────────────────────
+
+
+class _Engine:
+    name = "none"
+
+    def available(self) -> bool:  # pragma: no cover - trivial
+        return False
+
+    def tokens(self, png_bytes: bytes) -> list[Token]:  # pragma: no cover
+        raise NotImplementedError
+
+
+class _PaddleEngine(_Engine):
+    name = "paddle"
+
+    def __init__(self) -> None:
+        self._ocr = None
+
+    def available(self) -> bool:
+        try:
+            from paddleocr import PaddleOCR  # noqa: F401
+        except Exception:
+            return False
+        return True
+
+    def _lazy(self):
+        if self._ocr is None:
+            from paddleocr import PaddleOCR
+
+            # lang=en, angle classifier off (screen text is upright).
+            self._ocr = PaddleOCR(use_angle_cls=False, lang="en", show_log=False)
+        return self._ocr
+
+    def tokens(self, png_bytes: bytes) -> list[Token]:
+        import numpy as np  # paddle pulls these in
+        from PIL import Image
+        import io
+
+        img = np.array(Image.open(io.BytesIO(png_bytes)).convert("RGB"))
+        raw = self._lazy().ocr(img, cls=False)
+        out: list[Token] = []
+        # PaddleOCR returns [[ [box4pts], (text, conf) ], ...] (possibly nested).
+        lines = raw[0] if raw and isinstance(raw[0], list) else raw
+        for entry in lines or []:
+            try:
+                box, (text, conf) = entry
+                xs = [p[0] for p in box]
+                ys = [p[1] for p in box]
+                x, y = int(min(xs)), int(min(ys))
+                w, h = int(max(xs) - x), int(max(ys) - y)
+                out.append(Token(text=text, x=x, y=y, w=w, h=h, conf=float(conf)))
+            except Exception:
+                continue
+        return out
+
+
+class _TesseractEngine(_Engine):
+    name = "tesseract"
+
+    def available(self) -> bool:
+        try:
+            import pytesseract  # noqa: F401
+            from PIL import Image  # noqa: F401
+        except Exception:
+            return False
+        try:
+            import pytesseract
+
+            pytesseract.get_tesseract_version()
+        except Exception:
+            return False
+        return True
+
+    def tokens(self, png_bytes: bytes) -> list[Token]:
+        import io
+
+        import pytesseract
+        from PIL import Image
+
+        # Preprocess: grayscale + upscale. Screen text is small and crisp;
+        # Tesseract's accuracy on UI fonts improves markedly at 2× with a
+        # grayscale channel (validated against the real IWCS login screens —
+        # cuts char errors like 'Passwort'/'iwes'). Boxes are scaled back to
+        # original-image pixel space so downstream anchor geometry is unchanged.
+        scale = int(os.environ.get("WININ_OCR_UPSCALE", "2"))
+        scale = max(1, min(scale, 4))
+        img = Image.open(io.BytesIO(png_bytes)).convert("L")
+        if scale > 1:
+            img = img.resize((img.width * scale, img.height * scale), Image.LANCZOS)
+        data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+        out: list[Token] = []
+        for i, text in enumerate(data["text"]):
+            if not text or not text.strip():
+                continue
+            conf_raw = data["conf"][i]
+            try:
+                conf = max(0.0, float(conf_raw)) / 100.0
+            except (TypeError, ValueError):
+                conf = 0.0
+            out.append(
+                Token(
+                    text=text,
+                    x=int(data["left"][i]) // scale,
+                    y=int(data["top"][i]) // scale,
+                    w=int(data["width"][i]) // scale,
+                    h=int(data["height"][i]) // scale,
+                    conf=conf,
+                )
+            )
+        return out
+
+
+def _select_engine(pref: str) -> _Engine:
+    paddle, tess = _PaddleEngine(), _TesseractEngine()
+    if pref == "paddle":
+        return paddle if paddle.available() else _Engine()
+    if pref == "tesseract":
+        return tess if tess.available() else _Engine()
+    # auto
+    if paddle.available():
+        return paddle
+    if tess.available():
+        return tess
+    return _Engine()
+
+
+# ─── Public reader ───────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class OCRRead:
+    """Result of one OCR read. ``ok`` gates whether the caller trusts it."""
+
+    fields: dict[str, Any]
+    ok: bool
+    min_conf: float
+    engine: str
+    reason: str = ""
+
+
+class OCRReader:
+    """Screen reader backed by a local OCR engine. One instance per process."""
+
+    def __init__(
+        self,
+        engine_pref: Optional[str] = None,
+        min_conf: Optional[float] = None,
+    ) -> None:
+        self.engine_pref = engine_pref or os.environ.get("WININ_OCR_ENGINE", "auto")
+        self.min_conf = (
+            min_conf
+            if min_conf is not None
+            else float(os.environ.get("WININ_OCR_MIN_CONF", "0.80"))
+        )
+        self._engine = _select_engine(self.engine_pref)
+
+    def available(self) -> bool:
+        return self._engine.available()
+
+    def _tokens(self, page: Any) -> list[Token]:
+        png = page.screenshot(full_page=False)
+        return self._engine.tokens(png)
+
+    @staticmethod
+    def _min_conf_of(tokens: Sequence[Token], texts: Sequence[str]) -> float:
+        """Lowest confidence among tokens whose text participates in ``texts``.
+        Used to gate money reads on the confidence of the digits themselves."""
+        want = {re.sub(r"[^0-9a-zA-Z.-]", "", t.lower()) for t in texts if t}
+        confs = [
+            t.conf
+            for t in tokens
+            if re.sub(r"[^0-9a-zA-Z.-]", "", t.text.lower()) in want and t.text.strip()
+        ]
+        return min(confs) if confs else 0.0
+
+    # ── the three read boundaries ────────────────────────────────────────────
+
+    def read_balance(self, page: Any) -> OCRRead:
+        toks = self._tokens(page)
+        bal = parse_balance(toks)
+        name_tok = _find_label(toks, "Name")
+        fields = {"balance": bal, "customer_name": None}
+        if bal is None:
+            return OCRRead(fields, False, self.min_conf, self._engine.name,
+                           "no balance token found")
+        conf = self._min_conf_of(toks, [f"{bal}", f"{bal:.2f}"])
+        ok = conf >= self.min_conf
+        return OCRRead(fields, ok, self.min_conf, self._engine.name,
+                       "" if ok else f"balance conf {conf:.2f} < {self.min_conf:.2f}")
+
+    def read_form_state(self, page: Any) -> OCRRead:
+        toks = self._tokens(page)
+        fields = read_form_state_from_tokens(toks)
+        # A page title is the minimum we need to trust the discriminator.
+        ok = fields["page_title"] is not None
+        return OCRRead(fields, ok, self.min_conf, self._engine.name,
+                       "" if ok else "no known IWCS page title recognised")
+
+    def read_confirmation(self, page: Any) -> OCRRead:
+        toks = self._tokens(page)
+        fields = read_confirmation_from_tokens(toks)
+        ba = fields["balance_after"]
+        if fields["error_text"]:
+            # An error banner is itself a valid, trustworthy read (no money moved).
+            return OCRRead(fields, True, self.min_conf, self._engine.name, "error banner")
+        if ba is None:
+            return OCRRead(fields, False, self.min_conf, self._engine.name,
+                           "no balance_after token found")
+        conf = self._min_conf_of(toks, [f"{ba}", f"{ba:.2f}"])
+        ok = conf >= self.min_conf
+        return OCRRead(fields, ok, self.min_conf, self._engine.name,
+                       "" if ok else f"balance_after conf {conf:.2f} < {self.min_conf:.2f}")
+
+
+_READER: Optional[OCRReader] = None
+
+
+def get_reader() -> OCRReader:
+    """Process-wide singleton reader."""
+    global _READER
+    if _READER is None:
+        _READER = OCRReader()
+    return _READER

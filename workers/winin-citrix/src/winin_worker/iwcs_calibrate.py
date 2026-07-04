@@ -61,6 +61,52 @@ REQUIRED_KEYS = [
     "adjust_account_button",
 ]
 
+# Selection RECTANGLES for the deterministic clipboard read backend
+# (rpa_read.py). Each is [x1,y1,x2,y2] drag-select bounds around the *value*
+# text so a Ctrl+C copies exactly that value via Citrix clipboard redirection.
+# Optional per read — an uncalibrated region makes that read fail closed rather
+# than guess. Keep in sync with rpa_read.REGION_KEYS.
+REGION_KEYS = [
+    "balance_region",
+    "customer_name_region",
+    "page_title_region",
+    "submit_button_region",
+    "tx_class_value_region",
+    "tx_type_value_region",
+    "balance_after_region",
+    "confirmation_region",
+    "ledger_ref_region",
+    "error_region",
+]
+
+_REGION_DESCRIPTIONS = {
+    "balance_region": "the trading-balance VALUE on the customer banner (tight box around just the number).",
+    "customer_name_region": "the customer's full name text on the banner.",
+    "page_title_region": "the orange page-heading text below the sub-nav (e.g. 'Adjust Balance').",
+    "submit_button_region": "the primary submit button's label text (e.g. 'Adjust account').",
+    "tx_class_value_region": "the Transaction class dropdown's currently-selected VALUE text.",
+    "tx_type_value_region": "the Transaction type dropdown's currently-selected VALUE text.",
+    "balance_after_region": "the trading-balance VALUE after a submit (same place as balance_region on this layout — return the same box if unchanged).",
+    "confirmation_region": "the success/confirmation banner text area (return x1=y1=x2=y2=-1 if no such banner exists on this layout).",
+    "ledger_ref_region": "the journal/transaction reference text (e.g. 'JO-86021') on the post-submit view; -1s if not shown on this layout.",
+    "error_region": "the red error-banner text area; -1s if not present on this layout.",
+}
+
+
+def _region_schema_entry(desc: str) -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "x1": {"type": "integer"}, "y1": {"type": "integer"},
+            "x2": {"type": "integer"}, "y2": {"type": "integer"},
+        },
+        "required": ["x1", "y1", "x2", "y2"],
+        "description": (
+            f"Drag-select rectangle (top-left x1,y1 → bottom-right x2,y2) around "
+            f"{desc} Return x1=y1=x2=y2=-1 if this element is absent on this IWCS variant."
+        ),
+    }
+
 
 _CALIBRATION_SCHEMA = {
     "type": "object",
@@ -118,6 +164,14 @@ _CALIBRATION_SCHEMA = {
     "additionalProperties": False,
 }
 
+# Fold the read-region rectangles into the calibration schema so a single live
+# calibration pass emits both click points and select rectangles.
+for _rk in REGION_KEYS:
+    _CALIBRATION_SCHEMA["properties"][_rk] = _region_schema_entry(
+        _REGION_DESCRIPTIONS[_rk]
+    )
+_CALIBRATION_SCHEMA["required"] = REQUIRED_KEYS + REGION_KEYS
+
 
 def _calibration_goal() -> str:
     return (
@@ -139,9 +193,18 @@ def _calibration_goal() -> str:
         "Transaction class / type dropdowns, Amount input, Reason input, "
         "External reference input (if present), and the Adjust account "
         "button. Cancel out of the form after.\n\n"
-        "Return the dict in done() with one (x, y) pair per element. If "
-        "an element is not visible on this IWCS variant (e.g. External "
-        "reference field is absent), return (x=-1, y=-1) for that key."
+        "Return the dict in done() with one (x, y) pair per clickable element. "
+        "If an element is not visible on this IWCS variant (e.g. External "
+        "reference field is absent), return (x=-1, y=-1) for that key.\n\n"
+        "ADDITIONALLY, for the deterministic clipboard read backend, return a "
+        "drag-select RECTANGLE (x1,y1 top-left → x2,y2 bottom-right) tightly "
+        "bounding the TEXT VALUE for each *_region key (balance value, customer "
+        "name, page title, submit-button label, dropdown selected values, "
+        "post-submit balance, confirmation banner, ledger reference, error "
+        "banner). The rectangle is what a mouse would drag over to highlight "
+        "exactly that text so Ctrl+C copies it. Keep the box tight around the "
+        "value only (avoid neighbouring labels). For any region whose element "
+        "is absent on this layout, return x1=y1=x2=y2=-1."
     )
 
 
@@ -169,21 +232,42 @@ def calibrate(output_path: Path = COORDS_PATH) -> dict[str, tuple[int, int]]:
         initial_screenshot=True,
     )
 
-    # Normalise + persist.
+    # Normalise + persist. Point coords (2-tuple) + read regions (4-tuple) share
+    # one JSON so deposit_subgraph (clicks) and rpa_read (clipboard reads) both
+    # load from it.
     coords: dict[str, tuple[int, int]] = {}
     for key in REQUIRED_KEYS:
         entry = result.result.get(key) or {}
         coords[key] = (int(entry.get("x", -1)), int(entry.get("y", -1)))
 
+    regions: dict[str, tuple[int, int, int, int]] = {}
+    for key in REGION_KEYS:
+        entry = result.result.get(key) or {}
+        rect = (
+            int(entry.get("x1", -1)), int(entry.get("y1", -1)),
+            int(entry.get("x2", -1)), int(entry.get("y2", -1)),
+        )
+        # Only persist rectangles that were actually found (all coords ≥ 0 and
+        # non-degenerate). A skipped region is simply absent → its read fails
+        # closed rather than selecting a bogus box.
+        if all(v >= 0 for v in rect) and rect[2] > rect[0] and rect[3] > rect[1]:
+            regions[key] = rect
+
+    payload: dict[str, list[int]] = {k: list(v) for k, v in coords.items()}
+    payload.update({k: list(v) for k, v in regions.items()})
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(
-        {k: list(v) for k, v in coords.items()},
-        indent=2,
-    ))
+    output_path.write_text(json.dumps(payload, indent=2))
     print(f"[calibrate] wrote {output_path}")
     for k, (x, y) in coords.items():
         marker = "  " if (x > 0 and y > 0) else " ⚠ "
         print(f"{marker}{k:30s} = ({x:4d}, {y:4d})")
+    print("[calibrate] read regions (deterministic clipboard backend):")
+    for k in REGION_KEYS:
+        if k in regions:
+            print(f"   {k:26s} = {regions[k]}")
+        else:
+            print(f" ⚠ {k:26s} = (not found / skipped — read fails closed)")
     return coords
 
 

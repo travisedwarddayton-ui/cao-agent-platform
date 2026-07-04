@@ -34,6 +34,20 @@ dev = [
     "httpx>=0.27",    # FastAPI TestClient backend; mock StoreFront uses it too
     "flask>=3",       # legacy: mock StoreFront under tests/mock/
 ]
+# RPA read-backend (ocr_read.py) — replaces the Claude-vision read boundaries
+# in deposit_subgraph.py with local OCR. Light default: Tesseract.
+ocr = [
+    "pytesseract>=0.3.10",
+    "pillow>=10",
+]
+# Heavier, higher-accuracy engine for UI fonts. Preferred by ocr_read when
+# present (WININ_OCR_ENGINE=auto). Larger install (paddle wheels).
+ocr-paddle = [
+    "paddleocr>=2.7",
+    "paddlepaddle>=2.6",
+    "numpy>=1.24",
+    "pillow>=10",
+]
 
 [project.scripts]
 winin-worker = "winin_worker.main:main"

@@ -336,6 +336,113 @@ def _read_with_vision(page: XvfbPage, goal: str, schema: dict, max_steps: int) -
     return result.result
 
 
+# ─── Read backend dispatch ───────────────────────────────────────────────────
+#
+# WININ_READ_BACKEND selects how the three read-boundaries below obtain screen
+# values. Production is DETERMINISTIC RPA — no pixel reading at runtime:
+#   • "rpa_clipboard" — PRODUCTION. Deterministic select-text + Ctrl+C, read via
+#                       Citrix clipboard redirection (rpa_read.py). Fails CLOSED
+#                       (clean error node) when a required region isn't
+#                       calibrated or the copy didn't land — never fabricates.
+#   • "rpa+vision"    — RPA first; fall back to the vision agent only when the
+#                       deterministic read can't produce a value. Opt-in only.
+#   • "ocr"           — TEST/verification ONLY. Local OCR pixel read. Never the
+#                       prod path (it reads pixels); used by the calibration
+#                       harness to check a coordinate/region set. Fails closed.
+#   • "ocr+vision"    — TEST: OCR first, vision fallback.
+#   • "vision"        — legacy: always the Claude vision agent.
+# Everything stays behind the same schema, so the nodes are backend-agnostic.
+
+import os as _os
+
+_READ_BACKEND = _os.environ.get("WININ_READ_BACKEND", "rpa_clipboard").strip().lower()
+
+
+def _rpa_try(page: XvfbPage, kind: str) -> tuple[Optional[dict], str]:
+    """Attempt a deterministic clipboard read (PRODUCTION path). Returns
+    (fields, "") on a trusted read, or (None, reason) when regions aren't
+    calibrated / the copy didn't land. Never raises for a read miss — the caller
+    decides fallback vs fail-closed. This is NOT a pixel read: it copies IWCS's
+    own rendered text via Citrix clipboard redirection."""
+    try:
+        from .rpa_read import get_reader
+    except Exception as err:  # module import problem — treat as unavailable
+        return None, f"rpa_read import failed: {err}"
+    reader = get_reader()
+    if not reader.available():
+        return None, "rpa_clipboard unavailable (xdotool/xclip missing or regions uncalibrated)"
+    if kind == "balance":
+        r = reader.read_balance(page)
+    elif kind == "form":
+        r = reader.read_form_state(page)
+    elif kind == "confirmation":
+        r = reader.read_confirmation(page)
+    else:  # pragma: no cover - programming error
+        return None, f"unknown read kind {kind!r}"
+    log.info("rpa[%s] ok=%s reason=%s fields=%s", kind, r.ok, r.reason, r.fields)
+    return (r.fields, "") if r.ok else (None, r.reason or "read not trusted")
+
+
+def _ocr_try(page: XvfbPage, kind: str) -> tuple[Optional[dict], str]:
+    """Attempt a local-OCR read — TEST/verification ONLY (pixel read). Returns
+    (fields, "") on a confident read, or (None, reason). Never on the prod path;
+    kept so the calibration harness can cross-check the deterministic reader."""
+    try:
+        from .ocr_read import get_reader
+    except Exception as err:  # module import problem — treat as unavailable
+        return None, f"ocr_read import failed: {err}"
+    reader = get_reader()
+    if not reader.available():
+        return None, f"no OCR engine available (pref={reader.engine_pref})"
+    if kind == "balance":
+        r = reader.read_balance(page)
+    elif kind == "form":
+        r = reader.read_form_state(page)
+    elif kind == "confirmation":
+        r = reader.read_confirmation(page)
+    else:  # pragma: no cover - programming error
+        return None, f"unknown read kind {kind!r}"
+    log.info("ocr[%s] engine=%s ok=%s reason=%s fields=%s",
+             kind, r.engine, r.ok, r.reason, r.fields)
+    return (r.fields, "") if r.ok else (None, r.reason or "low confidence")
+
+
+def _read(page: XvfbPage, kind: str, *, goal: str, schema: dict, max_steps: int) -> dict:
+    """Backend-agnostic screen read. Honors WININ_READ_BACKEND.
+
+    Production default ``rpa_clipboard`` is deterministic and fails closed: if
+    the deterministic read can't produce a trusted value it raises rather than
+    silently reaching for an external API or guessing a number."""
+    # PRODUCTION: deterministic RPA clipboard read.
+    if _READ_BACKEND in ("rpa_clipboard", "rpa", "rpa+vision"):
+        fields, reason = _rpa_try(page, kind)
+        if fields is not None:
+            return fields
+        if _READ_BACKEND != "rpa+vision":
+            # Strict prod: refuse rather than pixel-read or call an external API.
+            raise VisionAgentError(
+                f"deterministic RPA read {kind!r} failed ({reason}); "
+                f"WININ_READ_BACKEND={_READ_BACKEND} forbids fallback — failing closed."
+            )
+        log.info("rpa[%s] falling back to vision agent: %s", kind, reason)
+        return _read_with_vision(page, goal=goal, schema=schema, max_steps=max_steps)
+
+    # TEST-ONLY backends: OCR pixel read (never production).
+    if _READ_BACKEND in ("ocr", "ocr+vision"):
+        fields, reason = _ocr_try(page, kind)
+        if fields is not None:
+            return fields
+        if _READ_BACKEND == "ocr":
+            # Strict OCR test: refuse rather than call an external API or guess.
+            raise VisionAgentError(
+                f"OCR read {kind!r} failed ({reason}); WININ_READ_BACKEND=ocr "
+                f"forbids vision fallback — failing closed."
+            )
+        log.info("ocr[%s] falling back to vision agent: %s", kind, reason)
+
+    return _read_with_vision(page, goal=goal, schema=schema, max_steps=max_steps)
+
+
 # ─── Nodes ──────────────────────────────────────────────────────────────────
 
 
@@ -364,8 +471,9 @@ def read_balance_before(state: DepositState) -> DepositState:
       (b) the deposit subgraph is a hermetic unit — it reads what it sees.
     """
     try:
-        out = _read_with_vision(
+        out = _read(
             state["page"],
+            "balance",
             goal=(
                 f"On the IWCS Customer details page for phone {state['phone']}, "
                 f"find the trading balance shown on the customer banner near "
@@ -429,8 +537,9 @@ def verify_form_visible(state: DepositState) -> DepositState:
     if state.get("error"):
         return state
     try:
-        out = _read_with_vision(
+        out = _read(
             state["page"],
+            "form",
             goal=(
                 "Look at the IWCS canvas. We just clicked Wallet > Adjust "
                 "balance and expect the Adjust Balance form to be rendered.\n\n"
@@ -596,8 +705,9 @@ def read_confirmation(state: DepositState) -> DepositState:
         # Submit didn't happen — no confirmation to read. Skip.
         return state
     try:
-        out = _read_with_vision(
+        out = _read(
             state["page"],
+            "confirmation",
             goal=(
                 "After clicking the 'Adjust account' button on the IWCS "
                 "Adjust Balance form, the canvas should now show either:\n"
