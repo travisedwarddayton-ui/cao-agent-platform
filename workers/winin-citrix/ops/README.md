@@ -5,7 +5,19 @@ the app host (`10.101.114.34:8080/iwcs/`) is reachable **only** through the
 Citrix HDX session, never routed directly over the VPN. Everything here operates
 IWCS *through the rendered UI* (authorized RPA) — no host code-exec, no API bypass.
 
-## The chain (`reach_and_login.sh`)
+## LangGraph-driven (hard requirement)
+
+All RPA is LangGraph-driven, and reaching the console is itself RPA. The access
+chain is a deterministic `StateGraph` — `winin_worker.access_subgraph` — with
+fail-closed gates at every step; `ops/run_iwcs.py` builds the production
+effectors (`SubprocessAccessOps`) and runs it, guaranteeing teardown via
+try/finally. `reach_and_login.sh` is now a thin wrapper around `run_iwcs.py`.
+The end-to-end graph `winin_worker.iwcs_graph` composes
+**access → deposit → (conditional) voucher** with teardown as the common sink.
+The Python scripts below (`diag_*.py`, `eula_accept_run.py`, `locate_fields.sh`)
+remain as the graph's *effectors*; the graph replaced the bash *orchestration*.
+
+## The chain (nodes of `access_subgraph`)
 
 Proven end-to-end 2026-07-04 (lands authenticated on the IWCS Customer Search console):
 
