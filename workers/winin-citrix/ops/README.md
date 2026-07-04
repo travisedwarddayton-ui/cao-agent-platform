@@ -17,6 +17,13 @@ The end-to-end graph `winin_worker.iwcs_graph` composes
 The Python scripts below (`diag_*.py`, `eula_accept_run.py`, `locate_fields.sh`)
 remain as the graph's *effectors*; the graph replaced the bash *orchestration*.
 
+**Live-proven 2026-07-04** (`ops/run_iwcs.py`, single VPN attempt, ~72s, exit 0):
+`session_ready=true, tunnel_up=true, ica_valid=true, rendered=true,
+eula_present=false, login_submitted=true, logged_in=true, error=null` — landed
+authenticated on `Integrated Wallet :: Customer search`
+(`/iwcs/jsps/cs/search/search.faces`) and torn down clean (openfortivpn/Xvfb/
+wfica/ppp0 all gone).
+
 ## The chain (nodes of `access_subgraph`)
 
 Proven end-to-end 2026-07-04 (lands authenticated on the IWCS Customer Search console):
