@@ -192,9 +192,9 @@ def login_and_capture_ica(
     out_path: str,
     *,
     target_url: Optional[str] = None,
-    login_timeout_ms: int = 15_000,
-    tile_timeout_ms: int = 15_000,
-    ica_timeout_ms: int = 20_000,
+    login_timeout_ms: Optional[int] = None,
+    tile_timeout_ms: Optional[int] = None,
+    ica_timeout_ms: Optional[int] = None,
 ) -> StoreFrontLoginResult:
     """Drive one StoreFront login and capture the IWCS ``.ica``.
 
@@ -202,7 +202,19 @@ def login_and_capture_ica(
     performed (no retry). ``target_url`` overrides ``cfg.target_url`` (the
     /iwcs-full-login subprocess passes a pre-built URL). Returns a structured
     result; never raises for an expected failure mode — the caller decides what
-    to do (e.g. trip a latch on ``auth_failure``)."""
+    to do (e.g. trip a latch on ``auth_failure``).
+
+    Tile/ICA waits are env-tunable — over a freshly-established FortiGate tunnel
+    the StoreFront apps grid + .ica issue can be slow (observed: tile 'still
+    loading' past 15s). None ⇒ read env (generous defaults) so a marginal tunnel
+    doesn't false-fail. These waits are non-mutating (no extra credential
+    submission), so a bigger timeout is lockout-safe."""
+    login_timeout_ms = login_timeout_ms if login_timeout_ms is not None \
+        else int(os.environ.get("WININ_SF_LOGIN_TIMEOUT_MS", "15000"))
+    tile_timeout_ms = tile_timeout_ms if tile_timeout_ms is not None \
+        else int(os.environ.get("WININ_SF_TILE_TIMEOUT_MS", "45000"))
+    ica_timeout_ms = ica_timeout_ms if ica_timeout_ms is not None \
+        else int(os.environ.get("WININ_SF_ICA_TIMEOUT_MS", "45000"))
     driver.goto(target_url or cfg.target_url)
 
     # Present the credential form only if StoreFront actually shows one. When a
@@ -367,7 +379,21 @@ class PlaywrightDriver:
             self._pw = self._browser = self._ctx = self._page = None
 
     def goto(self, url: str) -> None:
-        self._page.goto(url, wait_until="domcontentloaded", timeout=20_000)
+        # The FIRST navigation over a freshly-established FortiGate tunnel can be
+        # slow (observed: 428KB transferring but domcontentloaded not firing in
+        # 20s). This goto is PRE-AUTH — no credentials are submitted here — so it
+        # is safe to retry. Generous timeout + a few retries; both env-tunable.
+        timeout = int(os.environ.get("WININ_SF_GOTO_TIMEOUT_MS", "60000"))
+        attempts = max(1, int(os.environ.get("WININ_SF_GOTO_ATTEMPTS", "3")))
+        last_err = None
+        for i in range(attempts):
+            try:
+                self._page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+                return
+            except Exception as err:  # pre-auth navigation only — retry is lockout-safe
+                last_err = err
+                log.warning("storefront goto attempt %d/%d timed out (%s)", i + 1, attempts, err)
+        raise last_err
 
     def login_form_visible(self, timeout_ms: int) -> bool:
         from playwright.sync_api import TimeoutError as PwTimeout
