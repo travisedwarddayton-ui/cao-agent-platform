@@ -39,6 +39,7 @@ DROPPED = os.path.join(WORK, "atlas_DROPPED")
 HOLD_MAX_SECONDS = int(os.environ.get("WININ_ATLAS_HOLD_SECONDS", "28800"))
 KEEPALIVE_EVERY = int(os.environ.get("WININ_ATLAS_KEEPALIVE", "120"))  # < 300s idle-timeout
 STOREFRONT_IP = os.environ.get("WININ_STOREFRONT_IP", "10.101.116.41")
+VPN_CONF = os.environ.get("WININ_VPN_CONF", "/etc/winin-worker/vpn.conf")
 
 for m in (READY, FAIL, PARTIAL, STOP, DROPPED):
     try:
@@ -47,15 +48,38 @@ for m in (READY, FAIL, PARTIAL, STOP, DROPPED):
         pass
 
 
-def _tunnel_alive(storefront_ip: str) -> bool:
-    """True iff the ppp0 route is present AND a TCP touch to StoreFront:80
-    succeeds. The touch doubles as the keepalive — real traffic every cycle
-    resets FortiGate's idle timer so the held session isn't idle-dropped."""
+def _ppp_up() -> bool:
+    """Authoritative tunnel-interface signal: ppp0 present in the routing table."""
+    r = subprocess.run(["ip", "route"], capture_output=True, text=True)
+    return "ppp0" in (r.stdout or "")
+
+
+def _vpn_running() -> bool:
+    """openfortivpn still running. It exits on its own on a genuine gateway drop
+    (logging the SSL/read error first), so 'process alive' is a real liveness
+    signal — unlike an app-layer probe."""
+    return subprocess.run(
+        ["pgrep", "-f", "openfortivpn -c %s" % VPN_CONF],
+        capture_output=True,
+    ).returncode == 0
+
+
+def _tunnel_down() -> bool:
+    """The tunnel is DOWN only if the ppp0 interface is gone OR openfortivpn
+    exited. App-layer StoreFront reachability is deliberately NOT part of this:
+    conflating a slow/busy StoreFront with a dropped VPN tore down a healthy
+    6-minute tunnel on 2026-07-05 (a single 4s TCP-touch timeout → SIGINT).
+    Never again — the watchdog keys on the tunnel itself, not on a service
+    reachable through it."""
+    return (not _ppp_up()) or (not _vpn_running())
+
+
+def _keepalive_touch(storefront_ip: str) -> bool:
+    """Best-effort traffic to defeat FortiGate's 300s idle-timeout. Its FAILURE
+    is TOLERATED (logged, never a teardown trigger) — it is a keepalive, not a
+    liveness test."""
     try:
-        r = subprocess.run(["ip", "route"], capture_output=True, text=True)
-        if "ppp0" not in (r.stdout or ""):
-            return False
-        with socket.create_connection((storefront_ip, 80), timeout=4):
+        with socket.create_connection((storefront_ip, 80), timeout=8):
             return True
     except OSError:
         return False
@@ -116,23 +140,39 @@ def main():
             pathlib.Path(FAIL).write_text(json.dumps(summary))
             print("ATLAS_HOLD FAIL " + json.dumps(summary))
             return 1
-        # Hold the tunnel OPEN INDEFINITELY (until an explicit STOP file), with a
-        # keepalive to defeat the 300s idle-timeout and a liveness check so a
-        # server-side drop is reported — we NEVER auto-reconnect.
+        # Hold the tunnel OPEN INDEFINITELY (until an explicit STOP file). Two
+        # independent concerns, deliberately decoupled:
+        #   • keepalive: best-effort traffic every KEEPALIVE_EVERY to defeat the
+        #     300s idle-timeout. Its failure is TOLERATED — a busy StoreFront is
+        #     not a dead VPN.
+        #   • drop detection: keys ONLY on the tunnel itself (ppp0 gone OR
+        #     openfortivpn exited), requires consecutive strikes to rule out a
+        #     transient route reshuffle, and NEVER auto-reconnects.
         waited = 0
         since_ka = 0
+        down_strikes = 0
+        DOWN_STRIKES_NEEDED = 3   # ~6s of genuine interface/process absence
         while waited < HOLD_MAX_SECONDS:
             if os.path.exists(STOP):
                 print("ATLAS_HOLD STOP requested at %ds" % waited)
                 break
+            if _tunnel_down():
+                down_strikes += 1
+                if down_strikes >= DOWN_STRIKES_NEEDED:
+                    pathlib.Path(DROPPED).write_text(
+                        "tunnel genuinely down ~%ds (ppp0 interface gone or openfortivpn "
+                        "exited) — NOT auto-reconnecting" % waited)
+                    print("ATLAS_HOLD TUNNEL DOWN at %ds (interface/process gone, %d strikes) "
+                          "— teardown, no reconnect" % (waited, down_strikes))
+                    break
+            else:
+                down_strikes = 0
             if since_ka >= KEEPALIVE_EVERY:
                 since_ka = 0
-                if not _tunnel_alive(STOREFRONT_IP):
-                    pathlib.Path(DROPPED).write_text(
-                        "tunnel dropped ~%ds in (ppp0/route/TCP gone) — NOT auto-reconnecting" % waited)
-                    print("ATLAS_HOLD TUNNEL DROPPED at %ds — tearing down (no auto-reconnect)" % waited)
-                    break
-                print("ATLAS_HOLD keepalive ok at %ds" % waited)
+                ok = _keepalive_touch(STOREFRONT_IP)
+                print("ATLAS_HOLD keepalive %s at %ds (ppp0 %s)" % (
+                    "ok" if ok else "touch-failed(tolerated, NOT a drop)",
+                    waited, "up" if _ppp_up() else "DOWN"))
             time.sleep(2)
             waited += 2
             since_ka += 2
