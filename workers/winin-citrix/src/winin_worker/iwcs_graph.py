@@ -65,9 +65,12 @@ class IWCSState(TypedDict, total=False):
     coords:           dict           # flat coords (nav) — reconcile opens Balance history
     page:             Any            # XvfbPage for the app legs (live console)
 
+    ledger:           Any            # injected PostingLedger (tests); prod uses singleton
+
     # ── Sub-results (full sub-state dicts, for the caller to inspect) ──
     access_result:    dict
     search_result:    dict
+    compliance_result: dict
     deposit_result:   dict
     reconcile_result: dict
     voucher_result:   dict
@@ -75,6 +78,8 @@ class IWCSState(TypedDict, total=False):
     # ── Rolled-up markers ──
     session_ready:    bool
     customer_found:   bool
+    compliance_approved: bool
+    posting_recorded: bool
     deposit_submitted: bool
     voucher_submitted: bool
     voucher_skipped:  bool
@@ -87,7 +92,8 @@ def _sub(state: IWCSState, keys) -> dict:
     return {k: state[k] for k in keys if k in state}
 
 
-def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None, reconcile=None):
+def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
+                     reconcile=None, compliance=None):
     """Compile the end-to-end IWCS graph. Subgraphs are injectable (compiled
     LangGraph objects, or any object exposing ``.invoke(state) -> state``); when
     omitted the real ones are built lazily. langgraph is imported lazily so a
@@ -109,6 +115,9 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None, recon
     if reconcile is None:
         from .reconcile_subgraph import build_reconcile_graph
         reconcile = build_reconcile_graph()
+    if compliance is None:
+        from .compliance_subgraph import build_compliance_graph
+        compliance = build_compliance_graph()
     from .reconcile_subgraph import needs_reconcile
 
     # ── Nodes (closures over the injected subgraphs) ──
@@ -142,6 +151,24 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None, recon
             state["customer_name"] = res["customer"]
         if not state["customer_found"]:
             state["error"] = "search: " + str(res.get("error") or "customer not found")
+        return state
+
+    def run_compliance(state: IWCSState) -> IWCSState:
+        """AML / velocity PREFLIGHT (B1). Runs after the customer is matched, before the
+        money-moving deposit. A withheld approval — over a cap, a structuring pattern, or
+        an unreadable velocity history — blocks the deposit and routes to teardown. A
+        blocked deposit is a safe non-event; an un-limited money move is not."""
+        sub = _sub(state, (
+            "phone", "customer_name", "amount", "value_date", "idempotency_key",
+            "ledger",
+        ))
+        sub["customer_id"] = state.get("phone")   # phone is the stable per-customer key
+        res = dict(compliance.invoke(sub))
+        state["compliance_result"] = res
+        state["compliance_approved"] = bool(res.get("approved"))
+        if not res.get("approved"):
+            state["error"] = "compliance: " + str(
+                res.get("block_reason") or res.get("error") or "deposit not authorised")
         return state
 
     def run_deposit(state: IWCSState) -> IWCSState:
@@ -193,6 +220,41 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None, recon
                 state["error"] = f"deposit unverified; reconcile failed: {res.get('error')}"
         return state
 
+    def record_posting(state: IWCSState) -> IWCSState:
+        """POST-COMMIT LEDGER WRITE (B1 substrate). Once — and only once — a deposit's
+        effect is CONFIRMED (verified inline or recovered by reconcile), append it to the
+        durable posting ledger so future velocity checks count it and a re-run with the
+        same idempotency_key is de-duplicable. Idempotent (INSERT-OR-IGNORE on the key)
+        and NON-FATAL: money already moved, so a record failure is logged loudly but must
+        not mask the committed deposit."""
+        state.setdefault("posting_recorded", False)
+        dep = state.get("deposit_result", {})
+        confirmed = bool(dep.get("effect_verified")) and bool(dep.get("submitted"))
+        key = (state.get("idempotency_key") or "").strip()
+        cid = state.get("phone") or state.get("customer_name")
+        if not (confirmed and key and cid):
+            return state
+        try:
+            from .posting_ledger import LedgerEntry, now_epoch
+            ledger = state.get("ledger")
+            if ledger is None:
+                from .posting_ledger import get_ledger
+                ledger = get_ledger()
+            entry = LedgerEntry.make(
+                idempotency_key=key, customer_id=str(cid),
+                customer_name=state.get("customer_name"),
+                amount=state.get("amount"), ts=now_epoch(),
+                value_date=dep.get("value_date") or state.get("value_date"),
+                ledger_ref=dep.get("ledger_ref"),
+            )
+            newly = ledger.record(entry)
+            state["posting_recorded"] = True
+            log.info("posting recorded (new=%s) key=%s amount=%s ref=%s",
+                     newly, key, state.get("amount"), dep.get("ledger_ref"))
+        except Exception as err:   # post-commit: cannot un-move money — log, don't mask
+            log.error("posting_ledger write FAILED (deposit stands): %s", err)
+        return state
+
     def run_voucher(state: IWCSState) -> IWCSState:
         dep = state.get("deposit_result", {})
         sub = _sub(state, (
@@ -227,8 +289,12 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None, recon
         return "run_search" if state.get("session_ready") and not state.get("error") else "teardown"
 
     def after_search(state: IWCSState) -> str:
-        # Only run the deposit once the customer is found AND name-matched.
-        return "run_deposit" if state.get("customer_found") and not state.get("error") else "teardown"
+        # Only run the AML preflight once the customer is found AND name-matched.
+        return "run_compliance" if state.get("customer_found") and not state.get("error") else "teardown"
+
+    def after_compliance(state: IWCSState) -> str:
+        # Only run the money-moving deposit once compliance APPROVED it.
+        return "run_deposit" if state.get("compliance_approved") and not state.get("error") else "teardown"
 
     def after_deposit(state: IWCSState) -> str:
         # Run the voucher ONLY on a posted deposit that is a first deposit.
@@ -239,19 +305,25 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None, recon
     b = StateGraph(IWCSState)
     b.add_node("run_access", run_access)
     b.add_node("run_search", run_search)
+    b.add_node("run_compliance", run_compliance)
     b.add_node("run_deposit", run_deposit)
     b.add_node("run_reconcile", run_reconcile)
+    b.add_node("record_posting", record_posting)
     b.add_node("run_voucher", run_voucher)
     b.add_node("teardown", teardown)
 
     b.set_entry_point("run_access")
     b.add_conditional_edges("run_access", after_access,
                             {"run_search": "run_search", "teardown": "teardown"})
+    # Search → AML/velocity preflight → (approved?) deposit.
     b.add_conditional_edges("run_search", after_search,
+                            {"run_compliance": "run_compliance", "teardown": "teardown"})
+    b.add_conditional_edges("run_compliance", after_compliance,
                             {"run_deposit": "run_deposit", "teardown": "teardown"})
-    # Deposit → reconcile (no-op unless the effect was unverified) → voucher gate.
+    # Deposit → reconcile (no-op unless unverified) → record posting → voucher gate.
     b.add_edge("run_deposit", "run_reconcile")
-    b.add_conditional_edges("run_reconcile", after_deposit,
+    b.add_edge("run_reconcile", "record_posting")
+    b.add_conditional_edges("record_posting", after_deposit,
                             {"run_voucher": "run_voucher", "teardown": "teardown"})
     b.add_edge("run_voucher", "teardown")
     b.add_edge("teardown", END)

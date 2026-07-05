@@ -15,6 +15,10 @@ if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
 from winin_worker.iwcs_graph import build_iwcs_graph  # noqa: E402
+from winin_worker.posting_ledger import (  # noqa: E402
+    InMemoryPostingLedger,
+    LedgerEntry,
+)
 
 
 class FakeGraph:
@@ -47,6 +51,9 @@ def _state(**over):
         "iwcs_username": "u", "iwcs_password": "p", "ica_path": "/tmp/x.ica",
         "phone": "5551234567", "customer_name": "Ada L", "amount": 130.0,
         "is_first_deposit": True, "idempotency_key": "k1",
+        # Inject a throwaway ledger so the (real, lazily-built) compliance preflight and
+        # record_posting never touch the durable singleton — keeps the suite hermetic.
+        "ledger": InMemoryPostingLedger(),
     }
     s.update(over)
     return s
@@ -213,3 +220,72 @@ def test_clean_deposit_skips_reconcile():
     assert reconcile.calls == 0
     assert out["deposit_result"]["ledger_ref"] == "L1"
     assert out["voucher_submitted"] is True
+
+
+# ─── B1: AML / velocity preflight + posting-ledger record ──────────────────────
+
+
+def test_compliance_over_cap_blocks_deposit():
+    """A deposit over the per-transaction cap is withheld by the preflight — the
+    money-moving deposit leg and the voucher NEVER run, and the session tears down."""
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "L1"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search).invoke(_state(amount=3000.0))
+    assert out["compliance_approved"] is False
+    assert "compliance" in (out.get("error") or "")
+    assert deposit.calls == 0 and voucher.calls == 0     # never reached the money leg
+    assert out["torn_down"] is True
+
+
+def test_verified_deposit_records_posting():
+    """A confirmed deposit is appended to the durable ledger (idempotency_key → row),
+    so future velocity checks count it and a re-run is de-duplicable."""
+    ledger = InMemoryPostingLedger()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "JO-7",
+                         "effect_verified": True, "value_date": "07/05/2026"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search).invoke(
+        _state(ledger=ledger, idempotency_key="req-xyz"))
+    assert out["compliance_approved"] is True
+    assert out["posting_recorded"] is True
+    rec = ledger.find_by_key("req-xyz")
+    assert rec is not None and rec.amount_cents == 13000 and rec.ledger_ref == "JO-7"
+
+
+def test_unverified_deposit_not_recorded():
+    """A landed-but-UNVERIFIED deposit (reconcile also failed) is NOT written as
+    committed — velocity must never count money we could not confirm moved."""
+    ledger = InMemoryPostingLedger()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "error": "effect UNVERIFIED: unreadable"})
+    reconcile = FakeGraph({"reconciled": False, "error": "history unreadable"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search, reconcile).invoke(
+        _state(ledger=ledger, idempotency_key="req-unv"))
+    assert out.get("posting_recorded") is False
+    assert ledger.find_by_key("req-unv") is None
+
+
+def test_prior_recorded_history_blocks_over_daily_total():
+    """The record→gate loop end-to-end: prior committed deposits in the ledger push the
+    running daily total over the cap, so the orchestrator's preflight blocks the next
+    deposit — proving run_compliance scopes history by the customer's phone."""
+    from winin_worker.posting_ledger import now_epoch
+    ts = now_epoch()
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="p1", customer_id="5551234567", amount=2500.0, ts=ts),
+        LedgerEntry.make(idempotency_key="p2", customer_id="5551234567", amount=2400.0, ts=ts),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "L1"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(ledger=ledger, amount=200.0, idempotency_key="k-new"))
+    assert out["compliance_approved"] is False       # 4900 prior + 200 = 5100 > 5000
+    assert "daily total" in (out.get("error") or "")
+    assert deposit.calls == 0
