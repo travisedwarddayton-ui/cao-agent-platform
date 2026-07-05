@@ -115,6 +115,13 @@ class PostingLedger(Protocol):
         row was removed. A committed row is untouched (returns False)."""
         ...
 
+    def list_pending(self, older_than: Optional[float] = None) -> list["LedgerEntry"]:
+        """Every PENDING claim (claimed but never settled — the sidecar crashed between
+        claim() and settle()), oldest first. When ``older_than`` (epoch seconds) is given,
+        only claims with ts <= older_than. Read-only enumeration for orphan reconciliation;
+        never mutates."""
+        ...
+
 
 class InMemoryPostingLedger:
     """Test fake — same semantics as SQLite, no disk. Thread-safe enough for tests."""
@@ -154,6 +161,12 @@ class InMemoryPostingLedger:
             return False
         del self._by_key[idempotency_key]
         return True
+
+    def list_pending(self, older_than=None):
+        rows = [e for e in self._by_key.values() if e.status == STATUS_PENDING]
+        if older_than is not None:
+            rows = [e for e in rows if e.ts <= older_than]
+        return sorted(rows, key=lambda e: e.ts)
 
 
 class SqlitePostingLedger:
@@ -240,6 +253,16 @@ class SqlitePostingLedger:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    def list_pending(self, older_than=None):
+        if older_than is None:
+            cur = self._conn.execute(
+                "SELECT * FROM postings WHERE status=? ORDER BY ts ASC", (STATUS_PENDING,))
+        else:
+            cur = self._conn.execute(
+                "SELECT * FROM postings WHERE status=? AND ts<=? ORDER BY ts ASC",
+                (STATUS_PENDING, older_than))
+        return [self._row_to_entry(r) for r in cur.fetchall()]
 
     @staticmethod
     def _row_to_entry(row) -> LedgerEntry:

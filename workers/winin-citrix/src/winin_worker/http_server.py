@@ -883,6 +883,49 @@ def find_deposit(
         ledger_ref=prior.ledger_ref, amount=prior.amount_cents / 100.0)
 
 
+class PendingClaim(BaseModel):
+    idempotency_key: str
+    customer_id:     str
+    amount_cents:    int
+    ts:              float
+    age_s:           float
+    severity:        str    # orphan_reconcile.FRESH | STALE
+
+
+class ListPendingResponse(BaseModel):
+    as_of:         float
+    stale_after_s: float
+    total:         int
+    stale:         int      # count with severity STALE — the reconcile work-list size
+    claims:        list[PendingClaim]
+
+
+@app.post("/list-pending", response_model=ListPendingResponse)
+def list_pending(authorization: Optional[str] = Header(default=None)) -> ListPendingResponse:
+    """Read-only enumeration of orphaned executor claims — PENDING rows where claim() ran but
+    settle() never did (sidecar crashed mid-execute, or a submitted-but-unverified deposit was
+    KEPT pending). Age-classified so a reconcile pass / operator can find claims nobody is
+    re-approving (a later same-key /deposit fail-closes on them but they otherwise accrete
+    silently). NEVER resolves them: promoting/releasing an orphan needs IWCS-side truth
+    (Balance history, VPN-gated). See orphan_reconcile.py."""
+    _check_auth(authorization)
+    from .posting_ledger import get_ledger, now_epoch
+    from . import orphan_reconcile as orph
+    stale_after = float(os.environ.get("WININ_ORPHAN_STALE_AFTER_S", orph.DEFAULT_STALE_AFTER_S))
+    now = now_epoch()
+    try:
+        rows = get_ledger().list_pending()
+    except Exception as err:
+        raise HTTPException(status_code=503, detail=f"idempotency store unreadable: {err}")
+    classified = orph.classify(rows, now, stale_after)
+    return ListPendingResponse(
+        as_of=now, stale_after_s=stale_after,
+        total=len(classified),
+        stale=sum(1 for c in classified if c["severity"] == orph.STALE),
+        claims=[PendingClaim(**c) for c in classified],
+    )
+
+
 @app.post("/voucher", response_model=VoucherResponse)
 def voucher(
     req: VoucherRequest,
