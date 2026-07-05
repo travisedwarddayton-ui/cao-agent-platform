@@ -79,6 +79,7 @@ class IWCSState(TypedDict, total=False):
     session_ready:    bool
     customer_found:   bool
     compliance_approved: bool
+    deposit_duplicate: bool
     posting_recorded: bool
     deposit_submitted: bool
     voucher_submitted: bool
@@ -151,6 +152,40 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
             state["customer_name"] = res["customer"]
         if not state["customer_found"]:
             state["error"] = "search: " + str(res.get("error") or "customer not found")
+        return state
+
+    def check_idempotency(state: IWCSState) -> IWCSState:
+        """IDEMPOTENCY GATE (B2). Before ANY money moves — and before the velocity
+        preflight, so a replay is never miscounted against its own prior entry — ask the
+        durable ledger whether this idempotency_key already committed. A hit is a SAFE
+        REPLAY: surface the prior ledger_ref and short-circuit to teardown WITHOUT
+        re-posting (no double money move; the voucher is skipped too, since a prior run
+        owns it). A store-read error FAILS CLOSED — we cannot prove non-duplicate, so we
+        do not post."""
+        state.setdefault("deposit_duplicate", False)
+        key = (state.get("idempotency_key") or "").strip()
+        if not key:
+            return state    # compliance's entry gate also enforces this; nothing to check
+        try:
+            ledger = state.get("ledger")
+            if ledger is None:
+                from .posting_ledger import get_ledger
+                ledger = get_ledger()
+            prior = ledger.find_by_key(key)
+        except Exception as err:
+            state["error"] = f"idempotency: check unavailable ({err}) — failing closed, not posting"
+            return state
+        if prior is not None:
+            state["deposit_duplicate"] = True
+            state["deposit_submitted"] = True
+            state["deposit_result"] = {
+                "submitted": True, "effect_verified": True, "duplicate": True,
+                "ledger_ref": prior.ledger_ref, "amount": prior.amount_cents / 100.0,
+                "value_date": prior.value_date,
+            }
+            log.warning("idempotency: replay of key=%s already committed as ledger_ref=%s "
+                        "— skipping deposit AND voucher (already processed)",
+                        key, prior.ledger_ref)
         return state
 
     def run_compliance(state: IWCSState) -> IWCSState:
@@ -289,8 +324,16 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
         return "run_search" if state.get("session_ready") and not state.get("error") else "teardown"
 
     def after_search(state: IWCSState) -> str:
-        # Only run the AML preflight once the customer is found AND name-matched.
-        return "run_compliance" if state.get("customer_found") and not state.get("error") else "teardown"
+        # Once the customer is found AND name-matched, check for an idempotent replay
+        # BEFORE any money-safety work.
+        return "check_idempotency" if state.get("customer_found") and not state.get("error") else "teardown"
+
+    def after_idempotency(state: IWCSState) -> str:
+        # A replay (already committed) is a safe non-event → straight to teardown, no
+        # re-post. A store error fails closed. Otherwise proceed to the AML preflight.
+        if state.get("error") or state.get("deposit_duplicate"):
+            return "teardown"
+        return "run_compliance"
 
     def after_compliance(state: IWCSState) -> str:
         # Only run the money-moving deposit once compliance APPROVED it.
@@ -305,6 +348,7 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
     b = StateGraph(IWCSState)
     b.add_node("run_access", run_access)
     b.add_node("run_search", run_search)
+    b.add_node("check_idempotency", check_idempotency)
     b.add_node("run_compliance", run_compliance)
     b.add_node("run_deposit", run_deposit)
     b.add_node("run_reconcile", run_reconcile)
@@ -315,8 +359,10 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
     b.set_entry_point("run_access")
     b.add_conditional_edges("run_access", after_access,
                             {"run_search": "run_search", "teardown": "teardown"})
-    # Search → AML/velocity preflight → (approved?) deposit.
+    # Search → idempotency replay check → AML/velocity preflight → (approved?) deposit.
     b.add_conditional_edges("run_search", after_search,
+                            {"check_idempotency": "check_idempotency", "teardown": "teardown"})
+    b.add_conditional_edges("check_idempotency", after_idempotency,
                             {"run_compliance": "run_compliance", "teardown": "teardown"})
     b.add_conditional_edges("run_compliance", after_compliance,
                             {"run_deposit": "run_deposit", "teardown": "teardown"})

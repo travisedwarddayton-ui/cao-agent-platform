@@ -289,3 +289,85 @@ def test_prior_recorded_history_blocks_over_daily_total():
     assert out["compliance_approved"] is False       # 4900 prior + 200 = 5100 > 5000
     assert "daily total" in (out.get("error") or "")
     assert deposit.calls == 0
+
+
+# ─── B2: idempotency / dedup enforcement ───────────────────────────────────────
+
+
+class BoomLedger:
+    """Ledger whose reads all fail — models a down store for fail-closed tests."""
+    def find_by_key(self, key):
+        raise RuntimeError("store offline")
+    def sum_and_count(self, *a, **k):
+        raise RuntimeError("store offline")
+    def record(self, entry):
+        raise RuntimeError("store offline")
+
+
+def test_idempotent_replay_skips_deposit_and_voucher():
+    """A request whose idempotency_key already committed is a safe replay: the ledger
+    hit short-circuits BEFORE compliance and deposit — no second money move, no second
+    voucher — surfacing the prior ledger_ref."""
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="k1", customer_id="5551234567",
+                         amount=130.0, ts=1.0, ledger_ref="JO-PRIOR"),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    compliance = FakeGraph({"approved": True})
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "SHOULD-NOT-POST"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search, compliance=compliance).invoke(
+        _state(ledger=ledger, idempotency_key="k1"))
+    assert out["deposit_duplicate"] is True
+    assert compliance.calls == 0 and deposit.calls == 0 and voucher.calls == 0
+    assert out["deposit_result"]["ledger_ref"] == "JO-PRIOR"
+    assert out["deposit_result"]["duplicate"] is True
+    assert out.get("error") is None            # a replay is success-equivalent, not an error
+    assert out["torn_down"] is True
+
+
+def test_new_key_proceeds_past_idempotency_to_deposit():
+    """A never-seen idempotency_key is not a replay → flows on to compliance + deposit."""
+    ledger = InMemoryPostingLedger()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "JO-1", "effect_verified": True})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search).invoke(
+        _state(ledger=ledger, idempotency_key="fresh"))
+    assert out.get("deposit_duplicate") is False
+    assert deposit.calls == 1 and out["deposit_submitted"] is True
+
+
+def test_idempotency_store_error_fails_closed_no_deposit():
+    """If the ledger cannot be read, we cannot prove the request isn't a replay → fail
+    closed and NEVER post."""
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "X"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search).invoke(
+        _state(ledger=BoomLedger(), idempotency_key="k1"))
+    assert "idempotency" in (out.get("error") or "")
+    assert deposit.calls == 0 and voucher.calls == 0
+    assert out["torn_down"] is True
+
+
+def test_record_then_replay_is_deduped_end_to_end():
+    """Full loop: first run commits + records; a second run with the SAME key is deduped
+    by that record — the money leg never fires twice."""
+    ledger = InMemoryPostingLedger()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    # run 1 — verified deposit records the posting
+    d1 = FakeGraph({"submitted": True, "ledger_ref": "JO-1", "effect_verified": True})
+    out1 = build_iwcs_graph(access, d1, FakeGraph({"submitted": True}), search).invoke(
+        _state(ledger=ledger, idempotency_key="once"))
+    assert out1["posting_recorded"] is True and d1.calls == 1
+    # run 2 — same key → deduped, deposit fake must NOT be invoked
+    d2 = FakeGraph({"submitted": True, "ledger_ref": "JO-2"})
+    out2 = build_iwcs_graph(access, d2, FakeGraph({}), search).invoke(
+        _state(ledger=ledger, idempotency_key="once"))
+    assert out2["deposit_duplicate"] is True and d2.calls == 0
+    assert out2["deposit_result"]["ledger_ref"] == "JO-1"
