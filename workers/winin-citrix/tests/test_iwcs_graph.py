@@ -567,3 +567,74 @@ def test_deposit_rejects_malformed_value_date_fails_closed():
         _state(idempotency_key="vd-3", value_date="2026-03-14"))    # ISO, not MM/DD/YYYY
     assert deposit.calls == 0
     assert "invalid value_date" in (out.get("error") or "")
+
+
+# ─── idempotency KEY-COLLISION guard (a hit is only a replay if it's the SAME request) ─
+
+
+def test_key_collision_different_customer_fails_closed():
+    """A committed prior entry under the same key but a DIFFERENT customer must NOT be
+    treated as a replay — that would skip a legitimate deposit. Fail closed, no post."""
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="shared", customer_id="5559999999",
+                         amount=130.0, ts=1.0, ledger_ref="JO-OTHER"),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "X"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(ledger=ledger, idempotency_key="shared"))   # this request: phone 5551234567
+    assert "collides" in (out.get("error") or "")
+    assert out.get("deposit_duplicate") is not True
+    assert out.get("deposit_recovery") is not True
+    assert deposit.calls == 0
+
+
+def test_key_collision_different_amount_fails_closed():
+    """Same key + same customer but a DIFFERENT amount ⇒ the key was reused for another
+    deposit ⇒ fail closed rather than silently returning the prior amount's ref."""
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="shared", customer_id="5551234567",
+                         amount=500.0, ts=1.0, ledger_ref="JO-500"),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "X"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(ledger=ledger, idempotency_key="shared", amount=130.0))
+    assert "collides" in (out.get("error") or "")
+    assert deposit.calls == 0
+
+
+def test_pending_intent_collision_does_not_recover_wrong_request():
+    """A PENDING intent under the same key but a different customer must NOT trigger the
+    recovery path (which would reconcile the wrong customer's money) — fail closed."""
+    from winin_worker.posting_ledger import LedgerEntry as LE, STATUS_PENDING
+    ledger = InMemoryPostingLedger([
+        LE.make(idempotency_key="shared", customer_id="5559999999", amount=130.0,
+                ts=1.0, status=STATUS_PENDING),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    reconcile = FakeGraph({"reconciled": True, "ledger_ref": "WRONG"})
+    out = build_iwcs_graph(access, FakeGraph({}), FakeGraph({}), search, reconcile).invoke(
+        _state(ledger=ledger, idempotency_key="shared"))
+    assert "collides" in (out.get("error") or "")
+    assert out.get("deposit_recovery") is not True
+    assert reconcile.calls == 0
+
+
+def test_matching_request_is_still_a_valid_replay():
+    """Guard is not over-eager: same key + same customer + same amount is a real replay."""
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="same", customer_id="5551234567",
+                         amount=130.0, ts=1.0, ledger_ref="JO-OK"),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "X"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(ledger=ledger, idempotency_key="same", amount=130.0))
+    assert out["deposit_duplicate"] is True and deposit.calls == 0
+    assert out["deposit_result"]["ledger_ref"] == "JO-OK"
+    assert out.get("error") is None

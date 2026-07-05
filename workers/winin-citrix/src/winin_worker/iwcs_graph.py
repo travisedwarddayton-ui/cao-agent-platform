@@ -180,7 +180,28 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
             return state
         if prior is None:
             return state
-        from .posting_ledger import STATUS_COMMITTED
+
+        # KEY-COLLISION GUARD. An idempotency_key identifies ONE request; a hit is only a
+        # replay if it is the SAME request. If the prior entry's customer or amount differ
+        # from THIS request, the key was reused for a different deposit — treating it as a
+        # replay would silently skip a legitimate deposit (and return a wrong ledger_ref).
+        # Never assume the key is globally unique: verify, else FAIL CLOSED.
+        from .posting_ledger import STATUS_COMMITTED, _to_cents
+        cur_cid = str(state.get("phone") or state.get("customer_name") or "")
+        try:
+            cur_cents = _to_cents(state.get("amount"))
+        except (TypeError, ValueError):
+            cur_cents = None
+        if prior.customer_id != cur_cid or cur_cents is None or prior.amount_cents != cur_cents:
+            state["error"] = (
+                f"idempotency: key={key} collides with a DIFFERENT prior request "
+                f"(prior customer={prior.customer_id!r}/{prior.amount_cents}c vs this "
+                f"{cur_cid!r}/{cur_cents}c) — failing closed, not posting"
+            )
+            log.error("idempotency: KEY COLLISION on key=%s — prior %s/%sc != this %s/%sc",
+                      key, prior.customer_id, prior.amount_cents, cur_cid, cur_cents)
+            return state
+
         if prior.status == STATUS_COMMITTED:
             # A committed prior post → SAFE REPLAY. Skip deposit AND voucher.
             state["deposit_duplicate"] = True
