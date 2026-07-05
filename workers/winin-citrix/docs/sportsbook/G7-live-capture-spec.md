@@ -26,6 +26,23 @@ rect can be self-verified against a known-good parser output — no guessing.
 (C) one rejection page (covers both error regions if the banner sits in the same spot;
 otherwise capture a deposit reject + a voucher reject).
 
+### Harness is ARMED for 4 of the 6 (2026-07-05)
+
+`region_calibration.py` now carries grounded `LIVE_REGION_SPECS` for the 4 banners whose
+anchor + parser are known from `golden_corpus` — **ledger_ref_region, confirmation_region,
+voucher_ref_region, voucher_confirmation_region**. The turnkey pass is now just:
+
+1. Drop `A-deposit-confirm.png` and `B-voucher-confirm.png` (1920×1080) into the screens dir.
+2. Re-run `python -m winin_worker.region_calibration --screens <dir>`.
+
+The SAME derive→self-verify→persist graph boxes each banner line (`mode: "line"`), reads it
+back through the production parser, and commits the rect **only if a well-formed value comes
+out** (a mis-placed box → parser returns None → fail closed). Offline, with the frames absent,
+each is reported `awaiting live capture` — armed, never fabricated. The 2 **rejection** banners
+(`error_region`, `voucher_error_region`) stay operator-supplied: their banner text was never
+observed, so per NEVER-ASSUME the operator passes `find`+`expect` at capture rather than the
+harness guessing.
+
 ## The one-pass procedure (turnkey)
 
 1. **Supervised, on a TEST account only.** This is the single sanctioned mutating pass.

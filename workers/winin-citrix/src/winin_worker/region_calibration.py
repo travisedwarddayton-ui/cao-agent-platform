@@ -49,6 +49,9 @@ from .rpa_read import (  # import-light (→ ocr_read); no anthropic/langgraph
     _norm,
     classify_submit_text,
     classify_title_text,
+    extract_error_text,
+    extract_ledger_ref_text,
+    extract_voucher_ref_text,
     match_canonical,
     parse_balance_text,
 )
@@ -176,6 +179,12 @@ def derive_region(words: list[Word], spec: dict) -> Optional[list[int]]:
     if not line:
         return None
 
+    if spec["mode"] == "line":
+        # Box the WHOLE banner line containing the anchor. The value (a journal id,
+        # a V-ref, a balance) VARIES at runtime, so we bound the line and let the
+        # production parser extract from whatever it copies — geometry is what we prove.
+        return _bbox(line)
+
     if spec["mode"] == "phrase":
         # Keep only the tokens that belong to the expected phrase (drop the
         # label/asterisk/arrow chrome), optionally bounded to the form column.
@@ -241,6 +250,31 @@ def verify_region(words: list[Word], rect: list[int], kind: str, expect: Any) ->
     elif kind == "balance":
         got = parse_balance_text(text)
         return (got is not None and abs(float(got) - float(expect)) < 0.005), text
+    elif kind == "ledger_ref":
+        # A mis-placed box copies empty/chrome → parser returns None → FAIL CLOSED.
+        # This geometry gate works for a runtime-VARYING id; if a ground-truth id is
+        # supplied (operator/cross-ref) it tightens to equality.
+        got = extract_ledger_ref_text(text)
+        return (got is not None and (not expect or str(got) == str(expect))), text
+    elif kind == "voucher_ref":
+        got = extract_voucher_ref_text(text)
+        return (got is not None and (not expect or str(got) == str(expect))), text
+    elif kind == "error":
+        # Presence gate: a real error banner copies a non-trivial string. Tightens to a
+        # substring check when the operator supplies the expected reason.
+        got = extract_error_text(text)
+        ok = bool(got) and len(got.strip()) >= 4 and (not expect or str(expect).lower() in got.lower())
+        return ok, text
+    elif kind == "confirmation":
+        # A success banner shows the new trading balance (readable → box is on target).
+        # When a ground-truth amount is supplied, cross-check it.
+        got = parse_balance_text(text)
+        if expect not in (None, ""):
+            try:
+                return (got is not None and abs(float(got) - float(expect)) < 0.005), text
+            except (TypeError, ValueError):
+                return (bool(text) and str(expect).lower() in text.lower()), text
+        return (got is not None), text
     else:
         raise ValueError(f"unknown verify kind {kind!r}")
     return (got == expect), text
@@ -287,18 +321,39 @@ REGION_SPECS: list[dict] = [
      "kind": "canonical", "expect": "No-Sweat Welcome Free-Be"},
 ]
 
-# Regions that CANNOT be derived from the read-only atlas shots — the live pass
-# (supervised dry-run) derives them from a fresh capture with this same harness.
+# ── LIVE banner regions (the load-bearing gap) ────────────────────────────────
+# These render only on a post-mutation page, so the atlas census never captured them.
+# They are calibrated with THIS SAME harness during the supervised pass: the operator
+# drops the three G7 capture frames into the screens dir (see
+# docs/sportsbook/G7-live-capture-spec.md) and re-runs the graph. Each spec's anchor +
+# parser are GROUNDED in golden_corpus (Journal posted. ID=N / Voucher created. V-N /
+# the post-balance), so a derived box is committed ONLY if the production parser reads a
+# well-formed value back out of it — a mis-placed box fails closed. `mode: "line"` boxes
+# the whole banner line because the value varies at runtime; `expect: None` = format gate
+# (tightens to equality/substring when the operator supplies a ground truth via expect).
+_LIVE_A = "A-deposit-confirm.png"   # post Adjust-account success
+_LIVE_B = "B-voucher-confirm.png"   # post voucher Save success
+# (rejection frame `C-reject.png` covers error_region / voucher_error_region, but their
+#  banner anchor text has NEVER been observed — the operator supplies find+expect at
+#  capture; we refuse to fabricate it. They stay in LIVE_ONLY below.)
+
+LIVE_REGION_SPECS: list[dict] = [
+    {"key": "ledger_ref_region",          "screen": _LIVE_A, "mode": "line",
+     "find": "journal posted",  "kind": "ledger_ref",   "expect": None},   # G10-T1
+    {"key": "confirmation_region",        "screen": _LIVE_A, "mode": "line",
+     "find": "trading balance", "kind": "confirmation",  "expect": None},
+    {"key": "voucher_ref_region",         "screen": _LIVE_B, "mode": "line",
+     "find": "voucher created", "kind": "voucher_ref",   "expect": None},
+    {"key": "voucher_confirmation_region", "screen": _LIVE_B, "mode": "line",
+     "find": "voucher created", "kind": "confirmation",  "expect": None},
+]
+
+# Residual regions the harness still CANNOT auto-verify: the two rejection banners have
+# no observed anchor/format (never captured), so the operator must supply find+expect at
+# capture time. NEVER ASSUME — we do not guess a red-banner's text.
 LIVE_ONLY = {
-    "customer_name_region": "banner full-name value is PII-redacted in the committed shots",
-    "confirmation_region":  "post-submit banner never rendered read-only",
-    "ledger_ref_region":    "post-submit 'Journal posted. ID=N' never rendered read-only",
-    "error_region":         "error banner never rendered read-only",
-    # ── voucher leg ──
-    "voucher_customer_name_region": "banner full-name value is PII-redacted",
-    "voucher_confirmation_region":  "post-Save banner never rendered read-only",
-    "voucher_ref_region":           "issued 'V-NNNNN' never rendered read-only",
-    "voucher_error_region":         "voucher error banner never rendered read-only",
+    "error_region":         "deposit rejection banner — anchor/format never observed; operator supplies find+expect at capture",
+    "voucher_error_region": "voucher rejection banner — anchor/format never observed; operator supplies find+expect at capture",
 }
 
 
@@ -338,6 +393,31 @@ def calibrate_regions(screens_dir: str | Path) -> dict[str, Any]:
         results.append({"key": "balance_after_region", "verified": True,
                         "rect": regions["balance_after_region"],
                         "reason": "= balance_region (same box after repaint)"})
+
+    # LIVE banner regions: the SAME derive+verify gate, run only when the operator has
+    # dropped the capture frame into the screens dir. Absent (the offline default) →
+    # reported as awaiting capture, never a crash; present → self-verified + committed.
+    for spec in LIVE_REGION_SPECS:
+        path = screens_dir / spec["screen"]
+        if not path.exists():
+            results.append({"key": spec["key"], "verified": False,
+                            "reason": f"awaiting live capture ({spec['screen']})", "rect": None})
+            continue
+        if spec["screen"] not in ocr_cache:
+            ocr_cache[spec["screen"]] = ocr_words(path)
+        words = ocr_cache[spec["screen"]]
+        rect = derive_region(words, spec)
+        if rect is None:
+            results.append({"key": spec["key"], "verified": False,
+                            "reason": f"anchor {spec['find']!r} not found in live capture",
+                            "rect": None})
+            continue
+        ok, read_back = verify_region(words, rect, spec["kind"], spec.get("expect"))
+        results.append({"key": spec["key"], "verified": ok, "rect": rect,
+                        "read_back": read_back, "expect": spec.get("expect"),
+                        "source": "live"})
+        if ok:
+            regions[spec["key"]] = rect
 
     return {"regions": regions, "results": results, "live_only": dict(LIVE_ONLY)}
 

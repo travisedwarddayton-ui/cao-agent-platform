@@ -26,6 +26,7 @@ pytestmark = pytest.mark.skipif(
 
 from winin_worker.region_calibration import (  # noqa: E402
     LIVE_ONLY,
+    LIVE_REGION_SPECS,
     calibrate_regions,
     ocr_words,
     _read_back,
@@ -74,14 +75,20 @@ def test_balance_after_equals_balance_box(calib):
 
 
 def test_remaining_regions_flagged_live(calib):
-    """The post-submit banners + the PII-redacted names (deposit AND voucher) are
-    correctly reported as still needing the live pass (NOT silently derived)."""
-    assert set(LIVE_ONLY) == {
-        "customer_name_region", "confirmation_region", "ledger_ref_region", "error_region",
-        "voucher_customer_name_region", "voucher_confirmation_region",
-        "voucher_ref_region", "voucher_error_region",
-    }
+    """The 4 grounded banner regions are ARMED (processed by the harness, reported as
+    awaiting the live capture when its frame is absent — NOT silently derived), and the
+    2 unobserved rejection banners stay operator-supplied. Never both live and derived."""
+    # Residual = only the rejection banners with no observed anchor (NEVER ASSUME).
+    assert set(LIVE_ONLY) == {"error_region", "voucher_error_region"}
     assert set(calib["live_only"]) & set(calib["regions"]) == set()   # never both
+
+    # Offline (no live frames present), the 4 grounded live specs are reported as
+    # awaiting capture — armed, not fabricated, not silently derived.
+    live_keys = {s["key"] for s in LIVE_REGION_SPECS}
+    awaiting = {r["key"] for r in calib["results"]
+                if r["key"] in live_keys and "awaiting live capture" in (r.get("reason") or "")}
+    assert awaiting == live_keys
+    assert live_keys & set(calib["regions"]) == set()   # not derived without the frame
 
 
 def test_production_reader_passes_with_derived_regions(calib):
