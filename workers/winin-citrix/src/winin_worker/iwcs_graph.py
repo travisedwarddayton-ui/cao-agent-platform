@@ -81,6 +81,7 @@ class IWCSState(TypedDict, total=False):
     customer_found:   bool
     compliance_approved: bool
     deposit_duplicate: bool
+    deposit_recovery: bool
     posting_recorded: bool
     remediation_enqueued: list
     deposit_submitted: bool
@@ -177,7 +178,11 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
         except Exception as err:
             state["error"] = f"idempotency: check unavailable ({err}) — failing closed, not posting"
             return state
-        if prior is not None:
+        if prior is None:
+            return state
+        from .posting_ledger import STATUS_COMMITTED
+        if prior.status == STATUS_COMMITTED:
+            # A committed prior post → SAFE REPLAY. Skip deposit AND voucher.
             state["deposit_duplicate"] = True
             state["deposit_submitted"] = True
             state["deposit_result"] = {
@@ -188,6 +193,20 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
             log.warning("idempotency: replay of key=%s already committed as ledger_ref=%s "
                         "— skipping deposit AND voucher (already processed)",
                         key, prior.ledger_ref)
+        else:
+            # A PENDING intent from a prior run that DIED before confirming (B4 recovery).
+            # Money MAY have moved. Do NOT re-post; hand to reconcile to learn the truth
+            # from Balance history. Synthesize a deposit_result so needs_reconcile fires.
+            state["deposit_recovery"] = True
+            state["deposit_submitted"] = True
+            state["value_date"] = prior.value_date or state.get("value_date")
+            state["deposit_result"] = {
+                "submitted": True, "submit_dispatched": True,
+                "error": "pending intent recovery: prior run dispatched but never confirmed",
+                "value_date": prior.value_date, "amount": prior.amount_cents / 100.0,
+            }
+            log.warning("idempotency: PENDING intent for key=%s from a prior run — routing "
+                        "to reconcile (money may have moved), NOT re-posting", key)
         return state
 
     def run_compliance(state: IWCSState) -> IWCSState:
@@ -209,6 +228,30 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
         return state
 
     def run_deposit(state: IWCSState) -> IWCSState:
+        # DURABLE PENDING INTENT (B4, cross-process crash safety). Record a PENDING
+        # posting BEFORE the money-moving leg, so a HARD process death anywhere inside
+        # the deposit (form-fill or the click itself) leaves durable evidence the NEXT
+        # run recovers via reconcile. Velocity ignores pending rows (COMMITTED only), so
+        # this never inflates limits. FAIL CLOSED if the intent cannot be written — if we
+        # cannot make the deposit recoverable, we do not move money.
+        key = (state.get("idempotency_key") or "").strip()
+        cid = state.get("phone") or state.get("customer_name")
+        if key and cid:
+            try:
+                from .posting_ledger import STATUS_PENDING, LedgerEntry, now_epoch
+                ledger = state.get("ledger")
+                if ledger is None:
+                    from .posting_ledger import get_ledger
+                    ledger = get_ledger()
+                ledger.record(LedgerEntry.make(
+                    idempotency_key=key, customer_id=str(cid),
+                    customer_name=state.get("customer_name"), amount=state.get("amount"),
+                    ts=now_epoch(), value_date=state.get("value_date"),
+                    status=STATUS_PENDING))
+            except Exception as err:
+                state["error"] = f"deposit: pending-intent write failed ({err}) — not posting"
+                return state
+
         sub = _sub(state, (
             "phone", "amount", "note", "external_ref", "idempotency_key", "page",
         ))
@@ -258,12 +301,13 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
         return state
 
     def record_posting(state: IWCSState) -> IWCSState:
-        """POST-COMMIT LEDGER WRITE (B1 substrate). Once — and only once — a deposit's
-        effect is CONFIRMED (verified inline or recovered by reconcile), append it to the
-        durable posting ledger so future velocity checks count it and a re-run with the
-        same idempotency_key is de-duplicable. Idempotent (INSERT-OR-IGNORE on the key)
-        and NON-FATAL: money already moved, so a record failure is logged loudly but must
-        not mask the committed deposit."""
+        """POST-COMMIT LEDGER WRITE (B1 substrate; B4 promote). Once — and only once — a
+        deposit's effect is CONFIRMED (verified inline or recovered by reconcile), commit
+        it in the durable ledger so future velocity checks count it and a re-run is
+        de-duplicable. run_deposit wrote a PENDING intent first, so the normal path
+        PROMOTES that row to committed; only if no pending row exists do we insert.
+        Idempotent and NON-FATAL: money already moved, so a record failure is logged
+        loudly but must not mask the committed deposit."""
         state.setdefault("posting_recorded", False)
         dep = state.get("deposit_result", {})
         confirmed = bool(dep.get("effect_verified")) and bool(dep.get("submitted"))
@@ -277,19 +321,21 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
             if ledger is None:
                 from .posting_ledger import get_ledger
                 ledger = get_ledger()
-            entry = LedgerEntry.make(
-                idempotency_key=key, customer_id=str(cid),
-                customer_name=state.get("customer_name"),
-                amount=state.get("amount"), ts=now_epoch(),
-                value_date=dep.get("value_date") or state.get("value_date"),
-                ledger_ref=dep.get("ledger_ref"),
-            )
-            newly = ledger.record(entry)
+            ref = dep.get("ledger_ref")
+            promoted = ledger.promote(key, ledger_ref=ref)   # pending intent → committed
+            if not promoted:
+                # No pending row (e.g. intent write was skipped) — insert committed.
+                ledger.record(LedgerEntry.make(
+                    idempotency_key=key, customer_id=str(cid),
+                    customer_name=state.get("customer_name"),
+                    amount=state.get("amount"), ts=now_epoch(),
+                    value_date=dep.get("value_date") or state.get("value_date"),
+                    ledger_ref=ref))
             state["posting_recorded"] = True
-            log.info("posting recorded (new=%s) key=%s amount=%s ref=%s",
-                     newly, key, state.get("amount"), dep.get("ledger_ref"))
+            log.info("posting committed (promoted=%s) key=%s amount=%s ref=%s",
+                     promoted, key, state.get("amount"), ref)
         except Exception as err:   # post-commit: cannot un-move money — log, don't mask
-            log.error("posting_ledger write FAILED (deposit stands): %s", err)
+            log.error("posting_ledger commit FAILED (deposit stands): %s", err)
         return state
 
     def run_voucher(state: IWCSState) -> IWCSState:
@@ -363,9 +409,14 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
         return "check_idempotency" if state.get("customer_found") and not state.get("error") else "teardown"
 
     def after_idempotency(state: IWCSState) -> str:
-        # A replay (already committed) is a safe non-event → straight to teardown, no
-        # re-post. A store error fails closed. Otherwise proceed to the AML preflight.
-        if state.get("error") or state.get("deposit_duplicate"):
+        # A store error fails closed. A committed replay is a safe non-event → teardown,
+        # no re-post. A PENDING intent from a dead prior run → straight to reconcile to
+        # learn if money moved (never re-post). Otherwise proceed to the AML preflight.
+        if state.get("error"):
+            return "teardown"
+        if state.get("deposit_recovery"):
+            return "run_reconcile"
+        if state.get("deposit_duplicate"):
             return "teardown"
         return "run_compliance"
 
@@ -374,8 +425,10 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
         return "run_deposit" if state.get("compliance_approved") and not state.get("error") else "teardown"
 
     def after_deposit(state: IWCSState) -> str:
-        # Run the voucher ONLY on a posted deposit that is a first deposit.
-        if state.get("deposit_submitted") and not state.get("error") and state.get("is_first_deposit"):
+        # Run the voucher ONLY on a posted first deposit — and NEVER on a crash-recovery
+        # pass (a prior run may already own the voucher; auto-issuing risks a double).
+        if (state.get("deposit_submitted") and not state.get("error")
+                and state.get("is_first_deposit") and not state.get("deposit_recovery")):
             return "run_voucher"
         return "teardown"
 
@@ -400,7 +453,9 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
     b.add_conditional_edges("run_search", after_search,
                             {"check_idempotency": "check_idempotency", "teardown": "triage_remediation"})
     b.add_conditional_edges("check_idempotency", after_idempotency,
-                            {"run_compliance": "run_compliance", "teardown": "triage_remediation"})
+                            {"run_compliance": "run_compliance",
+                             "run_reconcile": "run_reconcile",   # B4 pending-intent recovery
+                             "teardown": "triage_remediation"})
     b.add_conditional_edges("run_compliance", after_compliance,
                             {"run_deposit": "run_deposit", "teardown": "triage_remediation"})
     # Deposit → reconcile (no-op unless unverified) → record posting → voucher gate.

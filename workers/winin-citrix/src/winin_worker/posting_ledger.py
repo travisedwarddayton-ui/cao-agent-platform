@@ -103,6 +103,12 @@ class PostingLedger(Protocol):
         """(total_cents, count) of a customer's entries with ts >= since_ts."""
         ...
 
+    def promote(self, idempotency_key: str, ledger_ref: Optional[str] = None) -> bool:
+        """Promote a PENDING intent row to COMMITTED (crash-safe B4). Returns True if a
+        pending row was found and promoted, False otherwise (no pending row / already
+        committed). Sets ledger_ref when given."""
+        ...
+
 
 class InMemoryPostingLedger:
     """Test fake — same semantics as SQLite, no disk. Thread-safe enough for tests."""
@@ -125,6 +131,16 @@ class InMemoryPostingLedger:
         rows = [e for e in self._by_key.values()
                 if e.customer_id == customer_id and e.ts >= since_ts and e.status == status]
         return sum(e.amount_cents for e in rows), len(rows)
+
+    def promote(self, idempotency_key, ledger_ref=None):
+        e = self._by_key.get(idempotency_key)
+        if e is None or e.status != STATUS_PENDING:
+            return False
+        self._by_key[idempotency_key] = LedgerEntry(**{
+            **e.__dict__, "status": STATUS_COMMITTED,
+            "ledger_ref": ledger_ref if ledger_ref is not None else e.ledger_ref,
+        })
+        return True
 
 
 class SqlitePostingLedger:
@@ -192,6 +208,16 @@ class SqlitePostingLedger:
             (customer_id, since_ts, status),
         ).fetchone()
         return int(row["s"]), int(row["c"])
+
+    def promote(self, idempotency_key, ledger_ref=None):
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE postings SET status=?, ledger_ref=COALESCE(?, ledger_ref) "
+                "WHERE idempotency_key=? AND status=?",
+                (STATUS_COMMITTED, ledger_ref, idempotency_key, STATUS_PENDING),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     @staticmethod
     def _row_to_entry(row) -> LedgerEntry:

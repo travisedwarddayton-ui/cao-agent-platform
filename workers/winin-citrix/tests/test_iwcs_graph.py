@@ -259,9 +259,11 @@ def test_verified_deposit_records_posting():
     assert rec is not None and rec.amount_cents == 13000 and rec.ledger_ref == "JO-7"
 
 
-def test_unverified_deposit_not_recorded():
-    """A landed-but-UNVERIFIED deposit (reconcile also failed) is NOT written as
-    committed — velocity must never count money we could not confirm moved."""
+def test_unverified_deposit_left_pending_never_committed():
+    """A landed-but-UNVERIFIED deposit (reconcile also failed) is never COMMITTED —
+    velocity must not count money we could not confirm moved. The durable pending intent
+    (B4) remains as PENDING so the next run can recover it, but it is excluded from the
+    committed velocity sum and posting_recorded stays False."""
     ledger = InMemoryPostingLedger()
     access = FakeGraph({"session_ready": True})
     search = _found()
@@ -271,7 +273,9 @@ def test_unverified_deposit_not_recorded():
     out = build_iwcs_graph(access, deposit, voucher, search, reconcile).invoke(
         _state(ledger=ledger, idempotency_key="req-unv"))
     assert out.get("posting_recorded") is False
-    assert ledger.find_by_key("req-unv") is None
+    row = ledger.find_by_key("req-unv")
+    assert row is not None and row.status == "pending"        # recoverable, not committed
+    assert ledger.sum_and_count("5551234567", since_ts=0.0) == (0, 0)  # excluded from velocity
 
 
 def test_prior_recorded_history_blocks_over_daily_total():
@@ -438,3 +442,90 @@ def test_replay_enqueues_no_remediation():
         _state(ledger=ledger, remediation_queue=queue, idempotency_key="dup-1"))
     assert out["deposit_duplicate"] is True
     assert queue.open_items() == []
+
+
+# ─── B4: crash-safe submit — pending intent + recovery ─────────────────────────
+
+
+def test_deposit_writes_pending_intent_before_the_leg():
+    """run_deposit records a PENDING intent BEFORE invoking the deposit leg, so a hard
+    crash mid-submit is recoverable. The deposit fake here 'crashes' by returning an
+    unknown-outcome error; reconcile also fails → the row stays pending."""
+    ledger = InMemoryPostingLedger()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submit_dispatched": True,
+                         "error": "submit dispatch error (money may have moved): boom"})
+    reconcile = FakeGraph({"reconciled": False, "error": "history region live-gated"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search, reconcile).invoke(
+        _state(ledger=ledger, idempotency_key="crash-1"))
+    assert reconcile.calls == 1                       # dispatch marker triggered reconcile
+    row = ledger.find_by_key("crash-1")
+    assert row is not None and row.status == "pending"   # recoverable intent survives
+    assert "deposit_unverified" in out["remediation_enqueued"]
+
+
+def test_pending_intent_recovered_next_run_routes_to_reconcile_not_repost():
+    """A PENDING intent from a prior (dead) run is detected by check_idempotency on the
+    NEXT run and routed straight to reconcile — the deposit leg is NEVER re-invoked."""
+    from winin_worker.posting_ledger import LedgerEntry, STATUS_PENDING
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="recov-1", customer_id="5551234567",
+                         amount=130.0, ts=1.0, value_date="07/05/2026",
+                         status=STATUS_PENDING),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "SHOULD-NOT-POST"})
+    reconcile = FakeGraph({"reconciled": True, "ledger_ref": "JO-RECOVERED"})
+    compliance = FakeGraph({"approved": True})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search, reconcile,
+                           compliance=compliance).invoke(
+        _state(ledger=ledger, idempotency_key="recov-1"))
+    assert out["deposit_recovery"] is True
+    assert deposit.calls == 0 and compliance.calls == 0   # never re-posted, no re-check
+    assert reconcile.calls == 1
+    # recovered → the pending intent is promoted to committed
+    row = ledger.find_by_key("recov-1")
+    assert row.status == "committed" and row.ledger_ref == "JO-RECOVERED"
+    assert out["posting_recorded"] is True
+
+
+def test_pending_recovery_that_finds_nothing_stays_pending_and_remediates():
+    """If reconcile cannot confirm the money moved (history live-gated), recovery fails
+    closed: the intent stays PENDING and a high-severity remediation item is enqueued —
+    never a blind re-post, never a false commit."""
+    from winin_worker.posting_ledger import LedgerEntry, STATUS_PENDING
+    from winin_worker.remediation_queue import InMemoryRemediationQueue
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="recov-2", customer_id="5551234567",
+                         amount=130.0, ts=1.0, status=STATUS_PENDING),
+    ])
+    queue = InMemoryRemediationQueue()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True})
+    reconcile = FakeGraph({"reconciled": False, "error": "history region live-gated"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search, reconcile).invoke(
+        _state(ledger=ledger, remediation_queue=queue, idempotency_key="recov-2"))
+    assert deposit.calls == 0
+    assert ledger.find_by_key("recov-2").status == "pending"     # never falsely committed
+    assert [it.kind for it in queue.open_items()] == ["deposit_unverified"]
+    assert queue.open_items()[0].severity == "high"
+
+
+def test_pending_intent_write_failure_fails_closed_no_deposit():
+    """If the durable intent cannot be written, the deposit is NOT attempted (an
+    unrecoverable post is worse than a blocked one)."""
+    class NoWriteLedger(InMemoryPostingLedger):
+        def find_by_key(self, key):
+            return None                     # pass the idempotency check
+        def record(self, entry):
+            raise RuntimeError("disk full")
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "X"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(ledger=NoWriteLedger(), idempotency_key="noint-1"))
+    assert deposit.calls == 0
+    assert "pending-intent write failed" in (out.get("error") or "")

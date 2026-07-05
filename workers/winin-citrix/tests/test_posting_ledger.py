@@ -84,3 +84,29 @@ def test_sum_and_count_respects_window_and_customer(make_store):
     store.record(_entry("k4", "cust-B", 999.0, ts=now - 10))       # other customer
     total, count = store.sum_and_count("cust-A", since_ts=now - 86_400)
     assert count == 2 and total == 30000          # 100 + 200, other customer/old excluded
+
+
+# ─── B4: pending intent → promote ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("make_store", STORES)
+def test_promote_pending_to_committed(make_store):
+    from winin_worker.posting_ledger import STATUS_COMMITTED, STATUS_PENDING
+    store = make_store()
+    store.record(_entry("k-p", "cust-A", 130.0, ts=10.0, status=STATUS_PENDING))
+    # pending is excluded from the committed velocity sum
+    assert store.sum_and_count("cust-A", since_ts=0.0) == (0, 0)
+    assert store.promote("k-p", ledger_ref="JO-55") is True
+    got = store.find_by_key("k-p")
+    assert got.status == STATUS_COMMITTED and got.ledger_ref == "JO-55"
+    # now it counts toward velocity
+    assert store.sum_and_count("cust-A", since_ts=0.0) == (13000, 1)
+
+
+@pytest.mark.parametrize("make_store", STORES)
+def test_promote_is_noop_when_no_pending(make_store):
+    store = make_store()
+    assert store.promote("missing", ledger_ref="X") is False
+    store.record(_entry("k-c", "cust-A", 50.0, ts=1.0, ledger_ref="JO-1"))  # committed
+    assert store.promote("k-c", ledger_ref="JO-2") is False       # already committed
+    assert store.find_by_key("k-c").ledger_ref == "JO-1"          # unchanged

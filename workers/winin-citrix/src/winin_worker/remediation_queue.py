@@ -233,7 +233,10 @@ def classify_remediation(state: dict, ts: float) -> list[RemediationItem]:
         return []   # safe replay — a prior run owns the money-state and any follow-up
 
     dep = state.get("deposit_result") or {}
-    submitted = bool(state.get("deposit_submitted") or dep.get("submitted"))
+    # "dispatched" is the crash-safe superset of submitted: the money-moving action was
+    # begun even if we never saw it complete (a click that raised, a dead prior run).
+    submitted = bool(state.get("deposit_submitted") or dep.get("submitted")
+                     or dep.get("submit_dispatched"))
     committed = bool(dep.get("effect_verified")) and submitted
     err = str(state.get("error") or dep.get("error") or "")
 

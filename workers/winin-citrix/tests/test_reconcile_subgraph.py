@@ -155,3 +155,26 @@ def test_reconcile_recovers_ref_from_raw_journal_text():
     out = build_reconcile_graph().invoke(base_state(FakeReader(rows=[row])))
     assert out["reconciled"] is True
     assert out["ledger_ref"] == "81671"
+
+
+# ─── B4: broadened trigger — dispatch/crash/recovery outcomes ─────────────────
+
+
+def test_needs_reconcile_covers_unknown_outcome_markers():
+    # click raised — dispatched, never confirmed submitted
+    assert needs_reconcile({"submit_dispatched": True,
+                            "error": "submit dispatch error (money may have moved): x"}) is True
+    # read after the click raised
+    assert needs_reconcile({"submitted": True,
+                            "error": "read_confirmation: boom (submit may have landed)"}) is True
+    # a prior run's durable pending intent, recovered this run
+    assert needs_reconcile({"submitted": True,
+                            "error": "pending intent recovery: ..."}) is True
+
+
+def test_needs_reconcile_ignores_clean_rejection_and_never_dispatched():
+    # a decided rejection banner has none of the markers → NOT reconcile
+    assert needs_reconcile({"submitted": True, "error": "Insufficient funds"}) is False
+    # dispatched flag false and no submit → nothing happened
+    assert needs_reconcile({"submit_dispatched": False}) is False
+    assert needs_reconcile({}) is False

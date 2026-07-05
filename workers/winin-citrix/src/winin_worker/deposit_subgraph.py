@@ -111,6 +111,7 @@ class DepositState(TypedDict, total=False):
     _tx_type_value:     Optional[str]
 
     # ── Terminal markers. ──
+    submit_dispatched: Optional[bool] # set BEFORE the irreversible click — crash evidence
     submitted:       bool
     error:           Optional[str]
     effect_verified: Optional[bool]   # set True ONLY when the balance moved by the exact amount
@@ -846,11 +847,26 @@ def click_adjust_account(state: DepositState) -> DepositState:
     or the form rejected. Either way IWCS state will reflect it.
 
     No retry. Pattern B (post-condition verify) on the TS side reads back
-    the balance regardless of how this call returns."""
+    the balance regardless of how this call returns.
+
+    CRASH-SAFE (B4): ``submit_dispatched`` is set BEFORE the click, so if ``_click``
+    raises (xdotool/display error, timeout) the outcome is UNKNOWN — money MAY have
+    moved. We must NOT report that as "nothing happened": we record the dispatch, fail
+    closed with an unknown-outcome marker, and let reconcile determine the truth. (A hard
+    process death here is covered separately by the orchestrator's durable pending-intent
+    record, which the NEXT run recovers.)"""
     if state.get("error"):
         return state
     x, y = state["coords"]["adjust_account_button"]
-    _click(x, y, dwell_after=1.5)   # extra dwell — IWCS submit takes ~1s to settle
+    state["submit_dispatched"] = True    # evidence BEFORE the irreversible action
+    try:
+        _click(x, y, dwell_after=1.5)   # extra dwell — IWCS submit takes ~1s to settle
+    except Exception as err:
+        # The click may have partially dispatched. Do NOT claim nothing moved.
+        state["error"] = (
+            f"submit dispatch error (money may have moved, outcome unknown): {err}"
+        )
+        return state
     state["submitted"] = True
     return state
 

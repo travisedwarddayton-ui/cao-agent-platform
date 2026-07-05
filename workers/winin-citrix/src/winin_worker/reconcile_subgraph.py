@@ -54,19 +54,30 @@ class ReconcileError(Exception):
     """Local reconcile failure (kept import-light; node-testable without a display)."""
 
 
+# Markers our OWN code sets when a deposit's outcome is UNKNOWN (money may have moved
+# but we could not confirm it). A clean rejection banner contains none of these, so it
+# is correctly a decided non-event and does NOT reconcile.
+_UNKNOWN_OUTCOME_MARKERS = (
+    "effect UNVERIFIED",            # strict_zero_check: landed, balance unreadable
+    "submit may have landed",       # read_confirmation: read raised after the click
+    "submit dispatch error",        # click_adjust_account: the click itself raised (B4)
+    "pending intent recovery",      # orchestrator: a prior run's durable intent (B4)
+)
+
+
 def needs_reconcile(deposit_state: dict) -> bool:
-    """Predicate for the orchestrator: run reconcile when the deposit click LANDED
-    (submitted) but the transient banner left us without a confirmed ledger ref —
-    either the effect was UNVERIFIED or no ledger_ref was read. Never on a clean
-    rejection (that is a decided non-event) or an un-submitted abort."""
-    if not deposit_state.get("submitted"):
+    """Predicate for the orchestrator: run reconcile when the deposit's money-moving
+    action was DISPATCHED (the click landed, or was issued-then-unknown, or a prior run
+    left a pending intent) but we never confirmed the effect — an UNVERIFIED banner, a
+    read that failed, a click that raised, or a verified move with no ledger ref. Never
+    on a clean rejection (a decided non-event) or an action that was never dispatched."""
+    dispatched = deposit_state.get("submitted") or deposit_state.get("submit_dispatched")
+    if not dispatched:
         return False
-    err = (deposit_state.get("error") or "")
-    if "effect UNVERIFIED" in err:
-        return True
     if deposit_state.get("effect_verified") and not deposit_state.get("ledger_ref"):
         return True
-    return False
+    err = deposit_state.get("error") or ""
+    return any(m in err for m in _UNKNOWN_OUTCOME_MARKERS)
 
 
 # ─── Pure matching core (offline-testable, no I/O) ───────────────────────────

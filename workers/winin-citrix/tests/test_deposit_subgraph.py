@@ -456,3 +456,36 @@ def test_strict_zero_no_submit_stays_silent():
     out = strict_zero_check({"balance_before": 0.0, "balance_after": None, "amount": 5.0})
     assert out.get("error") is None
     assert out.get("effect_verified") is not True
+
+
+# ─── B4: crash-safe irreversible click ─────────────────────────────────────────
+
+
+def test_click_dispatch_sets_marker_before_the_click():
+    """submit_dispatched must be set BEFORE the irreversible click, so a crash leaves
+    evidence money MAY have moved. We assert the flag is already True at the instant
+    _click runs (ordering), plus a clean success sets submitted."""
+    from winin_worker.deposit_subgraph import click_adjust_account
+    st = {"coords": {"adjust_account_button": (500, 600)}}
+    flag_when_clicked = {}
+
+    def _capture(*a, **k):
+        flag_when_clicked["value"] = st.get("submit_dispatched")
+
+    with patch.object(deposit_subgraph, "_click", side_effect=_capture):
+        out = click_adjust_account(st)   # mutates st in place
+    assert flag_when_clicked["value"] is True   # already dispatched when the click fired
+    assert out["submit_dispatched"] is True and out["submitted"] is True
+
+
+def test_click_raise_marks_dispatched_and_fails_closed_not_silent():
+    """If the click raises, the node does NOT claim nothing happened: submit_dispatched
+    stays True, submitted is NOT set, and the error carries an unknown-outcome marker so
+    reconcile runs (money may have moved)."""
+    from winin_worker.deposit_subgraph import click_adjust_account
+    with patch.object(deposit_subgraph, "_click", side_effect=RuntimeError("xdotool died")):
+        out = click_adjust_account({"coords": {"adjust_account_button": (500, 600)}})
+    assert out["submit_dispatched"] is True
+    assert out.get("submitted") is not True
+    assert "submit dispatch error" in out["error"]
+    assert "money may have moved" in out["error"]
