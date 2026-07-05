@@ -1,0 +1,106 @@
+"""Vision-free read-region calibration — derive + self-verify the rpa_clipboard
+drag-select rectangles from the committed atlas screenshots (1920×1080, runtime
+resolution), then prove the PRODUCTION reader passes with them.
+
+Needs the `tesseract` binary (build/setup tool); skips cleanly without it.
+"""
+from __future__ import annotations
+
+import pathlib
+import shutil
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SRC = str(ROOT / "src")
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
+
+SCREENS = ROOT / "docs" / "sportsbook" / "atlas-screens"
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("tesseract") is None or not SCREENS.exists(),
+    reason="needs the tesseract binary + committed atlas screenshots",
+)
+
+from winin_worker.region_calibration import (  # noqa: E402
+    LIVE_ONLY,
+    calibrate_regions,
+    ocr_words,
+    _read_back,
+)
+
+
+@pytest.fixture(scope="module")
+def calib():
+    return calibrate_regions(SCREENS)
+
+
+OFFLINE_KEYS = {
+    "page_title_region", "submit_button_region", "tx_class_value_region",
+    "tx_type_value_region", "balance_region", "balance_after_region",
+    "voucher_header_region", "voucher_save_button_region",
+    "voucher_type_value_region", "voucher_description_value_region",
+}
+
+
+def test_all_offline_regions_derived_and_self_verified(calib):
+    """Every offline-derivable region (deposit + voucher) self-verifies (reads
+    back its expected value through the production parser)."""
+    got = set(calib["regions"])
+    assert OFFLINE_KEYS <= got, f"missing self-verified regions: {OFFLINE_KEYS - got}"
+    for r in calib["results"]:
+        if r["key"] in OFFLINE_KEYS:
+            assert r["verified"], f"{r['key']} failed self-verify: {r.get('read_back')!r}"
+
+
+def test_regions_are_well_formed_and_in_viewport(calib):
+    for k, (x1, y1, x2, y2) in calib["regions"].items():
+        assert 0 <= x1 < x2 <= 1920 and 0 <= y1 < y2 <= 1080, f"{k}={x1,y1,x2,y2} malformed"
+
+
+def test_tx_type_box_wide_enough_for_the_long_mfcm_value(calib):
+    """The selected-type <select> is content-sized; the box was derived from the
+    short 'MPCM…' shown value but must fit the ~270px 'MFCM: Top up…' at runtime,
+    while staying left of the read-only balance panel (x≈709)."""
+    x1, _, x2, _ = calib["regions"]["tx_type_value_region"]
+    assert x2 - x1 >= 270, f"tx_type box only {x2 - x1}px — would clip the MFCM value"
+    assert x2 <= 709, f"tx_type box x2={x2} reaches into the right balance panel"
+
+
+def test_balance_after_equals_balance_box(calib):
+    assert calib["regions"]["balance_after_region"] == calib["regions"]["balance_region"]
+
+
+def test_remaining_regions_flagged_live(calib):
+    """The post-submit banners + the PII-redacted names (deposit AND voucher) are
+    correctly reported as still needing the live pass (NOT silently derived)."""
+    assert set(LIVE_ONLY) == {
+        "customer_name_region", "confirmation_region", "ledger_ref_region", "error_region",
+        "voucher_customer_name_region", "voucher_confirmation_region",
+        "voucher_ref_region", "voucher_error_region",
+    }
+    assert set(calib["live_only"]) & set(calib["regions"]) == set()   # never both
+
+
+def test_production_reader_passes_with_derived_regions(calib):
+    """End-to-end: drive the real RPAClipboardReader with the derived regions +
+    a screenshot-OCR-backed copy function. The deposit form-visible gate and the
+    balance read must pass — i.e. the deposit read path is unblocked."""
+    from winin_worker.rpa_read import RPAClipboardReader
+
+    words = ocr_words(SCREENS / "deposit-txntype-financial-adjustment.png")
+    reader = RPAClipboardReader(
+        regions=calib["regions"],
+        copy_region_fn=lambda display, rect: (_read_back(words, list(rect)) or None),
+        copy_field_fn=lambda display, point: "",
+    )
+    assert reader.available()
+    form = reader.read_form_state(None)
+    assert form.ok and form.fields["form_visible"] is True
+    assert form.fields["page_title"] == "Adjust Balance"
+    assert form.fields["submit_button_label"] == "Adjust account"
+    assert form.fields["transaction_class_value"] == "Financial adjustment"
+    bal = reader.read_balance(None)
+    assert bal.ok and bal.fields["balance"] == 8.28

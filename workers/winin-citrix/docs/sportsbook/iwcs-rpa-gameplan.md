@@ -103,6 +103,61 @@ Source of truth for the gaps: `iwcs-rpa-flow-design.md`. Status legend: ✅ done
 - **Outputs:** edited `voucher_subgraph.py` (`open_manage_vouchers`, coords, docstring), `scripts/emit_coords.py`, regenerated `iwcs-coords.prod.json`; `tests/test_voucher_subgraph.py` `test_open_manage_vouchers_returns_via_profile_then_button` (Profile-before-button order, exactly two nav clicks); `tests/test_coords_contract.py` `profile_nav` added to `VOUCHER_KEYS`.
 - **Expectations:** ✅ from post-deposit state the voucher leg returns via Profile then reaches the add-new form deterministically; a wrong landing fails closed at `verify_voucher_form` before any Save; Save single-click; first-deposit gate + $250 cap unchanged.
 
+## G12 — Voucher leg: real deterministic READ coverage + quality gates  ✅ done
+**Bug found via the coverage audit:** `voucher_subgraph` read `voucher_form` by
+calling `reader.read_form_state()` — which returns *deposit* fields
+(`form_visible/page_title/tx_class…`), not the `header/customer_name/
+voucher_type_value/description_value/save_button_present` the voucher leg expects.
+Under `rpa_clipboard` every voucher field came back `None` → `verify_voucher_form`
+always failed closed. **The voucher leg only worked under the vision backend.**
+- **New reader methods** `read_voucher_form` + `read_voucher_confirmation` in
+  `rpa_read`, backed by **8 new voucher regions** (REGION_KEYS 10→18). `_rpa_try`
+  now dispatches to them. `VOUCHER_TYPE` is single-sourced in `ocr_read` (shared
+  with the reader so the on-screen exact-match can't drift). Added a label-anchored
+  `extract_voucher_ref_text` (V-NNNNN; never a bare number). **Proven end-to-end:**
+  the real reader now returns `header='Manage vouchers'`, `save_button_present=True`,
+  the voucher-type value — where it returned all-`None` before.
+- **Region calibration extended:** 4 voucher form regions (header, save, type,
+  description) **offline-derived + self-verified** from `voucher-issue-form.png`
+  (fixed a strip bug that ate the leading 'v' of "vouchers"). The 4 post-Save /
+  PII regions stay live. Grand total now **10 regions offline-verified, 8 live**.
+- **Two quality gates as LIVING NODES** (hard rule), mirroring the deposit leg:
+  `verify_voucher_reads` (entry — golden-corpus self-check incl. the "$100 default
+  must NOT match FTDM" and garbled-V-ref→None cases) + `assert_voucher_ready`
+  (pre-commit, sole predecessor of `click_save`: save coord calibrated · amount ≤
+  $250 cap · type verified this run · form verified · idempotency_key present).
+  No `assert`, fail-closed, no retry. Voucher graph now **14 nodes**.
+- Golden corpus + contract/calibration/reader tests updated; voucher gate topology
+  + behaviour tests added. **223 tests green.**
+
+## G7b — Read regions DERIVED offline via OCR-geometry  ✅ 6/10 done (was "all live")
+**Premise overturned:** the atlas screenshots are **1920×1080 (runtime resolution)**,
+so region rectangles can be DERIVED offline from them — not eyeballed live.
+`region_calibration.py` (a LangGraph: derive → **self-verify gate** → persist →
+report): OCR each shot with word geometry (tesseract TSV), anchor each region on a
+label/value, compute a tight bbox, then **self-verify** by reading the box back
+through the PRODUCTION parser and requiring it equals the expected value — a loose/
+wrong box is refused, not written. OCR only DERIVES geometry (setup); runtime still
+reads via clipboard drag-select (no OCR on the money path).
+- **6 regions self-verified offline + written to the prod file:** page_title,
+  submit_button, tx_class_value, tx_type_value, balance, balance_after. Proven
+  end-to-end: the real `RPAClipboardReader` (fed the derived regions) returns
+  `form_visible=True` (title=Adjust Balance, submit=Adjust account, class=Financial
+  adjustment) and `balance=8.28` → **the deposit form-gate + balance/strict-zero
+  read path is UNBLOCKED offline.**
+- **tx_type box** derived from the clean default screenshot's closed `<select>`
+  (type-row Y is identical in Payment/fin-adjustment layouts) and widened to the
+  form-column edge (700) so the long MFCM value can't be clipped — while staying
+  left of the read-only balance panel (x≈709). Content-sized `<select>` handled.
+- **4 regions still need the live pass** (correctly NOT fabricated): customer_name
+  (banner value PII-redacted in the shots), confirmation / ledger_ref / error
+  (post-submit banners never rendered read-only). The SAME graph derives these
+  from a live capture during the supervised dry-run — the live step is now "run the
+  graph, it self-verifies," not "eyeball pixels."
+- `emit_coords.py` preserves calibrated regions on re-run; tests:
+  `test_region_calibration.py` (derive+self-verify+reader proof, skips w/o
+  tesseract) + updated `test_coords_contract.py`. **218 tests green.**
+
 ## G7 — rpa_clipboard read regions  ✅ offline (scaffold + checklist) · ⏸ live (calibrate)
 - **Inputs:** `rpa_read.REGION_KEYS` (10); atlas anchors (header band y≈174–235, heading band, field rows). **Honest finding:** the read-only atlas measured click points + banner *shapes*, NOT tight value bounding boxes; the confirmation/error/ledger banners were never rendered (atlas TODOs). So 9/10 regions can't be derived offline without guessing.
 - **Work (offline, done):** extended `emit_coords.py` with a region mechanism that writes a `_meta.regions_status="UNCALIBRATED"` + `_meta.regions_todo` **live-calibration checklist** (per-region atlas anchor hint) and — per **NEVER ASSUME** — emits **no fabricated `*_region` rectangles**. `load_regions()` yields none → every deterministic read **fails closed** until live tuning. Two contract tests guard it (`test_regions_uncalibrated_and_fail_closed`, `test_any_future_region_rect_is_well_formed`).
@@ -188,7 +243,7 @@ avoided: no gate hard-crashes post-commit and none triggers a retry.
    `iwcs_calibrate` clean-import tidy (cosmetic: drops the "anthropic missing"
    warning). Everything else needs the ⏸ supervised live session.
 
-**Final offline status: 211 tests green** (6 pre-existing collection errors are the
+**Final offline status: 223 tests green** (6 pre-existing collection errors are the
 legacy vision/playwright chain being replaced — untouched by this work).
 
 ## Video dry-run (2026-07-05) — procedure validated against Carlos's walkthrough

@@ -87,28 +87,55 @@ def test_matches_subgraph_default_key_sets():
 # ─── G7: read-region calibration status ──────────────────────────────────────
 
 
-def test_regions_uncalibrated_and_fail_closed(coords):
-    """G7 offline: the emitter records the region live-calibration checklist but
-    emits NO fabricated rectangles. Every rpa_read REGION_KEY must appear in the
-    _meta.regions_todo checklist, and NO `*_region` 4-tuple may be present yet —
-    so load_regions() yields none and every deterministic read fails closed until
-    a supervised live pass measures the tight boxes."""
+# The 10 regions derivable offline from the atlas screenshots (region_calibration)
+# vs the 8 that only render live (post-submit banners + PII-redacted names).
+OFFLINE_REGIONS = {
+    "page_title_region", "submit_button_region", "tx_class_value_region",
+    "tx_type_value_region", "balance_region", "balance_after_region",
+    "voucher_header_region", "voucher_save_button_region",
+    "voucher_type_value_region", "voucher_description_value_region",
+}
+LIVE_REGIONS = {
+    "customer_name_region", "confirmation_region", "ledger_ref_region", "error_region",
+    "voucher_customer_name_region", "voucher_confirmation_region",
+    "voucher_ref_region", "voucher_error_region",
+}
+
+
+def test_offline_regions_calibrated_and_self_verified(coords):
+    """G7: the 6 offline-derivable regions are present as well-formed rects (put
+    there by winin_worker.region_calibration + self-verified). The 4 live-only
+    regions are NOT fabricated — they stay in the _meta.regions_todo checklist and
+    their reads fail closed until the supervised live pass."""
     import sys
     src = str(ROOT / "src")
     if src not in sys.path:
         sys.path.insert(0, src)
     from winin_worker.rpa_read import REGION_KEYS
 
-    meta = coords.get("_meta", {})
-    assert "UNCALIBRATED" in (meta.get("regions_status") or ""), \
-        "regions must be flagged UNCALIBRATED until a live pass"
-    todo = meta.get("regions_todo") or {}
-    missing = [k for k in REGION_KEYS if k not in todo]
-    assert not missing, f"regions_todo is missing live-calibration hints for: {missing}"
+    present = {k for k in coords if k.endswith("_region")}
+    assert OFFLINE_REGIONS <= present, f"missing calibrated regions: {OFFLINE_REGIONS - present}"
 
-    # No fabricated rectangles: the reader must find nothing to trust yet.
-    region_tuples = [k for k in coords if k.endswith("_region")]
-    assert region_tuples == [], f"unexpected fabricated region rects emitted: {region_tuples}"
+    meta = coords.get("_meta", {})
+    todo = meta.get("regions_todo") or {}
+    for k in LIVE_REGIONS:
+        assert k not in present, f"{k} only renders live — must NOT be fabricated offline"
+        assert k in todo, f"{k} must stay in the live-calibration checklist"
+
+    assert OFFLINE_REGIONS | LIVE_REGIONS == set(REGION_KEYS)   # 6 + 4 == all 10
+
+
+def test_offline_region_rects_are_well_formed(coords):
+    """Every calibrated `*_region` is an ordered 4-tuple inside the viewport, and
+    the tx_type box is wide enough for the long MFCM value without reaching the
+    read-only balance panel (x≈709)."""
+    for k in OFFLINE_REGIONS:
+        v = coords[k]
+        assert isinstance(v, list) and len(v) == 4, f"{k} not a rect: {v!r}"
+        x1, y1, x2, y2 = v
+        assert 0 <= x1 < x2 <= 1920 and 0 <= y1 < y2 <= 1080, f"{k}={v} malformed"
+    tx = coords["tx_type_value_region"]
+    assert tx[2] - tx[0] >= 270 and tx[2] <= 709, f"tx_type box {tx} unsafe width"
 
 
 def test_any_future_region_rect_is_well_formed(coords):

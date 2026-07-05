@@ -64,9 +64,13 @@ from .ocr_read import (
     SEARCH_SUBMIT_LABEL,
     TRANSACTION_CLASS,
     TRANSACTION_TYPE,
+    VOUCHER_HEADER,
+    VOUCHER_SUBMIT_LABEL,
+    VOUCHER_TYPE,
     _FUZZY,
     _ledger_ref_from_text,
     _norm,
+    extract_voucher_ref_text,
     parse_money,
 )
 
@@ -113,6 +117,15 @@ REGION_KEYS = [
     "confirmation_region",       # success banner text
     "ledger_ref_region",         # journal / transaction reference
     "error_region",              # red error-banner text
+    # ── Voucher leg (D-007) — the Manage-vouchers Add-new form + its result ──
+    "voucher_header_region",           # 'Manage vouchers' heading
+    "voucher_customer_name_region",    # customer full name in context (banner)
+    "voucher_type_value_region",       # selected 'Voucher type' dropdown value
+    "voucher_description_value_region",# 'Description' field value
+    "voucher_save_button_region",      # the 'Save' button label
+    "voucher_confirmation_region",     # post-Save success banner
+    "voucher_ref_region",              # issued voucher ref (V-NNNNN)
+    "voucher_error_region",            # voucher error banner
 ]
 
 
@@ -421,6 +434,66 @@ class RPAClipboardReader:
         if ba is None:
             return RPARead(fields, False, reason="balance_after region copied no money value")
         return RPARead(fields, True)
+
+    # ── Voucher leg (D-007) — its own form + confirmation shapes (NOT the
+    #    deposit ones; voucher_subgraph expects header/customer/type/desc/save). ──
+
+    def read_voucher_form(self, page: Any) -> RPARead:
+        """Read the Manage-vouchers 'Add new' form the voucher leg gates on.
+        Fails closed until the voucher regions are calibrated. Values are copied
+        verbatim (clipboard); the voucher_type check downstream is an EXACT match
+        so we do not fuzzily coerce here."""
+        if self._region("voucher_header_region") is None:
+            return RPARead(_empty_voucher_form(), False,
+                           reason="voucher_header_region not calibrated")
+        header = _norm(self._read_region("voucher_header_region")) or None
+        name = (_norm(self._read_region("voucher_customer_name_region")) or None) \
+            if self._region("voucher_customer_name_region") else None
+        vtype = (_norm(self._read_region("voucher_type_value_region")) or None) \
+            if self._region("voucher_type_value_region") else None
+        desc = (_norm(self._read_region("voucher_description_value_region")) or None) \
+            if self._region("voucher_description_value_region") else None
+        save_txt = self._read_region("voucher_save_button_region") \
+            if self._region("voucher_save_button_region") else None
+        save_present = bool(save_txt and VOUCHER_SUBMIT_LABEL.lower() in save_txt.lower())
+        fields = {
+            "header": header,
+            "customer_name": name,
+            "voucher_type_value": vtype,
+            "description_value": desc,
+            "save_button_present": save_present,
+        }
+        ok = header is not None
+        return RPARead(fields, ok, reason="" if ok else "voucher form header not read")
+
+    def read_voucher_confirmation(self, page: Any) -> RPARead:
+        """Read the post-Save voucher result: confirmation banner, issued ref
+        (V-NNNNN), or error. An error banner is itself a trustworthy read."""
+        err = extract_error_text(self._read_region("voucher_error_region")) \
+            if self._region("voucher_error_region") else None
+        conf = (_norm(self._read_region("voucher_confirmation_region")) or None) \
+            if self._region("voucher_confirmation_region") else None
+        ref = extract_voucher_ref_text(self._read_region("voucher_ref_region")) \
+            if self._region("voucher_ref_region") else None
+        fields = {"confirmation_text": conf, "voucher_ref": ref, "error_text": err}
+        if err:
+            return RPARead(fields, True, reason="error banner")
+        if self._region("voucher_confirmation_region") is None and \
+           self._region("voucher_ref_region") is None:
+            return RPARead(fields, False, reason="no voucher confirmation region calibrated")
+        if conf is None and ref is None:
+            return RPARead(fields, False, reason="voucher confirmation read nothing")
+        return RPARead(fields, True)
+
+
+def _empty_voucher_form() -> dict[str, Any]:
+    return {
+        "header": None,
+        "customer_name": None,
+        "voucher_type_value": None,
+        "description_value": None,
+        "save_button_present": False,
+    }
 
 
 def _empty_form() -> dict[str, Any]:

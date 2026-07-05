@@ -103,6 +103,15 @@ REGIONS_TODO = {
     "confirmation_region":   "success banner text — SHAPE UN-CENSUSED (atlas TODO); census the confirmation dialog live FIRST, then bound it.",
     "ledger_ref_region":     "journal / transaction reference (JO-xxxxxxxx) in the confirmation — UN-CENSUSED; census live with the confirmation dialog.",
     "error_region":          "red error-banner text — UN-CENSUSED; census live.",
+    # ── Voucher leg (Manage-vouchers Add-new form + result) ──
+    "voucher_header_region":            "'Manage vouchers' heading (offline-derivable from voucher-issue-form.png).",
+    "voucher_customer_name_region":     "customer full name in the voucher banner — PII-redacted in shots; census live.",
+    "voucher_type_value_region":        "selected 'Voucher type' dropdown value (offline-derivable).",
+    "voucher_description_value_region": "'Description' field value (offline-derivable).",
+    "voucher_save_button_region":       "the 'Save' button label (offline-derivable).",
+    "voucher_confirmation_region":      "post-Save success banner — UN-CENSUSED; census live.",
+    "voucher_ref_region":               "issued voucher ref 'V-NNNNN' — UN-CENSUSED; census live.",
+    "voucher_error_region":             "voucher error banner — UN-CENSUSED; census live.",
 }
 
 
@@ -134,7 +143,24 @@ def main() -> None:
     args = ap.parse_args()
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(build_payload(), indent=2))
+    payload = build_payload()
+    # Preserve any calibrated read-region rectangles already in the target file
+    # (written by winin_worker.region_calibration) — this emitter owns the POINT
+    # coords, not the regions, and must not clobber them on a re-run.
+    if out.exists():
+        old = json.loads(out.read_text())
+        old_regions = {k: v for k, v in old.items()
+                       if k.endswith("_region") and isinstance(v, list) and len(v) == 4}
+        if old_regions:
+            payload.update(old_regions)
+            todo = payload["_meta"]["regions_todo"]
+            for k in old_regions:
+                todo.pop(k, None)
+            payload["_meta"]["regions_status"] = (
+                f"{len(old_regions)} region(s) calibrated; {len(todo)} still need "
+                f"the live pass: {sorted(todo)}" if todo
+                else f"all {len(old_regions)} regions calibrated")
+    out.write_text(json.dumps(payload, indent=2))
     print(f"[emit_coords] wrote {out}")
     for group, d in (("deposit", DEPOSIT), ("search", SEARCH), ("voucher", VOUCHER)):
         print(f"  {group}:")

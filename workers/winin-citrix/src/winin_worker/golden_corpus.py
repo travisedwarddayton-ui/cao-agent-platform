@@ -44,6 +44,17 @@ GOLDEN: list[dict[str, Any]] = [
      "expect": 0.75, "src": "s0120 Trading balance BEFORE"},
     {"kind": "balance", "text": "130.75 USD",
      "expect": 130.75, "src": "s0121 Trading balance AFTER (0.75 + 130.00)"},
+    # ── voucher leg (D-007) ──
+    {"kind": "voucher_type", "text": "First Time Deposit Match 2026 (FTDM 2026)",
+     "expect": "First Time Deposit Match 2026 (FTDM 2026)", "src": "manage-vouchers type option 6"},
+    {"kind": "voucher_type", "text": "$100.00 No-Sweat Welcome Free-Be",
+     "expect": None, "src": "the DEFAULT option — must NOT match FTDM (never issue wrong voucher)"},
+    {"kind": "voucher_header", "text": "Manage vouchers",
+     "expect": "Manage vouchers", "src": "voucher-issue-form heading"},
+    {"kind": "voucher_ref", "text": "Voucher created. V-55012",
+     "expect": "V-55012", "src": "post-Save confirmation banner"},
+    {"kind": "voucher_ref", "text": "Voucher created (no ref shown)",
+     "expect": None, "src": "no V-ref present → None, never a bare number"},
 ]
 
 
@@ -53,8 +64,11 @@ def _apply(kind: str, text: str) -> Any:
     from .rpa_read import (
         TRANSACTION_CLASS,
         TRANSACTION_TYPE,
+        VOUCHER_HEADER,
+        VOUCHER_TYPE,
         classify_title_text,
         extract_ledger_ref_text,
+        extract_voucher_ref_text,
         match_canonical,
         parse_balance_text,
     )
@@ -68,6 +82,12 @@ def _apply(kind: str, text: str) -> Any:
         return match_canonical(text, TRANSACTION_TYPE)
     if kind == "balance":
         return parse_balance_text(text)
+    if kind == "voucher_type":
+        return match_canonical(text, VOUCHER_TYPE)
+    if kind == "voucher_header":
+        return match_canonical(text, VOUCHER_HEADER)
+    if kind == "voucher_ref":
+        return extract_voucher_ref_text(text)
     raise ValueError(f"unknown golden-corpus kind: {kind!r}")
 
 

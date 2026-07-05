@@ -8,18 +8,16 @@
       1080
     ],
     "deposit_form_layout": "Financial adjustment (Bank-account row absent)",
-    "regions_status": "UNCALIBRATED \u2014 live drag-select calibration required before any read is trusted",
+    "regions_status": "10 region(s) calibrated; 8 still need the live pass: ['confirmation_region', 'customer_name_region', 'error_region', 'ledger_ref_region', 'voucher_confirmation_region', 'voucher_customer_name_region', 'voucher_error_region', 'voucher_ref_region']",
     "regions_todo": {
-      "balance_region": "customer banner header band y\u2248174\u2013235; bind TIGHTLY to the TRADING balance value only (band also shows Current/Promo/Unused/Withdrawal/Locked \u2014 do NOT span them).",
       "customer_name_region": "customer banner header band y\u2248174\u2013235; the full-name text only (feeds the G1 name-match safety gate).",
-      "page_title_region": "orange page heading just below the nav (y\u2248150\u2013175), left-aligned x\u224840\u2013400; must copy e.g. 'Adjust Balance' / 'Customer details' / 'Manage vouchers'.",
-      "submit_button_region": "primary submit button label \u2014 deposit 'Adjust account' near (382,516); voucher 'Save' near (352,574).",
-      "tx_class_value_region": "Transaction class dropdown current value, the (405,275) row (verifies class=Financial adjustment).",
-      "tx_type_value_region": "Transaction type dropdown current value, the (422,300) row (verifies MFCM top-up literal).",
-      "balance_after_region": "post-submit Trading balance \u2014 usually the same box as balance_region after the confirmation repaints; confirm live.",
       "confirmation_region": "success banner text \u2014 SHAPE UN-CENSUSED (atlas TODO); census the confirmation dialog live FIRST, then bound it.",
       "ledger_ref_region": "journal / transaction reference (JO-xxxxxxxx) in the confirmation \u2014 UN-CENSUSED; census live with the confirmation dialog.",
-      "error_region": "red error-banner text \u2014 UN-CENSUSED; census live."
+      "error_region": "red error-banner text \u2014 UN-CENSUSED; census live.",
+      "voucher_customer_name_region": "customer full name in the voucher banner \u2014 PII-redacted in shots; census live.",
+      "voucher_confirmation_region": "post-Save success banner \u2014 UN-CENSUSED; census live.",
+      "voucher_ref_region": "issued voucher ref 'V-NNNNN' \u2014 UN-CENSUSED; census live.",
+      "voucher_error_region": "voucher error banner \u2014 UN-CENSUSED; census live."
     }
   },
   "wallet_tab": [
@@ -105,5 +103,65 @@
   "save_button": [
     352,
     574
+  ],
+  "page_title_region": [
+    10,
+    142,
+    141,
+    161
+  ],
+  "submit_button_region": [
+    339,
+    509,
+    427,
+    526
+  ],
+  "tx_class_value_region": [
+    341,
+    268,
+    461,
+    285
+  ],
+  "tx_type_value_region": [
+    341,
+    293,
+    700,
+    310
+  ],
+  "balance_region": [
+    802,
+    333,
+    865,
+    347
+  ],
+  "balance_after_region": [
+    802,
+    333,
+    865,
+    347
+  ],
+  "voucher_save_button_region": [
+    338,
+    568,
+    370,
+    582
+  ],
+  "voucher_type_value_region": [
+    339,
+    371,
+    900,
+    405
+  ],
+  "voucher_description_value_region": [
+    335,
+    428,
+    900,
+    445
+  ],
+  "voucher_header_region": [
+    11,
+    142,
+    164,
+    161
   ]
 }

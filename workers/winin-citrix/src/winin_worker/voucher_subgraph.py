@@ -51,12 +51,15 @@ import subprocess
 import time
 from typing import Any, Optional, TypedDict
 
+from .ocr_read import VOUCHER_TYPE   # single source (shared with the read layer)
+
 log = logging.getLogger(__name__)
 
 
 # ─── Grounded constants (do NOT change without re-confirming IWCS labels) ─────
 
-VOUCHER_TYPE        = "First Time Deposit Match 2026 (FTDM 2026)"
+# VOUCHER_TYPE is imported from ocr_read (single source shared with rpa_read's
+# voucher reader, so the on-screen exact-match can't drift between the two).
 VOUCHER_DESCRIPTION = "First Time Deposit Match"
 VOUCHER_MATCH_CAP   = 250.0          # [t=649] "match them up to $250"
 SUBMIT_LABEL        = "Save"         # NOT "Adjust account" (that's the deposit leg)
@@ -90,6 +93,10 @@ class VoucherState(TypedDict, total=False):
     voucher_ref:       Optional[str]
     _voucher_type_value: Optional[str]   # read back from the form
     _description_value:  Optional[str]
+    # Verified-this-run flags (set by the gate nodes; DECLARED so langgraph
+    # persists them across node boundaries — undeclared keys are dropped).
+    _form_verified:        bool
+    _voucher_type_verified: Optional[str]
 
     # ── Terminal markers ──
     submitted:        bool
@@ -200,9 +207,9 @@ def _rpa_try(page: Any, kind: str) -> tuple[Optional[dict], str]:
     if not reader.available():
         return None, "rpa_clipboard unavailable (xdotool/xclip missing or regions uncalibrated)"
     if kind == "voucher_form":
-        r = reader.read_form_state(page)
+        r = reader.read_voucher_form(page)
     elif kind == "voucher_confirmation":
-        r = reader.read_confirmation(page)
+        r = reader.read_voucher_confirmation(page)
     else:  # pragma: no cover - programming error
         return None, f"unknown read kind {kind!r}"
     log.info("rpa[%s] ok=%s reason=%s fields=%s", kind, r.ok, r.reason, r.fields)
@@ -367,6 +374,7 @@ def verify_voucher_form(state: VoucherState) -> VoucherState:
         return state
     state["_voucher_type_value"] = out.get("voucher_type_value")
     state["_description_value"]  = out.get("description_value")
+    state["_form_verified"] = True   # header + customer + Save-present all passed
     return state
 
 
@@ -378,6 +386,7 @@ def set_voucher_type(state: VoucherState) -> VoucherState:
     if state.get("skipped") or state.get("error"):
         return state
     if state.get("_voucher_type_value") == VOUCHER_TYPE:
+        state["_voucher_type_verified"] = VOUCHER_TYPE
         return state  # already correct (rare on a fresh add-new form)
     x, y = state["coords"]["voucher_type_dropdown"]
     _click(x, y, dwell_after=0.4)
@@ -401,6 +410,8 @@ def set_voucher_type(state: VoucherState) -> VoucherState:
             f"{VOUCHER_TYPE!r}. Refusing — do NOT pick a similar option "
             f"(operator must verify IWCS voucher-type labels)."
         )
+    else:
+        state["_voucher_type_verified"] = VOUCHER_TYPE
     return state
 
 
@@ -473,6 +484,66 @@ def read_confirmation(state: VoucherState) -> VoucherState:
     return state
 
 
+# ─── Quality gates (living nodes) ────────────────────────────────────────────
+
+
+def verify_voucher_reads(state: VoucherState) -> VoucherState:
+    """ENTRY MONEY GATE (living node). Before touching the console, prove the
+    deterministic parse layer still reads a golden corpus of real IWCS voucher
+    strings (type literal, header, V-ref) correctly. A parser regression would
+    silently mis-read the voucher form → fail closed instead of issuing on an
+    unsound reader. Pure strings; never uses ``assert`` (-O strips it)."""
+    state.setdefault("submitted", False)
+    state.setdefault("skipped", False)
+    state.setdefault("screenshots", [])
+    from .golden_corpus import check_parse_layer   # lazy: import-light
+    fails = check_parse_layer()
+    if fails:
+        state["error"] = (
+            "verify_voucher_reads (money gate): parse-layer regression — refusing "
+            "to issue a voucher on an unsound reader:\n  " + "\n  ".join(fails)
+        )
+        log.error("VOUCHER ABORTED at entry gate: %s", state["error"])
+    return state
+
+
+def assert_voucher_ready(state: VoucherState) -> VoucherState:
+    """PRE-COMMIT MONEY GATE (living node), IMMEDIATELY before the one Save click.
+    Re-asserts every invariant that makes issuing the voucher safe; on ANY failure
+    it sets state['error'] so click_save skips — fail closed, NO retry, never
+    ``assert``. (verify_voucher_form BOUNDS the form; this BOUNDS the commit;
+    read_confirmation VERIFIES the effect.)"""
+    if state.get("skipped") or state.get("error"):
+        return state
+    coords = state.get("coords") or {}
+    amt = state.get("voucher_amount")
+    fail: Optional[str] = None
+
+    if coords.get("save_button") in (None, (0, 0)):
+        fail = "save_button coord not calibrated (would click 0,0)"
+    elif isinstance(amt, bool) or not isinstance(amt, (int, float)) or amt <= 0:
+        fail = f"voucher_amount {amt!r} is not a positive number"
+    elif float(amt) > VOUCHER_MATCH_CAP:
+        fail = f"voucher_amount {float(amt):.2f} exceeds the ${VOUCHER_MATCH_CAP:.2f} match cap"
+    elif not state.get("_form_verified"):
+        fail = "voucher form not verified this run (header / customer / Save-present)"
+    elif state.get("_voucher_type_verified") != VOUCHER_TYPE:
+        fail = (f"voucher type not verified == {VOUCHER_TYPE!r} "
+                f"(got {state.get('_voucher_type_verified')!r})")
+    elif not (state.get("idempotency_key") or "").strip():
+        fail = "missing idempotency_key — refusing an un-deduplicable voucher"
+
+    if fail:
+        state["error"] = f"assert_voucher_ready (money gate): {fail}"
+        log.error("VOUCHER ABORTED pre-commit: %s", state["error"])
+    else:
+        log.info("assert_voucher_ready PASSED: amount=%.2f<=%.2f type=%r keyed=%s "
+                 "— clearing the single Save click.",
+                 float(amt), VOUCHER_MATCH_CAP, VOUCHER_TYPE,
+                 bool(state.get("idempotency_key")))
+    return state
+
+
 # ─── Graph builder ─────────────────────────────────────────────────────────────
 
 
@@ -483,6 +554,7 @@ def build_voucher_graph():
 
     b = StateGraph(VoucherState)
     for name, fn in [
+        ("verify_voucher_reads", verify_voucher_reads),   # entry money gate
         ("gate_first_deposit",  gate_first_deposit),
         ("compute_amount",      compute_amount),
         ("init_coords",         init_coords),
@@ -493,19 +565,20 @@ def build_voucher_graph():
         ("type_original_amount", type_original_amount),
         ("ensure_description",  ensure_description),
         ("type_reason",         type_reason),
+        ("assert_voucher_ready", assert_voucher_ready),   # pre-commit money gate
         ("click_save",          click_save),
         ("read_confirmation",   read_confirmation),
     ]:
         b.add_node(name, fn)
 
-    b.set_entry_point("gate_first_deposit")
+    b.set_entry_point("verify_voucher_reads")
     # Linear spine; every node is a no-op when state['skipped'] or state['error']
     # is set, so the gate/skip short-circuits without conditional edges.
     order = [
-        "gate_first_deposit", "compute_amount", "init_coords",
+        "verify_voucher_reads", "gate_first_deposit", "compute_amount", "init_coords",
         "open_manage_vouchers", "click_add_new", "verify_voucher_form",
         "set_voucher_type", "type_original_amount", "ensure_description",
-        "type_reason", "click_save", "read_confirmation",
+        "type_reason", "assert_voucher_ready", "click_save", "read_confirmation",
     ]
     for a, c in zip(order, order[1:]):
         b.add_edge(a, c)

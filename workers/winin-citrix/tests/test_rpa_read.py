@@ -73,6 +73,41 @@ def test_match_canonical():
     assert match_canonical("", R.TRANSACTION_CLASS) is None
 
 
+def test_read_voucher_form_and_confirmation():
+    """The voucher leg reads its OWN form/confirmation shape (regression: it used
+    to call read_form_state and get deposit fields → everything None → fail closed)."""
+    from winin_worker.rpa_read import RPAClipboardReader, extract_voucher_ref_text
+
+    HDR = (10, 140, 160, 160)
+    SAVE = (338, 568, 370, 582)
+    VTYPE = (339, 380, 700, 400)
+    VREF = (300, 600, 500, 620)
+    canned = {
+        HDR: "Manage vouchers", SAVE: "Save",
+        VTYPE: "First Time Deposit Match 2026 (FTDM 2026)",
+        VREF: "Voucher created. V-55012",
+    }
+    reader = RPAClipboardReader(
+        regions={"voucher_header_region": HDR, "voucher_save_button_region": SAVE,
+                 "voucher_type_value_region": VTYPE, "voucher_ref_region": VREF},
+        copy_region_fn=lambda d, rect: canned.get(tuple(rect)),
+        copy_field_fn=lambda d, p: "",
+    )
+    vf = reader.read_voucher_form(None)
+    assert vf.ok
+    assert vf.fields["header"] == "Manage vouchers"
+    assert vf.fields["save_button_present"] is True
+    assert vf.fields["voucher_type_value"] == "First Time Deposit Match 2026 (FTDM 2026)"
+    vc = reader.read_voucher_confirmation(None)
+    assert vc.ok and vc.fields["voucher_ref"] == "V-55012"
+    # uncalibrated → fail closed
+    empty = RPAClipboardReader(regions={}, copy_region_fn=lambda d, r: None, copy_field_fn=lambda d, p: "")
+    assert empty.read_voucher_form(None).ok is False
+    # parser: labelled ref only, never a bare number
+    assert extract_voucher_ref_text("issued V-900") == "V-900"
+    assert extract_voucher_ref_text("no ref 12345") is None
+
+
 def test_extract_ledger_ref():
     assert extract_ledger_ref_text("JO-86021") == "JO-86021"
     assert extract_ledger_ref_text("ref: jo-85957 posted") == "JO-85957"

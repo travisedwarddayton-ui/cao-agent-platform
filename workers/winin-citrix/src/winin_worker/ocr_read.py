@@ -82,12 +82,21 @@ PAGE_TITLES = [
     "Customer search",
     "Transactions search",
     "Balance history",
+    "Manage vouchers",
 ]
 ADJUST_SUBMIT_LABEL = "Adjust account"
 SEARCH_SUBMIT_LABEL = "Search"
+VOUCHER_SUBMIT_LABEL = "Save"
 TRANSACTION_CLASS = "Financial adjustment"
 # Verbatim from the live 23.21.2.1 console (atlas 2026-07-05) — note the COLON.
 TRANSACTION_TYPE = "MFCM: Top up of credit account - manual"
+
+# ── Voucher leg (D-007) — data shared by both read backends (single source;
+#    voucher_subgraph imports VOUCHER_TYPE from here to avoid drift). ──
+VOUCHER_TYPE   = "First Time Deposit Match 2026 (FTDM 2026)"
+VOUCHER_HEADER = "Manage vouchers"
+# Voucher reference issued on Save, e.g. 'V-55012'.
+_V_RE = re.compile(r"\bV-\d{3,}\b", re.IGNORECASE)
 
 # Ledger / journal reference formats observed on live IWCS:
 #   • 'JO-86021'                     canonical / other tenants
@@ -228,6 +237,15 @@ def extract_ledger_ref(tokens: Sequence[Token]) -> Optional[str]:
     label-anchored parser (JO-NNNNN → 'Journal posted. ID=N' → labelled ID=N →
     bare numeric id)."""
     return _ledger_ref_from_text(_full_text(tokens))
+
+
+def extract_voucher_ref_text(text: Optional[str]) -> Optional[str]:
+    """The voucher reference issued on Save (e.g. 'V-55012'). Label-anchored on
+    the 'V-' prefix — never a bare number (a wrong ref is worse than none)."""
+    if not text:
+        return None
+    m = _V_RE.search(text)
+    return m.group(0).upper() if m else None
 
 
 def classify_page(tokens: Sequence[Token]) -> Optional[str]:

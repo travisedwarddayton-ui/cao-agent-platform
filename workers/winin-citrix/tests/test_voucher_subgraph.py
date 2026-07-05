@@ -79,6 +79,7 @@ def base_state(**over):
         "deposit_amount": 130.0,
         "is_first_deposit": True,
         "note": "Yamil Moreira 4/22/2026 8:31am Dev",
+        "idempotency_key": "WININ-voucher-test",   # required by assert_voucher_ready
         "coords": dict(CALIBRATED),
         "page": object(),
     }
@@ -135,6 +136,52 @@ def test_open_manage_vouchers_returns_via_profile_then_button(monkeypatch):
     assert moves.index((113, 128)) < moves.index((1400, 120)), "Profile BEFORE the button"
     assert rec.click_count() == 2, "exactly two navigation clicks (Profile, then button)"
     assert st.get("error") is None
+
+
+# ─── money gates (living nodes) ──────────────────────────────────────────────
+
+
+def test_save_is_gated_by_assert_voucher_ready():
+    """The pre-commit gate must be the only node directly upstream of click_save."""
+    g = V.build_voucher_graph().get_graph()
+    preds = {e.source for e in g.edges if e.target == "click_save"}
+    assert preds == {"assert_voucher_ready"}, preds
+
+
+def test_ready_gate_requires_verified_type_and_form():
+    """Defence-in-depth: the gate refuses unless the form AND type were verified
+    this run (even if some future edit skipped those nodes)."""
+    st = base_state()
+    st.update({"voucher_amount": 130.0, "_form_verified": True})   # type NOT verified
+    out = V.assert_voucher_ready(st)
+    assert "voucher type not verified" in (out.get("error") or "")
+
+
+def test_missing_idempotency_key_aborts_voucher(monkeypatch):
+    read_fn = scripted_read(
+        voucher_form=[{"header": "Manage vouchers", "customer_name": "Yamil Moreira",
+                       "voucher_type_value": VOUCHER_TYPE, "description_value": "x",
+                       "save_button_present": True}] * 2,
+        voucher_confirmation={"confirmation_text": "ok", "voucher_ref": "V-1", "error_text": None},
+    )
+    _patch_effector_and_read(monkeypatch, read_fn)
+    st = base_state()
+    st.pop("idempotency_key", None)
+    out = V.build_voucher_graph().invoke(st)
+    assert out.get("submitted") is not True
+    assert "idempotency" in (out.get("error") or "").lower()
+
+
+def test_entry_gate_blocks_voucher_on_parse_regression(monkeypatch):
+    """A parse-layer regression aborts at the ENTRY gate — no clicks at all."""
+    from winin_worker import golden_corpus
+    monkeypatch.setattr(golden_corpus, "check_parse_layer",
+                        lambda: ["voucher_type [x]: got 'WRONG'"])
+    rec = _patch_effector_and_read(monkeypatch, scripted_read())
+    out = V.build_voucher_graph().invoke(base_state())
+    assert out.get("submitted") is not True
+    assert "parse-layer" in (out.get("error") or "").lower()
+    assert rec.click_count() == 0
 
 
 # ─── happy path (end to end through the compiled graph) ──────────────────────
