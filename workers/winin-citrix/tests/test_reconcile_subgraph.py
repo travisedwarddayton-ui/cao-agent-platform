@@ -95,7 +95,7 @@ def test_match_deposit_ambiguous_two_same():
 def test_match_deposit_excludes_debit_and_wrong_day():
     rows = [
         {"amount": 130.0, "value_date": "04/22/2026", "type": "MFDM: Down of credit - manual"},  # debit
-        {"amount": 130.0, "value_date": "04/21/2026", "type": "MFCM: Top up"},                   # wrong day
+        {"amount": 130.0, "value_date": "04/19/2026", "type": "MFCM: Top up"},   # out of ±1 window
     ]
     row, reason = match_deposit(rows, 130.0, "04/22/2026")
     assert row is None
@@ -178,3 +178,27 @@ def test_needs_reconcile_ignores_clean_rejection_and_never_dispatched():
     # dispatched flag false and no submit → nothing happened
     assert needs_reconcile({"submit_dispatched": False}) is False
     assert needs_reconcile({}) is False
+
+
+# ─── B5: value-date ±1 day tolerance ──────────────────────────────────────────
+
+
+def test_match_deposit_tolerates_adjacent_day_skew():
+    """A credit recorded one day off (midnight tz skew) still matches within ±1 day."""
+    row = dict(ROW_MATCH, value_date="04/21/2026")     # deposit stamped 04/22
+    got, reason = match_deposit([row], 130.0, "04/22/2026")
+    assert got is row and reason == ""
+
+
+def test_match_deposit_rejects_two_day_gap():
+    row = dict(ROW_MATCH, value_date="04/20/2026")     # 2 days off → not a match
+    got, reason = match_deposit([row], 130.0, "04/22/2026")
+    assert got is None and "no credit transaction" in reason
+
+
+def test_adjacent_same_amount_deposits_are_ambiguous_not_wrong_pick():
+    """Two same-amount credits on adjacent days both fall in the ±1 window → the match is
+    AMBIGUOUS and fails closed, never a wrong guess (uniqueness preserved)."""
+    rows = [dict(ROW_MATCH, value_date="04/22/2026"), dict(ROW_MATCH, value_date="04/21/2026")]
+    got, reason = match_deposit(rows, 130.0, "04/22/2026")
+    assert got is None and "ambiguous" in reason

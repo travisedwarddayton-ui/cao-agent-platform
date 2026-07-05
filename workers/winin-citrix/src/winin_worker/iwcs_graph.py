@@ -228,6 +228,18 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
         return state
 
     def run_deposit(state: IWCSState) -> IWCSState:
+        # VALUE-DATE STAMP (B5). IWCS assigns the value date server-side; reconcile matches
+        # on it, so it must equal TODAY in the server timezone. Stamp it deterministically
+        # if absent; if the caller supplied one, validate it and FAIL CLOSED on garbage —
+        # a bad anchor would make a real credit un-matchable.
+        from .value_date import is_valid_value_date, stamp_today
+        vd = (state.get("value_date") or "").strip()
+        if not vd:
+            state["value_date"] = stamp_today()
+        elif not is_valid_value_date(vd):
+            state["error"] = f"deposit: invalid value_date {vd!r} (want MM/DD/YYYY) — not posting"
+            return state
+
         # DURABLE PENDING INTENT (B4, cross-process crash safety). Record a PENDING
         # posting BEFORE the money-moving leg, so a HARD process death anywhere inside
         # the deposit (form-fill or the click itself) leaves durable evidence the NEXT

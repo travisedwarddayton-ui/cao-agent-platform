@@ -19,6 +19,7 @@ import os
 from typing import Any, Optional, TypedDict
 
 from .ocr_read import _ledger_ref_from_text
+from .value_date import within_tolerance as _within_tolerance
 
 log = logging.getLogger(__name__)
 
@@ -108,7 +109,10 @@ def match_deposit(rows, amount, value_date) -> tuple[Optional[dict], str]:
             continue
         if abs(abs(float(a)) - abs(float(amount))) > _AMT_EPSILON:
             continue
-        if value_date and r.get("value_date") and r["value_date"] != value_date:
+        # Value-date match with ±1 day tolerance for the midnight timezone-skew boundary
+        # (B5). Uniqueness is preserved by amount+credit+customer scope: an adjacent
+        # same-amount deposit makes the set ambiguous → fail closed, never a wrong pick.
+        if value_date and r.get("value_date") and not _within_tolerance(r["value_date"], value_date):
             continue
         if not _is_credit(r):
             continue

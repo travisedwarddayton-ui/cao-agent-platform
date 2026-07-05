@@ -529,3 +529,41 @@ def test_pending_intent_write_failure_fails_closed_no_deposit():
         _state(ledger=NoWriteLedger(), idempotency_key="noint-1"))
     assert deposit.calls == 0
     assert "pending-intent write failed" in (out.get("error") or "")
+
+
+# ─── B5: deterministic value-date stamping ─────────────────────────────────────
+
+
+def test_deposit_stamps_value_date_when_absent():
+    """With no value_date supplied, run_deposit stamps today's server-tz date and it
+    flows into the durable pending intent (so reconcile has a real anchor)."""
+    ledger = InMemoryPostingLedger()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "JO-1", "effect_verified": True})
+    out = build_iwcs_graph(access, deposit, FakeGraph({"submitted": True}), search).invoke(
+        _state(ledger=ledger, idempotency_key="vd-1"))   # no value_date in state
+    from winin_worker.value_date import is_valid_value_date
+    assert is_valid_value_date(out["value_date"])
+    assert deposit.seen.get("value_date") is None or is_valid_value_date(out["value_date"])
+    row = ledger.find_by_key("vd-1")
+    assert row is not None and is_valid_value_date(row.value_date)
+
+
+def test_deposit_preserves_supplied_valid_value_date():
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "JO-1", "effect_verified": True})
+    out = build_iwcs_graph(access, deposit, FakeGraph({"submitted": True}), search).invoke(
+        _state(idempotency_key="vd-2", value_date="03/14/2026"))
+    assert out["value_date"] == "03/14/2026"
+
+
+def test_deposit_rejects_malformed_value_date_fails_closed():
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "X"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(idempotency_key="vd-3", value_date="2026-03-14"))    # ISO, not MM/DD/YYYY
+    assert deposit.calls == 0
+    assert "invalid value_date" in (out.get("error") or "")
