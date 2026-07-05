@@ -164,3 +164,52 @@ def test_teardown_runs_even_if_ops_teardown_raises():
     g = build_iwcs_graph(access, FakeGraph({}), FakeGraph({}), FakeGraph({}))
     out = g.invoke(_state(ops=BoomOps()))
     assert out["torn_down"] is True                  # marked done despite the raise
+
+
+# ─── G10 Tier-3 reconcile handoff ────────────────────────────────────────────
+
+
+def test_reconcile_recovers_unverified_deposit_then_runs_voucher():
+    """Deposit landed but effect UNVERIFIED → reconcile recovers the ref, clears the
+    error, and the voucher leg proceeds against the now-confirmed deposit."""
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "error": "effect UNVERIFIED: balance_after unreadable",
+                         "value_date": "04/22/2026", "balance_after": 130.75})
+    reconcile = FakeGraph({"reconciled": True, "ledger_ref": "JO-99"})
+    voucher = FakeGraph({"submitted": True, "voucher_ref": "V1"})
+    out = build_iwcs_graph(access, deposit, voucher, search, reconcile).invoke(_state())
+    assert reconcile.calls == 1
+    assert reconcile.seen["amount"] == 130.0
+    assert out.get("error") is None                          # unverified error cleared
+    assert out["deposit_result"]["ledger_ref"] == "JO-99"
+    assert out["deposit_result"]["effect_verified"] is True
+    assert out["voucher_submitted"] is True                  # voucher proceeded
+
+
+def test_reconcile_failure_skips_voucher_and_keeps_error():
+    """Reconcile fails closed → the deposit stays unverified, error stands, and NO
+    voucher is issued against an unverified deposit."""
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "error": "effect UNVERIFIED: balance_after unreadable"})
+    reconcile = FakeGraph({"reconciled": False, "error": "3 transactions match — ambiguous"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search, reconcile).invoke(_state())
+    assert reconcile.calls == 1
+    assert "UNVERIFIED" in (out.get("error") or "")
+    assert out.get("voucher_submitted") is not True
+    assert voucher.calls == 0
+
+
+def test_clean_deposit_skips_reconcile():
+    """A deposit with a confirmed ledger_ref never invokes reconcile."""
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "L1"})
+    reconcile = FakeGraph({"reconciled": True, "ledger_ref": "SHOULD-NOT-BE-USED"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search, reconcile).invoke(_state())
+    assert reconcile.calls == 0
+    assert out["deposit_result"]["ledger_ref"] == "L1"
+    assert out["voucher_submitted"] is True

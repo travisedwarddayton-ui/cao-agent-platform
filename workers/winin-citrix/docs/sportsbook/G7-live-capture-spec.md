@@ -16,7 +16,7 @@ rect can be self-verified against a known-good parser output — no guessing.
 | # | region_key | produced by | reach it | expected read (grounded) | self-verify parser |
 |---|---|---|---|---|---|
 | 1 | `confirmation_region` | deposit success | test acct → Adjust balance → Financial adjustment / MFCM → Adjust account | balance-after / "adjusted" banner | `parse_balance_text` / `extract_error_text` |
-| 2 | `ledger_ref_region` | deposit success | (same page, post-Adjust) | `Journal posted. ID=<n>` → `<n>` | `_ledger_ref_from_text` (golden: `ID=81671`→`81671`) |
+| 2 | `ledger_ref_region` **(G10-T1)** | deposit success | (same page, post-Adjust) | `Journal posted. ID=<n>` → `<n>` | `_ledger_ref_from_text` (golden: `ID=81671`→`81671`) |
 | 3 | `error_region` | deposit **rejection** | force a reject (e.g. invalid/over-limit amount on the test acct) | `<reason>` banner | `extract_error_text` |
 | 4 | `voucher_confirmation_region` | voucher success | test acct → Manage vouchers → Add new → FTDM 2026 → Save | "Voucher created…" banner | `extract_error_text` / presence |
 | 5 | `voucher_ref_region` | voucher success | (same page, post-Save) | `Voucher created. V-<n>` → `V-<n>` | `extract_voucher_ref_text` (golden: `V-55012`) |
@@ -43,6 +43,21 @@ otherwise capture a deposit reject + a voucher reject).
 4. Emit to `iwcs-coords.prod.json` (move each key out of `_meta.regions_todo`), re-run
    `ops/ingest_winin_atlas.py`, and update `test_coords_contract.py`
    (`LIVE_REGIONS` → shrink; the invariant `OFFLINE|NAME|LIVE == REGION_KEYS` must hold).
+
+## G10 ledger note — Tier-1 region vs Tier-3 reconcile
+
+**G10-T1 (`ledger_ref_region`, region #2 above)** must be a **tight** rectangle around
+just `Journal posted. ID=<n>` so the clipboard copies the id verbatim (zero OCR error —
+the offline tesseract pass *missed* this 5-digit id). Calibrate it on the post-Adjust
+success frame during the same live pass.
+
+**If it is still missed at runtime**, the deposit fails closed ("effect UNVERIFIED") and
+the now-wired **Tier-3 reconcile** (`reconcile_subgraph`, invoked from `iwcs_graph`
+via `needs_reconcile`) recovers the id from **Balance history** by matching
+amount + value-date + credit-direction — a single unambiguous match or fail closed.
+So Tier-1 is the fast path; Tier-3 is the safety net; Tier-2 (the parser) is done.
+Calibrating the Balance-history LIST region is the remaining live piece that turns the
+reconcile reads on (`read_transaction_rows` returns None until then).
 
 ## Safe degradation until then (why this is not blocking)
 

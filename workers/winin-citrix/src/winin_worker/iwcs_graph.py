@@ -61,12 +61,15 @@ class IWCSState(TypedDict, total=False):
     external_ref:     Optional[str]
     is_first_deposit: bool
     idempotency_key:  Optional[str]
+    value_date:       Optional[str]  # deposit value date (today) — reconcile match anchor
+    coords:           dict           # flat coords (nav) — reconcile opens Balance history
     page:             Any            # XvfbPage for the app legs (live console)
 
     # ── Sub-results (full sub-state dicts, for the caller to inspect) ──
     access_result:    dict
     search_result:    dict
     deposit_result:   dict
+    reconcile_result: dict
     voucher_result:   dict
 
     # ── Rolled-up markers ──
@@ -84,7 +87,7 @@ def _sub(state: IWCSState, keys) -> dict:
     return {k: state[k] for k in keys if k in state}
 
 
-def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None):
+def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None, reconcile=None):
     """Compile the end-to-end IWCS graph. Subgraphs are injectable (compiled
     LangGraph objects, or any object exposing ``.invoke(state) -> state``); when
     omitted the real ones are built lazily. langgraph is imported lazily so a
@@ -103,6 +106,10 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None):
     if voucher is None:
         from .voucher_subgraph import build_voucher_graph
         voucher = build_voucher_graph()
+    if reconcile is None:
+        from .reconcile_subgraph import build_reconcile_graph
+        reconcile = build_reconcile_graph()
+    from .reconcile_subgraph import needs_reconcile
 
     # ── Nodes (closures over the injected subgraphs) ──
 
@@ -147,6 +154,43 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None):
         if res.get("error"):
             # Record but keep flowing to teardown; do NOT run the voucher leg.
             state["error"] = f"deposit: {res['error']}"
+        return state
+
+    def run_reconcile(state: IWCSState) -> IWCSState:
+        """G10 Tier 3 handoff. If the deposit LANDED but its transient banner left
+        us without a confirmed ledger ref (effect UNVERIFIED / ledger_ref missing),
+        recover it from the persistent Balance-history source. On success the
+        deposit is now verified — clear the recoverable error so the voucher leg can
+        proceed. On failure the error stands and the voucher is skipped (never issue
+        a voucher against an unverified deposit)."""
+        dep = state.get("deposit_result", {})
+        if not needs_reconcile(dep):
+            return state
+        sub = {
+            "customer_name": state.get("customer_name"),
+            "phone": state.get("phone"),
+            "amount": state.get("amount"),
+            "value_date": dep.get("value_date") or state.get("value_date"),
+            "balance_after": dep.get("balance_after"),
+            "idempotency_key": state.get("idempotency_key"),
+            "trigger": dep.get("error") or "ledger_ref_missing",
+            "page": state.get("page"),
+            "coords": state.get("coords"),
+        }
+        res = dict(reconcile.invoke(sub))
+        state["reconcile_result"] = res
+        if res.get("reconciled"):
+            dep["ledger_ref"] = res.get("ledger_ref")
+            dep["effect_verified"] = True
+            if "effect UNVERIFIED" in (state.get("error") or ""):
+                state["error"] = None            # deposit confirmed after the fact
+            log.info("reconcile recovered ledger_ref=%s — deposit effect confirmed",
+                     res.get("ledger_ref"))
+        else:
+            log.warning("reconcile failed closed (deposit stays unverified): %s",
+                        res.get("error"))
+            if not state.get("error"):
+                state["error"] = f"deposit unverified; reconcile failed: {res.get('error')}"
         return state
 
     def run_voucher(state: IWCSState) -> IWCSState:
@@ -196,6 +240,7 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None):
     b.add_node("run_access", run_access)
     b.add_node("run_search", run_search)
     b.add_node("run_deposit", run_deposit)
+    b.add_node("run_reconcile", run_reconcile)
     b.add_node("run_voucher", run_voucher)
     b.add_node("teardown", teardown)
 
@@ -204,7 +249,9 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None):
                             {"run_search": "run_search", "teardown": "teardown"})
     b.add_conditional_edges("run_search", after_search,
                             {"run_deposit": "run_deposit", "teardown": "teardown"})
-    b.add_conditional_edges("run_deposit", after_deposit,
+    # Deposit → reconcile (no-op unless the effect was unverified) → voucher gate.
+    b.add_edge("run_deposit", "run_reconcile")
+    b.add_conditional_edges("run_reconcile", after_deposit,
                             {"run_voucher": "run_voucher", "teardown": "teardown"})
     b.add_edge("run_voucher", "teardown")
     b.add_edge("teardown", END)
