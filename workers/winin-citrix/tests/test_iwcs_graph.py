@@ -19,6 +19,7 @@ from winin_worker.posting_ledger import (  # noqa: E402
     InMemoryPostingLedger,
     LedgerEntry,
 )
+from winin_worker.remediation_queue import InMemoryRemediationQueue  # noqa: E402
 
 
 class FakeGraph:
@@ -51,9 +52,11 @@ def _state(**over):
         "iwcs_username": "u", "iwcs_password": "p", "ica_path": "/tmp/x.ica",
         "phone": "5551234567", "customer_name": "Ada L", "amount": 130.0,
         "is_first_deposit": True, "idempotency_key": "k1",
-        # Inject a throwaway ledger so the (real, lazily-built) compliance preflight and
-        # record_posting never touch the durable singleton — keeps the suite hermetic.
+        # Inject throwaway stores so the (real, lazily-built) compliance preflight,
+        # record_posting, and remediation triage never touch the durable singletons —
+        # keeps the suite hermetic.
         "ledger": InMemoryPostingLedger(),
+        "remediation_queue": InMemoryRemediationQueue(),
     }
     s.update(over)
     return s
@@ -371,3 +374,67 @@ def test_record_then_replay_is_deduped_end_to_end():
         _state(ledger=ledger, idempotency_key="once"))
     assert out2["deposit_duplicate"] is True and d2.calls == 0
     assert out2["deposit_result"]["ledger_ref"] == "JO-1"
+
+
+# ─── B3: remediation triage of partial failures ────────────────────────────────
+
+
+def test_unverified_deposit_enqueues_high_severity_remediation():
+    """Deposit landed, effect UNVERIFIED, reconcile also failed → the money-state is
+    captured durably as a high-severity item, not lost at teardown."""
+    queue = InMemoryRemediationQueue()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "error": "effect UNVERIFIED: unreadable"})
+    reconcile = FakeGraph({"reconciled": False, "error": "history unreadable"})
+    voucher = FakeGraph({"submitted": True})
+    out = build_iwcs_graph(access, deposit, voucher, search, reconcile).invoke(
+        _state(remediation_queue=queue, idempotency_key="unv-1"))
+    assert "deposit_unverified" in out["remediation_enqueued"]
+    items = queue.open_items()
+    assert len(items) == 1 and items[0].severity == "high"
+    assert items[0].idempotency_key == "unv-1"
+    assert out["torn_down"] is True                 # still tore the session down
+
+
+def test_clean_success_enqueues_no_remediation():
+    """A fully verified deposit + recorded posting + issued voucher triages nothing."""
+    queue = InMemoryRemediationQueue()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "JO-1", "effect_verified": True})
+    voucher = FakeGraph({"submitted": True, "voucher_ref": "V1"})
+    out = build_iwcs_graph(access, deposit, voucher, search).invoke(
+        _state(remediation_queue=queue, idempotency_key="ok-1"))
+    assert out["remediation_enqueued"] == []
+    assert queue.open_items() == []
+
+
+def test_voucher_failure_after_commit_enqueues_low_severity():
+    """D-007: a voucher failure is non-fatal to the deposit, but the customer is owed —
+    so it is captured as a low-severity remediation item."""
+    queue = InMemoryRemediationQueue()
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "JO-1", "effect_verified": True})
+    voucher = FakeGraph({"error": "voucher cap exceeded"})
+    out = build_iwcs_graph(access, deposit, voucher, search).invoke(
+        _state(remediation_queue=queue, idempotency_key="vf-1"))
+    kinds = [it.kind for it in queue.open_items()]
+    assert kinds == ["voucher_failed"]
+    assert queue.open_items()[0].severity == "low"
+
+
+def test_replay_enqueues_no_remediation():
+    """A safe idempotent replay is not a partial failure — nothing to remediate."""
+    queue = InMemoryRemediationQueue()
+    ledger = InMemoryPostingLedger([
+        LedgerEntry.make(idempotency_key="dup-1", customer_id="5551234567",
+                         amount=130.0, ts=1.0, ledger_ref="JO-PRIOR"),
+    ])
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    out = build_iwcs_graph(access, FakeGraph({}), FakeGraph({}), search).invoke(
+        _state(ledger=ledger, remediation_queue=queue, idempotency_key="dup-1"))
+    assert out["deposit_duplicate"] is True
+    assert queue.open_items() == []

@@ -66,6 +66,7 @@ class IWCSState(TypedDict, total=False):
     page:             Any            # XvfbPage for the app legs (live console)
 
     ledger:           Any            # injected PostingLedger (tests); prod uses singleton
+    remediation_queue: Any           # injected RemediationQueue (tests); prod singleton
 
     # ── Sub-results (full sub-state dicts, for the caller to inspect) ──
     access_result:    dict
@@ -81,6 +82,7 @@ class IWCSState(TypedDict, total=False):
     compliance_approved: bool
     deposit_duplicate: bool
     posting_recorded: bool
+    remediation_enqueued: list
     deposit_submitted: bool
     voucher_submitted: bool
     voucher_skipped:  bool
@@ -307,6 +309,38 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
                         dep.get("ledger_ref"), res["error"])
         return state
 
+    def triage_remediation(state: IWCSState) -> IWCSState:
+        """REMEDIATION TRIAGE (B3). The single funnel into teardown. Classify the terminal
+        state for UNRECOVERABLE money-risk the automation could not resolve, and durably
+        enqueue each for human follow-up — so a stuck money-state is captured, not lost in
+        an ephemeral error string. Benign outcomes (clean success, safe replay, pre-money
+        abort) enqueue nothing. NON-FATAL: an enqueue failure is logged, never masks the
+        real outcome (and money already moved cannot be un-moved here)."""
+        state.setdefault("remediation_enqueued", [])
+        try:
+            from .remediation_queue import classify_remediation, now_epoch
+            items = classify_remediation(state, now_epoch())
+        except Exception as err:
+            log.error("remediation: classification failed (state stands): %s", err)
+            return state
+        if not items:
+            return state
+        try:
+            queue = state.get("remediation_queue")
+            if queue is None:
+                from .remediation_queue import get_queue
+                queue = get_queue()
+            enqueued = []
+            for it in items:
+                if queue.enqueue(it):
+                    enqueued.append(it.kind)
+            state["remediation_enqueued"] = [it.kind for it in items]
+            log.warning("remediation: triaged %d item(s) (new=%s): %s",
+                        len(items), enqueued, state["remediation_enqueued"])
+        except Exception as err:   # durable capture is best-effort; never mask the outcome
+            log.error("remediation: enqueue failed (state stands): %s", err)
+        return state
+
     def teardown(state: IWCSState) -> IWCSState:
         """The common sink — always tears the session down, ignoring error."""
         ops = state.get("ops")
@@ -354,23 +388,27 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
     b.add_node("run_reconcile", run_reconcile)
     b.add_node("record_posting", record_posting)
     b.add_node("run_voucher", run_voucher)
+    b.add_node("triage_remediation", triage_remediation)
     b.add_node("teardown", teardown)
 
     b.set_entry_point("run_access")
+    # Every path funnels through triage_remediation (the money-risk capture) into
+    # teardown (the cleanup sink). triage is a no-op on benign outcomes.
     b.add_conditional_edges("run_access", after_access,
-                            {"run_search": "run_search", "teardown": "teardown"})
+                            {"run_search": "run_search", "teardown": "triage_remediation"})
     # Search → idempotency replay check → AML/velocity preflight → (approved?) deposit.
     b.add_conditional_edges("run_search", after_search,
-                            {"check_idempotency": "check_idempotency", "teardown": "teardown"})
+                            {"check_idempotency": "check_idempotency", "teardown": "triage_remediation"})
     b.add_conditional_edges("check_idempotency", after_idempotency,
-                            {"run_compliance": "run_compliance", "teardown": "teardown"})
+                            {"run_compliance": "run_compliance", "teardown": "triage_remediation"})
     b.add_conditional_edges("run_compliance", after_compliance,
-                            {"run_deposit": "run_deposit", "teardown": "teardown"})
+                            {"run_deposit": "run_deposit", "teardown": "triage_remediation"})
     # Deposit → reconcile (no-op unless unverified) → record posting → voucher gate.
     b.add_edge("run_deposit", "run_reconcile")
     b.add_edge("run_reconcile", "record_posting")
     b.add_conditional_edges("record_posting", after_deposit,
-                            {"run_voucher": "run_voucher", "teardown": "teardown"})
-    b.add_edge("run_voucher", "teardown")
+                            {"run_voucher": "run_voucher", "teardown": "triage_remediation"})
+    b.add_edge("run_voucher", "triage_remediation")
+    b.add_edge("triage_remediation", "teardown")
     b.add_edge("teardown", END)
     return b.compile()
