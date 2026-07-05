@@ -174,6 +174,63 @@ describe('executeDeposit', () => {
     expect(receivedBody).not.toHaveProperty('max_amount');
     expect(receivedBody).not.toHaveProperty('screenshot');
   });
+
+  it('surfaces the sidecar `duplicate` idempotency echo on the receipt', async () => {
+    // The executor-local claim() deduped this call: it did NOT re-drive IWCS
+    // and echoed the prior ledger ref. The graph reads this to terminate as an
+    // idempotent replay instead of false-failing the drift check.
+    const fetchImpl = fakeFetch(() => ({
+      body: {
+        phone: '9395551234', amount: 4.0,
+        balance_before: null, balance_after: null,
+        ledger_ref: 'PRIOR-JO-77', evidence_path: null,
+        error: null, duplicate: true,
+      },
+    }));
+    const d = new CitrixSidecarDriver({ ...baseOpts, fetchImpl });
+    const r = await d.executeDeposit({
+      phone: '9395551234', amount: 4.0, note: null, externalRef: null,
+      idempotencyKey: 'WININ-x',
+    });
+    expect(r.duplicate).toBe(true);
+    expect(r.ledgerRef).toBe('PRIOR-JO-77');
+    expect(r.error).toBeNull();
+  });
+});
+
+describe('findDeposit (executor-ledger lookup)', () => {
+  it('POSTs /find-deposit with idempotency_key and normalizes the committed response', async () => {
+    let receivedBody: any = null;
+    const fetchImpl = fakeFetch((_url, init) => {
+      receivedBody = JSON.parse(String(init.body));
+      return { body: { idempotency_key: 'WININ-x', status: 'committed', ledger_ref: 'JO-5', amount: 4 } };
+    });
+    const d = new CitrixSidecarDriver({ ...baseOpts, fetchImpl });
+    const r = await d.findDeposit({ idempotencyKey: 'WININ-x' });
+    expect(receivedBody).toEqual({ idempotency_key: 'WININ-x' });
+    expect(r.status).toBe('committed');
+    expect(r.ledgerRef).toBe('JO-5');
+    expect(r.amount).toBe(4);
+    expect(r.endpointImplemented).toBe(true);
+    expect(r.error).toBeNull();
+    const [url] = fetchImpl.mock.calls[0]!;
+    expect(url).toBe('http://10.0.0.5:8080/find-deposit');
+  });
+
+  it('degrades to endpointImplemented:false on a 404 (sidecar predates the endpoint) — no throw', async () => {
+    const fetchImpl = fakeFetch(() => ({ status: 404, body: { detail: 'Not Found' } }));
+    const d = new CitrixSidecarDriver({ ...baseOpts, fetchImpl });
+    const r = await d.findDeposit({ idempotencyKey: 'WININ-x' });
+    expect(r.endpointImplemented).toBe(false);
+    expect(r.status).toBe('absent');
+    expect(r.ledgerRef).toBeNull();
+  });
+
+  it('propagates non-404 HTTP errors (caller degrades to the scrape)', async () => {
+    const fetchImpl = fakeFetch(() => ({ status: 500, body: { detail: 'boom' } }));
+    const d = new CitrixSidecarDriver({ ...baseOpts, fetchImpl });
+    await expect(d.findDeposit({ idempotencyKey: 'WININ-x' })).rejects.toBeInstanceOf(SidecarHttpError);
+  });
 });
 
 describe('issueVoucher', () => {

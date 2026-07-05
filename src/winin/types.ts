@@ -124,6 +124,15 @@ export type WininDepositReason =
   | 'iwcs_execute_failed'            // sidecar /deposit returned with error field set
   | 'balance_drift'                  // strict-zero against email amount failed
 
+  // Executor-local idempotency guard (sidecar deposit_idempotency.claim / /find-deposit).
+  // The sidecar refused to (re-)drive IWCS because the idempotency_key is already in its
+  // ledger — see docs/winin-sidecar-idempotency-consume.md.
+  | 'deposit_in_flight'             // key PENDING/CONCURRENT in the executor ledger — a prior
+                                    //   attempt is in-flight or crashed mid-execute; money may
+                                    //   have moved. Verify in IWCS before any retry. NOT retryable.
+  | 'idempotency_collision'         // key reused for a DIFFERENT (customer, amount) — a bug or
+                                    //   hash collision; quarantine, never echo the prior outcome.
+
   // Customer-profile audit verification (Travis 2026-05-14 directive).
   | 'customer_audit_write_failed'    // Mongo write of the execution result threw or matched nothing
   | 'customer_audit_mismatch'        // customer profile re-read disagreed with IWCS receipt
@@ -158,6 +167,11 @@ export interface DepositGraphResult {
   balanceBefore?: number;
   balanceAfter?:  number;
   screenshotUri?: string;
+  /** Set when the outcome is an idempotent replay caught by the sidecar guard
+   *  (outcome 'saved', reasonCode 'saved', no fresh IWCS write this run) — the
+   *  prior IWCS journal ref. Lets the operator console show "already posted —
+   *  not re-charged" distinctly from a fresh save. */
+  duplicateOfLedgerRef?: string;
 }
 
 // ─── Audit log row ─────────────────────────────────────────────────────────

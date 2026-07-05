@@ -76,6 +76,30 @@ export interface DepositReceipt {
   evidencePath:    string | null;          // screenshot URI on the worker VM, if captured
   /** Null = success. Non-null = ambiguous; manual reconciliation needed. */
   error:           string | null;
+  /** Set by the sidecar's executor-local idempotency guard (deposit_idempotency.claim):
+   *  the sidecar did NOT drive IWCS this call because the idempotency_key was already
+   *  present in its ledger. `duplicate && !error` = the key committed on a prior run
+   *  (ledgerRef echoes that prior journal ref — an idempotent replay, money moved once).
+   *  `duplicate && error` = the key is PENDING/CONCURRENT (a prior attempt is in-flight or
+   *  crashed mid-execute) — money may have moved, do NOT retry. Absent/false on a fresh
+   *  write or a sidecar that predates the guard. */
+  duplicate?:      boolean;
+}
+
+/** Result of the read-only sidecar `/find-deposit` lookup — the executor ledger's answer
+ *  for one idempotency_key. Lets the graph's pre-write duplicate check consult the bot's
+ *  OWN prior writes cheaply (local SQLite read) before the slow IWCS Balance-history
+ *  scrape, and works even when the Balance-history region is VPN/calibration-blocked. */
+export interface FindDepositReceipt {
+  idempotencyKey:      string;
+  /** 'absent' = never claimed; 'pending' = a prior attempt is in-flight or crashed
+   *  (verify before any retry); 'committed' = the bot already posted this key. */
+  status:              'absent' | 'pending' | 'committed';
+  ledgerRef:           string | null;   // prior IWCS journal ref when committed
+  amount:              number | null;    // dollars recorded on the claim, if any
+  /** False when the sidecar predates /find-deposit — the graph degrades to the scrape. */
+  endpointImplemented: boolean;
+  error:               string | null;    // ledger read failed — treat as inconclusive
 }
 
 /** Returned by issueVoucher. Voucher issuance follows deposit; a voucher
@@ -328,6 +352,15 @@ export interface IwcsDriver {
    *  Read-only — no IWCS state mutates. Vision-agent driven; expect
    *  10-30s wall time per call. */
   listCustomerBalanceHistory(args: { phone: string; sinceDays: number }): Promise<CustomerBalanceHistoryReceipt>;
+
+  /** Executor-local idempotency lookup (sidecar `/find-deposit`). Read-only — reports
+   *  whether THIS automation's ledger already holds `idempotencyKey`
+   *  (absent/pending/committed) and the prior ledgerRef if committed. Used by the commit
+   *  graph's `checkAlreadyDoneManually` as a fast, deterministic first duplicate signal
+   *  that catches the bot's own prior write — complementary to (and cheaper than) the IWCS
+   *  Balance-history scrape, which catches *manually*-processed deposits. Never mutates
+   *  IWCS. `endpointImplemented:false` on a sidecar that predates the endpoint. */
+  findDeposit(args: { idempotencyKey: string }): Promise<FindDepositReceipt>;
 }
 
 // ─── The not-yet-implemented production default ────────────────────────────
@@ -436,6 +469,19 @@ export class NotImplementedDriver implements IwcsDriver {
       error:               NOT_IMPLEMENTED_REASON,
     };
   }
+  async findDeposit(args: { idempotencyKey: string }): Promise<FindDepositReceipt> {
+    // Degrade cleanly: endpointImplemented=false tells checkAlreadyDoneManually to skip
+    // the fast pre-check and fall through to the Balance-history scrape (which itself
+    // fails closed). No throw — a duplicate lookup must never abort the graph on its own.
+    return {
+      idempotencyKey:      args.idempotencyKey,
+      status:              'absent',
+      ledgerRef:           null,
+      amount:              null,
+      endpointImplemented: false,
+      error:               NOT_IMPLEMENTED_REASON,
+    };
+  }
 }
 
 // ─── Default resolver ──────────────────────────────────────────────────────
@@ -480,6 +526,8 @@ export const iwcsFullLogin   = ()                          => resolveIwcsDriver(
 export const listRecentDeposits = (opts: { sinceDays: number }) => resolveIwcsDriver().listRecentDeposits(opts);
 export const listCustomerBalanceHistory = (args: { phone: string; sinceDays: number }) =>
   resolveIwcsDriver().listCustomerBalanceHistory(args);
+export const findDeposit = (args: { idempotencyKey: string }) =>
+  resolveIwcsDriver().findDeposit(args);
 
 // ─── Self-healing wrappers ─────────────────────────────────────────────────
 //

@@ -57,6 +57,17 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
     visionSteps:         0,
     error:               'NotImplemented (test default)',
   }),
+  // Fast executor-ledger pre-check. Default to "endpoint not implemented"
+  // so existing tests degrade straight to the Balance-history scrape and
+  // keep their assertions. Idempotency tests override per-test.
+  findDeposit: vi.fn().mockResolvedValue({
+    idempotencyKey:      '',
+    status:              'absent',
+    ledgerRef:           null,
+    amount:              null,
+    endpointImplemented: false,
+    error:               'NotImplemented (test default)',
+  }),
   // Matches the real implementation closely enough for the graph's
   // error-routing branch: any error message containing BOTH "Incorrect
   // user name or password" AND the PR-ST-IWCS tile-timeout text gets
@@ -102,6 +113,7 @@ import {
   verifyCustomer,
   executeDeposit,
   listCustomerBalanceHistory,
+  findDeposit,
 } from '../src/winin/iwcs-driver.js';
 import { recordExecution } from '../src/winin/store.js';
 import { getCustomerByTransactionId } from '../src/winin/customer-store.js';
@@ -188,6 +200,18 @@ beforeEach(() => {
     asOf:                new Date().toISOString(),
     history:             [],
     visionSteps:         0,
+    error:               'NotImplemented (test default)',
+  });
+  // Fast executor-ledger pre-check default: endpoint not implemented →
+  // checkAlreadyDoneManually degrades to the Balance-history scrape, so
+  // every existing test keeps its behaviour. Idempotency-consumption tests
+  // override this with mockResolvedValueOnce.
+  (findDeposit as Mock).mockResolvedValue({
+    idempotencyKey:      '',
+    status:              'absent',
+    ledgerRef:           null,
+    amount:              null,
+    endpointImplemented: false,
     error:               'NotImplemented (test default)',
   });
 
@@ -940,6 +964,109 @@ describe('Node 5.5 — checkAlreadyDoneManually (pre-write duplicate check)', ()
   });
 });
 
+// ─── Node 5.5a — /find-deposit fast pre-check (executor-ledger dedup) ─────
+//
+// Consumes the sidecar's executor-local idempotency guard: before the slow
+// IWCS Balance-history scrape, ask /find-deposit whether the BOT already
+// committed this exact idempotencyKey. committed → idempotent-replay 'saved'
+// (echo prior ref, no re-drive); pending → fail-closed 'deposit_in_flight';
+// absent / not-implemented / error → degrade to the scrape (manual-deposit
+// protection preserved). See docs/winin-sidecar-idempotency-consume.md.
+
+describe('Node 5.5a — /find-deposit fast pre-check', () => {
+  it('committed → terminates SAVED (idempotent replay), echoes prior ref, does NOT re-drive or scrape', async () => {
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey:      'WININ-x',
+      status:              'committed',
+      ledgerRef:           'PRIOR-JO-77',
+      amount:              4,
+      endpointImplemented: true,
+      error:               null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');
+    expect(r.reasonCode).toBe('saved');
+    expect(r.ledgerRef).toBe('PRIOR-JO-77');
+    expect(r.duplicateOfLedgerRef).toBe('PRIOR-JO-77');
+    expect(r.reason).toMatch(/[Ii]dempotent replay/);
+    expect(executeDeposit).not.toHaveBeenCalled();            // CRITICAL — no second IWCS write
+    expect(listCustomerBalanceHistory).not.toHaveBeenCalled(); // fast path skips the expensive scrape
+  });
+
+  it('pending → fail-closed deposit_in_flight, does NOT re-drive (prior attempt unresolved)', async () => {
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey:      'WININ-x',
+      status:              'pending',
+      ledgerRef:           null,
+      amount:              4,
+      endpointImplemented: true,
+      error:               null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('deposit_in_flight');
+    expect(r.reason).toMatch(/PENDING/);
+    expect(r.reason).toMatch(/verify the IWCS balance before any retry/i);
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('absent → falls through to the Balance-history scrape, then proceeds to the write', async () => {
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey:      'WININ-x',
+      status:              'absent',
+      ledgerRef:           null,
+      amount:              null,
+      endpointImplemented: true,
+      error:               null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');
+    expect(listCustomerBalanceHistory).toHaveBeenCalledTimes(1); // scrape ran (manual-deposit check)
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  it('degrades to the scrape when /find-deposit is not implemented — MANUAL-deposit protection still fires', async () => {
+    // findDeposit default is endpointImplemented:false. The scrape must still
+    // catch a deposit Carlos posted by hand (a different key, invisible to
+    // /find-deposit). Proves the degrade path preserves the older protection.
+    const now = new Date('2026-05-18T12:00:00Z');
+    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
+      endpointImplemented: true,
+      phone:               '939-555-1234',
+      sinceDays:           7,
+      asOf:                now.toISOString(),
+      history: [
+        { postedAt: now.toISOString(), amount: 4, transactionClass: 'Receipt', transactionType: null, ledgerRef: 'L-MANUAL', operatorMemo: 'Carlos' },
+      ],
+      visionSteps: 7,
+      error:       null,
+    });
+
+    const r = await runHappyPath({ emailReceivedAtIso: now.toISOString() });
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('already_done_manually');
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('degrades to the scrape (no hard fail) when /find-deposit THROWS', async () => {
+    (findDeposit as Mock).mockRejectedValueOnce(new Error('sidecar ECONNRESET'));
+
+    const r = await runHappyPath();
+
+    // Ledger read failed → inconclusive → scrape ran (default no-match) → write proceeds.
+    expect(listCustomerBalanceHistory).toHaveBeenCalledTimes(1);
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+    expect(r.outcome).toBe('saved');
+  });
+});
+
 describe('Node 6 — executeDeposit', () => {
   it('passes through the email-derived fields to the sidecar', async () => {
     await runHappyPath();
@@ -1003,6 +1130,75 @@ describe('Node 6 — executeDeposit', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 // Node 7 — balanceDriftCheck (strict-zero against email amount)
 // ═══════════════════════════════════════════════════════════════════════════
+
+// ─── Node 6a — /deposit duplicate echo (race backstop) ───────────────────
+//
+// When /find-deposit said 'absent' but a concurrent run committed the key in
+// the window (or the sidecar predates /find-deposit), the sidecar's claim()
+// at /deposit signals via the `duplicate` field. The graph must consume it —
+// and, critically, NOT let a dedup response (null balances) reach the drift
+// check, which would false-fail balance_drift. This is the anti-regression
+// for the bug this whole change fixes.
+
+describe('Node 6a — /deposit duplicate echo', () => {
+  it('duplicate && !error → SAVED (idempotent replay); drift check NOT run on null balances', async () => {
+    (executeDeposit as Mock).mockResolvedValueOnce({
+      phone:         '939-555-1234',
+      amount:        4,
+      balanceBefore: null,     // dedup response carries no balances …
+      balanceAfter:  null,     // … which would false-fail balanceDriftCheck if it ran
+      ledgerRef:     'PRIOR-JO-99',
+      evidencePath:  null,
+      error:         null,
+      duplicate:     true,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');
+    expect(r.reasonCode).toBe('saved');
+    expect(r.reasonCode).not.toBe('balance_drift');   // the regression this change kills
+    expect(r.ledgerRef).toBe('PRIOR-JO-99');
+    expect(r.duplicateOfLedgerRef).toBe('PRIOR-JO-99');
+    expect(r.reason).toMatch(/[Ii]dempotent replay/);
+  });
+
+  it('duplicate && error → FAILED deposit_in_flight (prior attempt in-flight/crashed; no retry)', async () => {
+    (executeDeposit as Mock).mockResolvedValueOnce({
+      phone:         '939-555-1234',
+      amount:        4,
+      balanceBefore: null,
+      balanceAfter:  null,
+      ledgerRef:     null,
+      evidencePath:  null,
+      error:         'idempotency in_flight: key WININ-x has a PENDING prior attempt',
+      duplicate:     true,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('deposit_in_flight');
+  });
+
+  it('idempotency collision error → FAILED idempotency_collision (quarantine, no write echo)', async () => {
+    (executeDeposit as Mock).mockResolvedValueOnce({
+      phone:         '939-555-1234',
+      amount:        4,
+      balanceBefore: null,
+      balanceAfter:  null,
+      ledgerRef:     null,
+      evidencePath:  null,
+      error:         'idempotency collision: key WININ-x already used for a DIFFERENT deposit',
+      duplicate:     false,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('idempotency_collision');
+  });
+});
 
 describe('Node 7 — balanceDriftCheck', () => {
   it('passes when delta matches the email amount within epsilon', async () => {

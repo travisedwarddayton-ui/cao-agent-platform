@@ -31,6 +31,7 @@ import type {
   IwcsFullLoginReceipt,
   ListRecentDepositsReceipt,
   CustomerBalanceHistoryReceipt,
+  FindDepositReceipt,
   ExecuteDepositArgs,
   IssueVoucherArgs,
 } from './iwcs-driver.js';
@@ -278,6 +279,39 @@ export class CitrixSidecarDriver implements IwcsDriver {
       throw new SidecarTransportError('/deposit', err);
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  async findDeposit(args: { idempotencyKey: string }): Promise<FindDepositReceipt> {
+    // Fast, read-only executor-ledger lookup (local SQLite on the sidecar) — no vision
+    // agent, no IWCS navigation, so the generic timeout is ample. A 404 means the sidecar
+    // predates /find-deposit: degrade to endpointImplemented:false so the graph falls back
+    // to the Balance-history scrape instead of failing the row. Other errors propagate;
+    // checkAlreadyDoneManually catches them and degrades to the scrape, and the
+    // execute-time claim() on /deposit remains the final double-execute backstop.
+    try {
+      const r = await this.request<Partial<FindDepositReceipt>>(
+        'POST', '/find-deposit', { idempotencyKey: args.idempotencyKey });
+      return {
+        idempotencyKey:      args.idempotencyKey,
+        status:              (r.status ?? 'absent') as FindDepositReceipt['status'],
+        ledgerRef:           r.ledgerRef ?? null,
+        amount:              r.amount ?? null,
+        endpointImplemented: true,
+        error:               r.error ?? null,
+      };
+    } catch (err) {
+      if (err instanceof SidecarHttpError && err.status === 404) {
+        return {
+          idempotencyKey:      args.idempotencyKey,
+          status:              'absent',
+          ledgerRef:           null,
+          amount:              null,
+          endpointImplemented: false,
+          error:               'sidecar /find-deposit not implemented (404)',
+        };
+      }
+      throw err;
     }
   }
 

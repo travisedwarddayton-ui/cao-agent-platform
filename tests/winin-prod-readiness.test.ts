@@ -33,6 +33,22 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
   executeDeposit: (args: any)     => testDriver.executeDeposit(args),
   issueVoucher:   (args: any)     => testDriver.issueVoucher(args),
   roleCheck:      (phone: string) => testDriver.roleCheck(phone),
+  // The pre-write duplicate check (checkAlreadyDoneManually) is not the
+  // subject of these deposit-contract scenarios — stub its two read paths to
+  // "no prior / not implemented" so the graph passes through to the deposit
+  // leg each scenario actually exercises. Dedup consumption has its own
+  // dedicated coverage in winin-deposit-graph.test.ts. Plain functions (not
+  // vi.fn) so the per-scenario resetAllMocks doesn't wipe them.
+  findDeposit:                async () => ({
+    idempotencyKey: '', status: 'absent', ledgerRef: null, amount: null,
+    endpointImplemented: false, error: 'not exercised in prod-readiness',
+  }),
+  listCustomerBalanceHistory: async () => ({
+    endpointImplemented: false, phone: '', sinceDays: 7,
+    asOf: '', history: [], visionSteps: 0, error: 'not exercised in prod-readiness',
+  }),
+  isStorefrontAuthFailedSignature: (err: any) =>
+    /Incorrect user name or password/.test(String(err?.message ?? err)),
 }));
 
 vi.mock('../src/winin/audit_store.js', () => ({

@@ -44,6 +44,7 @@ import {
   verifyCustomer,
   executeDeposit,
   listCustomerBalanceHistory,
+  findDeposit,
   isStorefrontAuthFailedSignature,
 } from './iwcs-driver.js';
 import type { CustomerBalanceHistoryReceipt } from './iwcs-driver.js';
@@ -115,6 +116,14 @@ const DepositState = Annotation.Root({
    *  for the audit row + operator console "duplicate check skipped"
    *  banner. Null on a clean pass or clean fail. */
   duplicateCheckSkippedReason: Annotation<string | null>(),
+
+  /** Set when the sidecar's executor-local idempotency guard reports this
+   *  idempotencyKey already committed — either the fast /find-deposit
+   *  pre-check (checkAlreadyDoneManually) or the /deposit `duplicate` echo
+   *  (executeDepositNode). Carries the prior IWCS ledger ref for the audit
+   *  row + operator console ("idempotent replay — not re-posted"). Null on
+   *  a fresh write. See docs/winin-sidecar-idempotency-consume.md. */
+  duplicateOfLedgerRef: Annotation<string | null>(),
 
   // Terminal
   outcome:    Annotation<'saved' | 'failed' | 'quarantined' | null>(),
@@ -598,7 +607,70 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
 // catches both without false-positiving on a genuinely-distinct
 // next-day deposit. Amount match is cents-exact (no fuzz).
 
+// Two layers, cheapest first (see docs/winin-sidecar-idempotency-consume.md):
+//   1. sidecar /find-deposit — did the BOT already commit this exact
+//      idempotencyKey? Deterministic local read; catches the lost-response
+//      replay AND still works when the Balance-history region is VPN-blocked.
+//   2. IWCS Balance-history scrape — did someone (Carlos) post a matching
+//      amount MANUALLY (a different key)? Slower, vision-driven; unchanged.
 async function checkAlreadyDoneManually(s: State): Promise<Partial<State>> {
+  const idemKey = s.idempotencyKey;
+  if (idemKey) {
+    let fd;
+    try {
+      fd = await findDeposit({ idempotencyKey: idemKey });
+    } catch (err: any) {
+      // Ledger read failed — inconclusive. Degrade to the (independent,
+      // fail-closed) scrape; the execute-time claim() on /deposit is the
+      // final double-execute backstop.
+      return {
+        duplicateCheckSkippedReason: `sidecar /find-deposit threw (degraded to Balance-history scrape): ${err?.message ?? err}`,
+        ...(await balanceHistoryDuplicateCheck(s)),
+      };
+    }
+    if (fd.endpointImplemented && !fd.error) {
+      if (fd.status === 'committed') {
+        // The bot already posted this exact key on a prior run whose /deposit
+        // response was lost, so TS retried. Money moved once — echo the prior
+        // ref and terminate as an idempotent success. Routes to complete_audit
+        // (never execute_deposit) via continueOrCompleteIfTerminal.
+        return {
+          outcome:              'saved',
+          reasonCode:           'saved',
+          ledgerRef:            fd.ledgerRef,
+          duplicateOfLedgerRef: fd.ledgerRef,
+          reason:               `Idempotent replay: sidecar executor ledger shows idempotencyKey ${idemKey} already committed` +
+                                `${fd.ledgerRef ? ` as ${fd.ledgerRef}` : ''}. Not re-posting to IWCS (a prior run already moved the money once).`,
+        };
+      }
+      if (fd.status === 'pending') {
+        // A prior attempt is in-flight or crashed mid-execute. Money MAY have
+        // moved — fail closed, never auto-retry.
+        return {
+          outcome:    'failed',
+          reasonCode: 'deposit_in_flight',
+          reason:     `Executor ledger shows idempotencyKey ${idemKey} PENDING — a prior deposit attempt is in-flight or crashed mid-execute. ` +
+                      `Money may already have moved; operator must verify the IWCS balance before any retry. NOT auto-retrying (fail-closed).`,
+        };
+      }
+      // fd.status === 'absent' → the bot never posted this key; fall through
+      // to the manual-deposit scrape below.
+    } else {
+      // Sidecar predates /find-deposit, or the ledger read errored — note it
+      // and fall through to the independent Balance-history scrape.
+      return {
+        duplicateCheckSkippedReason: `sidecar /find-deposit ${fd.endpointImplemented ? `errored (${fd.error})` : 'not implemented'} — relied on Balance-history scrape`,
+        ...(await balanceHistoryDuplicateCheck(s)),
+      };
+    }
+  }
+  return balanceHistoryDuplicateCheck(s);
+}
+
+// Layer 2 — the IWCS per-customer Balance-history scrape (Travis 2026-05-18).
+// Catches deposits a human processed manually (a different idempotencyKey, so
+// invisible to /find-deposit). Unchanged from the original node body.
+async function balanceHistoryDuplicateCheck(s: State): Promise<Partial<State>> {
   let receipt: CustomerBalanceHistoryReceipt;
   try {
     receipt = await listCustomerBalanceHistory({
@@ -728,6 +800,49 @@ async function executeDepositNode(s: State): Promise<Partial<State>> {
                      `IWCS state is unknown (the write may or may not have landed). ` +
                      `Operator must verify the customer balance in IWCS before any retry. ` +
                      `Underlying error: ${err?.message ?? err}`,
+    };
+  }
+
+  // ── Executor-local idempotency echo (race backstop) ────────────────────
+  // /find-deposit already front-ran this in checkAlreadyDoneManually, but a
+  // concurrent run can commit the key in the window between that read and
+  // this call, and a sidecar predating /find-deposit only signals here. The
+  // sidecar's claim() sets `duplicate` when it refused to (re-)drive IWCS.
+  if (receipt.duplicate) {
+    if (!receipt.error) {
+      // Committed prior — idempotent replay. Echo the prior ref, terminate
+      // 'saved', and BYPASS the drift check: balances are null on a dedup
+      // response, so feeding them to balanceDriftCheck would false-fail
+      // balance_drift. Routes to complete_audit via continueOrCompleteIfTerminal.
+      return {
+        outcome:              'saved',
+        reasonCode:           'saved',
+        ledgerRef:            receipt.ledgerRef,
+        duplicateOfLedgerRef: receipt.ledgerRef,
+        iwcsNoteTyped:        noteToType,
+        reason:               `Idempotent replay at execute: sidecar refused to re-drive IWCS for idempotencyKey ${s.idempotencyKey ?? '(none)'}` +
+                              `${receipt.ledgerRef ? ` (already ${receipt.ledgerRef})` : ''}. A prior run already moved the money once.`,
+      };
+    }
+    // Pending/concurrent — a prior attempt is in-flight or crashed. Fail closed.
+    return {
+      outcome:       'failed',
+      reasonCode:    'deposit_in_flight',
+      iwcsNoteTyped: noteToType,
+      reason:        `sidecar /deposit refused (executor ledger): ${receipt.error}. A prior attempt for this key is in-flight or crashed mid-execute — ` +
+                     `money may have moved. Operator must verify IWCS before any retry. NOT auto-retrying (fail-closed).`,
+    };
+  }
+
+  // Idempotency collision — key reused for a DIFFERENT (customer, amount).
+  // Quarantine: never echo a prior outcome, never write.
+  if (receipt.error && /^idempotency collision/i.test(receipt.error)) {
+    return {
+      outcome:       'failed',
+      reasonCode:    'idempotency_collision',
+      iwcsNoteTyped: noteToType,
+      reason:        `sidecar /deposit refused (idempotency collision): ${receipt.error}. ` +
+                     `The idempotencyKey was reused for a different deposit — quarantine and investigate; do NOT retry.`,
     };
   }
 
@@ -1027,8 +1142,15 @@ function buildGraph() {
     .addConditionalEdges('acquire_lock',          continueOrAbort('citrix_connect'),         ['citrix_connect',         'complete_audit'])
     .addConditionalEdges('citrix_connect',        continueOrAbort('verify_customer'),        ['verify_customer',        'complete_audit'])
     .addConditionalEdges('verify_customer',       continueOrAbort('check_already_done'),     ['check_already_done',     'complete_audit'])
-    .addConditionalEdges('check_already_done',    continueOrAbort('execute_deposit'),        ['execute_deposit',        'complete_audit'])
-    .addConditionalEdges('execute_deposit',       continueOrAbort('balance_drift_check'),    ['balance_drift_check',    'complete_audit'])
+    // check_already_done + execute_deposit can now short-circuit with outcome
+    // 'saved' (sidecar idempotency dedup — /find-deposit committed, or the
+    // /deposit duplicate echo). continueOrCompleteIfTerminal routes that saved
+    // terminal straight to complete_audit — NOT to execute_deposit (which
+    // would re-drive IWCS) or balance_drift_check (which would false-fail on
+    // the null balances of a dedup response). Behaviour-preserving for the
+    // non-dedup paths, which never set 'saved' at these nodes.
+    .addConditionalEdges('check_already_done',    continueOrCompleteIfTerminal('execute_deposit'),     ['execute_deposit',     'complete_audit'])
+    .addConditionalEdges('execute_deposit',       continueOrCompleteIfTerminal('balance_drift_check'), ['balance_drift_check', 'complete_audit'])
     .addConditionalEdges('balance_drift_check',   continueOrAbort('write_customer_audit'),   ['write_customer_audit',   'complete_audit'])
     .addConditionalEdges('write_customer_audit',  continueOrAbort('verify_customer_audit'),  ['verify_customer_audit',  'complete_audit'])
     .addEdge('verify_customer_audit', 'complete_audit')
@@ -1052,6 +1174,7 @@ function initialState(input: DepositGraphInput): State {
     ledgerRef:      null,
     screenshotUri:  null,
     duplicateCheckSkippedReason: null,
+    duplicateOfLedgerRef:        null,
     outcome:        null,
     reasonCode:     null,
     reason:         null,
@@ -1102,6 +1225,7 @@ export async function runWininDepositGraph(input: DepositGraphInput): Promise<De
     balanceBefore:  final.balanceBefore ?? undefined,
     balanceAfter:   final.balanceAfter  ?? undefined,
     screenshotUri:  final.screenshotUri ?? undefined,
+    duplicateOfLedgerRef: final.duplicateOfLedgerRef ?? undefined,
   };
 }
 
