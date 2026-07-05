@@ -51,7 +51,7 @@ import subprocess
 import time
 from typing import Any, Optional, TypedDict
 
-from .ocr_read import VOUCHER_TYPE   # single source (shared with the read layer)
+from .ocr_read import VOUCHER_TYPE, classify_name_read   # single source (shared with the read layer)
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +102,8 @@ class VoucherState(TypedDict, total=False):
     submitted:        bool
     skipped:          bool            # True when not a first deposit (no-op success)
     error:            Optional[str]
+    voucher_effect_verified: Optional[bool]  # True when a ref/confirmation confirms creation
+    voucher_warning:  Optional[str]   # non-fatal: Save landed but effect unconfirmed (reconcile)
 
     # ── Housekeeping ──
     screenshots:      list[str]
@@ -360,15 +362,24 @@ def verify_voucher_form(state: VoucherState) -> VoucherState:
             f"Manage Vouchers form — refusing (may have landed on wrong page)."
         )
         return state
-    # Customer must remain in context (D-007 invariant).
+    # Customer must remain in context (D-007 invariant). Defense-in-depth — identity
+    # was already proven at the search name-match gate (G1). Robustness: only an
+    # 'ok'-shaped read that mismatches is a wrong-customer abort; a garbled/empty
+    # read here is a non-fatal warning (a provisional-region miss), not a hard fail.
     want = (state.get("customer_name") or "").strip()
     got  = (out.get("customer_name") or "").strip()
-    if want and got and want.lower() not in got.lower():
+    gq = classify_name_read(got)
+    if want and gq == "ok" and want.lower() not in got.lower():
         state["error"] = (
             f"verify_voucher_form: customer in context is {got!r}, expected "
             f"{want!r} — refusing to issue a voucher against the wrong customer."
         )
         return state
+    if want and gq != "ok":
+        state["voucher_warning"] = (
+            f"verify_voucher_form: customer-name read {gq} ({got!r}); relying on the "
+            "upstream search name-match gate (defense-in-depth)."
+        )
     if not out.get("save_button_present", False):
         state["error"] = "verify_voucher_form: no 'Save' button present — not the add-new form."
         return state
@@ -484,6 +495,28 @@ def read_confirmation(state: VoucherState) -> VoucherState:
     return state
 
 
+def verify_voucher_effect(state: VoucherState) -> VoucherState:
+    """POST-COMMIT EFFECT GATE (living node). After Save, positively confirm the
+    voucher was created — a ``voucher_ref`` (V-NNNNN) or a confirmation banner — and
+    set ``voucher_effect_verified``. Unlike the deposit gate this is NON-FATAL
+    (D-007): a voucher that Saved but whose confirmation could not be read is
+    recorded as an unverified WARNING for reconcile, not a hard error, so it never
+    silently reports success and never aborts the (already-completed) run."""
+    if state.get("skipped") or not state.get("submitted"):
+        return state
+    if state.get("error"):
+        return state                      # rejection banner / read failure already flagged
+    if state.get("voucher_ref") or state.get("confirmation_text"):
+        state["voucher_effect_verified"] = True
+    else:
+        state["voucher_effect_verified"] = False
+        state["voucher_warning"] = (
+            "voucher effect UNVERIFIED: Save landed but no confirmation/ref was read "
+            "— reconcile the voucher externally (non-fatal, D-007)"
+        )
+    return state
+
+
 # ─── Quality gates (living nodes) ────────────────────────────────────────────
 
 
@@ -568,6 +601,7 @@ def build_voucher_graph():
         ("assert_voucher_ready", assert_voucher_ready),   # pre-commit money gate
         ("click_save",          click_save),
         ("read_confirmation",   read_confirmation),
+        ("verify_voucher_effect", verify_voucher_effect),   # post-commit effect gate
     ]:
         b.add_node(name, fn)
 
@@ -579,10 +613,11 @@ def build_voucher_graph():
         "open_manage_vouchers", "click_add_new", "verify_voucher_form",
         "set_voucher_type", "type_original_amount", "ensure_description",
         "type_reason", "assert_voucher_ready", "click_save", "read_confirmation",
+        "verify_voucher_effect",
     ]
     for a, c in zip(order, order[1:]):
         b.add_edge(a, c)
-    b.add_edge("read_confirmation", END)
+    b.add_edge("verify_voucher_effect", END)
     return b.compile()
 
 

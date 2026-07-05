@@ -307,3 +307,59 @@ def test_invalid_deposit_amount_refuses(monkeypatch):
     out = V.build_voucher_graph().invoke(base_state(deposit_amount=0))
     assert out.get("submitted") is not True
     assert "invalid deposit_amount" in (out.get("error") or "")
+
+
+# ─── post-commit effect gate (RC#1) ──────────────────────────────────────────
+
+
+def test_verify_voucher_effect_verified_by_ref():
+    out = V.verify_voucher_effect({"submitted": True, "voucher_ref": "V-55012"})
+    assert out["voucher_effect_verified"] is True
+    assert out.get("voucher_warning") is None
+
+
+def test_verify_voucher_effect_verified_by_confirmation():
+    out = V.verify_voucher_effect({"submitted": True, "confirmation_text": "Voucher created"})
+    assert out["voucher_effect_verified"] is True
+
+
+def test_verify_voucher_effect_unverified_is_nonfatal():
+    """Save landed but no ref/confirmation read → recorded as a warning, NOT a hard
+    error, and submitted stays True (voucher failure is non-fatal, D-007)."""
+    out = V.verify_voucher_effect({"submitted": True})
+    assert out["voucher_effect_verified"] is False
+    assert "UNVERIFIED" in (out.get("voucher_warning") or "")
+    assert out.get("error") is None
+    assert out["submitted"] is True
+
+
+def test_verify_voucher_effect_passthrough_on_error_and_skip():
+    # a rejection/read-failure already flagged → do not assert a verdict
+    assert V.verify_voucher_effect(
+        {"submitted": True, "error": "rejected"}).get("voucher_effect_verified") is None
+    # skipped (not a first deposit) → nothing to verify
+    assert V.verify_voucher_effect({"skipped": True}).get("voucher_effect_verified") is None
+
+
+def test_verify_voucher_effect_is_terminal_gate_after_save():
+    """The effect gate is a living node and the graph's terminal node."""
+    g = V.build_voucher_graph().get_graph()
+    succ = {e.target for e in g.edges if e.source == "read_confirmation"}
+    assert "verify_voucher_effect" in succ
+
+
+# ─── name-read robustness (RC#2): garbled customer read is non-fatal here ─────
+
+
+def test_voucher_garbled_customer_name_is_nonfatal_warning(monkeypatch):
+    """The voucher customer check is defense-in-depth (identity gated at search).
+    A garbled/empty read here must NOT abort — it records a warning and proceeds;
+    only an 'ok'-shaped read that mismatches aborts (test_wrong_customer_refuses)."""
+    read_fn = scripted_read(voucher_form={
+        "header": "Manage vouchers", "customer_name": "999888777",   # region miss
+        "voucher_type_value": None, "description_value": "", "save_button_present": True})
+    monkeypatch.setattr(V, "_read", read_fn)
+    out = V.verify_voucher_form(base_state())
+    assert out.get("error") is None
+    assert out.get("_form_verified") is True
+    assert "garbled" in (out.get("voucher_warning") or "")

@@ -426,3 +426,33 @@ def test_strict_zero_passes_through_existing_error():
     }
     out = strict_zero_check(state)
     assert out["error"] == "prior-error-from-elsewhere"
+
+
+def test_strict_zero_fail_closed_when_effect_unverifiable_after_submit():
+    """Regression: a LANDED post (submitted) whose balance_after is unreadable must
+    FAIL CLOSED — the gate used to skip silently, reporting a green with the effect
+    never verified (money may have moved with no record)."""
+    state: DepositState = {
+        "submitted": True, "balance_before": 0.0, "balance_after": None,
+        "amount": 5.0, "ledger_ref": None,
+    }
+    out = strict_zero_check(state)
+    assert "effect UNVERIFIED" in (out.get("error") or "")
+    assert out.get("effect_verified") is not True
+
+
+def test_strict_zero_sets_effect_verified_on_exact_move():
+    state: DepositState = {
+        "submitted": True, "balance_before": 0.75, "balance_after": 130.75, "amount": 130.0,
+    }
+    out = strict_zero_check(state)
+    assert out.get("error") is None
+    assert out["effect_verified"] is True
+
+
+def test_strict_zero_no_submit_stays_silent():
+    """Without a landed click there is nothing to verify — no error even if a value
+    is missing (the not-submitted path is caught upstream)."""
+    out = strict_zero_check({"balance_before": 0.0, "balance_after": None, "amount": 5.0})
+    assert out.get("error") is None
+    assert out.get("effect_verified") is not True

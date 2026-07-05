@@ -17,7 +17,20 @@ from winin_worker.ocr_read import (
     read_form_state_from_tokens,
     read_confirmation_from_tokens,
     ADJUST_SUBMIT_LABEL,
+    classify_name_read,
 )
+
+
+def test_classify_name_read():
+    """Region-miss vs genuine name — the gate uses this to avoid mislabelling a
+    garbled read as a wrong-customer mismatch."""
+    assert classify_name_read("Abdiel Navarro") == "ok"
+    assert classify_name_read("  Navarro  ") == "ok"
+    assert classify_name_read(None) == "empty"
+    assert classify_name_read("   ") == "empty"
+    assert classify_name_read("999888777") == "garbled"   # account number bled in
+    assert classify_name_read("!@# —") == "garbled"       # symbols only
+    assert classify_name_read("A 9 - .") == "garbled"     # mostly non-alpha
 
 
 def _t(text, x, y, w=40, h=18, conf=0.97):

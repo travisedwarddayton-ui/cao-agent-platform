@@ -113,6 +113,7 @@ class DepositState(TypedDict, total=False):
     # ── Terminal markers. ──
     submitted:       bool
     error:           Optional[str]
+    effect_verified: Optional[bool]   # set True ONLY when the balance moved by the exact amount
 
     # ── Housekeeping. ──
     screenshots:     list[str]
@@ -894,17 +895,32 @@ def read_confirmation(state: DepositState) -> DepositState:
 
 
 def strict_zero_check(state: DepositState) -> DepositState:
-    """Cents-equality check: balance_after - balance_before == amount,
-    to the half-cent. Pure Python — no LLM. Mirrors the same gate the
-    TS graph applies at verifyExecution."""
+    """POST-COMMIT EFFECT GATE (living node). Prove the money actually moved by
+    the exact amount — balance_after - balance_before == amount to the half-cent —
+    or fail closed. Pure Python, no LLM; mirrors the TS graph's verifyExecution.
+
+    Fail-CLOSED contract: if the Adjust-account click LANDED (``submitted``) but the
+    effect cannot be confirmed (balance_after unreadable), that is NOT a success —
+    it is a landed-but-unverified post that requires reconcile. Reporting it as
+    green would be the worst outcome (money may have moved with no record), so the
+    gate raises an explicit error. A clean rejection (error banner) or an abort
+    before the click leaves ``effect_verified`` unset and passes the error through.
+    """
     if state.get("error"):
-        return state
+        return state                      # rejection banner / upstream abort already flagged
     bb = state.get("balance_before")
     ba = state.get("balance_after")
     amt = state.get("amount")
     if bb is None or ba is None or amt is None:
-        # Missing one of the values — graph already captured the cause in
-        # state["error"] (via verify_form_visible / read_confirmation).
+        if state.get("submitted"):
+            # committed but unverifiable → fail closed, hand reconcile what we have
+            state["error"] = (
+                "effect UNVERIFIED: Adjust-account landed but the effect could not be "
+                f"confirmed (balance_before={bb}, balance_after={ba}, amount={amt}, "
+                f"ledger_ref={state.get('ledger_ref')}) — reconcile required, NOT a "
+                "confirmed success"
+            )
+        # not submitted → nothing moved; cause (if any) already captured upstream
         return state
     delta = float(ba) - float(bb)
     if abs(delta - float(amt)) > 0.005:
@@ -912,6 +928,8 @@ def strict_zero_check(state: DepositState) -> DepositState:
             f"balance drift: balance_before={bb} balance_after={ba} "
             f"delta={delta:.2f} expected={amt:.2f}"
         )
+        return state
+    state["effect_verified"] = True       # positive assertion: money moved by the exact amount
     return state
 
 

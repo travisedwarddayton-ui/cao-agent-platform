@@ -248,6 +248,35 @@ def extract_voucher_ref_text(text: Optional[str]) -> Optional[str]:
     return m.group(0).upper() if m else None
 
 
+_NAME_TOKEN_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def classify_name_read(name: Optional[str]) -> str:
+    """Quality verdict for a customer-name region read, so a gate can tell a
+    *region miss* apart from a genuine wrong-customer mismatch (the name regions
+    are calibrated from a single customer, so a misaligned/garbled read must not
+    masquerade as a mismatch):
+
+      'empty'   — None / blank
+      'garbled' — present but not name-shaped (digits/symbols/too short — a likely
+                  calibration miss on the provisional region)
+      'ok'      — at least one alpha token (>=2 chars) and mostly alphabetic
+
+    The gates fail closed on 'empty'/'garbled' where identity MUST be proven
+    (search), and treat them as non-fatal (defer to the upstream gate) where the
+    check is defense-in-depth (voucher). A wrong-customer decision is only made on
+    an 'ok' read that fails the name match."""
+    s = (name or "").strip()
+    if not s:
+        return "empty"
+    tokens = _NAME_TOKEN_RE.findall(s)
+    alpha = sum(c.isalpha() for c in s)
+    compact = len(s.replace(" ", ""))
+    if not tokens or (compact and alpha < 0.5 * compact):
+        return "garbled"
+    return "ok"
+
+
 def classify_page(tokens: Sequence[Token]) -> Optional[str]:
     """Return the IWCS page title present on screen, or None. Uses the known
     title set as the discriminator (same anchors the vision prompt relied on)."""

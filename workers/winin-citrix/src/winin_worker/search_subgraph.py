@@ -46,6 +46,8 @@ import logging
 import os
 from typing import Any, Optional, TypedDict
 
+from .ocr_read import classify_name_read   # import-light shared data layer
+
 log = logging.getLogger(__name__)
 
 
@@ -66,6 +68,7 @@ class SearchState(TypedDict, total=False):
     landing:          str             # 'details' | 'results' | 'search' | 'login' | 'unknown'
     customer:         Optional[str]
     balance:          Optional[float]
+    name_read_quality: Optional[str]  # 'ok' | 'garbled' | 'empty' — diagnoses region-miss vs mismatch
 
     # ── Terminal markers ──
     found:            bool
@@ -307,11 +310,19 @@ def verify_match(state: SearchState) -> SearchState:
         state["error"] = "search: verify_match reached without Customer details loaded."
         return state
     name, balance, reason = _read_customer(state)
-    if not name:
-        state["error"] = f"search: could not read the customer name to verify identity ({reason})."
+    state["balance"] = balance
+    # Robustness gate: classify the read so a region-miss (garbled/empty) is
+    # diagnosed as a possible calibration issue, NOT reported as a wrong-customer
+    # mismatch. Either way we fail closed — identity MUST be proven here.
+    quality = classify_name_read(name)
+    state["name_read_quality"] = quality
+    if quality != "ok":
+        state["error"] = (
+            f"search: customer-name read is {quality} ({name!r}) — cannot verify "
+            f"identity; possible name-region calibration miss ({reason})."
+        )
         return state
     state["customer"] = name
-    state["balance"] = balance
     expected = state.get("expected_name")
     if not name_matches(name, expected):
         state["error"] = (

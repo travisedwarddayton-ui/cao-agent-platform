@@ -210,7 +210,21 @@ def test_unreadable_name_fails_closed():
     page = FakePage(after_submit=DETAILS_T)
     st = run_flow(base_state(page, FakeReader(ok=False, name=None, reason="region uncalibrated")))
     assert st["found"] is False
-    assert "could not read the customer name" in st["error"]
+    assert st["name_read_quality"] == "empty"
+    assert "cannot verify identity" in st["error"]
+
+
+def test_garbled_name_diagnosed_not_called_mismatch():
+    """A region-miss reading digits/symbols must be diagnosed as a calibration miss
+    (fail closed), NOT mislabelled a wrong-customer mismatch (the name region is
+    provisional — a misaligned read must not masquerade as a different person)."""
+    page = FakePage(after_submit=DETAILS_T)
+    st = run_flow(base_state(page, FakeReader(name="999888777"),
+                             expected_name="Abdiel Navarro"))
+    assert st["found"] is False
+    assert st["name_read_quality"] == "garbled"
+    assert "calibration miss" in st["error"]
+    assert "mismatched customer" not in st["error"]
 
 
 def test_results_open_but_not_details_fails_closed():
