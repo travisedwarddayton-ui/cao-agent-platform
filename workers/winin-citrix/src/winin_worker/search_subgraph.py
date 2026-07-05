@@ -69,6 +69,7 @@ class SearchState(TypedDict, total=False):
     customer:         Optional[str]
     balance:          Optional[float]
     name_read_quality: Optional[str]  # 'ok' | 'garbled' | 'empty' — diagnoses region-miss vs mismatch
+    result_count:     Optional[int]   # rows in the results list (None → unverifiable → fail closed)
 
     # ── Terminal markers ──
     found:            bool
@@ -266,10 +267,72 @@ def classify_landing(state: SearchState) -> SearchState:
     return state
 
 
+def _read_result_count(state: SearchState) -> tuple[Optional[int], str]:
+    """How many rows the results LIST holds. Returns (count|None, reason); None
+    means it could not be determined (the search_results region is live-gated /
+    unreadable) → the gate fails closed. Reader contract: an optional
+    ``read_result_count(page) -> Optional[int]``; a reader without it (or an
+    unavailable rpa_clipboard) yields None → fail closed."""
+    reader = state.get("reader")
+    if reader is None:
+        if _READ_BACKEND not in ("rpa_clipboard", "rpa", "rpa+vision"):
+            return None, f"unsupported WININ_READ_BACKEND={_READ_BACKEND!r}"
+        try:
+            from .rpa_read import get_reader
+            reader = get_reader()
+        except Exception as err:
+            return None, f"rpa_read import failed: {err}"
+    if hasattr(reader, "available") and not reader.available():
+        return None, "rpa_clipboard unavailable (regions uncalibrated)"
+    fn = getattr(reader, "read_result_count", None)
+    if fn is None:
+        return None, "result-count read unavailable (search_results region live-gated)"
+    try:
+        c = fn(state.get("page"))
+    except Exception as err:
+        return None, f"result-count read error: {err}"
+    return (c if isinstance(c, int) else None), ("" if isinstance(c, int) else "result-count unreadable")
+
+
+def verify_result_set(state: SearchState) -> SearchState:
+    """RESULT-SET GATE (living node). When the lookup produced a results LIST,
+    require EXACTLY ONE match before any row is opened: 0 → not found; >1 →
+    ambiguous, refuse to guess which customer; 1 → safe to open. A direct landing
+    on Customer details skips this gate. Because the count read needs the
+    live-gated search_results region, this FAILS CLOSED on a results list until
+    that region is calibrated — safer than blindly opening row 1 on an
+    unverified/ambiguous result set."""
+    if state.get("error"):
+        return state
+    if state.get("landing") != "results":
+        return state  # direct details (or a fail-closed landing handled downstream)
+    count, reason = _read_result_count(state)
+    state["result_count"] = count
+    digits = state.get("digits")
+    if count is None:
+        state["error"] = (
+            f"search: could not verify the result set before opening a row ({reason}) "
+            "— failing closed."
+        )
+    elif count == 0:
+        state["error"] = (
+            f"search: phone {digits} returned 0 results — no such customer. Failing closed."
+        )
+    elif count > 1:
+        state["error"] = (
+            f"search: phone {digits} returned {count} results — ambiguous; refusing to "
+            "guess which customer. Failing closed."
+        )
+    return state  # count == 1 → proceed to open row 1
+
+
 def open_result_if_list(state: SearchState) -> SearchState:
     """If the lookup produced a results LIST, open the first row and re-check we
     reached Customer details. If it landed directly on details, no-op. Anything
-    else (still on search / unknown / login) → fail closed: no customer."""
+    else (still on search / unknown / login) → fail closed: no customer.
+
+    Precondition: ``verify_result_set`` has already confirmed exactly one result
+    when landing == 'results' (else state['error'] is set and this no-ops)."""
     if state.get("error"):
         return state
     landing = state.get("landing")
@@ -361,6 +424,7 @@ def build_search_graph():
         ("assert_on_search_page", assert_on_search_page),
         ("enter_phone",          enter_phone),
         ("classify_landing",     classify_landing),
+        ("verify_result_set",    verify_result_set),   # results-list money gate
         ("open_result_if_list",  open_result_if_list),
         ("verify_match",         verify_match),
     ]

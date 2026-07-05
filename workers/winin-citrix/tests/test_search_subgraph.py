@@ -31,6 +31,7 @@ from winin_worker.search_subgraph import (  # noqa: E402
     assert_on_search_page,
     enter_phone,
     classify_landing,
+    verify_result_set,
     open_result_if_list,
     verify_match,
 )
@@ -91,15 +92,17 @@ class FakeRead:
 
 
 class FakeReader:
-    def __init__(self, name=None, balance=None, ok=True, reason="", avail=True):
+    def __init__(self, name=None, balance=None, ok=True, reason="", avail=True, result_count=None):
         self._n, self._b, self._ok, self._r, self._a = name, balance, ok, reason, avail
+        self._rc = result_count
     def available(self): return self._a
     def read_balance(self, page):
         return FakeRead({"customer_name": self._n, "balance": self._b}, self._ok, self._r)
+    def read_result_count(self, page): return self._rc
 
 
 NODES = [init_search, assert_on_search_page, enter_phone,
-         classify_landing, open_result_if_list, verify_match]
+         classify_landing, verify_result_set, open_result_if_list, verify_match]
 
 
 def run_flow(state):
@@ -170,12 +173,39 @@ def test_happy_direct_details():
 
 def test_happy_via_results_list_opens_row1():
     page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", balance=0.0)))
+    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", balance=0.0, result_count=1)))
     assert st.get("error") is None
     assert st["found"] is True
     assert st["landing"] == "results"
+    assert st["result_count"] == 1
     # opened the first result row
     assert (13, 231) in page.clicks
+
+
+def test_results_zero_matches_fails_closed():
+    page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
+    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=0)))
+    assert st["found"] is False
+    assert "0 results" in st["error"]
+    assert (13, 231) not in page.clicks          # never opened a row
+
+
+def test_results_multiple_matches_refuses_to_guess():
+    page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
+    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=3)))
+    assert st["found"] is False
+    assert "ambiguous" in st["error"] and "3 results" in st["error"]
+    assert (13, 231) not in page.clicks          # refused to open a row
+
+
+def test_results_uncalibrated_count_fails_closed():
+    """Production reader returns None (search_results region live-gated) → the gate
+    fails closed on a results list rather than blindly opening row 1."""
+    page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
+    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=None)))
+    assert st["found"] is False
+    assert "could not verify the result set" in st["error"]
+    assert (13, 231) not in page.clicks
 
 
 def test_no_expected_name_accepts_any_named_customer():
@@ -229,7 +259,7 @@ def test_garbled_name_diagnosed_not_called_mismatch():
 
 def test_results_open_but_not_details_fails_closed():
     page = FakePage(after_submit=RESULTS_T, after_row_open=RESULTS_T)  # row-open didn't navigate
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro")))
+    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=1)))
     assert st["found"] is False
     assert "did not reach Customer details" in st["error"]
 

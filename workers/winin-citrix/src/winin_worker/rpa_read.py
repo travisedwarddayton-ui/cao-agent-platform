@@ -377,6 +377,14 @@ class RPAClipboardReader:
                            reason=f"balance region copied {raw!r}; no money value")
         return RPARead(fields, True)
 
+    def read_result_count(self, page: Any) -> Optional[int]:
+        """Number of rows in a Customer-search RESULTS list, for the search
+        result-set gate. LIVE-GATED: needs a calibrated ``search_results`` region
+        (not yet measured) — returns None so the gate FAILS CLOSED on a results
+        list rather than blindly opening row 1. Wire the region + a row-count read
+        here during the supervised live pass (see G7-live-capture-spec)."""
+        return None
+
     def read_form_state(self, page: Any) -> RPARead:
         if self._region("page_title_region") is None:
             return RPARead(_empty_form(), False, reason="page_title_region not calibrated")
