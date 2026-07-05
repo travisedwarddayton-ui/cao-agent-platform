@@ -527,6 +527,125 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     expect(result.reason).toMatch(/mongo down/);
     expect(executeDeposit).not.toHaveBeenCalled();
   });
+
+  // ── /find-deposit-backed recovery (completes the Phase B durability flow) ──
+  // The two previously punt-to-manual branches (prior 'failed'-after-IWCS and
+  // prior 'pending') now consult the sidecar executor ledger.
+
+  it('prior failed (iwcs_execute_failed) + executor COMMITTED → recovers SAVED, no re-write', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'failed', reasonCode: 'iwcs_execute_failed',
+    }));
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey: 'WININ-20260513-deadbeefcafe', status: 'committed',
+      ledgerRef: 'LEDGER-RECOVERED-1', amount: 4, endpointImplemented: true, error: null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');
+    expect(r.reasonCode).toBe('saved');
+    expect(r.ledgerRef).toBe('LEDGER-RECOVERED-1');
+    expect(r.duplicateOfLedgerRef).toBe('LEDGER-RECOVERED-1');
+    expect(r.reason).toMatch(/executor ledger confirms/i);
+    expect(executeDeposit).not.toHaveBeenCalled();           // NO IWCS re-write
+    expect(recordDepositAttempt).not.toHaveBeenCalled();      // no new pending row
+    // Corrects the ambiguous prior row to saved (targets prior._id).
+    expect(completeDepositAttempt).toHaveBeenCalledWith(
+      'prior-audit-id', 'saved', 'saved', null,
+      expect.objectContaining({ ledgerRef: 'LEDGER-RECOVERED-1' }),
+    );
+  });
+
+  it('prior failed (iwcs_execute_failed) + executor ABSENT → safe retry proceeds', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'failed', reasonCode: 'iwcs_execute_failed',
+    }));
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey: 'WININ-20260513-deadbeefcafe', status: 'absent',
+      ledgerRef: null, amount: null, endpointImplemented: true, error: null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');
+    expect(recordDepositAttempt).toHaveBeenCalledTimes(1);    // fresh attempt
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  it('prior failed (iwcs_execute_failed) + executor PENDING → holds fail-closed (orphaned claim)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({
+      status: 'failed', reasonCode: 'iwcs_execute_failed',
+    }));
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey: 'WININ-20260513-deadbeefcafe', status: 'pending',
+      ledgerRef: null, amount: 4, endpointImplemented: true, error: null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('iwcs_execute_failed');
+    expect(r.reason).toMatch(/Manual reconciliation required/);
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('prior PENDING + executor COMMITTED → recovers SAVED (crash-after-commit)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({ status: 'pending' }));
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey: 'WININ-20260513-deadbeefcafe', status: 'committed',
+      ledgerRef: 'LEDGER-RECOVERED-2', amount: 4, endpointImplemented: true, error: null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');
+    expect(r.ledgerRef).toBe('LEDGER-RECOVERED-2');
+    expect(executeDeposit).not.toHaveBeenCalled();
+    expect(completeDepositAttempt).toHaveBeenCalledWith(
+      'prior-audit-id', 'saved', 'saved', null,
+      expect.objectContaining({ ledgerRef: 'LEDGER-RECOVERED-2' }),
+    );
+  });
+
+  it('prior PENDING + executor ABSENT → safe retry proceeds (deposit never committed)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({ status: 'pending' }));
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey: 'WININ-20260513-deadbeefcafe', status: 'absent',
+      ledgerRef: null, amount: null, endpointImplemented: true, error: null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  it('prior PENDING + executor PENDING → holds fail-closed (true orphaned claim, needs IWCS read)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({ status: 'pending' }));
+    (findDeposit as Mock).mockResolvedValueOnce({
+      idempotencyKey: 'WININ-20260513-deadbeefcafe', status: 'pending',
+      ledgerRef: null, amount: 4, endpointImplemented: true, error: null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('audit_pending_failed');
+    expect(r.reason).toMatch(/could not confirm the outcome|still in-flight/i);
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
+
+  it('prior PENDING + /find-deposit THROWS → holds fail-closed (degrade to manual review)', async () => {
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(priorRow({ status: 'pending' }));
+    (findDeposit as Mock).mockRejectedValueOnce(new Error('sidecar ECONNRESET'));
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('audit_pending_failed');
+    expect(executeDeposit).not.toHaveBeenCalled();
+  });
 });
 
 

@@ -237,6 +237,52 @@ const SAFE_RETRY_REASONS: ReadonlySet<string> = new Set([
   'balance_history_check_failed',
 ]);
 
+// Resolve an ambiguous prior attempt (TS row 'pending', or 'failed' after it
+// may have touched IWCS) against the sidecar executor ledger via /find-deposit.
+// The executor's claim() writes its pending row BEFORE driving IWCS and its
+// settle() only PROMOTES (never deletes) a committed row, so the ledger is
+// authoritative for anything that reached /deposit:
+//   committed → the money moved and was verified → recover as 'saved',
+//               correcting the ambiguous prior row (auditEventId targets it,
+//               NO shortCircuit so completeAudit persists the correction).
+//   absent    → the key was never claimed (or cleanly released) → IWCS was
+//               provably never committed → safe to attempt again.
+//   pending / endpoint-absent / read-error → cannot prove IWCS state → return
+//               null so the caller falls back to fail-closed manual review.
+async function resolveViaExecutorLedger(
+  idempotencyKey: string,
+  prior: NonNullable<Awaited<ReturnType<typeof findEventByIdempotencyKey>>>,
+): Promise<Partial<State> | null> {
+  let fd;
+  try {
+    fd = await findDeposit({ idempotencyKey });
+  } catch {
+    return null;   // executor ledger unreadable → fail closed via caller
+  }
+  if (!fd.endpointImplemented || fd.error) return null;
+
+  if (fd.status === 'committed') {
+    return {
+      idempotencyKey,
+      outcome:              'saved',
+      reasonCode:           'saved',
+      ledgerRef:            fd.ledgerRef,
+      duplicateOfLedgerRef: fd.ledgerRef,
+      auditEventId:         prior._id,
+      reason:               `recovery: prior attempt #${prior.attemptNumber} (audit ${prior._id}) was '${prior.status}', ` +
+                            `but the sidecar executor ledger confirms idempotencyKey ${idempotencyKey} COMMITTED` +
+                            `${fd.ledgerRef ? ` as ${fd.ledgerRef}` : ''}. Recording saved; no IWCS re-write.`,
+    };
+  }
+  if (fd.status === 'absent') {
+    // Executor never committed this key → IWCS provably untouched → safe retry.
+    return { idempotencyKey };
+  }
+  // fd.status === 'pending' → a genuine in-flight / orphaned claim: the executor
+  // claimed but never settled. Money MAY have moved; only an IWCS read can tell.
+  return null;
+}
+
 async function recoverOpenAttempts(s: State): Promise<Partial<State>> {
   // Compute the key once, BEFORE the lookup. Both this node and
   // recordAuditPending need it — pass it forward via state to avoid
@@ -301,7 +347,11 @@ async function recoverOpenAttempts(s: State): Promise<Partial<State>> {
       // row with attemptNumber = priorCount + 1.
       return { idempotencyKey };
     }
-    // Prior failure may have left IWCS in an unknown state.
+    // Prior failure may have left IWCS in an unknown state. Ask the executor
+    // ledger first: committed → recover saved; absent → provably-safe retry;
+    // otherwise (in-flight / endpoint absent / read error) → fail closed below.
+    const recovered = await resolveViaExecutorLedger(idempotencyKey, prior);
+    if (recovered) return recovered;
     return {
       idempotencyKey,
       outcome:    'failed',
@@ -314,14 +364,18 @@ async function recoverOpenAttempts(s: State): Promise<Partial<State>> {
   }
 
   // status === 'pending' — prior graph crashed between recordAuditPending
-  // and completeAudit. The terminal state is unknown until we can ask
-  // IWCS (Phase B will wire this to the sidecar's /find-deposit).
+  // and completeAudit. Resolve against the executor ledger: committed →
+  // recover saved; absent → the deposit never committed, safe to retry;
+  // executor also pending / unavailable → fail closed (orphaned claim).
+  const recovered = await resolveViaExecutorLedger(idempotencyKey, prior);
+  if (recovered) return recovered;
   return {
     idempotencyKey,
     outcome:    'failed',
     reasonCode: 'audit_pending_failed',
     reason:     `prior attempt #${prior.attemptNumber} (audit ${prior._id}) is still 'pending' ` +
                 `(started ${prior.startedAt.toISOString()}, never completed). Graph likely crashed mid-flight. ` +
+                `The sidecar executor ledger could not confirm the outcome (endpoint unavailable or claim still in-flight). ` +
                 `Cannot determine IWCS state without /find-deposit (Phase B sidecar). ` +
                 `Manual reconciliation required.`,
   };
