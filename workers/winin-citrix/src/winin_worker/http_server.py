@@ -250,6 +250,25 @@ class DepositResponse(BaseModel):
     ledger_ref:      Optional[str]
     evidence_path:   Optional[str]
     error:           Optional[str]
+    # Executor-local idempotency: True when this response ECHOES a prior attempt for the
+    # same idempotency_key (already-committed replay, or an in-flight/collision refusal)
+    # rather than a fresh IWCS write. TS can ack-and-echo without re-driving.
+    duplicate:       bool = False
+
+
+class FindDepositRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(..., min_length=1)
+
+
+class FindDepositResponse(BaseModel):
+    idempotency_key: str
+    # 'absent'    — the executor has no record of this key (safe to execute)
+    # 'pending'   — a prior /deposit claimed it but never confirmed (verify IWCS!)
+    # 'committed' — already executed; ledger_ref is the IWCS journal reference
+    status:          str
+    ledger_ref:      Optional[str] = None
+    amount:          Optional[float] = None
 
 
 class VoucherRequest(BaseModel):
@@ -747,6 +766,32 @@ def deposit(
     # confirmation). Drops opus-call count from ~100 to ~4 per deposit
     # and eliminates the IWCS hover-dropdown failure mode that bit the
     # freewheel agent (single `click` couldn't keep :hover state alive).
+    # ── EXECUTOR-LOCAL IDEMPOTENCY CLAIM ──────────────────────────────────────
+    # The last guard before the irreversible IWCS write. TS owns orchestration-level
+    # dedup, but the sidecar must not re-drive IWCS if TS retries the same key after a
+    # lost response. Claim the key atomically; a committed/pending/collision/concurrent
+    # key means we must NOT execute. See deposit_idempotency.py.
+    from . import deposit_idempotency as idem
+    from .posting_ledger import get_ledger
+
+    claim = idem.claim(get_ledger(), req.idempotency_key, phone_digits, float(req.amount))
+    if not claim.may_execute:
+        if claim.outcome == idem.DUPLICATE:
+            log.warning("deposit: idempotent replay of key=%s → echoing ledger_ref=%s (no re-drive)",
+                        req.idempotency_key, claim.ledger_ref)
+            return DepositResponse(
+                phone=phone_digits, amount=req.amount, balance_before=None,
+                balance_after=None, ledger_ref=claim.ledger_ref, evidence_path=None,
+                error=None, duplicate=True)
+        # IN_FLIGHT / COLLISION / CONCURRENT / STORE_ERROR — refuse, do NOT execute.
+        log.error("deposit: idempotency refused (%s) key=%s: %s",
+                  claim.outcome, req.idempotency_key, claim.message)
+        return DepositResponse(
+            phone=phone_digits, amount=req.amount, balance_before=None,
+            balance_after=None, ledger_ref=None, evidence_path=None,
+            error=f"idempotency {claim.outcome}: {claim.message}",
+            duplicate=(claim.outcome in (idem.IN_FLIGHT, idem.CONCURRENT)))
+
     from .deposit_subgraph import DEPOSIT_GRAPH, DepositState
 
     initial: DepositState = {
@@ -764,9 +809,11 @@ def deposit(
         final_state: DepositState = DEPOSIT_GRAPH.invoke(initial)   # type: ignore[assignment]
     except Exception as err:
         log.exception("deposit: subgraph crashed for phone=%s", phone_digits)
-        # Subgraph crashed mid-flight — IWCS state is unknown. Surface the
-        # ambiguity; the TS Pattern-B verify will re-read the balance and
-        # either reconcile or flag drift.
+        # Subgraph crashed mid-flight — IWCS state is unknown. Money MAY have moved, so
+        # KEEP the pending claim (never auto-release) — TS Pattern-B verify / reconcile
+        # resolves it; /find-deposit reports it as pending.
+        idem.settle(get_ledger(), req.idempotency_key, submitted=False,
+                    error=str(err), ledger_ref=None, crashed=True)
         return DepositResponse(
             phone=phone_digits, amount=req.amount,
             balance_before=None, balance_after=None,
@@ -782,8 +829,10 @@ def deposit(
     error      = final_state.get("error")
 
     # If the click_adjust_account node never fired (error before it),
-    # the deposit didn't happen — return cleanly.
+    # the deposit didn't happen — RELEASE the claim so a corrected retry works.
     if not submitted:
+        idem.settle(get_ledger(), req.idempotency_key, submitted=False,
+                    error=error, ledger_ref=None)
         return DepositResponse(
             phone=phone_digits, amount=req.amount,
             balance_before=bal_before, balance_after=None,
@@ -791,8 +840,12 @@ def deposit(
             error=error or "subgraph completed without submitting — no write performed",
         )
 
-    # Strict-zero already enforced by the strict_zero_check subgraph node;
-    # if it found drift, error is populated.
+    # Strict-zero already enforced by the strict_zero_check subgraph node; if it found
+    # drift, error is populated. Settle the claim: verified success → committed; a
+    # submitted-but-unverified (or drift) run KEEPS the claim pending (money may have
+    # moved — never auto-retry), surfaced by /find-deposit.
+    idem.settle(get_ledger(), req.idempotency_key, submitted=True,
+                error=error, ledger_ref=ledger_ref)
     return DepositResponse(
         phone=phone_digits,
         amount=req.amount,
@@ -802,6 +855,32 @@ def deposit(
         evidence_path=None,
         error=error,    # null on clean success
     )
+
+
+@app.post("/find-deposit", response_model=FindDepositResponse)
+def find_deposit(
+    req: FindDepositRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> FindDepositResponse:
+    """Pre-execution duplicate check the TS graph's checkAlreadyDoneManually needs
+    (DepositRequest doc's "Phase B / /find-deposit"). Read-only — reports the executor's
+    local view of an idempotency_key: absent / pending / committed. Lets TS conclusively
+    answer "was this already deposited?" instead of the 'duplicate check skipped' banner,
+    covering the lost-response durability case. (An IWCS-backed check via Balance history
+    is added once balance_history_list_region is calibrated; until then this is the
+    executor-local record, which is authoritative for anything THIS sidecar executed.)"""
+    _check_auth(authorization)
+    from .posting_ledger import get_ledger
+    key = req.idempotency_key.strip()
+    try:
+        prior = get_ledger().find_by_key(key)
+    except Exception as err:
+        raise HTTPException(status_code=503, detail=f"idempotency store unreadable: {err}")
+    if prior is None:
+        return FindDepositResponse(idempotency_key=key, status="absent")
+    return FindDepositResponse(
+        idempotency_key=key, status=prior.status,
+        ledger_ref=prior.ledger_ref, amount=prior.amount_cents / 100.0)
 
 
 @app.post("/voucher", response_model=VoucherResponse)

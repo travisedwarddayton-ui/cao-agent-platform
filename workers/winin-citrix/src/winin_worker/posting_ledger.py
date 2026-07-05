@@ -109,6 +109,12 @@ class PostingLedger(Protocol):
         committed). Sets ledger_ref when given."""
         ...
 
+    def release_pending(self, idempotency_key: str) -> bool:
+        """Delete a PENDING claim (and ONLY a pending one — never a committed row) so a
+        clean no-op attempt frees its key for a corrected retry. Returns True if a pending
+        row was removed. A committed row is untouched (returns False)."""
+        ...
+
 
 class InMemoryPostingLedger:
     """Test fake — same semantics as SQLite, no disk. Thread-safe enough for tests."""
@@ -140,6 +146,13 @@ class InMemoryPostingLedger:
             **e.__dict__, "status": STATUS_COMMITTED,
             "ledger_ref": ledger_ref if ledger_ref is not None else e.ledger_ref,
         })
+        return True
+
+    def release_pending(self, idempotency_key):
+        e = self._by_key.get(idempotency_key)
+        if e is None or e.status != STATUS_PENDING:
+            return False
+        del self._by_key[idempotency_key]
         return True
 
 
@@ -215,6 +228,15 @@ class SqlitePostingLedger:
                 "UPDATE postings SET status=?, ledger_ref=COALESCE(?, ledger_ref) "
                 "WHERE idempotency_key=? AND status=?",
                 (STATUS_COMMITTED, ledger_ref, idempotency_key, STATUS_PENDING),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def release_pending(self, idempotency_key):
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM postings WHERE idempotency_key=? AND status=?",
+                (idempotency_key, STATUS_PENDING),
             )
             self._conn.commit()
             return cur.rowcount > 0
