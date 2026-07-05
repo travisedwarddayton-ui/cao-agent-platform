@@ -41,7 +41,7 @@ import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 
 from .rpa_read import (  # import-light (→ ocr_read); no anthropic/langgraph
     TRANSACTION_CLASS,
@@ -451,8 +451,18 @@ def merge_regions_into_coords(coords_path: str | Path, regions: dict[str, list[i
 # ─── LangGraph wrapper (derive → verify-gate → persist → report) ──────────────
 
 
-class _CalState(dict):
-    pass
+class _CalState(TypedDict, total=False):
+    """LangGraph state schema. MUST declare every key the nodes read or write —
+    StateGraph builds one channel per annotation, and any key not declared here is
+    dropped from the threaded state (a bare ``dict`` subclass declares none, which is
+    why ``screens_dir`` never reached derive_and_verify and it KeyError'd)."""
+    screens_dir: str      # input: dir of screenshots to OCR
+    coords_path: str      # input: where persist() merges verified regions (empty → skip)
+    regions:     dict     # {key: [x1,y1,x2,y2]} that self-verified
+    results:     list     # per-spec verify results
+    live_only:   dict     # regions that can't self-verify offline
+    error:       Optional[str]
+    persisted:   bool
 
 
 def build_calibration_graph():

@@ -27,6 +27,7 @@ pytestmark = pytest.mark.skipif(
 from winin_worker.region_calibration import (  # noqa: E402
     LIVE_ONLY,
     LIVE_REGION_SPECS,
+    build_calibration_graph,
     calibrate_regions,
     ocr_words,
     _read_back,
@@ -113,3 +114,48 @@ def test_production_reader_passes_with_derived_regions(calib):
     assert form.fields["transaction_class_value"] == "Financial adjustment"
     bal = reader.read_balance(None)
     assert bal.ok and bal.fields["balance"] == 8.28
+
+
+# ─── LangGraph wrapper (regression: _CalState must declare its channels) ───────
+#
+# The graph state was a bare `dict` subclass, which declares zero LangGraph
+# channels, so the `screens_dir` / `coords_path` inputs were dropped and
+# derive_and_verify raised KeyError('screens_dir') — the graph could not run at
+# all. These exercise the wrapper end-to-end so that regresses loudly.
+
+
+def test_calibration_graph_runs_end_to_end_and_persists(tmp_path):
+    out = tmp_path / "coords.json"
+    final = build_calibration_graph().invoke(
+        {"screens_dir": str(SCREENS), "coords_path": str(out)})
+    # Ran without KeyError, verified the offline regions, flagged the live ones.
+    assert OFFLINE_KEYS.issubset(set(final["regions"]))
+    assert set(final["live_only"]) == set(LIVE_ONLY)
+    assert final.get("error") is None
+    assert final.get("persisted") is True
+    # persist() actually wrote the merged coords file.
+    import json
+    written = json.loads(out.read_text())
+    assert OFFLINE_KEYS.issubset(set(written))
+
+
+def test_calibration_graph_threads_screens_dir_input():
+    # The exact V1 failure: an undeclared input channel is silently dropped.
+    # A bad screens_dir must surface as a real error, NOT KeyError('screens_dir').
+    with pytest.raises(Exception) as ei:
+        build_calibration_graph().invoke(
+            {"screens_dir": "/nonexistent/screens", "coords_path": ""})
+    assert "screens_dir" not in str(ei.value)   # not dropped → not a KeyError on the input
+
+
+def test_calibration_graph_fails_closed_on_unreadable_screens(tmp_path):
+    # A screens dir missing the expected images makes the OCR step fail loud
+    # (tesseract cannot read the file) — persist never runs, so NO zero/garbage
+    # coords file is written. Fail-closed, never a silent "done".
+    out = tmp_path / "coords.json"
+    empty = tmp_path / "empty_screens"
+    empty.mkdir()
+    with pytest.raises(Exception):
+        build_calibration_graph().invoke(
+            {"screens_dir": str(empty), "coords_path": str(out)})
+    assert not out.exists()
