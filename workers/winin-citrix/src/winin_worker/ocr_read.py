@@ -327,6 +327,39 @@ def _row_from_pattern(line: str) -> Optional[dict]:
     return row
 
 
+# ─── Search RESULTS-list row count (search result-set gate) ───────────────────
+#
+# Counts rows in a customer-search RESULTS list so the gate can enforce exactly-one
+# before opening a row (0 → no customer, >1 → ambiguous, None → unreadable — all fail
+# closed; 1 → proceed). SAFETY: this is DEFENSE-IN-DEPTH, not the identity guarantee — a
+# false "1" that opens the wrong row is caught downstream by verify_match's name check
+# (classify_name_read, fail-closed on mismatch) before any money moves. So a conservative
+# heuristic count is acceptable here; it can never alone cause a wrong-customer deposit.
+
+_PHONEISH_RE = re.compile(r"\d[\d\-\s().]{4,}\d")   # a ≥6-digit phone/account run
+
+_RESULTS_HEADER_TOKENS = ("name", "phone", "account", "customer", "msisdn", "player", "mobile")
+
+
+def _looks_like_results_header(line: str) -> bool:
+    cl = _norm(line).lower()
+    return sum(tok in cl for tok in _RESULTS_HEADER_TOKENS) >= 1 and not _PHONEISH_RE.search(line)
+
+
+def count_result_rows(text: Optional[str]) -> int:
+    """Number of customer rows in the search RESULTS list. Empty text → 0 (no matches).
+    Drops a recognisable header line; counts remaining lines that carry a customer
+    identifier (a phone/account digit-run). Header-only text → 0. Conservative: a row
+    without an identifier is not counted, so it under-counts rather than inventing rows —
+    and the authoritative name-match runs downstream regardless."""
+    if not text or not text.strip():
+        return 0
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if lines and _looks_like_results_header(lines[0]):
+        lines = lines[1:]
+    return sum(1 for ln in lines if _PHONEISH_RE.search(ln))
+
+
 def parse_transaction_rows(text: Optional[str], columns=None) -> list[dict]:
     """Parse the Balance-history LIST clipboard text into reconcile row dicts
     ``{amount, value_date, type, ledger_ref, balance_after}``. Header-driven when a

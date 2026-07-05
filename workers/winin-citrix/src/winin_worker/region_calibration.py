@@ -355,6 +355,7 @@ LIVE_ONLY = {
     "error_region":         "deposit rejection banner — anchor/format never observed; operator supplies find+expect at capture",
     "voucher_error_region": "voucher rejection banner — anchor/format never observed; operator supplies find+expect at capture",
     "balance_history_list_region": "Balance-history TABLE rect — operator drag-selects the table (incl. header) live; parse_transaction_rows is header-driven, no golden self-verify",
+    "search_results_region": "customer-search RESULTS list rect — operator drag-selects live; count_result_rows counts identifier rows, no golden self-verify",
 }
 
 

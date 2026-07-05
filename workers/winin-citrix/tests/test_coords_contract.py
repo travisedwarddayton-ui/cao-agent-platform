@@ -103,6 +103,7 @@ LIVE_REGIONS = {
     "confirmation_region", "ledger_ref_region", "error_region",
     "voucher_confirmation_region", "voucher_ref_region", "voucher_error_region",
     "balance_history_list_region",   # Tier-3 reconcile source (operator drag-selects live)
+    "search_results_region",         # customer-search result-set gate (operator drag-selects live)
 }
 
 
@@ -129,7 +130,7 @@ def test_offline_regions_calibrated_and_self_verified(coords):
         assert k not in present, f"{k} only renders live — must NOT be fabricated offline"
         assert k in todo, f"{k} must stay in the live-calibration checklist"
 
-    assert OFFLINE_REGIONS | NAME_REGIONS | LIVE_REGIONS == set(REGION_KEYS)   # 10 + 2 + 7 == all 19
+    assert OFFLINE_REGIONS | NAME_REGIONS | LIVE_REGIONS == set(REGION_KEYS)   # 10 + 2 + 8 == all 20
 
 
 def test_offline_region_rects_are_well_formed(coords):

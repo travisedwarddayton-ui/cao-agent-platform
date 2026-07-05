@@ -16,7 +16,8 @@
       "voucher_confirmation_region": "post-Save success banner \u2014 UN-CENSUSED; census live.",
       "voucher_ref_region": "issued voucher ref 'V-NNNNN' \u2014 UN-CENSUSED; census live.",
       "voucher_error_region": "voucher error banner \u2014 UN-CENSUSED; census live.",
-      "balance_history_list_region": "Balance-history TABLE rect (Tier-3 reconcile source) \u2014 operator drag-selects the table INCLUDING its header row during the live pass; parse_transaction_rows is header-driven. Not a banner; no golden self-verify."
+      "balance_history_list_region": "Balance-history TABLE rect (Tier-3 reconcile source) \u2014 operator drag-selects the table INCLUDING its header row during the live pass; parse_transaction_rows is header-driven. Not a banner; no golden self-verify.",
+      "search_results_region": "customer-search RESULTS list rect \u2014 operator drag-selects the results list live; count_result_rows counts identifier-bearing rows for the exactly-one gate. Not a banner; downstream name-match is the authoritative identity check."
     },
     "name_region_provenance": "customer_name_region + voucher_customer_name_region derived+crop-verified 2026-07-05 from unredacted local-only census frames (10-adjust-balance / 19-voucher-new); rect [404,175,720,196] reads only the name band (next field 'Secret question' at x746). Defense-in-depth; identity primarily gated upstream at search."
   },

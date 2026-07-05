@@ -130,4 +130,4 @@ def test_unobserved_rejection_banners_stay_operator_supplied():
     # NEVER ASSUME: no fabricated anchor for banners we never captured; the
     # Balance-history TABLE is operator-drag-selected (parser is header-driven).
     assert set(LIVE_ONLY) == {"error_region", "voucher_error_region",
-                              "balance_history_list_region"}
+                              "balance_history_list_region", "search_results_region"}

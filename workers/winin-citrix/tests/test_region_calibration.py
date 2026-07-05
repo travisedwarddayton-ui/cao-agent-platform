@@ -81,7 +81,7 @@ def test_remaining_regions_flagged_live(calib):
     # Residual = the rejection banners (no observed anchor — NEVER ASSUME) + the
     # Balance-history table (operator drag-selects; parser is header-driven, not golden).
     assert set(LIVE_ONLY) == {"error_region", "voucher_error_region",
-                              "balance_history_list_region"}
+                              "balance_history_list_region", "search_results_region"}
     assert set(calib["live_only"]) & set(calib["regions"]) == set()   # never both
 
     # Offline (no live frames present), the 4 grounded live specs are reported as

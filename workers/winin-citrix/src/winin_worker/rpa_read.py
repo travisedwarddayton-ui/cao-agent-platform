@@ -70,6 +70,7 @@ from .ocr_read import (
     _FUZZY,
     _ledger_ref_from_text,
     _norm,
+    count_result_rows,
     extract_voucher_ref_text,
     parse_money,
     parse_transaction_rows,
@@ -128,6 +129,7 @@ REGION_KEYS = [
     "voucher_ref_region",              # issued voucher ref (V-NNNNN)
     "voucher_error_region",            # voucher error banner
     "balance_history_list_region",     # Balance-history table (Tier-3 reconcile source)
+    "search_results_region",           # customer-search results list (result-set gate)
 ]
 
 
@@ -393,12 +395,17 @@ class RPAClipboardReader:
         return rows or None
 
     def read_result_count(self, page: Any) -> Optional[int]:
-        """Number of rows in a Customer-search RESULTS list, for the search
-        result-set gate. LIVE-GATED: needs a calibrated ``search_results`` region
-        (not yet measured) — returns None so the gate FAILS CLOSED on a results
-        list rather than blindly opening row 1. Wire the region + a row-count read
-        here during the supervised live pass (see G7-live-capture-spec)."""
-        return None
+        """Number of rows in a Customer-search RESULTS list, for the search result-set
+        gate (0 → no customer, 1 → open, >1 → ambiguous — all handled by the gate). The
+        counter (``count_result_rows``) is ARMED and tested. Still LIVE-GATED on GEOMETRY:
+        ``search_results_region`` is not in the census (operator drag-selects the results
+        list live). Uncalibrated region OR an unreadable copy → None → the gate fails
+        closed rather than opening row 1. Defense-in-depth: the authoritative identity
+        check is verify_match's name-match downstream."""
+        if self._region("search_results_region") is None:
+            return None
+        text = self._read_region("search_results_region")
+        return count_result_rows(text) if text is not None else None
 
     def read_form_state(self, page: Any) -> RPARead:
         if self._region("page_title_region") is None:
