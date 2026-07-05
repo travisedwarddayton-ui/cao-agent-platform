@@ -110,3 +110,32 @@ def test_promote_is_noop_when_no_pending(make_store):
     store.record(_entry("k-c", "cust-A", 50.0, ts=1.0, ledger_ref="JO-1"))  # committed
     assert store.promote("k-c", ledger_ref="JO-2") is False       # already committed
     assert store.find_by_key("k-c").ledger_ref == "JO-1"          # unchanged
+
+
+# ─── concurrency: exactly one writer wins the idempotency claim ───────────────
+
+
+def test_concurrent_record_same_key_exactly_one_wins():
+    """N threads racing to record the SAME key on one durable ledger: the PRIMARY-KEY
+    INSERT-OR-IGNORE (under the store lock) admits exactly one — this is the mutex the
+    orchestrator's claim guard relies on."""
+    import threading
+    store = SqlitePostingLedger(":memory:")
+    results, lock = [], threading.Lock()
+    barrier = threading.Barrier(8)
+
+    def worker(i):
+        barrier.wait()                       # maximise contention
+        won = store.record(_entry("dup", "cust-A", 130.0, ts=float(i + 1)))
+        with lock:
+            results.append(won)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sum(results) == 1                  # exactly one True
+    total, count = store.sum_and_count("cust-A", since_ts=0.0)
+    assert count == 1                         # and exactly one row landed

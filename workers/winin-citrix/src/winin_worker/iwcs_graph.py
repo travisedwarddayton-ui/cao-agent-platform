@@ -261,12 +261,16 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
             state["error"] = f"deposit: invalid value_date {vd!r} (want MM/DD/YYYY) — not posting"
             return state
 
-        # DURABLE PENDING INTENT (B4, cross-process crash safety). Record a PENDING
-        # posting BEFORE the money-moving leg, so a HARD process death anywhere inside
-        # the deposit (form-fill or the click itself) leaves durable evidence the NEXT
-        # run recovers via reconcile. Velocity ignores pending rows (COMMITTED only), so
-        # this never inflates limits. FAIL CLOSED if the intent cannot be written — if we
-        # cannot make the deposit recoverable, we do not move money.
+        # DURABLE PENDING INTENT + ATOMIC CLAIM (B4 crash safety + concurrency guard).
+        # Record a PENDING posting BEFORE the money-moving leg. This write is also the
+        # SERIALIZATION POINT that closes check_idempotency's check-then-act window: the
+        # ledger's idempotency_key is a PRIMARY KEY, so `record` is atomic INSERT-OR-IGNORE
+        # and returns False when the key already exists. check_idempotency saw no prior, so
+        # an existing row here means a CONCURRENT run claimed this key in the tiny window
+        # between the check and now — this run LOST the race and must NOT also post (that
+        # would be a double deposit). Whoever wins the insert owns the deposit; the loser
+        # fails closed. Velocity ignores pending rows, so this never inflates limits. A
+        # write error (store down) also fails closed — an unrecoverable post is worse.
         key = (state.get("idempotency_key") or "").strip()
         cid = state.get("phone") or state.get("customer_name")
         if key and cid:
@@ -276,13 +280,20 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None,
                 if ledger is None:
                     from .posting_ledger import get_ledger
                     ledger = get_ledger()
-                ledger.record(LedgerEntry.make(
+                claimed = ledger.record(LedgerEntry.make(
                     idempotency_key=key, customer_id=str(cid),
                     customer_name=state.get("customer_name"), amount=state.get("amount"),
                     ts=now_epoch(), value_date=state.get("value_date"),
                     status=STATUS_PENDING))
             except Exception as err:
                 state["error"] = f"deposit: pending-intent write failed ({err}) — not posting"
+                return state
+            if not claimed:
+                state["error"] = (
+                    f"deposit: idempotency_key={key} already claimed (concurrent run won "
+                    "the race) — not posting a second time"
+                )
+                log.error("deposit: LOST idempotency claim on key=%s — refusing to double-post", key)
                 return state
 
         sub = _sub(state, (

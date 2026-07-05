@@ -638,3 +638,40 @@ def test_matching_request_is_still_a_valid_replay():
     assert out["deposit_duplicate"] is True and deposit.calls == 0
     assert out["deposit_result"]["ledger_ref"] == "JO-OK"
     assert out.get("error") is None
+
+
+# ─── concurrency: the pending-intent write is the atomic claim ─────────────────
+
+
+class LostRaceLedger(InMemoryPostingLedger):
+    """Models the check-then-act race: find_by_key sees nothing (as at check time), but
+    record() returns False (a concurrent run inserted the key in the window)."""
+    def find_by_key(self, key):
+        return None
+    def sum_and_count(self, *a, **k):
+        return (0, 0)                       # compliance approves
+    def record(self, entry):
+        return False                        # this run LOST the claim
+
+
+def test_lost_idempotency_claim_does_not_double_post():
+    """If a concurrent run won the idempotency claim between our check and our pending
+    write, this run must NOT also post — fail closed, deposit leg never invoked."""
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "X"})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(ledger=LostRaceLedger(), idempotency_key="raced"))
+    assert "already claimed" in (out.get("error") or "")
+    assert deposit.calls == 0               # never double-posted
+    assert out["torn_down"] is True
+
+
+def test_won_claim_proceeds_to_deposit():
+    """The normal case (fresh key, claim won) still posts."""
+    access = FakeGraph({"session_ready": True})
+    search = _found()
+    deposit = FakeGraph({"submitted": True, "ledger_ref": "JO-1", "effect_verified": True})
+    out = build_iwcs_graph(access, deposit, FakeGraph({}), search).invoke(
+        _state(idempotency_key="fresh-claim"))
+    assert deposit.calls == 1 and out["deposit_submitted"] is True
