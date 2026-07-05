@@ -57,16 +57,25 @@ project_winin_workflow_canonical memory):
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import time
 from typing import Any, Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from .vision_agent import VisionAgent, VisionAgentError
 from .xvfb_page import XvfbPage
 
 log = logging.getLogger(__name__)
+
+
+class DepositReadError(RuntimeError):
+    """A screen read (deterministic clipboard, or the opt-in vision fallback)
+    could not produce a trusted value — nodes catch this and fail closed.
+
+    Defined locally so this module imports WITHOUT the vision_agent →
+    anthropic/playwright chain; the vision fallback is lazy-imported only on the
+    opt-in backend. Mirrors voucher_subgraph.VoucherError / search_subgraph.SearchError."""
 
 
 # ─── State ──────────────────────────────────────────────────────────────────
@@ -92,6 +101,14 @@ class DepositState(TypedDict, total=False):
     balance_after:   Optional[float]
     confirmation_text: Optional[str]
     ledger_ref:      Optional[str]
+
+    # ── Internal: dropdown values VERIFIED this run by the select_* nodes and
+    #    re-asserted by the pre-commit gate. Declared so langgraph persists them
+    #    across node boundaries (undeclared keys are dropped by the StateGraph). ──
+    _tx_class_verified: Optional[str]
+    _tx_type_verified:  Optional[str]
+    _tx_class_value:    Optional[str]
+    _tx_type_value:     Optional[str]
 
     # ── Terminal markers. ──
     submitted:       bool
@@ -162,10 +179,23 @@ def _load_calibrated_coords() -> dict[str, tuple[int, int]]:
 _CALIBRATED_COORDS = _load_calibrated_coords()
 
 
-# IWCS dropdown values pinned by Carlos's 2026-04-22 walkthrough.
-# DO NOT change without re-confirming the IWCS form layout.
+# IWCS dropdown values. The form DEFAULTS to class="Payment" / type="MPCM:
+# Cheque withdrawal"; the deposit path SELECTS these two (see select_* nodes).
+# Literals verified verbatim against the live 23.21.2.1 console (atlas 2026-07-05)
+# — note the COLON in the type. DO NOT change without re-confirming the live labels.
 TRANSACTION_CLASS = "Financial adjustment"
-TRANSACTION_TYPE  = "MFCM Top up of credit account - manual"
+TRANSACTION_TYPE  = "MFCM: Top up of credit account - manual"
+
+# Settle time after a dropdown selection commits: JSF fires onchange → an AJAX
+# round-trip reloads the dependent options / re-renders the form. Must clear the
+# ~180ms-RTT Winin link plus server render before we re-read the new value.
+_AJAX_SETTLE = float(os.environ.get("WININ_DEPOSIT_AJAX_SETTLE", "2.0"))
+
+# Hard per-deposit ceiling — a circuit-breaker in the pre-commit money gate
+# (assert_ready_to_post) against a bad amount reaching the irreversible click
+# (e.g. a mis-parsed email). Walkthrough deposits were $5–$130; the default 500
+# is generous. Override per tenant with WININ_MAX_DEPOSIT.
+WININ_MAX_DEPOSIT = float(os.environ.get("WININ_MAX_DEPOSIT", "500.0"))
 
 
 # ─── xdotool helpers ────────────────────────────────────────────────────────
@@ -321,18 +351,24 @@ def _read_with_vision(page: XvfbPage, goal: str, schema: dict, max_steps: int) -
     haiku-class is enough for "look at the screen and extract these fields",
     and effort=low keeps the bill predictable."""
     import os
+    # Lazy import keeps this module free of the anthropic/playwright chain at
+    # import time; only the opt-in *+vision backends ever reach here.
+    from .vision_agent import VisionAgent, VisionAgentError
     agent = VisionAgent(
         model=os.environ.get("WININ_SUBGRAPH_READ_MODEL", "claude-opus-4-7"),
         effort="medium",
         max_steps=max_steps,
     )
-    result = agent.run(
-        page=page,
-        goal=goal,
-        result_schema=schema,
-        read_only=True,
-        initial_screenshot=True,
-    )
+    try:
+        result = agent.run(
+            page=page,
+            goal=goal,
+            result_schema=schema,
+            read_only=True,
+            initial_screenshot=True,
+        )
+    except DepositReadError as err:
+        raise DepositReadError(str(err)) from err
     return result.result
 
 
@@ -420,7 +456,7 @@ def _read(page: XvfbPage, kind: str, *, goal: str, schema: dict, max_steps: int)
             return fields
         if _READ_BACKEND != "rpa+vision":
             # Strict prod: refuse rather than pixel-read or call an external API.
-            raise VisionAgentError(
+            raise DepositReadError(
                 f"deterministic RPA read {kind!r} failed ({reason}); "
                 f"WININ_READ_BACKEND={_READ_BACKEND} forbids fallback — failing closed."
             )
@@ -434,7 +470,7 @@ def _read(page: XvfbPage, kind: str, *, goal: str, schema: dict, max_steps: int)
             return fields
         if _READ_BACKEND == "ocr":
             # Strict OCR test: refuse rather than call an external API or guess.
-            raise VisionAgentError(
+            raise DepositReadError(
                 f"OCR read {kind!r} failed ({reason}); WININ_READ_BACKEND=ocr "
                 f"forbids vision fallback — failing closed."
             )
@@ -444,6 +480,79 @@ def _read(page: XvfbPage, kind: str, *, goal: str, schema: dict, max_steps: int)
 
 
 # ─── Nodes ──────────────────────────────────────────────────────────────────
+
+
+def verify_parse_layer(state: DepositState) -> DepositState:
+    """ENTRY MONEY GATE — a living graph node (hard rule: gates ARE nodes).
+
+    Before the graph touches the console, prove the deterministic parse layer
+    still correctly reads a GOLDEN CORPUS of real IWCS strings (walkthrough-video
+    OCR — incl. the garbled-banner→None case). A parser regression would silently
+    mis-read money screens, so on ANY mismatch we fail closed (set state['error'];
+    every downstream node short-circuits) rather than run a deposit on an unsound
+    reader. Pure string parsing — negligible cost per run. Never uses ``assert``
+    (which ``python -O`` strips): explicit check + explicit refusal."""
+    state.setdefault("submitted", False)
+    state.setdefault("screenshots", [])
+    from .golden_corpus import check_parse_layer   # lazy: import-light
+    fails = check_parse_layer()
+    if fails:
+        state["error"] = (
+            "verify_parse_layer (money gate): deterministic parse-layer "
+            "regression — refusing to run a deposit on an unsound reader:\n  "
+            + "\n  ".join(fails)
+        )
+        log.error("DEPOSIT ABORTED at entry gate: %s", state["error"])
+    return state
+
+
+def assert_ready_to_post(state: DepositState) -> DepositState:
+    """PRE-COMMIT MONEY GATE — a living graph node, sits IMMEDIATELY before the
+    one irreversible click. The single consolidated checkpoint that re-asserts
+    every invariant which makes the post safe; on ANY failure it sets
+    state['error'] so click_adjust_account skips — fail closed, NO retry, never
+    ``assert``.
+
+    Division of labour: this gate BOUNDS THE INTENT (right button calibrated,
+    class+type verified this run, amount positive & under the hard cap, keyed,
+    balance captured); strict_zero_check VERIFIES THE EFFECT afterwards
+    (delta == amount). Together they bracket the click."""
+    if state.get("error"):
+        return state
+
+    coords = state.get("coords") or {}
+    amt = state.get("amount")
+    fail: Optional[str] = None
+
+    if coords.get("amount_input") in (None, (0, 0)) or \
+       coords.get("adjust_account_button") in (None, (0, 0)):
+        fail = "amount_input / adjust_account_button coord not calibrated (would click 0,0)"
+    elif isinstance(amt, bool) or not isinstance(amt, (int, float)) or amt <= 0:
+        fail = f"amount {amt!r} is not a positive number"
+    elif float(amt) > WININ_MAX_DEPOSIT:
+        fail = f"amount {float(amt):.2f} exceeds the WININ_MAX_DEPOSIT cap {WININ_MAX_DEPOSIT:.2f}"
+    elif not (state.get("idempotency_key") or "").strip():
+        fail = "missing idempotency_key — refusing an un-deduplicable post"
+    elif state.get("_tx_class_verified") != TRANSACTION_CLASS:   # type: ignore[typeddict-item]
+        fail = (f"transaction class not verified == {TRANSACTION_CLASS!r} "
+                f"(got {state.get('_tx_class_verified')!r})")     # type: ignore[typeddict-item]
+    elif state.get("_tx_type_verified") != TRANSACTION_TYPE:      # type: ignore[typeddict-item]
+        fail = (f"transaction type not verified == {TRANSACTION_TYPE!r} "
+                f"(got {state.get('_tx_type_verified')!r})")       # type: ignore[typeddict-item]
+    elif state.get("balance_before") is None:
+        fail = "balance_before not read — strict-zero could not verify the effect post-commit"
+
+    if fail:
+        state["error"] = f"assert_ready_to_post (money gate): {fail}"
+        log.error("DEPOSIT ABORTED pre-commit: %s", state["error"])
+    else:
+        log.info(
+            "assert_ready_to_post PASSED: amount=%.2f<=%.2f class=%r type=%r "
+            "balance_before=%s keyed=%s — clearing the single Adjust-account click.",
+            float(amt), WININ_MAX_DEPOSIT, TRANSACTION_CLASS, TRANSACTION_TYPE,
+            state.get("balance_before"), bool(state.get("idempotency_key")),
+        )
+    return state
 
 
 def init_coords(state: DepositState) -> DepositState:
@@ -470,6 +579,10 @@ def read_balance_before(state: DepositState) -> DepositState:
       (a) time may have passed (operator manually adjusted in between),
       (b) the deposit subgraph is a hermetic unit — it reads what it sees.
     """
+    if state.get("error"):
+        # e.g. the entry gate (verify_parse_layer) already failed closed — don't
+        # fire a read or clobber the root-cause error.
+        return state
     try:
         out = _read(
             state["page"],
@@ -487,7 +600,7 @@ def read_balance_before(state: DepositState) -> DepositState:
         state["balance_before"] = out.get("balance")
         if state["balance_before"] is None:
             state["error"] = "could not read balance_before from banner"
-    except VisionAgentError as err:
+    except DepositReadError as err:
         state["error"] = f"read_balance_before: {err}"
     return state
 
@@ -600,41 +713,84 @@ def verify_form_visible(state: DepositState) -> DepositState:
         # Stash so ensure_dropdowns can skip work when already correct.
         state["_tx_class_value"] = out.get("transaction_class_value")   # type: ignore[typeddict-unknown-key]
         state["_tx_type_value"]  = out.get("transaction_type_value")    # type: ignore[typeddict-unknown-key]
-    except VisionAgentError as err:
+    except DepositReadError as err:
         state["error"] = f"verify_form_visible: {err}"
     return state
 
 
-def ensure_dropdowns(state: DepositState) -> DepositState:
-    """If the Transaction class / Type dropdowns aren't pre-set to the
-    canonical values (Carlos's walkthrough D-004), pick them.
+def _select_and_verify(
+    state: DepositState, *, coord_key: str, literal: str, label: str,
+) -> Optional[str]:
+    """Set a native <select> to an EXACT literal and confirm it took.
 
-    Conservative posture: if the dropdown values can't be read OR don't
-    match exactly, we don't try to fix it — we abort. A bot that picks
-    'similar' values silently mis-books deposits. The operator must
-    intervene if IWCS shifted these labels."""
+    Mechanic (proven by voucher_subgraph.set_voucher_type): click the select to
+    focus it, type the literal (native type-ahead jumps to the matching option),
+    commit with Return — which fires the JSF onchange → AJAX. Wait for that
+    round-trip, then RE-READ the value deterministically and require it equals
+    the literal EXACTLY. Returns None on success or an error string on any
+    mismatch / unreadable value — the caller fails closed. We NEVER accept a
+    similar option: a mis-set class/type silently mis-books the deposit."""
+    x, y = state["coords"][coord_key]
+    _click(x, y, dwell_after=0.4)
+    _type(literal)                       # native <select> type-ahead
+    _key("Return")                       # commit → JSF onchange → AJAX reload
+    time.sleep(_AJAX_SETTLE)
+    try:
+        out = _read(
+            state["page"], "form",
+            goal=(f"Read the current value shown in the {label} dropdown on the "
+                  f"IWCS Adjust Balance form. Expected exactly: {literal!r}."),
+            schema=_FORM_VISIBLE_SCHEMA, max_steps=10,
+        )
+    except DepositReadError as err:
+        return f"select {label}: could not re-read the dropdown ({err}) — failing closed."
+    key = "transaction_class_value" if "class" in label.lower() else "transaction_type_value"
+    got = out.get(key)
+    if got != literal:
+        return (
+            f"select {label}: {label} reads {got!r}, expected {literal!r} after "
+            f"selecting it — refusing (never pick a similar option; a mis-set "
+            f"{label.lower()} mis-books the deposit)."
+        )
+    return None
+
+
+def select_transaction_class(state: DepositState) -> DepositState:
+    """Select Transaction class = 'Financial adjustment'. The form DEFAULTS to
+    'Payment'; selecting this fires the AJAX that reloads the Transaction *type*
+    options (Payment→Financial adjustment also drops the Bank-account row, so the
+    amount/reason/submit coords are the shifted Financial-adjustment layout).
+    Fail closed on any mismatch — before we ever type an amount."""
     if state.get("error"):
         return state
+    err = _select_and_verify(
+        state, coord_key="transaction_class_dropdown",
+        literal=TRANSACTION_CLASS, label="Transaction class",
+    )
+    if err:
+        state["error"] = err
+    else:
+        # Record the VERIFIED value so the pre-commit gate can re-assert the
+        # class was selected+confirmed this run (not merely defaulted).
+        state["_tx_class_verified"] = TRANSACTION_CLASS   # type: ignore[typeddict-unknown-key]
+    return state
 
-    tx_class = state.get("_tx_class_value")    # type: ignore[typeddict-item]
-    tx_type  = state.get("_tx_type_value")     # type: ignore[typeddict-item]
 
-    if tx_class != TRANSACTION_CLASS:
-        state["error"] = (
-            f"Transaction class dropdown shows {tx_class!r}, expected "
-            f"{TRANSACTION_CLASS!r}. Refusing to pick a different option — "
-            f"operator must verify IWCS form layout."
-        )
+def select_transaction_type(state: DepositState) -> DepositState:
+    """Select Transaction type = 'MFCM: Top up of credit account - manual' — the
+    DEPOSIT type. Only reachable once class='Financial adjustment' has reloaded
+    the type options. Selecting it re-renders the form (amount label becomes
+    'Amount to be credited'). Fail closed on any mismatch."""
+    if state.get("error"):
         return state
-
-    if tx_type != TRANSACTION_TYPE:
-        state["error"] = (
-            f"Transaction type dropdown shows {tx_type!r}, expected "
-            f"{TRANSACTION_TYPE!r}. Refusing to pick a different option — "
-            f"operator must verify IWCS form layout."
-        )
-        return state
-
+    err = _select_and_verify(
+        state, coord_key="transaction_type_dropdown",
+        literal=TRANSACTION_TYPE, label="Transaction type",
+    )
+    if err:
+        state["error"] = err
+    else:
+        state["_tx_type_verified"] = TRANSACTION_TYPE   # type: ignore[typeddict-unknown-key]
     return state
 
 
@@ -729,7 +885,7 @@ def read_confirmation(state: DepositState) -> DepositState:
         state["ledger_ref"]        = out.get("ledger_ref")
         if out.get("error_text"):
             state["error"] = out["error_text"]
-    except VisionAgentError as err:
+    except DepositReadError as err:
         # The submit happened — but we couldn't read the result. This is
         # the "IWCS state unknown" case: the TS side's Pattern B verify
         # will re-read the balance and either reconcile or flag drift.
@@ -767,29 +923,35 @@ def build_deposit_graph():
     load, reuse across requests."""
     builder = StateGraph(DepositState)
 
+    builder.add_node("verify_parse_layer",    verify_parse_layer)     # entry money gate
     builder.add_node("init_coords",           init_coords)
     builder.add_node("read_balance_before",   read_balance_before)
     builder.add_node("open_wallet_dropdown",  open_wallet_dropdown)
     builder.add_node("click_adjust_balance",  click_adjust_balance)
-    builder.add_node("verify_form_visible",   verify_form_visible)
-    builder.add_node("ensure_dropdowns",      ensure_dropdowns)
-    builder.add_node("type_amount",           type_amount)
+    builder.add_node("verify_form_visible",       verify_form_visible)
+    builder.add_node("select_transaction_class",  select_transaction_class)
+    builder.add_node("select_transaction_type",   select_transaction_type)
+    builder.add_node("type_amount",               type_amount)
     builder.add_node("type_reason",           type_reason)
     builder.add_node("type_external_ref",     type_external_ref)
+    builder.add_node("assert_ready_to_post",  assert_ready_to_post)   # pre-commit money gate
     builder.add_node("click_adjust_account",  click_adjust_account)
     builder.add_node("read_confirmation",     read_confirmation)
     builder.add_node("strict_zero_check",     strict_zero_check)
 
-    builder.set_entry_point("init_coords")
+    builder.set_entry_point("verify_parse_layer")
+    builder.add_edge("verify_parse_layer",    "init_coords")
     builder.add_edge("init_coords",           "read_balance_before")
     builder.add_edge("read_balance_before",   "open_wallet_dropdown")
     builder.add_edge("open_wallet_dropdown",  "click_adjust_balance")
-    builder.add_edge("click_adjust_balance",  "verify_form_visible")
-    builder.add_edge("verify_form_visible",   "ensure_dropdowns")
-    builder.add_edge("ensure_dropdowns",      "type_amount")
+    builder.add_edge("click_adjust_balance",      "verify_form_visible")
+    builder.add_edge("verify_form_visible",       "select_transaction_class")
+    builder.add_edge("select_transaction_class",  "select_transaction_type")
+    builder.add_edge("select_transaction_type",   "type_amount")
     builder.add_edge("type_amount",           "type_reason")
     builder.add_edge("type_reason",           "type_external_ref")
-    builder.add_edge("type_external_ref",     "click_adjust_account")
+    builder.add_edge("type_external_ref",     "assert_ready_to_post")
+    builder.add_edge("assert_ready_to_post",  "click_adjust_account")
     builder.add_edge("click_adjust_account",  "read_confirmation")
     builder.add_edge("read_confirmation",     "strict_zero_check")
     builder.add_edge("strict_zero_check",     END)

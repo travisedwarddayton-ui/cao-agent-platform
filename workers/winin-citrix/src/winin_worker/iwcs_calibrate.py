@@ -35,8 +35,10 @@ import os
 import sys
 from pathlib import Path
 
-from .vision_agent import VisionAgent
-from .xvfb_page import XvfbPage
+# NB: VisionAgent / XvfbPage are imported lazily inside calibrate() — the vision
+# chain pulls in `anthropic`, and `load_coords` (called by every subgraph on
+# import) must NOT drag that in. Keeping them out of the module top keeps the
+# coord-load path import-light and vision-free (WININ_READ_BACKEND=rpa_clipboard).
 
 log = logging.getLogger(__name__)
 
@@ -210,6 +212,8 @@ def _calibration_goal() -> str:
 
 def calibrate(output_path: Path = COORDS_PATH) -> dict[str, tuple[int, int]]:
     """Run the calibration once. Returns the discovered coords dict."""
+    from .vision_agent import VisionAgent   # lazy: keeps load_coords import-light
+    from .xvfb_page import XvfbPage
     page = XvfbPage(display=":99", viewport=(1920, 1080))
     titles = page.list_windows()
     iwcs_visible = any("Integrated Wallet" in t for t in titles)
@@ -272,13 +276,28 @@ def calibrate(output_path: Path = COORDS_PATH) -> dict[str, tuple[int, int]]:
 
 
 def load_coords(path: Path = COORDS_PATH) -> dict[str, tuple[int, int]] | None:
-    """Load persisted coords. Returns None when the file doesn't exist —
-    the subgraph falls back to its DEFAULT_COORDS (placeholder) and the
-    operator must run calibrate() first."""
+    """Load persisted CLICK-POINT coords. Returns None when the file doesn't
+    exist — the subgraph falls back to its DEFAULT_COORDS (placeholder) and the
+    operator must run calibrate()/emit_coords first.
+
+    Robust to the full coords-file shape: the emitted file also carries a
+    ``_meta`` dict and (once live-calibrated) ``*_region`` 4-tuples. We return
+    ONLY the 2-element point keys and silently skip everything else — a naive
+    ``v[0]/v[1]`` over every key would KeyError on ``_meta`` and, being caught by
+    the subgraphs' defensive load, would drop EVERY real coord back to the (0,0)
+    placeholder (fail-closed, but the file would be effectively unusable)."""
     if not path.exists():
         return None
     raw = json.loads(path.read_text())
-    return {k: (int(v[0]), int(v[1])) for k, v in raw.items()}
+    out: dict[str, tuple[int, int]] = {}
+    for k, v in raw.items():
+        if k == "_meta" or not isinstance(v, (list, tuple)) or len(v) != 2:
+            continue  # metadata, region rects (len 4), or malformed → not a point
+        try:
+            out[k] = (int(v[0]), int(v[1]))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def main() -> None:

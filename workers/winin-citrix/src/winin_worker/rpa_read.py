@@ -65,8 +65,7 @@ from .ocr_read import (
     TRANSACTION_CLASS,
     TRANSACTION_TYPE,
     _FUZZY,
-    _JO_RE,
-    _TXNID_RE,
+    _ledger_ref_from_text,
     _norm,
     parse_money,
 )
@@ -200,13 +199,10 @@ def match_canonical(text: Optional[str], canonical: str) -> Optional[str]:
 
 
 def extract_ledger_ref_text(text: Optional[str]) -> Optional[str]:
-    if not text:
-        return None
-    m = _JO_RE.search(text)
-    if m:
-        return m.group(0).upper()
-    m2 = _TXNID_RE.search(text)
-    return m2.group(0) if m2 else None
+    """Journal/transaction reference from a clipboard read. Same label-anchored
+    parser the OCR backend uses (JO-NNNNN → 'Journal posted. ID=N' → labelled
+    ID=N → bare numeric id) so prod and test never drift."""
+    return _ledger_ref_from_text(text)
 
 
 def extract_error_text(text: Optional[str]) -> Optional[str]:

@@ -79,6 +79,23 @@ def stub_xdotool():
         yield m
 
 
+@pytest.fixture(autouse=True)
+def _no_sleep():
+    """No-op the deterministic dwell/AJAX-settle sleeps so the suite is fast."""
+    with patch.object(deposit_subgraph.time, "sleep", lambda *_a, **_k: None):
+        yield
+
+
+def _typed_texts(stub):
+    """The literal strings the graph typed via `xdotool type … <text>`."""
+    out = []
+    for c in stub.call_args_list:
+        a = c.args[0]
+        if len(a) >= 2 and a[0] == "xdotool" and a[1] == "type":
+            out.append(a[-1])
+    return out
+
+
 @pytest.fixture
 def vision_reads():
     """Stub the three vision read helpers — return canned screen contents
@@ -139,18 +156,24 @@ def test_graph_compiles():
 
 
 def test_graph_has_expected_nodes():
-    """Lock in the exact 12 nodes — adding/removing a node should be an
-    explicit, reviewed change."""
+    """Lock in the exact 15 nodes — adding/removing a node should be an
+    explicit, reviewed change. G2 replaced the verify-only `ensure_dropdowns`
+    with two *select* nodes; the quality gates (`verify_parse_layer` entry +
+    `assert_ready_to_post` pre-commit) are LIVING NODES in the graph (hard rule),
+    not external wrappers."""
     expected = {
+        "verify_parse_layer",        # entry money gate (golden-corpus self-check)
         "init_coords",
         "read_balance_before",
         "open_wallet_dropdown",
         "click_adjust_balance",
         "verify_form_visible",
-        "ensure_dropdowns",
+        "select_transaction_class",
+        "select_transaction_type",
         "type_amount",
         "type_reason",
         "type_external_ref",
+        "assert_ready_to_post",       # pre-commit money gate (before the one click)
         "click_adjust_account",
         "read_confirmation",
         "strict_zero_check",
@@ -158,6 +181,15 @@ def test_graph_has_expected_nodes():
     # langgraph compiled graphs expose nodes via .nodes
     actual = set(DEPOSIT_GRAPH.nodes.keys())   # type: ignore[union-attr]
     assert actual >= expected, f"missing nodes: {expected - actual}"
+
+
+def test_ready_gate_sits_immediately_before_the_irreversible_click():
+    """The pre-commit money gate must be the node directly upstream of
+    click_adjust_account — otherwise it wouldn't guard the actual click."""
+    g = DEPOSIT_GRAPH.get_graph()
+    preds = {e.source for e in g.edges if e.target == "click_adjust_account"}
+    assert preds == {"assert_ready_to_post"}, \
+        f"click_adjust_account must be gated by assert_ready_to_post only; got {preds}"
 
 
 # ─── Happy path ─────────────────────────────────────────────────────────────
@@ -172,7 +204,7 @@ def test_happy_path_writes_deposit(initial_state, calibrated_coords, vision_read
     assert final["submitted"] is True
     assert final["balance_before"] == 0.0
     assert final["balance_after"] == 5.0
-    assert final["ledger_ref"] == "JNL-12345678"
+    assert final["ledger_ref"] == "JO-86021"   # matches the canned fixture (JO-NNNNN format)
 
 
 def test_happy_path_invokes_xdotool_in_order(initial_state, calibrated_coords, vision_reads, stub_xdotool):
@@ -200,6 +232,32 @@ def test_calibration_not_run_short_circuits(initial_state, vision_reads, stub_xd
         final = DEPOSIT_GRAPH.invoke(initial_state)
     assert final["submitted"] is False
     assert "not calibrated" in (final.get("error") or "").lower()
+
+
+def test_selects_type_both_dropdown_literals(initial_state, calibrated_coords, vision_reads, stub_xdotool):
+    """G2 core: the graph must SELECT the dropdowns (the form defaults to
+    Payment), i.e. actually TYPE the exact class + type literals — not merely
+    read them. Proven by the xdotool type calls on a happy run."""
+    with patch.object(deposit_subgraph, "_CALIBRATED_COORDS", calibrated_coords):
+        final = DEPOSIT_GRAPH.invoke(initial_state)
+    typed = _typed_texts(stub_xdotool)
+    assert TRANSACTION_CLASS in typed, f"class never selected; typed={typed}"
+    assert TRANSACTION_TYPE in typed, f"type never selected; typed={typed}"
+    assert final["submitted"] is True
+
+
+def test_class_select_mismatch_stops_before_any_money(initial_state, calibrated_coords, vision_reads, stub_xdotool):
+    """If the class re-read after selecting doesn't equal 'Financial adjustment'
+    (e.g. the select didn't take and it's still 'Payment'), the graph fails
+    closed BEFORE typing the amount or clicking Adjust account — no money moves."""
+    vision_reads["tx_class"] = "Payment"   # select didn't stick
+    with patch.object(deposit_subgraph, "_CALIBRATED_COORDS", calibrated_coords):
+        final = DEPOSIT_GRAPH.invoke(initial_state)
+    typed = _typed_texts(stub_xdotool)
+    assert final["submitted"] is False
+    assert "Transaction class" in (final.get("error") or "")
+    assert "5.00" not in typed              # amount was never typed
+    assert TRANSACTION_TYPE not in typed    # never even reached the type select
 
 
 def test_wrong_tx_class_aborts(initial_state, calibrated_coords, vision_reads, stub_xdotool):
@@ -268,6 +326,69 @@ def test_ledger_ref_jo_format_propagates(initial_state, calibrated_coords, visio
         final = DEPOSIT_GRAPH.invoke(initial_state)
     assert final["error"] is None
     assert final["ledger_ref"] == "JO-86021"
+
+
+# ─── Money gates (living nodes) ──────────────────────────────────────────────
+
+
+def _clicked_coord(stub, coord):
+    """True if the graph issued a mousemove to `coord` (the pre-click move that
+    _click makes) — i.e. it tried to click there."""
+    x, y = coord
+    for c in stub.call_args_list:
+        a = c.args[0]
+        if a[:1] == ["xdotool"] and len(a) >= 4 and a[1] == "mousemove" \
+           and a[2] == str(x) and a[3] == str(y):
+            return True
+    return False
+
+
+def test_over_cap_amount_aborts_before_the_click(initial_state, calibrated_coords, vision_reads, stub_xdotool):
+    """The pre-commit gate refuses an amount over WININ_MAX_DEPOSIT — the single
+    Adjust-account click never fires, so no money moves (even though the amount
+    was typed into the form, the form is abandoned unsubmitted)."""
+    initial_state["amount"] = 10_000.00        # way over the 500 default cap
+    with patch.object(deposit_subgraph, "_CALIBRATED_COORDS", calibrated_coords):
+        final = DEPOSIT_GRAPH.invoke(initial_state)
+    assert final["submitted"] is False
+    assert "cap" in (final.get("error") or "").lower()
+    assert not _clicked_coord(stub_xdotool, calibrated_coords["adjust_account_button"]), \
+        "the irreversible Adjust-account click must NOT fire over-cap"
+
+
+def test_missing_idempotency_key_aborts_before_the_click(initial_state, calibrated_coords, vision_reads, stub_xdotool):
+    """An un-keyed deposit can't be deduplicated → the gate refuses it."""
+    initial_state.pop("idempotency_key", None)
+    with patch.object(deposit_subgraph, "_CALIBRATED_COORDS", calibrated_coords):
+        final = DEPOSIT_GRAPH.invoke(initial_state)
+    assert final["submitted"] is False
+    assert "idempotency" in (final.get("error") or "").lower()
+    assert not _clicked_coord(stub_xdotool, calibrated_coords["adjust_account_button"])
+
+
+def test_entry_gate_blocks_deposit_on_parse_regression(initial_state, calibrated_coords, vision_reads, stub_xdotool):
+    """If the golden-corpus self-check finds a parse-layer regression, the ENTRY
+    gate fails closed before ANY console interaction — no xdotool click at all."""
+    from winin_worker import golden_corpus
+    with patch.object(golden_corpus, "check_parse_layer",
+                      return_value=["ledger_ref [x]: got 'WRONG', expected '81671'"]), \
+         patch.object(deposit_subgraph, "_CALIBRATED_COORDS", calibrated_coords):
+        final = DEPOSIT_GRAPH.invoke(initial_state)
+    assert final["submitted"] is False
+    assert "parse-layer" in (final.get("error") or "").lower()
+    # nothing was clicked anywhere — the gate is the entry node
+    assert not any(c.args[0][:2] == ["xdotool", "click"] for c in stub_xdotool.call_args_list), \
+        "a parse-layer regression must abort before any click"
+
+
+def test_ready_gate_requires_verified_class_and_type(initial_state, calibrated_coords, vision_reads, stub_xdotool):
+    """Defence-in-depth: even if some future edit skipped the select nodes, the
+    pre-commit gate refuses unless BOTH dropdowns were verified this run."""
+    # Drive the gate directly with a state that skipped the select verification.
+    st = dict(initial_state)
+    st.update({"coords": calibrated_coords, "balance_before": 0.0})
+    out = deposit_subgraph.assert_ready_to_post(st)
+    assert "transaction class not verified" in (out.get("error") or "")
 
 
 # ─── Strict zero ────────────────────────────────────────────────────────────

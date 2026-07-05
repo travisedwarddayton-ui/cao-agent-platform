@@ -70,6 +70,21 @@ def test_extract_ledger_ref_falls_back_to_numeric_id():
     assert extract_ledger_ref(toks) == "1094693"
 
 
+def test_extract_ledger_ref_journal_posted_id():
+    """The REAL post-submit banner from the walkthrough video (frame f_01242):
+    'Journal posted. ID=81671'. The id is 5 digits — below the old \\d{6,} floor —
+    so it must be captured by the label-anchored 'Journal posted. ID=' pattern."""
+    toks = [_t("Journal", 100, 200), _t("posted.", 170, 200), _t("ID=81671", 250, 200)]
+    assert extract_ledger_ref(toks) == "81671"
+
+
+def test_extract_ledger_ref_ignores_bare_short_number():
+    """A bare short number with no ledger label is NOT a journal ref — better to
+    return None (→ reconcile backfill) than a phone/account number."""
+    toks = [_t("Phone:", 100, 200), _t("78734", 170, 200)]
+    assert extract_ledger_ref(toks) is None
+
+
 def test_extract_ledger_ref_none():
     toks = [_t("nothing", 100, 200), _t("here", 160, 200)]
     assert extract_ledger_ref(toks) is None
@@ -116,7 +131,7 @@ def test_read_form_state_recognises_adjust_balance():
     assert out["page_title"] == "Adjust Balance"
     assert out["submit_button_label"] == ADJUST_SUBMIT_LABEL
     assert out["transaction_class_value"] == "Financial adjustment"
-    assert out["transaction_type_value"] == "MFCM Top up of credit account - manual"
+    assert out["transaction_type_value"] == "MFCM: Top up of credit account - manual"
 
 
 def test_read_form_state_rejects_lookalike_transactions_search():

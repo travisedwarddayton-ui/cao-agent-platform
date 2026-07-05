@@ -7,7 +7,10 @@ much as to what we do once there. It composes three compiled subgraphs:
     access_subgraph   VPN → StoreFront → wfica → EULA → IWCS login   (session up)
         │  gate: session_ready?  ── no ─────────────────────────────► teardown
         ▼
-    deposit_subgraph  search customer → Adjust Balance → post deposit
+    search_subgraph   phone → quick lookup → open customer → name-match
+        │  gate: customer_found AND name matched?  ── no ───────────► teardown
+        ▼
+    deposit_subgraph  Adjust Balance → select class/type → post deposit
         │  gate: deposit posted AND is_first_deposit?  ── no ───────► teardown
         ▼
     voucher_subgraph  First-Time Deposit Match voucher (min(dep,250))
@@ -62,11 +65,13 @@ class IWCSState(TypedDict, total=False):
 
     # ── Sub-results (full sub-state dicts, for the caller to inspect) ──
     access_result:    dict
+    search_result:    dict
     deposit_result:   dict
     voucher_result:   dict
 
     # ── Rolled-up markers ──
     session_ready:    bool
+    customer_found:   bool
     deposit_submitted: bool
     voucher_submitted: bool
     voucher_skipped:  bool
@@ -79,7 +84,7 @@ def _sub(state: IWCSState, keys) -> dict:
     return {k: state[k] for k in keys if k in state}
 
 
-def build_iwcs_graph(access=None, deposit=None, voucher=None):
+def build_iwcs_graph(access=None, deposit=None, voucher=None, search=None):
     """Compile the end-to-end IWCS graph. Subgraphs are injectable (compiled
     LangGraph objects, or any object exposing ``.invoke(state) -> state``); when
     omitted the real ones are built lazily. langgraph is imported lazily so a
@@ -89,6 +94,9 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None):
     if access is None:
         from .access_subgraph import build_access_graph
         access = build_access_graph()
+    if search is None:
+        from .search_subgraph import build_search_graph
+        search = build_search_graph()
     if deposit is None:
         from .deposit_subgraph import build_deposit_graph
         deposit = build_deposit_graph()
@@ -110,6 +118,23 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None):
         state["session_ready"] = bool(res.get("session_ready"))
         if not res.get("session_ready"):
             state["error"] = res.get("error") or "access: session not ready"
+        return state
+
+    def run_search(state: IWCSState) -> IWCSState:
+        """Deterministic customer lookup + name-match. Runs on the live session
+        after access; gates the deposit — a not-found / mismatched customer must
+        never reach a money-moving leg."""
+        sub = _sub(state, ("phone", "page", "idempotency_key"))
+        sub["expected_name"] = state.get("customer_name")   # from the email
+        res = dict(search.invoke(sub))
+        state["search_result"] = res
+        state["customer_found"] = bool(res.get("found"))
+        if res.get("customer"):
+            # The name verified ON SCREEN is authoritative for downstream audit
+            # text (the deposit Reason), overriding the email's spelling.
+            state["customer_name"] = res["customer"]
+        if not state["customer_found"]:
+            state["error"] = "search: " + str(res.get("error") or "customer not found")
         return state
 
     def run_deposit(state: IWCSState) -> IWCSState:
@@ -155,7 +180,11 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None):
     # ── Gates (conditional edges) ──
 
     def after_access(state: IWCSState) -> str:
-        return "run_deposit" if state.get("session_ready") and not state.get("error") else "teardown"
+        return "run_search" if state.get("session_ready") and not state.get("error") else "teardown"
+
+    def after_search(state: IWCSState) -> str:
+        # Only run the deposit once the customer is found AND name-matched.
+        return "run_deposit" if state.get("customer_found") and not state.get("error") else "teardown"
 
     def after_deposit(state: IWCSState) -> str:
         # Run the voucher ONLY on a posted deposit that is a first deposit.
@@ -165,12 +194,15 @@ def build_iwcs_graph(access=None, deposit=None, voucher=None):
 
     b = StateGraph(IWCSState)
     b.add_node("run_access", run_access)
+    b.add_node("run_search", run_search)
     b.add_node("run_deposit", run_deposit)
     b.add_node("run_voucher", run_voucher)
     b.add_node("teardown", teardown)
 
     b.set_entry_point("run_access")
     b.add_conditional_edges("run_access", after_access,
+                            {"run_search": "run_search", "teardown": "teardown"})
+    b.add_conditional_edges("run_search", after_search,
                             {"run_deposit": "run_deposit", "teardown": "teardown"})
     b.add_conditional_edges("run_deposit", after_deposit,
                             {"run_voucher": "run_voucher", "teardown": "teardown"})

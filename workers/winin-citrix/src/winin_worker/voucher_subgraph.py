@@ -26,8 +26,11 @@ ledger). If not first-deposit, the subgraph SKIPS cleanly — it does not click.
 MATCH + CAP:
   voucher amount = min(deposit_amount, 250)   ([t=649] cap; [t=697] $130→$130).
 
-FIELD LABELS (verbatim, from citrix_client._build_voucher_goal / frame 024):
-  Wallet → Manage Promotions → Manage Vouchers  (header must read 'Manage vouchers')
+FIELD LABELS (verbatim; nav corrected from the live atlas, frame 024):
+  Profile → 'Manage vouchers' action button (Customer-details row y≈269).
+  (The old citrix_client._build_voucher_goal path "Wallet → Manage Promotions →
+  Manage Vouchers" was WRONG — there is no such Wallet submenu; the entry is the
+  Customer-details action-button row. Header must read 'Manage vouchers'.)
   'Add new' (ONCE) → 'Voucher type' = "First Time Deposit Match 2026 (FTDM 2026)"
   'Original amount' = min(deposit,250) → 'Description' = "First Time Deposit Match"
   (only if blank) → 'Reason' textarea = audit note → 'Expiry date' BLANK (auto) →
@@ -101,12 +104,19 @@ class VoucherState(TypedDict, total=False):
 # ─── Calibration placeholders (filled by iwcs_calibrate on a live session) ────
 
 VOUCHER_DEFAULT_COORDS: dict[str, tuple[int, int]] = {
-    "manage_vouchers_item":    (0, 0),   # Wallet → Manage Promotions → Manage Vouchers
+    "profile_nav":             (0, 0),   # global nav 'Profile' — RETURN to Customer
+                                         # details after the deposit (we land on the
+                                         # Wallet 'Adjust balance' screen), so the
+                                         # action-button row (with Manage vouchers) shows.
+    "manage_vouchers_item":    (0, 0),   # Customer-details action-button row 'Manage vouchers'
     "add_new_button":          (0, 0),
     "voucher_type_dropdown":   (0, 0),
     "original_amount_input":   (0, 0),
     "description_input":        (0, 0),
-    "reason_input":            (0, 0),   # the Reason textarea (frame 024)
+    "voucher_reason_input":    (0, 0),   # the Reason textarea (frame 024). NAMESPACED:
+                                         # deposit_subgraph also loads this shared coords
+                                         # file and uses 'reason_input' at a DIFFERENT
+                                         # position (463,448) — they must not collide.
     "save_button":             (0, 0),
 }
 
@@ -291,12 +301,22 @@ def init_coords(state: VoucherState) -> VoucherState:
 
 
 def open_manage_vouchers(state: VoucherState) -> VoucherState:
-    """Navigate Wallet → Manage Promotions → Manage Vouchers. Deterministic."""
+    """Return to Customer details, then open the Manage vouchers form.
+
+    Post-deposit the console is on the Wallet 'Adjust balance' screen, where the
+    Customer-details action-button row (with 'Manage vouchers') is NOT visible.
+    So we (1) click the global 'Profile' nav to return to Customer details for the
+    still-selected customer, then (2) click the 'Manage vouchers' action button on
+    that row. Both are non-mutating navigation; a wrong landing is caught
+    fail-closed downstream at verify_voucher_form before any Save."""
     if state.get("skipped") or state.get("error"):
         return state
-    x, y = state["coords"]["manage_vouchers_item"]
-    _mouse_move(x, y, dwell=0.5)
-    _xdotool("click", "1", sleep_after=0.8)
+    # 1) back to Customer details (Profile nav) for the selected customer
+    px, py = state["coords"]["profile_nav"]
+    _click(px, py, dwell_after=0.8)
+    # 2) open Manage vouchers from the Customer-details action-button row
+    mx, my = state["coords"]["manage_vouchers_item"]
+    _click(mx, my, dwell_after=0.8)
     return state
 
 
@@ -414,7 +434,7 @@ def type_reason(state: VoucherState) -> VoucherState:
     note = state.get("note")
     if not note or not note.strip():
         return state
-    x, y = state["coords"]["reason_input"]
+    x, y = state["coords"]["voucher_reason_input"]
     _click(x, y)
     _xdotool("key", "ctrl+a", sleep_after=0.1)
     _type(note.strip())

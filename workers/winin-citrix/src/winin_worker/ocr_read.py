@@ -86,11 +86,59 @@ PAGE_TITLES = [
 ADJUST_SUBMIT_LABEL = "Adjust account"
 SEARCH_SUBMIT_LABEL = "Search"
 TRANSACTION_CLASS = "Financial adjustment"
-TRANSACTION_TYPE = "MFCM Top up of credit account - manual"
+# Verbatim from the live 23.21.2.1 console (atlas 2026-07-05) — note the COLON.
+TRANSACTION_TYPE = "MFCM: Top up of credit account - manual"
 
-# Ledger reference formats observed: 'JO-86021', numeric transaction IDs.
+# Ledger / journal reference formats observed on live IWCS:
+#   • 'JO-86021'                     canonical / other tenants
+#   • 'Journal posted. ID=81671'     live 23.21.2.1 console (video 2026-06-16,
+#                                    frame f_01242 — the real post-submit banner)
+# Parsing anchors on the LABEL, never a bare digit run alone (that would also
+# match account / phone numbers) — a WRONG ref is worse than none for an audit
+# trail, so a bare number is accepted only as a last resort when nothing
+# labelled is present.
 _JO_RE = re.compile(r"\bJO-\d{3,}\b", re.IGNORECASE)
-_TXNID_RE = re.compile(r"\b\d{6,}\b")
+# Phrase-anchored: the emitted success banner 'Journal posted. ID=<n>'. Captures
+# the id digits regardless of length (81671 is 5 digits — below the old \d{6,}).
+_JOURNAL_ID_RE = re.compile(r"journal\s+posted[.:]?\s*id\s*[=:]\s*(\d+)", re.IGNORECASE)
+# A labelled 'ID=<n>' anywhere (e.g. a tight confirmation-region clipboard read
+# that grabbed only the id token).
+_ID_LABEL_RE = re.compile(r"\bid\s*[=:]\s*(\d+)\b", re.IGNORECASE)
+# Last-resort numeric id, but ONLY when adjacent to a ledger-context label
+# ('Transaction ID 1094693'). A BARE number alone matches account / phone /
+# footer-glyph numbers — proven on garbled OCR frame f_01371, where the banner
+# read as 'Journa! posted. 1D=81671' and a bare-digit fallback grabbed a WRONG
+# '94000806'. A wrong ref is worse than none for an audit trail, so require the
+# label; otherwise return None → reconcile backfill (G10 Tier 3).
+_LEDGER_NUM_RE = re.compile(
+    r"\b(?:journal|transaction|txn|ledger|reference|ref|id)\b\D{0,8}(\d{4,})",
+    re.IGNORECASE,
+)
+
+
+def _ledger_ref_from_text(text: Optional[str]) -> Optional[str]:
+    """Canonical ledger/journal-reference parser shared by the OCR and clipboard
+    read backends (one copy → tested once, no drift between prod and test).
+
+    Priority, most-specific/safest first:
+      1. 'JO-NNNNN'                    → returned verbatim, upper-cased
+      2. 'Journal posted. ID=NNNNN'    → the journal id digits
+      3. a labelled 'ID=NNNNN'         → the id digits
+      4. a label-adjacent numeric id   → the digits ('Transaction ID 1094693')
+
+    EVERY tier requires a ledger label — never a bare digit run — because a wrong
+    ref is worse than none for an audit trail (a garbled OCR read must yield None
+    → reconcile backfill, not some account/phone/footer number)."""
+    if not text:
+        return None
+    m = _JO_RE.search(text)
+    if m:
+        return m.group(0).upper()
+    for rx in (_JOURNAL_ID_RE, _ID_LABEL_RE, _LEDGER_NUM_RE):
+        m = rx.search(text)
+        if m:
+            return m.group(1)
+    return None
 # A money token: 1,234.56 / 1234.56 / 0 / $5.00 — captured without $ or commas.
 _MONEY_RE = re.compile(r"-?\$?\s?(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d{2}))?")
 
@@ -176,14 +224,10 @@ def parse_balance(tokens: Sequence[Token]) -> Optional[float]:
 
 
 def extract_ledger_ref(tokens: Sequence[Token]) -> Optional[str]:
-    """The IWCS journal / transaction reference. Prefers the canonical 'JO-NNNNN'
-    format; falls back to a standalone numeric transaction id."""
-    text = _full_text(tokens)
-    m = _JO_RE.search(text)
-    if m:
-        return m.group(0).upper()
-    m2 = _TXNID_RE.search(text)
-    return m2.group(0) if m2 else None
+    """The IWCS journal / transaction reference. Delegates to the shared
+    label-anchored parser (JO-NNNNN → 'Journal posted. ID=N' → labelled ID=N →
+    bare numeric id)."""
+    return _ledger_ref_from_text(_full_text(tokens))
 
 
 def classify_page(tokens: Sequence[Token]) -> Optional[str]:

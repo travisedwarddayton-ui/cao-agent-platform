@@ -78,6 +78,24 @@ def test_extract_ledger_ref():
     assert extract_ledger_ref_text("ref: jo-85957 posted") == "JO-85957"
     assert extract_ledger_ref_text("Transaction ID 1094693") == "1094693"
     assert extract_ledger_ref_text("nothing") is None
+    # REAL live banner (video frame f_01242) — 5-digit id, label-anchored:
+    assert extract_ledger_ref_text("Journal posted. ID=81671") == "81671"
+    assert extract_ledger_ref_text("journal posted  id = 900") == "900"
+    # a tight confirmation-region read that grabbed only the labelled id:
+    assert extract_ledger_ref_text("ID=81671") == "81671"
+    # JO- still wins when both present:
+    assert extract_ledger_ref_text("JO-86021 Journal posted. ID=81671") == "JO-86021"
+
+
+def test_extract_ledger_ref_never_returns_a_wrong_number():
+    """A bare number with NO ledger label must yield None (→ reconcile backfill),
+    never an account/phone/footer number. Regression for garbled OCR frame
+    f_01371 ('Journa! posted. 1D=81671 ... 94000806'), which previously grabbed
+    the wrong '94000806' via a bare-digit fallback."""
+    assert extract_ledger_ref_text("Phone 7873476976 balance 130.75") is None
+    assert extract_ledger_ref_text("Journa! posted. 1D=81671  94000806") is None
+    # the label-adjacent numeric fallback (space separator) still works:
+    assert extract_ledger_ref_text("Transaction ID 1094693") == "1094693"
 
 
 def test_extract_error_text():

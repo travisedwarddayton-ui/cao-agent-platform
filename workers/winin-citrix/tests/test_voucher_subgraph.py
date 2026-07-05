@@ -28,12 +28,13 @@ from winin_worker.voucher_subgraph import (
 )
 
 CALIBRATED = {
+    "profile_nav":           (113, 128),
     "manage_vouchers_item":  (1400, 120),
     "add_new_button":        (700, 200),
     "voucher_type_dropdown": (600, 300),
     "original_amount_input": (600, 360),
     "description_input":     (600, 420),
-    "reason_input":          (600, 480),
+    "voucher_reason_input":  (600, 480),
     "save_button":           (700, 560),
 }
 
@@ -115,6 +116,25 @@ def test_gate_skips_when_not_first_deposit(monkeypatch):
         node(st)
     assert rec.click_count() == 0
     assert st.get("submitted") is False
+
+
+# ─── navigation (G6): return via Profile, then Manage vouchers button ────────
+
+
+def test_open_manage_vouchers_returns_via_profile_then_button(monkeypatch):
+    """G6: post-deposit the console sits on the Wallet 'Adjust balance' screen, so
+    the voucher leg must FIRST click the Profile nav to return to Customer details
+    (where the action-button row lives), THEN click 'Manage vouchers' — not the
+    old (nonexistent) Wallet → Manage Promotions → Manage Vouchers submenu path."""
+    rec = Recorder()
+    monkeypatch.setattr(V, "_xdotool", rec)
+    st = V.open_manage_vouchers(base_state(coords=dict(CALIBRATED)))
+    moves = [tuple(int(v) for v in a[1:]) for a in rec.calls if a and a[0] == "mousemove"]
+    assert (113, 128) in moves, "must click the Profile nav to return to details"
+    assert (1400, 120) in moves, "must click the Manage vouchers action button"
+    assert moves.index((113, 128)) < moves.index((1400, 120)), "Profile BEFORE the button"
+    assert rec.click_count() == 2, "exactly two navigation clicks (Profile, then button)"
+    assert st.get("error") is None
 
 
 # ─── happy path (end to end through the compiled graph) ──────────────────────
