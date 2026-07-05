@@ -1,4 +1,4 @@
-# IWCS UI Atlas — screenshot manifest (hivemind-indexed)
+# IWCS UI Atlas — screenshot manifest
 
 Durable capture of the IGT PlaySports Integrated Wallet (IWCS) UI census, 1920×1080,
 Citrix HDX published Chrome on Xvfb `:99`, app version **23.21.2.1**, logged in as
@@ -6,12 +6,23 @@ Citrix HDX published Chrome on Xvfb `:99`, app version **23.21.2.1**, logged in 
 field/button index live in [`../iwcs-ui-atlas.md`](../iwcs-ui-atlas.md) and machine-readable
 [`../iwcs-coords.json`](../iwcs-coords.json).
 
-**PII handling.** The customer summary header band (name/email/DOB/secret Q&A/identifiers)
-is **blacked out** on every customer-context frame. The dense-PII frames (search-results
-list, full customer profile) are **not** persisted here — their layout is fully described in
-the atlas doc. Forms were captured with **empty inputs** (no customer data entered). These
-screenshots are a read-only atlas; no mutating action (Adjust account / Save voucher) was
-ever performed.
+**Database index (added 2026-07-05).** The census is ingested as one tagged row per
+frame — screen_key, purpose, click coordinates, region rects, image path, and a
+description embedding — into a **local-only** LanceDB table `winin_ui_atlas` at
+`/mnt/projects/hivemind-lancedb-private/` (deliberately **excluded** from the Proton
+sync; unredacted PII never leaves the box). Built by
+[`../../../ops/ingest_winin_atlas.py`](../../../ops/ingest_winin_atlas.py); query by key
+or natural-language intent via [`../../../ops/atlas_lookup.py`](../../../ops/atlas_lookup.py).
+_(Earlier revisions of this manifest labelled it "hivemind-indexed" before the ingestion
+existed — that claim was premature and has been corrected here.)_
+
+**PII handling.** The **repo-persisted** copies in this folder have the customer summary
+header band (name/email/DOB/secret Q&A/identifiers) **blacked out**, and the dense-PII
+frames (search-results list, full customer profile) are **not** persisted here. The
+**unredacted** native frames are held only in the local-only `winin_ui_atlas` store and
+the ephemeral session scratch `/tmp/winin-ops/atlas/`. Forms were captured with **empty
+inputs** (no customer data entered). This is a read-only atlas; no mutating action
+(Adjust account / Save voucher) was ever performed.
 
 ## Frames
 | file | screen | shows |
