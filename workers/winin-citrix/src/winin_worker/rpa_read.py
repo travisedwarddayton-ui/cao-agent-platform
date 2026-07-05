@@ -377,6 +377,15 @@ class RPAClipboardReader:
                            reason=f"balance region copied {raw!r}; no money value")
         return RPARead(fields, True)
 
+    def read_transaction_rows(self, page: Any) -> Optional[list]:
+        """Recent rows of the customer's Balance history / Transactions list, for the
+        G10 Tier-3 reconcile subgraph (recover a ledger ref when the transient banner
+        was unreadable). LIVE-GATED: the history LIST is not in the atlas census —
+        returns None so reconcile FAILS CLOSED rather than guessing. Wire the region +
+        per-row read (amount/value_date/type/ledger_ref/balance_after) here during the
+        supervised live pass (see G7-live-capture-spec)."""
+        return None
+
     def read_result_count(self, page: Any) -> Optional[int]:
         """Number of rows in a Customer-search RESULTS list, for the search
         result-set gate. LIVE-GATED: needs a calibrated ``search_results`` region
