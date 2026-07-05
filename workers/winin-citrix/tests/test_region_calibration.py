@@ -78,8 +78,10 @@ def test_remaining_regions_flagged_live(calib):
     """The 4 grounded banner regions are ARMED (processed by the harness, reported as
     awaiting the live capture when its frame is absent — NOT silently derived), and the
     2 unobserved rejection banners stay operator-supplied. Never both live and derived."""
-    # Residual = only the rejection banners with no observed anchor (NEVER ASSUME).
-    assert set(LIVE_ONLY) == {"error_region", "voucher_error_region"}
+    # Residual = the rejection banners (no observed anchor — NEVER ASSUME) + the
+    # Balance-history table (operator drag-selects; parser is header-driven, not golden).
+    assert set(LIVE_ONLY) == {"error_region", "voucher_error_region",
+                              "balance_history_list_region"}
     assert set(calib["live_only"]) & set(calib["regions"]) == set()   # never both
 
     # Offline (no live frames present), the 4 grounded live specs are reported as

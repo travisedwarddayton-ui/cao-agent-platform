@@ -239,6 +239,128 @@ def extract_ledger_ref(tokens: Sequence[Token]) -> Optional[str]:
     return _ledger_ref_from_text(_full_text(tokens))
 
 
+# ─── Transaction-history LIST parser (G10 Tier-3 reconcile source) ────────────
+#
+# The Balance-history table's COLUMN ORDER was never censused, so we refuse to assume
+# it: the parser is HEADER-DRIVEN (map columns by matching the header row's cells to
+# known field names) with a pattern fallback that FAILS CLOSED on ambiguity. Field VALUE
+# formats are grounded (MM/DD/YYYY date, money, 'ID=N'/'JO-N' journal ref). A row is only
+# emitted if it carries the reconcile MATCH KEYS (amount + value_date); chrome / totals /
+# garbage rows drop out. The operator may pass an explicit column map at live-capture time.
+
+_DATE_RE = re.compile(r"\b(\d{1,2}/\d{1,2}/\d{4})\b")
+
+# header cell substring → canonical reconcile field. Specific needles only (no bare
+# 'id'/'ref' that would false-match unrelated words).
+_HEADER_FIELDS: list[tuple[str, str]] = [
+    ("value date", "value_date"), ("date", "value_date"),
+    ("amount", "amount"), ("credit", "amount"), ("debit", "amount"),
+    ("running balance", "balance_after"), ("balance", "balance_after"),
+    ("transaction type", "type"), ("type", "type"), ("description", "type"),
+    ("reference", "ledger_ref"), ("journal", "ledger_ref"),
+]
+
+
+def _split_cells(line: str) -> list[str]:
+    """Split a table row into cells — tab-delimited if tabs are present, else on runs
+    of 2+ spaces (how a rendered table collapses when copied)."""
+    if "\t" in line:
+        return [c.strip() for c in line.split("\t")]
+    return [c.strip() for c in re.split(r"\s{2,}", line.strip())]
+
+
+def _map_header(cells: Sequence[str]) -> Optional[dict[int, str]]:
+    """Column-index → field map from a header row, or None if the header lacks the two
+    reconcile match keys (amount + value_date) — in which case we do NOT trust it."""
+    mapping: dict[int, str] = {}
+    for i, c in enumerate(cells):
+        cl = _norm(c).lower()
+        for needle, field in _HEADER_FIELDS:
+            if needle in cl:
+                mapping.setdefault(i, field)
+                break
+    fields = set(mapping.values())
+    return mapping if {"amount", "value_date"} <= fields else None
+
+
+def _row_from_cells(cells: Sequence[str], mapping: dict[int, str]) -> dict:
+    row: dict[str, Any] = {}
+    for i, field in mapping.items():
+        if i >= len(cells):
+            continue
+        cell = cells[i]
+        if field in ("amount", "balance_after"):
+            row[field] = parse_money(cell)
+        elif field == "value_date":
+            m = _DATE_RE.search(cell)
+            row[field] = m.group(1) if m else None
+        elif field == "ledger_ref":
+            row[field] = _ledger_ref_from_text(cell) or (cell.strip() or None)
+        elif field == "type":
+            row[field] = cell.strip() or None
+    if not row.get("ledger_ref"):                      # scan the whole row as a fallback
+        row["ledger_ref"] = _ledger_ref_from_text(" ".join(cells))
+    return row
+
+
+def _row_from_pattern(line: str) -> Optional[dict]:
+    """No-header fallback: extract fields order-INDEPENDENTLY by pattern. Emits an amount
+    ONLY when the line carries exactly one money value — with two (amount + running
+    balance) and no header to disambiguate order, we refuse to guess (amount stays None →
+    the row is dropped by the match-key gate). Never assume column order."""
+    dates = _DATE_RE.findall(line)
+    if len(dates) != 1:
+        return None
+    ref = _ledger_ref_from_text(line)
+    # Scrub the date and any journal token so their digits don't read as money values.
+    scrub = _DATE_RE.sub(" ", line)
+    scrub = re.sub(r"(?i)\bID\s*=\s*\d+\b", " ", scrub)
+    scrub = re.sub(r"(?i)\bJO-?\d+\b", " ", scrub)
+    monies = [v for v in (parse_money(tok) for tok in re.split(r"\s+", scrub)) if v is not None]
+    row: dict[str, Any] = {
+        "value_date": dates[0],
+        "amount": monies[0] if len(monies) == 1 else None,   # ≥2 ⇒ ambiguous ⇒ fail closed
+        "balance_after": None,
+        "type": None,
+        "ledger_ref": ref,
+    }
+    return row
+
+
+def parse_transaction_rows(text: Optional[str], columns=None) -> list[dict]:
+    """Parse the Balance-history LIST clipboard text into reconcile row dicts
+    ``{amount, value_date, type, ledger_ref, balance_after}``. Header-driven when a
+    recognisable header is present (or ``columns`` is supplied — an explicit
+    index→field map or a field-name sequence); pattern fallback otherwise. QUALITY
+    GATE: only rows carrying BOTH reconcile match keys (amount + value_date) are
+    returned; everything else (chrome, totals, ambiguous rows) is dropped. Empty text /
+    no trustworthy rows → [] (the reader turns that into None → reconcile fails closed)."""
+    if not text:
+        return []
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    mapping: Optional[dict[int, str]] = None
+    body = lines
+    if columns is not None:
+        mapping = columns if isinstance(columns, dict) else {i: f for i, f in enumerate(columns)}
+    else:
+        header = _map_header(_split_cells(lines[0]))
+        if header is not None:
+            mapping, body = header, lines[1:]
+
+    rows: list[dict] = []
+    for ln in body:
+        row = _row_from_cells(_split_cells(ln), mapping) if mapping is not None else _row_from_pattern(ln)
+        if not row:
+            continue
+        if row.get("amount") is None or not row.get("value_date"):
+            continue                                   # missing a match key → drop
+        rows.append(row)
+    return rows
+
+
 def extract_voucher_ref_text(text: Optional[str]) -> Optional[str]:
     """The voucher reference issued on Save (e.g. 'V-55012'). Label-anchored on
     the 'V-' prefix — never a bare number (a wrong ref is worse than none)."""

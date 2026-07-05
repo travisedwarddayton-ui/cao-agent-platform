@@ -10,12 +10,13 @@
     "deposit_form_layout": "Financial adjustment (Bank-account row absent)",
     "regions_status": "12 region(s) calibrated; 6 still need the live pass (post-submit banners): ['confirmation_region', 'error_region', 'ledger_ref_region', 'voucher_confirmation_region', 'voucher_error_region', 'voucher_ref_region']",
     "regions_todo": {
-      "confirmation_region": "success banner text — SHAPE UN-CENSUSED (atlas TODO); census the confirmation dialog live FIRST, then bound it.",
-      "ledger_ref_region": "journal / transaction reference (JO-xxxxxxxx) in the confirmation — UN-CENSUSED; census live with the confirmation dialog.",
-      "error_region": "red error-banner text — UN-CENSUSED; census live.",
-      "voucher_confirmation_region": "post-Save success banner — UN-CENSUSED; census live.",
-      "voucher_ref_region": "issued voucher ref 'V-NNNNN' — UN-CENSUSED; census live.",
-      "voucher_error_region": "voucher error banner — UN-CENSUSED; census live."
+      "confirmation_region": "success banner text \u2014 SHAPE UN-CENSUSED (atlas TODO); census the confirmation dialog live FIRST, then bound it.",
+      "ledger_ref_region": "journal / transaction reference (JO-xxxxxxxx) in the confirmation \u2014 UN-CENSUSED; census live with the confirmation dialog.",
+      "error_region": "red error-banner text \u2014 UN-CENSUSED; census live.",
+      "voucher_confirmation_region": "post-Save success banner \u2014 UN-CENSUSED; census live.",
+      "voucher_ref_region": "issued voucher ref 'V-NNNNN' \u2014 UN-CENSUSED; census live.",
+      "voucher_error_region": "voucher error banner \u2014 UN-CENSUSED; census live.",
+      "balance_history_list_region": "Balance-history TABLE rect (Tier-3 reconcile source) \u2014 operator drag-selects the table INCLUDING its header row during the live pass; parse_transaction_rows is header-driven. Not a banner; no golden self-verify."
     },
     "name_region_provenance": "customer_name_region + voucher_customer_name_region derived+crop-verified 2026-07-05 from unredacted local-only census frames (10-adjust-balance / 19-voucher-new); rect [404,175,720,196] reads only the name band (next field 'Secret question' at x746). Defense-in-depth; identity primarily gated upstream at search."
   },
