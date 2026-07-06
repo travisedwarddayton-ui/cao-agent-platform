@@ -3637,39 +3637,50 @@ function renderWininInboxSetup(cfg) {
     const reason = cfg.configured && !cfg.tokenPresent
         ? `The previously-connected inbox <b>${escapeHtml(cfg.address || '')}</b> lost its authorization token and needs to be reconnected.`
         : 'No deposit inbox has been connected yet. The Winin automation agent needs Gmail access to the accounting mailbox (typically <code>accounting@winpr.*</code>) so it can read incoming deposit emails and drive the IWCS lookup.';
+    const connectPath = cfg.connectUrlPath || '/api/winin/emails/connect-url';
+    const viaComposio = cfg.composioAvailable === true;
+    // Composio uses a Google-verified app → the operator never sees the "this
+    // app isn't verified" risk screen. Reflect that in the copy + footnote.
+    const stepAuth = viaComposio
+        ? 'Sign in with the Google account that owns the deposit inbox. Because the connection is managed by a Google-verified app, you will <b>not</b> see the "this app isn’t verified" warning.'
+        : 'Sign in with the Google account that owns the deposit inbox (not your personal account).';
+    const footnote = viaComposio
+        ? 'Managed OAuth via Composio (Google-verified app) · no "unverified app" screen · revoke any time at myaccount.google.com/permissions'
+        : 'Uses Google OAuth 2.0 · refresh token stored server-side · revoke any time at myaccount.google.com/permissions';
     host.innerHTML = `
         <div style="padding:32px 36px;max-width:640px;margin:0 auto">
           <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Setup required</div>
           <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 10px">Connect the Winin deposit inbox</h3>
           <p style="font-size:0.9rem;opacity:0.75;line-height:1.5;margin-bottom:18px">${reason}</p>
           <ul style="font-size:0.85rem;opacity:0.7;line-height:1.7;margin-bottom:22px;padding-left:22px">
-            <li>Sign in with the Google account that owns the deposit inbox (not your personal account).</li>
+            <li>${stepAuth}</li>
             <li>Grant read + modify permissions — the worker marks processed emails as read so they don't reappear.</li>
             <li>Tokens are stored securely and auto-refresh. You won't need to re-consent.</li>
           </ul>
-          <button onclick="connectWininInbox()"
+          <button onclick="connectWininInbox('${connectPath}')"
              style="background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:10px 22px;font-size:0.88rem;font-weight:800;cursor:pointer;letter-spacing:0.02em">
             Connect deposit inbox &rarr;
           </button>
-          <div style="margin-top:16px;font-size:0.72rem;opacity:0.45">Uses Google OAuth 2.0 · refresh token stored server-side · revoke any time at myaccount.google.com/permissions</div>
+          <div style="margin-top:16px;font-size:0.72rem;opacity:0.45">${footnote}</div>
         </div>`;
     // Clear the ledger footer so "auto-refreshes every 4s" doesn't linger
     const footer = document.getElementById('winin-footer');
     if (footer) footer.innerHTML = '';
 }
 
-async function connectWininInbox() {
+async function connectWininInbox(connectPath) {
     try {
-        const r = await fetch('/api/winin/emails/connect-url');
+        const path = connectPath || '/api/winin/emails/connect-url';
+        const r = await fetch(path);
         if (!r.ok) {
             const err = await r.json().catch(() => ({}));
             alert(`Failed to start OAuth: ${err.error || r.status}`);
             return;
         }
         const { url } = await r.json();
-        // Navigate the top-level window to the OAuth consent page. After
-        // Google bounces back to /auth/google/callback, the user lands on
-        // the connected-success page and can return to the dashboard.
+        // Navigate the top-level window to the consent page. After the provider
+        // (Google directly, or Composio's verified app) bounces back to our
+        // callback, the user lands on the connected-success page.
         window.location.href = url;
     } catch (err) {
         alert(`Failed to start OAuth: ${err.message || err}`);

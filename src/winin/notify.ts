@@ -74,6 +74,26 @@ export async function sendDepositConfirmation(
     return { sent: false, sentAt, threadId: null, error: `Winin source provider is ${source.provider}; confirmation reply currently supports gmail only` };
   }
 
+  // ── Composio-backed source ──────────────────────────────────────────────
+  // Composio holds the tokens; reply via its Gmail tool, no googleapis client.
+  // (Only fires post-execution, so it's exercised in the live confirmation
+  // dry-run. Gmail threads on a message id: GMAIL_REPLY_TO_THREAD resolves the
+  // thread from the message/thread id — passed as emailId here.)
+  if (source.backend === 'composio') {
+    const replyBody = buildConfirmationBody(doc, { language: (doc.wallet as any)?.language ?? null });
+    try {
+      const { replyToThread } = await import('../integrations/composio/gmail.js');
+      const res = await replyToThread(source.userId, {
+        thread_id:       (doc as any).threadId ?? doc.emailId,
+        recipient_email: doc.emailFrom,
+        message_body:    replyBody,
+      });
+      return { sent: true, sentAt, threadId: res.threadId, error: null };
+    } catch (err: any) {
+      return { sent: false, sentAt, threadId: null, error: `composio reply failed: ${err?.message ?? err}` };
+    }
+  }
+
   // Resolve threadId + RFC-822 Message-ID from the original email so the
   // reply threads correctly in the customer's inbox.
   let threadId: string;

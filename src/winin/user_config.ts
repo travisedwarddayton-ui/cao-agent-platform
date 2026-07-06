@@ -16,10 +16,14 @@ export const WININ_DEPOSIT_SOURCE_COLLECTION = 'winin_deposit_source';
 
 export interface WininDepositSource {
   _id:       'source';         // literal — enforces singleton
-  userId:    string;           // owner of the OAuth token
-  accountId: string;           // accountId from EmailAccountDoc
+  userId:    string;           // owner of the OAuth token (also the Composio user_id)
+  accountId: string;           // accountId from EmailAccountDoc (synthetic for composio)
   address:   string;           // the email address, for display
   provider:  string;           // 'gmail' | 'outlook'
+  /** Where the tokens/reads live. 'oauth' (default) = cao's own Google OAuth +
+   *  googleapis. 'composio' = Composio's verified app holds the tokens and cao
+   *  reads/replies via Composio's Gmail tools (no "unverified app" screen). */
+  backend?:  'oauth' | 'composio';
   setAt:     Date;
 }
 

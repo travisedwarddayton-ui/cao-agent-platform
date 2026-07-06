@@ -62,6 +62,12 @@ import {
   fetchWorkerDepositEmails,
   markGmailMessageRead,
 } from './winin/emails.js';
+import {
+  composioGmailEnabled,
+  connectLink as composioConnectLink,
+  connectionStatus as composioConnectionStatus,
+  getProfileEmail as composioProfileEmail,
+} from './integrations/composio/gmail.js';
 import { routeDepositEmail } from './winin/source-router.js';
 import { runDepositIngestGraph } from './winin/deposit-ingest-graph.js';
 import { runDepositGraphForProposal, streamDepositGraphForProposal, DepositMappingError, preflightCheck } from './winin/approve-and-execute.js';
@@ -2358,22 +2364,37 @@ app.use('/api/winin/emails', requireWininWorkerOrAuth);
 /** GET /api/winin/emails/config — current state of the deposit email source. */
 app.get('/api/winin/emails/config', async (req, res) => {
   try {
+    // When Composio managed-OAuth is configured, prefer it for the connect
+    // flow — operators never hit Google's "unverified app" screen. Falls back
+    // to first-party Google OAuth when the Composio env is absent.
+    const composioAvailable = composioGmailEnabled();
+    const connectUrlPath = composioAvailable
+      ? '/api/winin/emails/composio/connect-url'
+      : '/api/winin/emails/connect-url';
+
     const src = await getWininDepositSource();
     if (!src) {
-      res.json({ configured: false, connectUrlPath: '/api/winin/emails/connect-url' });
+      res.json({ configured: false, backend: composioAvailable ? 'composio' : 'oauth', composioAvailable, connectUrlPath });
       return;
     }
-    // Confirm the OAuth token row is still in MongoDB. If the user revoked
-    // access (or we wiped the row manually), surface that as "reauth needed".
-    const tokenPresent = await hasToken(src.userId, src.accountId);
+    // Presence check depends on the backend that owns the tokens:
+    //   • composio → tokens live in Composio's verified app; ask it whether the
+    //     connection is ACTIVE (no local oauth_tokens row exists).
+    //   • oauth    → confirm the OAuth token row is still in MongoDB; a revoked
+    //     grant surfaces as "reauth needed".
+    const tokenPresent = src.backend === 'composio'
+      ? (await composioConnectionStatus(src.userId).catch(() => ({ connected: false }))).connected
+      : await hasToken(src.userId, src.accountId);
     res.json({
       configured:       true,
       tokenPresent,
+      backend:          src.backend ?? 'oauth',
+      composioAvailable,
       address:          src.address,
       provider:         src.provider,
       accountId:        src.accountId,
       setAt:            src.setAt,
-      connectUrlPath:   '/api/winin/emails/connect-url',
+      connectUrlPath,
     });
   } catch (err: any) {
     console.error('[/api/winin/emails/config GET]', err.message);
@@ -2438,6 +2459,28 @@ app.get('/api/winin/emails/connect-url', requireSessionUser, async (req, res) =>
     res.json({ url: u.toString() });
   } catch (err: any) {
     console.error('[/api/winin/emails/connect-url]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** GET /api/winin/emails/composio/connect-url — managed-OAuth Gmail connect link.
+ *  Returns a Composio "Sign in with Google" URL served by Composio's VERIFIED
+ *  Google app, so the operator never sees the "this app isn't verified" screen.
+ *  Composio bounces the browser back to /auth/winin/composio/callback, which
+ *  designates the connected inbox as the Winin deposit source (backend=composio). */
+app.get('/api/winin/emails/composio/connect-url', requireSessionUser, async (req, res) => {
+  try {
+    if (!composioGmailEnabled()) {
+      res.status(503).json({ error: 'Composio managed-OAuth is not configured (set COMPOSIO_API_KEY + COMPOSIO_GMAIL_AUTH_CONFIG).' });
+      return;
+    }
+    const user = req.session.user!;
+    // Composio returns the browser to this exact URL after authorization.
+    const callbackUrl = `${req.protocol}://${req.get('host')}/auth/winin/composio/callback`;
+    const url = await composioConnectLink(user.userId, callbackUrl);
+    res.json({ url });
+  } catch (err: any) {
+    console.error('[/api/winin/emails/composio/connect-url]', err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -3002,6 +3045,74 @@ app.get('/auth/google/callback', async (req, res) => {
         <p>${err.message}</p>
         <a href="/auth/setup" style="color:#f47a7a">Back to Setup</a>
       </body>`);
+  }
+});
+
+// Composio managed-OAuth callback — where Composio returns the browser after
+// the operator authorizes Gmail through Composio's VERIFIED Google app. There
+// is no `code` to exchange (Composio holds the tokens); we just confirm the
+// connection is ACTIVE, read the connected address, and designate it as the
+// Winin deposit source with backend='composio'.
+app.get('/auth/winin/composio/callback', async (req, res) => {
+  const fail = (msg: string, code = 400) => res.status(code).send(`
+    <body style="font-family:sans-serif;background:#1e1e2e;color:white;padding:2rem">
+      <h2>&#10060; Gmail connection failed</h2>
+      <p>${msg}</p>
+      <a href="/dashboard.html" style="color:#f47a7a">Back to Command Center</a>
+    </body>`);
+  try {
+    if (!req.session.user) { fail('Session expired. Sign in again, then reconnect.', 403); return; }
+    if (!composioGmailEnabled()) { fail('Composio managed-OAuth is not configured on the server.', 503); return; }
+    const userId = req.session.user.userId;
+
+    // Composio processes the grant asynchronously; the account may still be
+    // INITIATED for a moment after the redirect. Poll briefly for ACTIVE.
+    let status = await composioConnectionStatus(userId);
+    for (let i = 0; i < 5 && !status.connected; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      status = await composioConnectionStatus(userId);
+    }
+    if (!status.connected) {
+      fail(`Gmail did not finish connecting (status: ${status.status}). Please try the connect flow again.`);
+      return;
+    }
+
+    const address = await composioProfileEmail(userId).catch(() => '');
+    if (!address) { fail('Connected, but could not read the Gmail address from Composio. Try reconnecting.'); return; }
+
+    // Synthetic accountId — no local EmailAccount/oauth_tokens row exists for a
+    // Composio-backed source; the tokens live in Composio. Namespaced so it can
+    // never collide with a real first-party accountId.
+    await setWininDepositSource({
+      userId,
+      accountId: `composio:gmail:${userId}`,
+      address,
+      provider:  'gmail',
+      backend:   'composio',
+    });
+
+    res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <title>Connected!</title>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;900&display=swap" rel="stylesheet">
+  <style>body{font-family:Nunito,sans-serif;background:#1e1e2e;color:white;display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:1rem;}
+  .card{background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);border-radius:16px;padding:2rem 2.5rem;text-align:center;max-width:440px;}
+  h2{font-size:1.3rem;margin-bottom:0.5rem;} p{color:rgba(255,255,255,0.5);font-size:0.9rem;}
+  a{display:inline-block;margin-top:1.5rem;background:#00b894;color:#0c0f14;padding:8px 20px;border-radius:8px;text-decoration:none;font-weight:700;}</style>
+</head>
+<body>
+  <div class="card">
+    <div style="font-size:2.5rem;margin-bottom:1rem">&#9989;</div>
+    <h2>Deposit inbox connected!</h2>
+    <p>Authorized <strong>${address}</strong> via Composio (no unverified-app screen).<br>The Winin agent can now read this inbox and reply to customers.</p>
+    <a href="/dashboard.html">Open Command Center</a>
+  </div>
+</body>
+</html>`);
+  } catch (err: any) {
+    console.error('[/auth/winin/composio/callback]', err.message);
+    fail(err.message, 500);
   }
 });
 

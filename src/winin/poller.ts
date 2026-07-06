@@ -29,6 +29,12 @@ import { getWininDepositSource } from './user_config.js';
 import { fetchWorkerDepositEmails, markGmailMessageRead } from './emails.js';
 import { hasToken } from '../email/oauth.js';
 import { getUserAccountsMongo } from '../db/mongo.js';
+import {
+  composioGmailEnabled,
+  connectionStatus as composioConnectionStatus,
+  fetchWorkerDepositEmails as composioFetchDepositEmails,
+  markRead as composioMarkRead,
+} from '../integrations/composio/gmail.js';
 
 const POLL_INTERVAL_MS = Number(process.env.WININ_POLL_INTERVAL_MS) || 180_000;
 const BATCH_LIMIT      = Number(process.env.WININ_POLL_BATCH_LIMIT) || 25;
@@ -70,6 +76,43 @@ export async function runDepositIngestSweepOnce(): Promise<SweepResult> {
   try {
     const src = await getWininDepositSource();
     if (!src) return skel('no_source');
+
+    // ── Composio-backed source ────────────────────────────────────────────
+    // Composio's verified app holds the tokens; there is no local OAuth token
+    // or EmailAccount row. Read unread + mark-read via Composio's Gmail tools.
+    // The ingest graph (route/parse/idempotency/verify/submit) is identical —
+    // only the fetch/mark-read IO differs.
+    if (src.backend === 'composio') {
+      if (!composioGmailEnabled()) {
+        return skel('no_token', 'composio gmail not configured (COMPOSIO_API_KEY / COMPOSIO_GMAIL_AUTH_CONFIG)');
+      }
+      const status = await composioConnectionStatus(src.userId);
+      if (!status.connected) return skel('no_token', `composio gmail connection ${status.status}`);
+
+      const emails = await composioFetchDepositEmails(src.userId, BATCH_LIMIT);
+      const byOutcome = ZERO_COUNTS();
+      for (const e of emails) {
+        const r = await runDepositIngestGraph({
+          messageId:  e.id,
+          from:       e.from,
+          subject:    e.subject,
+          body:       e.body ?? '',
+          receivedAt: e.receivedAt,
+          markRead:   async (mid) => { await composioMarkRead(src.userId, mid); },
+        });
+        byOutcome[r.outcome] += 1;
+      }
+      return {
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        fetched:    emails.length,
+        byOutcome,
+        skipped:    null,
+        errorMessage: null,
+      };
+    }
+
+    // ── OAuth (first-party googleapis) path ───────────────────────────────
     if (!(await hasToken(src.userId, src.accountId))) return skel('no_token');
 
     const accounts = await getUserAccountsMongo(src.userId);
