@@ -288,3 +288,72 @@ export async function getItemTrend(itemName: string, startDate: number, endDate:
 export async function getItemByLocation(itemName: string, startDate: number, endDate: number) {
   return query(TOAST_QUERIES.itemByLocation, { itemName, startDate, endDate });
 }
+
+// Exact chain-wide total for a specific item over a date range — NO limit, NO
+// truncation. Case-insensitive substring match on the menu-item name (so
+// "croquetas" matches "Croqueta", and sums every matching variant). This is the
+// right tool for "how many X sold" questions, where a top-N ranking would risk
+// dropping the item.
+export async function getItemSales(item: string, startDate: number, endDate: number) {
+  // Word-order-independent match: require every significant word (de-pluralized,
+  // length >= 3) to appear in the item name. So "guava pastelitos" matches
+  // "Pastelitos Guava" and "croquetas" matches every Croqueta variant.
+  const words = String(item || '').trim().toLowerCase()
+    .split(/\s+/).map(w => w.replace(/s$/, '')).filter(w => w.length >= 3);
+  const stem = String(item || '').trim().toLowerCase().replace(/s$/, '');
+  const rows: any[] = await query(`
+    MATCH (o:ToastOrder)-[r:INCLUDES]->(m:MenuItem)
+    WHERE o.businessDate >= $startDate AND o.businessDate <= $endDate
+      AND (o.voided IS NULL OR o.voided = false)
+      AND (
+        (size($words) > 0 AND all(w IN $words WHERE toLower(m.name) CONTAINS w))
+        OR toLower(m.name) CONTAINS $stem
+      )
+    RETURN sum(r.quantity) AS totalQty,
+           round(sum(r.totalPrice) * 100) / 100 AS totalRevenue,
+           collect(DISTINCT m.name)[0..12] AS matchedItems
+  `, { startDate, endDate, stem, words });
+  const row: any = rows[0] || {};
+  const num = (v: any) => Number(v?.toNumber?.() ?? v ?? 0);
+  return {
+    query: item,
+    dateRange: { startDate, endDate },
+    totalQty: num(row.totalQty),
+    totalRevenue: num(row.totalRevenue),
+    matchedItems: row.matchedItems || [],
+  };
+}
+
+// Real basket-analysis: how often two items are bought in the SAME order.
+// Returns exact order counts + co-purchase rates from the order→item graph.
+// (This is the graph-native question there was previously no tool for.)
+export async function getItemCoPurchase(itemA: string, itemB: string, startDate: number, endDate: number) {
+  const words = (s: string) => String(s || '').trim().toLowerCase()
+    .split(/\s+/).map(w => w.replace(/s$/, '')).filter(w => w.length >= 3);
+  const stem  = (s: string) => String(s || '').trim().toLowerCase().replace(/s$/, '');
+  const rows: any[] = await query(`
+    MATCH (o:ToastOrder)
+    WHERE o.businessDate >= $startDate AND o.businessDate <= $endDate
+      AND (o.voided IS NULL OR o.voided = false)
+    OPTIONAL MATCH (o)-[:INCLUDES]->(ma:MenuItem)
+      WHERE (size($wordsA) > 0 AND all(w IN $wordsA WHERE toLower(ma.name) CONTAINS w)) OR toLower(ma.name) CONTAINS $stemA
+    WITH o, count(ma) > 0 AS hasA
+    OPTIONAL MATCH (o)-[:INCLUDES]->(mb:MenuItem)
+      WHERE (size($wordsB) > 0 AND all(w IN $wordsB WHERE toLower(mb.name) CONTAINS w)) OR toLower(mb.name) CONTAINS $stemB
+    WITH o, hasA, count(mb) > 0 AS hasB
+    RETURN sum(CASE WHEN hasA THEN 1 ELSE 0 END) AS aOrders,
+           sum(CASE WHEN hasB THEN 1 ELSE 0 END) AS bOrders,
+           sum(CASE WHEN hasA AND hasB THEN 1 ELSE 0 END) AS bothOrders,
+           count(o) AS totalOrders
+  `, { startDate, endDate, wordsA: words(itemA), stemA: stem(itemA), wordsB: words(itemB), stemB: stem(itemB) });
+  const r: any = rows[0] || {};
+  const num = (v: any) => Number(v?.toNumber?.() ?? v ?? 0);
+  const aOrders = num(r.aOrders), bOrders = num(r.bOrders), both = num(r.bothOrders);
+  const pct = (n: number, d: number) => d > 0 ? Math.round((n / d) * 1000) / 10 : 0;
+  return {
+    itemA, itemB, dateRange: { startDate, endDate },
+    aOrders, bOrders, bothOrders: both, totalOrders: num(r.totalOrders),
+    pctOfAThatIncludeB: pct(both, aOrders),
+    pctOfBThatIncludeA: pct(both, bOrders),
+  };
+}

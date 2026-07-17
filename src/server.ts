@@ -13,7 +13,8 @@ dotenv.config({ override: true }); // override shell env — .env values take pr
 
 import { handleChat, handleTeamTask } from './orchestrator.js';
 import type { ChatRequest } from './orchestrator.js';
-import { runAgentWithTools, runAgentWithToolsStream, type StreamEvent } from './agents/loop.js';
+import { type StreamEvent } from './agents/loop.js';
+import { runAgentGraph, runAgentGraphStream } from './agents/agent-graph.js';
 import { ALL_AGENTS } from './agents/index.js';
 import { AGENT_TOOLS } from './agents/tools.js';
 import { handleEmailQuery } from './email/agent.js';
@@ -608,9 +609,9 @@ app.post('/api/chat', async (req, res) => {
       try {
         // The loop persists the assistant turn (with thinking + tool trail
         // and CITES_* edges) itself when given a conversationId.
-        const response = await runAgentWithTools(
+        const response = await runAgentGraph(
           agentConfig,
-          enriched,
+          message,
           history,
           user.userId,
           user.name,
@@ -717,9 +718,9 @@ app.post('/api/chat/stream', async (req, res) => {
   try {
     // The loop persists the assistant turn (with thinking + tool trail
     // and CITES_* edges) itself when given a conversationId.
-    await runAgentWithToolsStream(
+    await runAgentGraphStream(
       agentConfig,
-      enriched,
+      message,
       history,
       user.userId,
       (event: StreamEvent) => send(event),

@@ -2,7 +2,7 @@
 // Every tool here is a real function call — no string stubs.
 
 import type { Tool } from '@anthropic-ai/sdk/resources/messages.js';
-import { getLocationRanking, getTopItems, getRevenueTrend } from '../toast/schema.js';
+import { getLocationRanking, getTopItems, getRevenueTrend, getItemSales, getItemCoPurchase } from '../toast/schema.js';
 import { searchOrders } from '../toast/embeddings.js';
 import { searchR365 } from '../r365/embeddings.js';
 import { searchSimilarEmails } from '../graph/embeddings.js';
@@ -107,6 +107,33 @@ export const TOAST_TOOLS: Tool[] = [
         endDate:   { type: 'number', description: 'End date as YYYYMMDD integer' },
       },
       required: ['startDate', 'endDate'],
+    },
+  },
+  {
+    name: 'get_item_sales',
+    description: 'EXACT total units + revenue for ONE named menu item over a date range, chain-wide. No limit, no truncation. Use for "how many X sold" / "how much did we sell of Y" questions. Case-insensitive and matches plural/variant spellings (e.g. "croquetas" → Croqueta). Prefer this over get_top_items whenever the user names a specific item.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        item:      { type: 'string', description: 'The menu item name, e.g. "croqueta", "empanada", "cafe con leche"' },
+        startDate: { type: 'number', description: 'Start date as YYYYMMDD integer' },
+        endDate:   { type: 'number', description: 'End date as YYYYMMDD integer' },
+      },
+      required: ['item', 'startDate', 'endDate'],
+    },
+  },
+  {
+    name: 'get_item_copurchase',
+    description: 'Basket analysis: how often TWO items are bought in the SAME order. Use for "combo", "pairing", "bought together", "cross-sell", "X with Y" questions. Returns EXACT order counts and co-purchase rates from the order→item graph. NEVER estimate co-purchase from single-item totals — use this.',
+    input_schema: {
+      type: 'object' as const,
+      properties: {
+        itemA:     { type: 'string', description: 'First item, e.g. "croqueta"' },
+        itemB:     { type: 'string', description: 'Second item, e.g. "juice"' },
+        startDate: { type: 'number', description: 'Start date as YYYYMMDD integer' },
+        endDate:   { type: 'number', description: 'End date as YYYYMMDD integer' },
+      },
+      required: ['itemA', 'itemB', 'startDate', 'endDate'],
     },
   },
 ];
@@ -540,7 +567,7 @@ export const AGENT_TOOLS: Record<string, Tool[]> = {
   //    Email tools cover graph queries + cross-LOB reads.
   'bakery':                    [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
   'bakery-sales':              [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, TOAST_TOOLS[1], TOAST_TOOLS[3], TOAST_TOOLS[0], ...BAKERY_TOOLS],
-  'bakery-menu':               [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, TOAST_TOOLS[2], TOAST_TOOLS[0], ...BAKERY_TOOLS],
+  'bakery-menu':               [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, TOAST_TOOLS[2], TOAST_TOOLS[4], TOAST_TOOLS[5], TOAST_TOOLS[0], ...BAKERY_TOOLS],
   // Labor + Finance agents NEED chain-wide Toast access. Toast is the
   // machine-collected source of truth; R365 is the human-entered cash
   // layer with known low coherence (~14% chain-wide). Without TOAST_TOOLS
@@ -780,6 +807,18 @@ export async function executeTool(
       }
       return { items, dateRange: { from: input.startDate, to: input.endDate } };
     });
+
+    case 'get_item_sales': return cached(
+      `tool:get_item_sales:${String(input.item || '').toLowerCase()}:${input.startDate}:${input.endDate}`,
+      TTL.TOAST_3MIN,
+      async () => getItemSales(input.item, input.startDate, input.endDate),
+    );
+
+    case 'get_item_copurchase': return cached(
+      `tool:get_item_copurchase:${String(input.itemA||'').toLowerCase()}:${String(input.itemB||'').toLowerCase()}:${input.startDate}:${input.endDate}`,
+      TTL.TOAST_3MIN,
+      async () => getItemCoPurchase(input.itemA, input.itemB, input.startDate, input.endDate),
+    );
 
     case 'get_revenue_trend': return cached(
       `tool:get_revenue_trend:${input.startDate}:${input.endDate}`,

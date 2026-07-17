@@ -27,7 +27,9 @@ const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-const MAX_TOOL_TURNS = 8; // prevent runaway loops
+const MAX_TOOL_TURNS = 16; // prevent runaway loops. Higher than needed for
+// Claude (which batches tool calls) so models that emit ONE tool_use per turn
+// (e.g. local Qwen via the LiteLLM shim) still have room to gather + synthesize.
 const DEFAULT_TEMPERATURE = 0.2;
 
 // Prepended to every agent's system prompt when tools are available. This is
@@ -629,5 +631,29 @@ export async function runAgentWithToolsStream(
     return accumulatedText;
   }
 
-  return 'Tool call limit reached. Please try a more specific question.';
+  // Loop hit MAX_TOOL_TURNS while still emitting tool_use (common with models
+  // that call ONE tool per turn instead of batching). Force a final answer with
+  // NO tools so the model MUST synthesize from the results already in `messages`.
+  // Dropping the tool schemas also frees a few K tokens of context for the answer.
+  const synthModel = agentConfig.model || 'claude-sonnet-4-6';
+  console.log(`[loop:stream] ${agentConfig.name} hit MAX_TOOL_TURNS=${MAX_TOOL_TURNS} — forcing tool-free synthesis`);
+  onEvent({ type: 'turn_start', turn: turns, model: synthModel });
+  const synthStream = anthropic.messages.stream({
+    model:      synthModel,
+    max_tokens: 4096,
+    ...modelSamplingParams(synthModel, (agentConfig as any).temperature ?? DEFAULT_TEMPERATURE),
+    system:     systemAsCachedBlocks(systemPrompt),
+    tools:      undefined, // ← force a text answer, no more tool calls
+    messages:   withMessagesCacheBreakpoint(messages),
+  });
+  synthStream.on('text', (delta: string) => { accumulatedText += delta; onEvent({ type: 'text_delta', delta }); });
+  await synthStream.finalMessage();
+  if (conversationId && userId) {
+    await appendTurn({
+      conversationId, userId, agent: agentConfig.name, role: 'assistant',
+      text: accumulatedText, thinking: accumulatedThinking || undefined,
+      toolCalls: turnToolCalls.length > 0 ? turnToolCalls : undefined,
+    }).catch(err => console.warn(`[loop:stream] persist forced-synthesis turn failed: ${err.message}`));
+  }
+  return accumulatedText || 'I gathered the data but could not compose an answer — please rephrase.';
 }

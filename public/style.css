@@ -1728,3 +1728,9 @@ body {
     box-shadow: var(--shadow); transition: transform .15s ease, background .2s ease;
 }
 .theme-toggle:hover { transform: scale(1.08); }
+
+/* Hide the model status line ("● live · haiku 4.5") and the tool-call trace
+   pills ("✓ get_top_items · … · 5 rows · 13 ms") — users want the answer, not
+   the plumbing. Covers both live-streamed and restored/cached bubbles. */
+.msg-stream-status,
+.msg-tool-trail { display: none !important; }
