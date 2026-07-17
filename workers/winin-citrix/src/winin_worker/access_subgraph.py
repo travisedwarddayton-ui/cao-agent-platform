@@ -38,6 +38,7 @@ Safety invariants (unchanged from the bash chain)
 
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import shlex
@@ -105,7 +106,7 @@ class AccessOps(Protocol):
     def on_login_page(self) -> bool: ...
     def screenshot(self, path: str) -> None: ...
     def locate_login_fields(self, shot_path: str) -> Optional[LoginFields]: ...
-    def submit_login(self, username: str, password: str, fields: LoginFields) -> None: ...
+    def submit_login(self, username: str, password: str, fields: LoginFields) -> bool: ...
     def window_titles(self) -> Sequence[str]: ...
     def teardown(self) -> None: ...
 
@@ -325,7 +326,17 @@ def iwcs_login(state: AccessState) -> AccessState:
         state["error"] = "access: no located fields — refusing to submit"
         return state
     _shot(state, "iwcs_prelogin.png")
-    state["ops"].submit_login(user, pw, fields)   # types + single Enter
+    # submit_login fills the form, VERIFIES the username box, and submits only
+    # if verification passes. False ⇒ it aborted before submitting (focus lost /
+    # field mismatch) — treat as a fail-closed error, NOT a consumed login.
+    submitted = state["ops"].submit_login(user, pw, fields)   # types + verify + single Enter
+    if not submitted:
+        state["error"] = (
+            "access: pre-submit field verification FAILED — the username box did not "
+            "read back as the expected operator (form shifted or focus lost). Login NOT "
+            "attempted; no failed-login consumed."
+        )
+        return state
     state["login_submitted"] = True
     log.info("access: IWCS login submitted ONCE as %s", user)
     return state
@@ -545,7 +556,11 @@ class SubprocessAccessOps:
         method = parts[4] if len(parts) > 4 else "ocr+cc"
         return LoginFields(ux, uy, px, py, method)
 
-    def submit_login(self, username: str, password: str, fields: LoginFields) -> None:
+    def submit_login(self, username: str, password: str, fields: LoginFields) -> bool:
+        """Fill username→(Tab)→password, VERIFY the username box reads back as
+        the operator, and only then submit. Returns True iff a login was
+        actually submitted; False if the pre-submit guard aborted (no attempt
+        consumed against the shared account)."""
         env = self._disp_env()
 
         def xdo(*args: str, after: float = 0.3):
@@ -553,22 +568,67 @@ class SubprocessAccessOps:
             if after:
                 time.sleep(after)
 
-        # Username field
+        # Username field: focus, clear, type.
         xdo("mousemove", "--sync", str(fields.ux), str(fields.uy), after=0.4)
         xdo("click", "1", after=0.5)
         xdo("key", "--clearmodifiers", "ctrl+a", after=0.1)
         xdo("key", "--clearmodifiers", "Delete", after=0.2)
         xdo("type", "--clearmodifiers", "--delay", "60", username, after=0.3)
-        xdo("key", "--clearmodifiers", "Escape", after=0.4)
-        # Password field
-        xdo("mousemove", "--sync", str(fields.px), str(fields.py), after=0.4)
-        xdo("click", "1", after=0.5)
+        # Move to the password field with Tab, NOT a second click.
+        # 2026-07-14: the click-on-(px,py) approach frequently failed to move
+        # focus (coords land just outside the input), so the subsequent
+        # ctrl+a+type overwrote the USERNAME field with the password and left
+        # the real password box empty — every submit went out as
+        # username=<password>, password="" → "Invalid username or bad password".
+        # Tab honors the form's username→password tab order and is coordinate-
+        # independent. (No Escape — it can blur/commit unpredictably.)
+        xdo("key", "--clearmodifiers", "Tab", after=0.4)
         xdo("key", "--clearmodifiers", "ctrl+a", after=0.1)
         xdo("key", "--clearmodifiers", "Delete", after=0.2)
         xdo("type", "--clearmodifiers", "--delay", "60", password, after=0.3)
-        xdo("key", "--clearmodifiers", "Escape", after=0.4)
-        # SINGLE submit — no retry
+
+        # ── PRE-SUBMIT GUARD ────────────────────────────────────────────────
+        # Read the (plaintext) username field back and confirm it still holds
+        # the operator name — NOT the password. If focus was ever lost the box
+        # now contains the password; abort WITHOUT submitting so no failed login
+        # is burned against the shared account (this is exactly the bug that
+        # locked c.devarona on 2026-07-14). Fail-closed: unreadable ⇒ no submit.
+        readback = self._read_plaintext_field(fields.ux, fields.uy)
+        r_norm = readback.strip().lower()
+        u_norm = username.strip().lower()
+        to_user = difflib.SequenceMatcher(None, r_norm, u_norm).ratio()
+        to_pass = (difflib.SequenceMatcher(None, r_norm, password.strip().lower()).ratio()
+                   if password else 0.0)
+        if to_user < 0.7 or to_pass > 0.6:
+            log.error(
+                "access: PRE-SUBMIT GUARD tripped — username field OCR=%r "
+                "(match-to-username=%.2f, match-to-password=%.2f). NOT submitting; "
+                "no login attempt consumed, operator account protected.",
+                readback, to_user, to_pass,
+            )
+            return False
+        log.info("access: pre-submit check OK — username field reads %r", readback)
+
+        # SINGLE submit — no retry.
         xdo("key", "--clearmodifiers", "Return", after=8.0)
+        return True
+
+    def _read_plaintext_field(self, cx: int, cy: int, w: int = 220, h: int = 30) -> str:
+        """OCR one plaintext input field centered on (cx, cy) — used only to
+        verify the (unmasked) username box before submitting. Returns "" on any
+        failure (caller treats empty as verification failure = fail-closed)."""
+        shot = os.path.join(self.cfg.work_dir, "field_readback.png")
+        crop = os.path.join(self.cfg.work_dir, "field_readback_crop.png")
+        try:
+            self._run(["import", "-display", self.cfg.display, "-window", "root", shot])
+            self._run(["convert", shot, "-crop",
+                       f"{w}x{h}+{max(0, cx - w // 2)}+{max(0, cy - h // 2)}",
+                       "+repage", "-resize", "300%", crop])
+            r = self._run(["tesseract", crop, "-", "--psm", "7"])
+            return (r.stdout or "").strip()
+        except Exception as err:  # noqa: BLE001 — any failure ⇒ fail-closed
+            log.warning("access: username readback failed (fail-closed): %s", err)
+            return ""
 
     def window_titles(self) -> list[str]:
         import re

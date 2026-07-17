@@ -82,6 +82,9 @@ declare module 'express-session' {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const app = express();
+// Behind the Cloudflare tunnel (cao.realtimedata.ai): trust the proxy so
+// req.protocol/req.ip reflect the real client (https), not the local hop.
+app.set('trust proxy', 1);
 const PORT = parseInt(process.env.PORT || '3100', 10);
 
 // Prevent MongoDB / other infrastructure errors from crashing the process in Cloud Run
@@ -180,6 +183,7 @@ Promise.all([
   // src/winin/deposit-ingest-graph.ts every WININ_POLL_INTERVAL_MS (default
   // 180s). The Sportsbook Finance dashboard is just a live view of the
   // resulting state; no operator button-clicks needed.
+  console.log(`[winin] observe-mode mark-read guard: ${/^(1|true|yes|on)$/i.test(process.env.WININ_MARK_READ_DISABLED || '') ? 'ON (live inbox will NOT be marked read)' : 'off (production: emails marked read after proposal)'}`);
   startWininPoller();
   // Winin reconcile poller — every 10 min, compares IWCS-side posted
   // deposits to local pending+approved proposals and flips matches to
@@ -1665,9 +1669,9 @@ function requireSessionUser(
  *  where SameSite=Lax session cookies don't attach. Two bearer formats are
  *  accepted, tried in order:
  *
- *    1. A signed express-session cookie value forwarded by the CAO Uber
+ *    1. A signed express-session cookie value forwarded by the Restaurant Uber
  *       Bridge extension (zero-config path — extension just reads the
- *       operator's existing CAO session cookie via chrome.cookies).
+ *       operator's existing Restaurant session cookie via chrome.cookies).
  *    2. A long-lived mint token (legacy/admin path).
  *
  *  Either way the verified user is injected as `req.session.user` so
@@ -1697,7 +1701,7 @@ async function requireSessionOrBearer(
         next();
         return;
       }
-      res.status(401).json({ detail: 'CAO session expired. Sign back into the dashboard, then click Sync.' });
+      res.status(401).json({ detail: 'Restaurant session expired. Sign back into the dashboard, then click Sync.' });
       return;
     }
 
@@ -2456,6 +2460,7 @@ app.get('/api/winin/emails/connect-url', requireSessionUser, async (req, res) =>
     // getAuthUrl() sets state=add:<userId>; override with the winin-tagged variant.
     const u = new URL(getAuthUrl(user.userId));
     u.searchParams.set('state', `add:${user.userId}:winin`);
+    console.warn(`[winin-connect] FIRST-PARTY OAuth path used (composioEnabled=${composioGmailEnabled()}) — this shows Google's "unverified/testing" screen. If Composio is enabled the browser is likely running a cached app.js.`);
     res.json({ url: u.toString() });
   } catch (err: any) {
     console.error('[/api/winin/emails/connect-url]', err.message);
@@ -2478,6 +2483,7 @@ app.get('/api/winin/emails/composio/connect-url', requireSessionUser, async (req
     // Composio returns the browser to this exact URL after authorization.
     const callbackUrl = `${req.protocol}://${req.get('host')}/auth/winin/composio/callback`;
     const url = await composioConnectLink(user.userId, callbackUrl);
+    console.log(`[winin-connect] COMPOSIO managed-OAuth link issued for user=${user.userId} → ${new URL(url).host} (no unverified-app screen)`);
     res.json({ url });
   } catch (err: any) {
     console.error('[/api/winin/emails/composio/connect-url]', err.message);
@@ -3064,6 +3070,7 @@ app.get('/auth/winin/composio/callback', async (req, res) => {
     if (!req.session.user) { fail('Session expired. Sign in again, then reconnect.', 403); return; }
     if (!composioGmailEnabled()) { fail('Composio managed-OAuth is not configured on the server.', 503); return; }
     const userId = req.session.user.userId;
+    console.log(`[winin-connect] COMPOSIO callback hit for user=${userId} — confirming ACTIVE connection`);
 
     // Composio processes the grant asynchronously; the account may still be
     // INITIATED for a moment after the redirect. Poll briefly for ACTIVE.
@@ -3382,7 +3389,7 @@ app.patch('/api/email/accounts/:accountId', async (req, res) => {
 });
 
 // Disconnect a single email account: deletes its OAuth token, removes the
-// account doc + Neo4j ref, and busts the inbox cache. The user's CAO session
+// account doc + Neo4j ref, and busts the inbox cache. The user's Restaurant session
 // stays alive — this is per-mailbox, not the same as /auth/logout.
 app.delete('/api/email/accounts/:accountId', async (req, res) => {
   try {
@@ -3665,7 +3672,7 @@ app.get('/api/finance/dashboard', async (req, res) => {
     }
 
     // Summarize labor for a window. Prefers Toast (live, 3-min cadence) and
-    // falls back to R365 only when Toast has no data (CAO stopped recording
+    // falls back to R365 only when Toast has no data (Restaurant stopped recording
     // labor in R365 in 2022, so this fallback is mostly historical).
     function laborSumPreferToast(
       toastByLoc: Record<string, { laborCost: number }>,
@@ -4250,7 +4257,7 @@ app.post('/api/r365/level0', requireAuth, async (req, res) => {
 // Mounted before the catch-all so the SPA fallback can't intercept them.
 registerUberRoutes(app, { requireSessionUser, requireSessionOrBearer });
 
-// ── CAO Uber Bridge extension — bearer token CRUD ─────────────────────────
+// ── Restaurant Uber Bridge extension — bearer token CRUD ─────────────────────────
 // The dashboard mints a long-lived bearer token here; the operator pastes
 // it into the Chrome extension's options. Token uploads go through
 // /api/uber-reconciliation/storage-state/upload using requireSessionOrBearer.

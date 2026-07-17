@@ -65,10 +65,22 @@ from .citrix_client import (
     wallet_compliance_block,
 )
 from .config import Config, ConfigError
+from . import secrets_store
 from .vision_agent import VisionAgent, VisionAgentError, MaxStepsExceeded
 from .xvfb_page import XvfbPage, XvfbInputError
 
 log = logging.getLogger(__name__)
+
+# Decrypt secrets from the encrypted store into os.environ BEFORE any config is
+# read. Fail-soft + non-overriding: an already-present env value (e.g. sourced
+# from a plaintext .env during the transition) wins, and a missing key/blob is a
+# no-op — so this can be enabled with zero risk to the working plaintext path.
+# To make the encrypted store authoritative, stop sourcing secrets from .env
+# (see launch_worker_sealed.sh) so os.environ is empty and these fill it.
+try:
+    secrets_store.inject_into_env(override=False)
+except Exception as _sec_err:  # never let secrets wiring crash startup
+    log.warning("secrets_store: injection skipped (%s)", _sec_err)
 
 
 # ─── singleton state + dedicated Playwright worker thread ───────────────────
@@ -201,6 +213,11 @@ def _close_client() -> None:
 class VerifyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     phone: str = Field(..., min_length=1)
+    # The email's customer name — feeds the search_subgraph name-match SAFETY
+    # gate (never operate on the wrong customer). Optional: absent → the gate
+    # only requires a readable name, present → it must match. The TS graph
+    # passes the parsed email name through here.
+    expected_name: Optional[str] = None
 
 
 class WalletResponse(BaseModel):
@@ -329,6 +346,19 @@ async def _lifespan(app: FastAPI):
     real request is the cheap correct behavior — ``/healthz`` returns
     ``session_state='cold'`` until then.
     """
+    # Ensure application (winin_worker.*) INFO logs reach stdout. uvicorn only
+    # configures its OWN loggers; without a root handler our INFO lines (e.g. the
+    # search-subgraph gate trace) fall to Python's WARNING-level last-resort
+    # handler and vanish. Install one root StreamHandler at WININ_LOG_LEVEL
+    # (default INFO) exactly once, and never below the uvicorn level.
+    _level = os.environ.get("WININ_LOG_LEVEL", "INFO").upper()
+    _root = logging.getLogger()
+    if not any(getattr(h, "_winin_bootstrap", False) for h in _root.handlers):
+        _h = logging.StreamHandler(sys.stdout)
+        _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        _h._winin_bootstrap = True  # type: ignore[attr-defined]
+        _root.addHandler(_h)
+    _root.setLevel(getattr(logging, _level, logging.INFO))
     try:
         # Validate config at startup; cheap and surfaces missing env vars
         # immediately rather than on the first deposit.
@@ -433,6 +463,21 @@ def healthz() -> HealthResponse:
     )
 
 
+_SEARCH_GRAPH = None
+
+
+def _get_search_graph():
+    """Lazily compile + cache the deterministic customer-search LangGraph.
+    Kept lazy so importing http_server never forces langgraph, and so a single
+    compiled graph is reused across /verify calls (the graph is stateless; per-
+    call state is passed to .invoke)."""
+    global _SEARCH_GRAPH
+    if _SEARCH_GRAPH is None:
+        from .search_subgraph import build_search_graph
+        _SEARCH_GRAPH = build_search_graph()
+    return _SEARCH_GRAPH
+
+
 @app.post("/verify", response_model=WalletResponse)
 def verify(
     req: VerifyRequest,
@@ -482,39 +527,87 @@ def verify(
             detail="IWCS session not warm — call /iwcs-full-login first (windows=%s)" % titles,
         )
 
-    # Run the vision agent on the SAME goal as /iwcs-customer-lookup.
-    # Travis 2026-05-19: was hardcoded max_steps=25 since the 2026-05-14
-    # rewrite — too tight once IWCS UI started requiring more clicks.
-    # Now env-configurable with a generous default; tune via env if needed.
-    try:
-        agent = VisionAgent(
-            model="claude-opus-4-7",
-            effort="high",
-            max_steps=int(os.environ.get("WININ_VERIFY_MAX_STEPS", "100")),
-        )
-        result = agent.run(
-            page=page,
-            goal=_customer_lookup_goal(phone),
-            result_schema=_CUSTOMER_LOOKUP_RESULT_SCHEMA,
-            read_only=True,
-            initial_screenshot=True,
-        )
-    except VisionAgentError as err:
-        log.exception("verify: vision agent failed for phone=%s", phone)
-        raise HTTPException(status_code=502, detail=f"vision agent: {err}") from err
-    except Exception as err:
-        log.exception("verify: unexpected error for phone=%s", phone)
-        raise HTTPException(status_code=500, detail=f"internal error: {err}") from err
+    # ── Read backend selection ────────────────────────────────────────────
+    # PROD default is the deterministic, vision-free SEARCH LangGraph
+    # (search_subgraph): quick-box lookup → branch on window title → result-set
+    # + name-match MONEY-SAFETY gates → rpa_clipboard read of the customer name
+    # and trading balance. It needs NO Anthropic key. The legacy pixel-read
+    # VisionAgent path is retained ONLY as an explicit opt-in
+    # (WININ_VERIFY_BACKEND=vision) — it requires ANTHROPIC_API_KEY.
+    verify_backend = os.environ.get("WININ_VERIFY_BACKEND", "search").strip().lower()
 
-    r = result.result
-    customer_name      = r.get("customer_name")
-    trading_balance    = r.get("trading_balance_usd")
-    account_status     = r.get("account_status")
-    can_log_on         = r.get("can_log_on")
-    excluded_areas     = r.get("excluded_areas")
-    suspension         = r.get("suspension")
-    failed_clawbacks   = r.get("failed_clawbacks")     # Travis 2026-05-19: now actually read
-    verification_state = r.get("verification_state")
+    if verify_backend == "vision":
+        # Legacy opt-in. Reads the full compliance banner (Wallet tab) via Claude.
+        try:
+            agent = VisionAgent(
+                model="claude-opus-4-7",
+                effort="high",
+                max_steps=int(os.environ.get("WININ_VERIFY_MAX_STEPS", "100")),
+            )
+            result = agent.run(
+                page=page,
+                goal=_customer_lookup_goal(phone),
+                result_schema=_CUSTOMER_LOOKUP_RESULT_SCHEMA,
+                read_only=True,
+                initial_screenshot=True,
+            )
+        except VisionAgentError as err:
+            log.exception("verify: vision agent failed for phone=%s", phone)
+            raise HTTPException(status_code=502, detail=f"vision agent: {err}") from err
+        except Exception as err:
+            log.exception("verify: unexpected error for phone=%s", phone)
+            raise HTTPException(status_code=500, detail=f"internal error: {err}") from err
+
+        r = result.result
+        customer_name      = r.get("customer_name")
+        trading_balance    = r.get("trading_balance_usd")
+        account_status     = r.get("account_status")
+        can_log_on         = r.get("can_log_on")
+        excluded_areas     = r.get("excluded_areas")
+        suspension         = r.get("suspension")
+        failed_clawbacks   = r.get("failed_clawbacks")
+        verification_state = r.get("verification_state")
+    else:
+        # Deterministic default: the search LangGraph.
+        try:
+            final = dict(_get_search_graph().invoke({
+                "phone":         phone,
+                "expected_name": req.expected_name,
+                "page":          page,
+            }))
+        except Exception as err:
+            log.exception("verify: search graph crashed for phone=%s", phone)
+            raise HTTPException(status_code=502, detail=f"search graph: {err}") from err
+
+        if not final.get("found"):
+            # Deterministic FAIL-CLOSED: not-found / name mismatch / uncalibrated
+            # read. Return customer=None with the gate reason as compliance_block
+            # so the best-effort TS ingest node records a clean "not verified"
+            # receipt (no 5xx → does not trip the self-heal relaunch). We NEVER
+            # fabricate a customer or a compliance clear.
+            reason = final.get("error") or "customer not verified"
+            log.warning("verify: deterministic fail-closed phone=%s reason=%s", phone, reason)
+            return WalletResponse(
+                phone=phone,
+                customer=None,
+                balance=final.get("balance"),
+                compliance_block=f"verify: {reason}",
+            )
+
+        # Found + name-matched. The deterministic backend proves IDENTITY (name
+        # match) + reads the trading BALANCE. It does NOT read the richer
+        # compliance-banner flags (Wallet tab) — those stay None and the
+        # compliance computation below fail-closes on them ("… not read —
+        # refusing"). That is correct: the full compliance gate is enforced at
+        # the Approve stage, and ingest verify_customer is best-effort context.
+        customer_name      = final.get("customer")
+        trading_balance    = final.get("balance")
+        account_status     = None
+        can_log_on         = None
+        excluded_areas     = None
+        suspension         = None
+        failed_clawbacks   = None
+        verification_state = None
 
     # Construct a minimal Wallet shape for the compliance computation.
     # The legacy CitrixClient.verify_customer returned a richer object;
@@ -2032,7 +2125,12 @@ def iwcs_full_login(
     _sf_env["ICA_OUTPUT_PATH"]       = ica_path
     try:
         proc = subprocess.run(
-            [_venv_python, _runner_script],
+            # Run as a module, not a bare script path: storefront_login.py uses
+            # a package-relative import (`from .storefront_rpa import …`) that
+            # only resolves under `-m` (editable install puts winin_worker on
+            # sys.path). Invoking the file path directly raised
+            # "attempted relative import with no known parent package".
+            [_venv_python, "-m", "winin_worker.storefront_login"],
             env=_sf_env,
             capture_output=True,
             timeout=90,

@@ -174,6 +174,15 @@ export async function markGmailMessageRead(
   messageId: string,
 ): Promise<void> {
   if (!messageId) throw new Error('messageId is required');
+  // Read-only OBSERVE guard: when WININ_MARK_READ_DISABLED is set, never touch
+  // the live mailbox's read state — used to watch the pipeline run against a
+  // real inbox (e.g. Carlos's accounting@wininpr) without disrupting his
+  // unread-deposit workflow. Idempotency (check_idempotency by messageId) makes
+  // re-polling the still-unread email a no-op, so this stays safe.
+  if (/^(1|true|yes|on)$/i.test(process.env.WININ_MARK_READ_DISABLED || '')) {
+    console.log(`[winin] MARK_READ_DISABLED — leaving ${messageId} unread (observe mode)`);
+    return;
+  }
   const auth  = await getAuthenticatedClient(userId, accountId);
   const gmail = google.gmail({ version: 'v1', auth });
   await gmail.users.messages.modify({

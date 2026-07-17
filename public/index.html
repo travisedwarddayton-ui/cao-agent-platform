@@ -11,6 +11,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;900&display=swap" rel="stylesheet">
+    <script>(function(){try{var t=localStorage.getItem("cao-theme");if(t==="light")document.documentElement.setAttribute("data-theme","light");}catch(e){}})();</script>
 </head>
 <body class="login-body">
     <!-- Floating orbs -->
@@ -52,5 +53,7 @@
             </div>
         </div>
     </main>
+    <button id="theme-toggle" class="theme-toggle" title="Toggle light / dark" aria-label="Toggle theme">🌙</button>
+<script>(function(){var root=document.documentElement,btn=document.getElementById("theme-toggle");function sync(){var l=root.getAttribute("data-theme")==="light";if(btn)btn.textContent=l?"☀️":"🌙";}sync();if(btn)btn.addEventListener("click",function(){var l=root.getAttribute("data-theme")==="light";if(l){root.removeAttribute("data-theme");try{localStorage.setItem("cao-theme","dark");}catch(e){}}else{root.setAttribute("data-theme","light");try{localStorage.setItem("cao-theme","light");}catch(e){}}sync();});})();</script>
 </body>
 </html>

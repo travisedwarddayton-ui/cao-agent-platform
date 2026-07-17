@@ -215,6 +215,9 @@ def init_search(state: SearchState) -> SearchState:
     state.setdefault("on_customer_details", False)
     state.setdefault("screenshots", [])
     state["digits"] = _digits(state.get("phone", ""))
+    log.info("search.init: %d-digit phone; expected_name=%r; quick_search_box=%s",
+             len(state["digits"]), state.get("expected_name"),
+             state["coords"].get("quick_search_box"))
     if not state["digits"]:
         state["error"] = "search: phone has no digits"
         return state
@@ -234,6 +237,7 @@ def assert_on_search_page(state: SearchState) -> SearchState:
     if state.get("error"):
         return state
     screen = classify_screen(_windows(state))
+    log.info("search.assert_on_search_page: visible screen=%r (gate requires 'search')", screen)
     if screen != "search":
         state["error"] = (
             f"search: expected to start on the Customer search page but the "
@@ -251,6 +255,8 @@ def enter_phone(state: SearchState) -> SearchState:
         return state
     page = state["page"]
     x, y = state["coords"]["quick_search_box"]
+    log.info("search.enter_phone: quick_search_box=(%d,%d) typing %d digit(s) + Enter",
+             x, y, len(state["digits"]))
     page.mouse.click(x, y)
     page.keyboard.press("ctrl+a")
     page.keyboard.type(state["digits"], delay=30)
@@ -263,7 +269,9 @@ def classify_landing(state: SearchState) -> SearchState:
     """Read the window title to see where the lookup landed."""
     if state.get("error"):
         return state
-    state["landing"] = classify_screen(_windows(state)) or "unknown"
+    titles = _windows(state)
+    state["landing"] = classify_screen(titles) or "unknown"
+    log.info("search.classify_landing: landing=%s (titles=%s)", state["landing"], titles)
     return state
 
 
@@ -374,6 +382,8 @@ def verify_match(state: SearchState) -> SearchState:
         return state
     name, balance, reason = _read_customer(state)
     state["balance"] = balance
+    log.info("search.verify_match: rpa_clipboard read name=%r balance=%s%s",
+             name, balance, (f" (reason={reason})" if reason else ""))
     # Robustness gate: classify the read so a region-miss (garbled/empty) is
     # diagnosed as a possible calibration issue, NOT reported as a wrong-customer
     # mismatch. Either way we fail closed — identity MUST be proven here.

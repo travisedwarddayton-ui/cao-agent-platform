@@ -72,6 +72,10 @@ class FakeAccessOps:
     def submit_login(self, username, password, fields):
         self.calls.append("submit_login")
         self.submitted_with = (username, password, fields)
+        # Mirrors the real ops: True = form verified + submitted, False = the
+        # pre-submit guard aborted (focus lost / field mismatch). Tests can set
+        # self.submit_returns = False to exercise the fail-closed branch.
+        return getattr(self, "submit_returns", True)
 
     def window_titles(self):
         self.calls.append("window_titles"); return self.titles_after
@@ -114,6 +118,19 @@ def test_happy_path_reaches_console(graph):
     assert ops.calls.count("submit_login") == 1
     assert ops.submitted_with[0] == "test.user"
     assert ops.submitted_with[2].method == "ocr+cc"
+
+
+def test_presubmit_guard_aborts_without_session(graph):
+    """When submit_login's pre-submit guard aborts (username field didn't read
+    back correctly), the graph must fail closed: no session, a clear error, and
+    NO login_submitted — the exact protection against the 2026-07-14 lockout."""
+    ops = FakeAccessOps()
+    ops.submit_returns = False           # guard tripped inside submit_login
+    out = graph.invoke(_state(ops))
+    assert ops.calls.count("submit_login") == 1   # form was filled...
+    assert out.get("login_submitted") is not True  # ...but NOT submitted
+    assert out.get("session_ready") is not True
+    assert "verification" in (out.get("error") or "").lower()
 
 
 def test_eula_present_is_accepted(graph):

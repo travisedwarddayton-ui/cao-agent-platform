@@ -1,10 +1,10 @@
 /* Agent Platform — Operations Command Center */
 
 :root {
-    --bg-dark: #0c0f14;
-    --bg-card: rgba(255, 255, 255, 0.06);
-    --glass: rgba(255, 255, 255, 0.08);
-    --glass-border: rgba(255, 255, 255, 0.12);
+    --bg-dark: var(--d-2);
+    --bg-card: var(--w-06);
+    --glass: var(--w-08);
+    --glass-border: var(--w-12);
     --accent: #4f8ff7;
     --accent-light: #7db4ff;
     --accent-glow: rgba(79, 143, 247, 0.3);
@@ -18,6 +18,39 @@
     --shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
     --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.2);
     --font: 'Nunito', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+
+    /* --- theme tokens (dark defaults; overridden in light) --- */
+    --w-02: rgba(255, 255, 255, 0.02);
+    --w-03: rgba(255, 255, 255, 0.03);
+    --w-04: rgba(255, 255, 255, 0.04);
+    --w-05: rgba(255, 255, 255, 0.05);
+    --w-06: rgba(255, 255, 255, 0.06);
+    --w-07: rgba(255, 255, 255, 0.07);
+    --w-08: rgba(255, 255, 255, 0.08);
+    --w-09: rgba(255, 255, 255, 0.09);
+    --w-10: rgba(255, 255, 255, 0.1);
+    --w-12: rgba(255, 255, 255, 0.12);
+    --w-14: rgba(255, 255, 255, 0.14);
+    --w-15: rgba(255, 255, 255, 0.15);
+    --w-20: rgba(255, 255, 255, 0.2);
+    --w-25: rgba(255, 255, 255, 0.25);
+    --w-30: rgba(255, 255, 255, 0.3);
+    --w-35: rgba(255, 255, 255, 0.35);
+    --w-40: rgba(255, 255, 255, 0.4);
+    --w-45: rgba(255, 255, 255, 0.45);
+    --w-50: rgba(255, 255, 255, 0.5);
+    --w-55: rgba(255, 255, 255, 0.55);
+    --w-60: rgba(255, 255, 255, 0.6);
+    --w-65: rgba(255, 255, 255, 0.65);
+    --w-70: rgba(255, 255, 255, 0.7);
+    --w-80: rgba(255, 255, 255, 0.8);
+    --w-85: rgba(255, 255, 255, 0.85);
+    --d-1: #080b10;
+    --d-2: #0c0f14;
+    --d-3: #0e1219;
+    --d-4: #121620;
+    --d-5: #151a24;
+    --d-6: #1e1e2e;
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -36,7 +69,7 @@ body {
    ========================================================================= */
 
 .login-body {
-    background: #080b10;
+    background: var(--d-1);
     color: var(--text-light);
     overflow-x: hidden;
 }
@@ -90,7 +123,7 @@ body {
 /* Glass card */
 .login-card {
     position: relative;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--w-07);
     backdrop-filter: blur(24px);
     -webkit-backdrop-filter: blur(24px);
     border: 1px solid var(--glass-border);
@@ -124,8 +157,8 @@ body {
 .input {
     width: 100%;
     padding: 0.85rem 1rem;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1.5px solid rgba(255, 255, 255, 0.12);
+    background: var(--w-06);
+    border: 1.5px solid var(--w-12);
     border-radius: var(--radius-sm);
     color: white;
     font-size: 1rem;
@@ -133,7 +166,7 @@ body {
     outline: none;
     transition: border-color 0.2s, box-shadow 0.2s;
 }
-.input::placeholder { color: rgba(255, 255, 255, 0.3); }
+.input::placeholder { color: var(--w-30); }
 .input:focus {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-glow);
@@ -179,16 +212,16 @@ body {
     font-family: var(--font);
     cursor: pointer;
     transition: all 0.2s ease;
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--w-15);
+    background: var(--w-08);
     color: white;
     text-decoration: none;
 }
 .btn-google:hover {
-    background: rgba(255, 255, 255, 0.14);
+    background: var(--w-14);
     transform: translateY(-1px);
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
-    border-color: rgba(255, 255, 255, 0.25);
+    border-color: var(--w-25);
 }
 .btn-google svg {
     flex-shrink: 0;
@@ -234,7 +267,7 @@ body {
 .login-footer {
     text-align: center;
     font-size: 0.75rem;
-    color: rgba(255, 255, 255, 0.25);
+    color: var(--w-25);
     margin-top: 2rem;
     line-height: 1.5;
 }
@@ -244,7 +277,7 @@ body {
    ========================================================================= */
 
 .teams-body {
-    background: #0c0f14;
+    background: var(--d-2);
     overflow: hidden;
     height: 100dvh;
 }
@@ -263,8 +296,8 @@ body {
     gap: 1rem;
     padding: 0 1rem;
     height: 44px;
-    background: #080b10;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--d-1);
+    border-bottom: 1px solid var(--w-08);
     color: white;
 }
 .teams-logo {
@@ -278,7 +311,7 @@ body {
 }
 .teams-user {
     font-size: 0.8rem;
-    color: rgba(255, 255, 255, 0.5);
+    color: var(--w-50);
 }
 
 /* Account dropdown */
@@ -294,7 +327,7 @@ body {
     transition: background 0.15s;
 }
 .topbar-account:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--w-06);
 }
 .account-menu {
     display: none;
@@ -302,8 +335,8 @@ body {
     top: calc(100% + 8px);
     right: 0;
     width: 300px;
-    background: #151a24;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--d-5);
+    border: 1px solid var(--w-10);
     border-radius: 12px;
     box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
     z-index: 100;
@@ -319,7 +352,7 @@ body {
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 1px;
-    color: rgba(255, 255, 255, 0.3);
+    color: var(--w-30);
 }
 .account-menu-item {
     display: flex;
@@ -329,7 +362,7 @@ body {
     transition: background 0.1s;
 }
 .account-menu-item:hover {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--w-04);
 }
 .account-menu-item-icon {
     width: 32px;
@@ -355,14 +388,14 @@ body {
 .account-menu-item-label {
     font-size: 0.82rem;
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.85);
+    color: var(--w-85);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
 }
 .account-menu-item-email {
     font-size: 0.72rem;
-    color: rgba(255, 255, 255, 0.35);
+    color: var(--w-35);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -438,13 +471,13 @@ body {
 }
 .account-menu-divider {
     height: 1px;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--w-06);
     margin: 4px 0;
 }
 .account-menu-signout {
     display: block;
     padding: 10px 16px;
-    color: rgba(255, 255, 255, 0.4);
+    color: var(--w-40);
     text-decoration: none;
     font-size: 0.78rem;
     transition: all 0.15s;
@@ -456,7 +489,7 @@ body {
 .account-menu-empty {
     padding: 10px 16px;
     font-size: 0.8rem;
-    color: rgba(255, 255, 255, 0.25);
+    color: var(--w-25);
 }
 
 /* Main layout */
@@ -469,8 +502,8 @@ body {
 .teams-sidebar {
     width: 280px;
     min-width: 280px;
-    background: #0e1219;
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--d-3);
+    border-right: 1px solid var(--w-08);
     display: flex;
     flex-direction: column;
 }
@@ -481,7 +514,7 @@ body {
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 1.5px;
-    color: rgba(255, 255, 255, 0.3);
+    color: var(--w-30);
 }
 
 .agent-list {
@@ -499,7 +532,7 @@ body {
     border: none;
     border-radius: 8px;
     background: transparent;
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
     cursor: pointer;
     transition: all 0.15s;
     text-align: left;
@@ -507,7 +540,7 @@ body {
     margin-bottom: 2px;
 }
 .agent-item:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--w-06);
     color: white;
 }
 .agent-item.active {
@@ -523,12 +556,12 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--w-08);
     border-radius: 8px;
     flex-shrink: 0;
 }
 .agent-item.active .agent-icon {
-    background: rgba(255, 255, 255, 0.15);
+    background: var(--w-15);
 }
 
 .agent-info {
@@ -543,7 +576,7 @@ body {
 }
 .agent-desc {
     font-size: 0.7rem;
-    color: rgba(255, 255, 255, 0.4);
+    color: var(--w-40);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -565,14 +598,14 @@ body {
 }
 
 .agent-item.active .agent-desc {
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
 }
 
 /* LOB section grouping */
 .lob-section {
     margin-bottom: 0.25rem;
     padding-bottom: 0.25rem;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    border-bottom: 1px solid var(--w-05);
 }
 .lob-section:last-child {
     border-bottom: none;
@@ -584,7 +617,7 @@ body {
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 1.2px;
-    color: rgba(255, 255, 255, 0.25);
+    color: var(--w-25);
     display: flex;
     align-items: center;
     gap: 0.4rem;
@@ -593,8 +626,8 @@ body {
     font-size: 0.55rem;
     font-weight: 600;
     letter-spacing: 0.5px;
-    color: rgba(255, 255, 255, 0.2);
-    background: rgba(255, 255, 255, 0.06);
+    color: var(--w-20);
+    background: var(--w-06);
     padding: 1px 5px;
     border-radius: 3px;
     text-transform: uppercase;
@@ -614,7 +647,7 @@ body {
     width: 30px;
     height: 30px;
     font-size: 1.05rem;
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--w-05);
 }
 .agent-item.sub-agent:hover {
     opacity: 1;
@@ -636,7 +669,7 @@ body {
 
 .sidebar-footer {
     padding: 0.75rem;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    border-top: 1px solid var(--w-06);
     display: flex;
     align-items: center;
     gap: 0.5rem;
@@ -644,10 +677,10 @@ body {
 .btn-sync {
     flex: 1;
     padding: 0.45rem 0.75rem;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--w-08);
+    border: 1px solid var(--w-10);
     border-radius: 6px;
-    color: rgba(255, 255, 255, 0.6);
+    color: var(--w-60);
     font-size: 0.75rem;
     font-weight: 500;
     cursor: pointer;
@@ -655,7 +688,7 @@ body {
     transition: all 0.2s;
 }
 .btn-sync:hover {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--w-12);
     color: white;
 }
 .btn-setup {
@@ -664,16 +697,16 @@ body {
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--w-06);
     border-radius: 6px;
-    color: rgba(255, 255, 255, 0.4);
+    color: var(--w-40);
     text-decoration: none;
     font-size: 0.85rem;
     flex-shrink: 0;
     transition: all 0.2s;
 }
 .btn-setup:hover {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--w-12);
     color: white;
 }
 
@@ -694,7 +727,7 @@ body {
     flex: 1;
     display: flex;
     flex-direction: column;
-    background: #121620;
+    background: var(--d-4);
     min-width: 0;
 }
 
@@ -703,8 +736,8 @@ body {
     align-items: center;
     gap: 0.75rem;
     padding: 0.75rem 1.25rem;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-    background: rgba(255, 255, 255, 0.02);
+    border-bottom: 1px solid var(--w-06);
+    background: var(--w-02);
 }
 .chat-agent-icon {
     font-size: 1.4rem;
@@ -719,7 +752,7 @@ body {
 }
 .chat-agent-meta { display: flex; flex-direction: column; }
 .chat-agent-name { font-size: 0.95rem; font-weight: 600; color: white; }
-.chat-agent-hint { font-size: 0.75rem; color: rgba(255, 255, 255, 0.4); }
+.chat-agent-hint { font-size: 0.75rem; color: var(--w-40); }
 
 /* Chat thread */
 .chat-thread {
@@ -759,7 +792,7 @@ body {
     width: 32px;
     height: 32px;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--w-08);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -781,7 +814,7 @@ body {
 .msg-sender {
     font-size: 0.7rem;
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.4);
+    color: var(--w-40);
     text-transform: uppercase;
     letter-spacing: 0.5px;
 }
@@ -789,13 +822,13 @@ body {
     margin: 0;
     font-size: 0.88rem;
     line-height: 1.55;
-    color: rgba(255, 255, 255, 0.85);
-    background: rgba(255, 255, 255, 0.06);
+    color: var(--w-85);
+    background: var(--w-06);
     padding: 0.6rem 0.85rem;
     border-radius: 2px 12px 12px 12px;
 }
 .msg-body p code {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--w-10);
     padding: 0.1rem 0.3rem;
     border-radius: 3px;
     font-size: 0.82rem;
@@ -812,14 +845,14 @@ body {
     display: flex;
     gap: 4px;
     padding: 0.7rem 0.85rem;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--w-06);
     border-radius: 2px 12px 12px 12px;
     width: fit-content;
 }
 .typing-dots span {
     width: 7px;
     height: 7px;
-    background: rgba(255, 255, 255, 0.3);
+    background: var(--w-30);
     border-radius: 50%;
     animation: typingBounce 1.4s infinite ease-in-out;
 }
@@ -839,7 +872,7 @@ body {
 }
 .email-progress-label {
     font-size: 0.85rem;
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
     font-style: italic;
     min-height: 1.1em;
     transition: color 0.2s ease;
@@ -847,7 +880,7 @@ body {
 .email-progress-bar {
     width: 100%;
     height: 4px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--w-08);
     border-radius: 2px;
     overflow: hidden;
 }
@@ -866,7 +899,7 @@ body {
     color: white;
     margin: 0.6rem 0 0.3rem;
     padding-bottom: 0.3rem;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    border-bottom: 1px solid var(--w-10);
 }
 .msg-body .md-h3 {
     font-size: 0.88rem;
@@ -877,20 +910,20 @@ body {
 .msg-body .md-h4 {
     font-size: 0.82rem;
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
     margin: 0.4rem 0 0.15rem;
 }
 .msg-body .md-spacer { height: 0.3rem; }
 .msg-body .md-hr {
     border: none;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 1px solid var(--w-08);
     margin: 0.5rem 0;
 }
 .msg-body .md-quote {
     border-left: 3px solid var(--accent);
     padding: 0.3rem 0.6rem;
     margin: 0.3rem 0;
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
     font-size: 0.82rem;
     background: rgba(108, 92, 231, 0.08);
     border-radius: 0 6px 6px 0;
@@ -900,7 +933,7 @@ body {
     position: relative;
     font-size: 0.85rem;
     line-height: 1.5;
-    color: rgba(255, 255, 255, 0.85);
+    color: var(--w-85);
 }
 .msg-body .md-li::before {
     content: '';
@@ -922,7 +955,7 @@ body {
     padding: 1rem;
     background: rgba(0, 0, 0, 0.2);
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--w-08);
     min-height: 200px;
     max-height: 350px;
     position: relative;
@@ -935,7 +968,7 @@ body {
     overflow-x: auto;
     margin: 0.4rem 0;
     border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--w-08);
 }
 .msg-body .md-table {
     width: 100%;
@@ -943,23 +976,23 @@ body {
     font-size: 0.8rem;
 }
 .msg-body .md-table th {
-    background: rgba(255, 255, 255, 0.06);
-    color: rgba(255, 255, 255, 0.6);
+    background: var(--w-06);
+    color: var(--w-60);
     font-weight: 600;
     text-transform: uppercase;
     font-size: 0.7rem;
     letter-spacing: 0.5px;
     padding: 0.45rem 0.6rem;
     text-align: left;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid var(--w-08);
 }
 .msg-body .md-table td {
     padding: 0.4rem 0.6rem;
-    color: rgba(255, 255, 255, 0.85);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    color: var(--w-85);
+    border-bottom: 1px solid var(--w-04);
 }
 .msg-body .md-table tr:last-child td { border-bottom: none; }
-.msg-body .md-table tr:hover td { background: rgba(255, 255, 255, 0.03); }
+.msg-body .md-table tr:hover td { background: var(--w-03); }
 
 /* Markdown-rendered agent messages */
 .msg-body-md p {
@@ -968,10 +1001,10 @@ body {
     border-radius: 0;
     margin: 0.15rem 0;
     font-size: 0.85rem;
-    color: rgba(255, 255, 255, 0.85);
+    color: var(--w-85);
 }
 .msg-body-md {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--w-04);
     padding: 0.6rem 0.85rem;
     border-radius: 2px 12px 12px 12px;
     max-width: 100%;
@@ -999,7 +1032,7 @@ body {
     border-radius: 999px;
     font-size: 0.7rem;
     font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
     width: fit-content;
 }
 .msg-stream-dot {
@@ -1020,28 +1053,28 @@ body {
 .msg-thoughts {
     margin-bottom: 0.4rem;
     font-size: 0.82rem;
-    color: rgba(255, 255, 255, 0.65);
+    color: var(--w-65);
 }
 .msg-thoughts > summary {
     cursor: pointer;
     list-style: none;
     padding: 0.25rem 0.5rem;
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--w-04);
     border-radius: 4px;
     user-select: none;
 }
 .msg-thoughts > summary::-webkit-details-marker { display: none; }
-.msg-thoughts[open] > summary { background: rgba(255, 255, 255, 0.06); }
+.msg-thoughts[open] > summary { background: var(--w-06); }
 .msg-thoughts-body {
     margin-top: 0.4rem;
     padding: 0.5rem 0.7rem;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--w-03);
     border-left: 2px solid rgba(74, 144, 217, 0.5);
     border-radius: 2px;
     font-family: ui-monospace, "SF Mono", Menlo, monospace;
     font-size: 0.78rem;
     line-height: 1.45;
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
     white-space: pre-wrap;
     word-break: break-word;
     max-height: 18rem;
@@ -1063,7 +1096,7 @@ body {
     text-align: center;
     margin: 1.1rem 0 0.6rem;
     font-size: 0.75rem;
-    color: rgba(255, 255, 255, 0.45);
+    color: var(--w-45);
     font-style: italic;
     letter-spacing: 0.02em;
 }
@@ -1082,7 +1115,7 @@ body {
     font-family: ui-monospace, "SF Mono", Menlo, monospace;
     background: rgba(74, 144, 217, 0.12);
     border: 1px solid rgba(74, 144, 217, 0.25);
-    color: rgba(255, 255, 255, 0.85);
+    color: var(--w-85);
     line-height: 1.3;
 }
 .tool-pill-planning {
@@ -1116,7 +1149,7 @@ body {
 }
 .tool-pill-name { font-weight: 600; }
 .tool-pill-args, .tool-pill-stat {
-    color: rgba(255, 255, 255, 0.55);
+    color: var(--w-55);
     font-weight: 400;
 }
 .tool-pill-error-text { color: rgba(255, 107, 107, 0.85); }
@@ -1130,14 +1163,14 @@ body {
     display: flex;
     gap: 0.5rem;
     padding: 0.75rem 1.25rem;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
-    background: rgba(255, 255, 255, 0.02);
+    border-top: 1px solid var(--w-06);
+    background: var(--w-02);
 }
 .chat-compose input {
     flex: 1;
     padding: 0.7rem 1rem;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1.5px solid rgba(255, 255, 255, 0.1);
+    background: var(--w-06);
+    border: 1.5px solid var(--w-10);
     border-radius: 10px;
     color: white;
     font-size: 0.9rem;
@@ -1145,7 +1178,7 @@ body {
     outline: none;
     transition: border-color 0.2s, box-shadow 0.2s;
 }
-.chat-compose input::placeholder { color: rgba(255, 255, 255, 0.25); }
+.chat-compose input::placeholder { color: var(--w-25); }
 .chat-compose input:focus {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-glow);
@@ -1187,8 +1220,8 @@ body {
 
 .bakery-period-card {
     width: 100%;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1.5px solid rgba(255, 255, 255, 0.1);
+    background: var(--w-05);
+    border: 1.5px solid var(--w-10);
     border-top-width: 3px;
     border-radius: 12px;
     padding: 0.85rem 1rem;
@@ -1199,7 +1232,7 @@ body {
     transition: background 0.18s, border-color 0.18s, transform 0.15s;
 }
 .bakery-period-card:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--w-09);
     transform: translateY(-1px);
 }
 .bakery-period-card:active { transform: translateY(0); }
@@ -1273,7 +1306,7 @@ body {
     margin-bottom: 0.75rem;
 }
 .drill-stat {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--w-05);
     border-radius: 8px;
     padding: 0.55rem 0.65rem;
     display: flex;
@@ -1311,14 +1344,14 @@ body {
     width: 34px;
     height: 34px;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--w-07);
     border: none;
-    color: rgba(255, 255, 255, 0.7);
+    color: var(--w-70);
     cursor: pointer;
     flex-shrink: 0;
     transition: background 0.15s, color 0.15s;
 }
-.hamburger:hover { background: rgba(255, 255, 255, 0.12); color: white; }
+.hamburger:hover { background: var(--w-12); color: white; }
 
 /* Drawer overlay — hidden on desktop */
 .drawer-overlay {
@@ -1394,9 +1427,9 @@ body {
         width: 32px;
         height: 32px;
         border-radius: 8px;
-        background: rgba(255, 255, 255, 0.06);
+        background: var(--w-06);
         border: none;
-        color: rgba(255, 255, 255, 0.5);
+        color: var(--w-50);
         cursor: pointer;
         flex-shrink: 0;
     }
@@ -1447,8 +1480,8 @@ body {
     display: flex;
 }
 .email-modal {
-    background: #1e1e2e;
-    border: 1px solid rgba(255,255,255,0.1);
+    background: var(--d-6);
+    border: 1px solid var(--w-10);
     border-radius: 14px;
     width: 100%;
     max-width: 680px;
@@ -1463,7 +1496,7 @@ body {
     align-items: flex-start;
     gap: 1rem;
     padding: 1.25rem 1.5rem;
-    border-bottom: 1px solid rgba(255,255,255,0.07);
+    border-bottom: 1px solid var(--w-07);
     flex-shrink: 0;
 }
 .email-modal-meta { flex: 1; min-width: 0; }
@@ -1478,17 +1511,17 @@ body {
 }
 .email-modal-from {
     font-size: 0.82rem;
-    color: rgba(255,255,255,0.55);
+    color: var(--w-55);
 }
 .email-modal-date {
     font-size: 0.78rem;
-    color: rgba(255,255,255,0.35);
+    color: var(--w-35);
     margin-top: 0.15rem;
 }
 .email-modal-close {
     background: none;
     border: none;
-    color: rgba(255,255,255,0.4);
+    color: var(--w-40);
     font-size: 1rem;
     cursor: pointer;
     padding: 4px 8px;
@@ -1496,19 +1529,19 @@ body {
     flex-shrink: 0;
     transition: color 0.15s, background 0.15s;
 }
-.email-modal-close:hover { color: white; background: rgba(255,255,255,0.08); }
+.email-modal-close:hover { color: white; background: var(--w-08); }
 .email-modal-body {
     padding: 1.25rem 1.5rem;
     font-size: 0.875rem;
     line-height: 1.65;
-    color: rgba(255,255,255,0.8);
+    color: var(--w-80);
     overflow-y: auto;
     flex: 1;
     white-space: pre-wrap;
     word-break: break-word;
 }
 .email-modal-reply {
-    border-top: 1px solid rgba(255,255,255,0.07);
+    border-top: 1px solid var(--w-07);
     padding: 1rem 1.5rem;
     flex-shrink: 0;
     display: flex;
@@ -1525,7 +1558,7 @@ body {
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    color: rgba(255,255,255,0.3);
+    color: var(--w-30);
 }
 .email-draft-btn {
     background: rgba(79,143,247,0.12);
@@ -1545,8 +1578,8 @@ body {
     width: 100%;
     min-height: 100px;
     max-height: 200px;
-    background: rgba(255,255,255,0.04);
-    border: 1px solid rgba(255,255,255,0.1);
+    background: var(--w-04);
+    border: 1px solid var(--w-10);
     border-radius: 8px;
     color: white;
     font-family: inherit;
@@ -1579,7 +1612,7 @@ body {
 .email-send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .email-send-status {
     font-size: 0.8rem;
-    color: rgba(255,255,255,0.5);
+    color: var(--w-50);
 }
 .email-send-status.success { color: #00b894; }
 .email-send-status.error { color: #ff6b6b; }
@@ -1592,7 +1625,7 @@ body {
     border-radius: 8px;
     transition: background 0.15s;
 }
-.email-row-clickable:hover { background: rgba(255,255,255,0.06); }
+.email-row-clickable:hover { background: var(--w-06); }
 
 /* ─── Re-auth banner ──────────────────────────────────────────────────────── */
 .reauth-banner {
@@ -1608,7 +1641,7 @@ body {
     flex-wrap: wrap;
 }
 .reauth-icon { font-size: 1.1rem; flex-shrink: 0; }
-.reauth-text { flex: 1; color: rgba(255,255,255,0.85); min-width: 200px; }
+.reauth-text { flex: 1; color: var(--w-85); min-width: 200px; }
 .reauth-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 .reauth-link {
     background: rgba(240,165,0,0.15);
@@ -1626,11 +1659,72 @@ body {
 .reauth-dismiss {
     background: none;
     border: none;
-    color: rgba(255,255,255,0.3);
+    color: var(--w-30);
     cursor: pointer;
     font-size: 0.9rem;
     padding: 2px 6px;
     border-radius: 4px;
     flex-shrink: 0;
 }
-.reauth-dismiss:hover { color: white; background: rgba(255,255,255,0.08); }
+.reauth-dismiss:hover { color: white; background: var(--w-08); }
+
+/* ============ LIGHT THEME (toggle via data-theme="light") ============ */
+:root[data-theme="light"] {
+    --bg-dark: #eef1f6;
+    --bg-card: #ffffff;
+    --glass: rgba(255, 255, 255, 0.72);
+    --glass-border: rgba(15, 23, 42, 0.10);
+    --accent: #2f6fe0;
+    --accent-light: #4f8ff7;
+    --accent-glow: rgba(79, 143, 247, 0.22);
+    --text: #1e293b;
+    --text-light: #0f172a;
+    --text-muted: #5b6673;
+    --success: #059669;
+    --danger: #dc2626;
+    --shadow: 0 8px 32px rgba(15, 23, 42, 0.10);
+    --shadow-lg: 0 16px 48px rgba(15, 23, 42, 0.16);
+    --w-02: rgba(15, 23, 42, 0.02);
+    --w-03: rgba(15, 23, 42, 0.03);
+    --w-04: rgba(15, 23, 42, 0.04);
+    --w-05: rgba(15, 23, 42, 0.05);
+    --w-06: rgba(15, 23, 42, 0.06);
+    --w-07: rgba(15, 23, 42, 0.07);
+    --w-08: rgba(15, 23, 42, 0.08);
+    --w-09: rgba(15, 23, 42, 0.09);
+    --w-10: rgba(15, 23, 42, 0.1);
+    --w-12: rgba(15, 23, 42, 0.12);
+    --w-14: rgba(15, 23, 42, 0.14);
+    --w-15: rgba(15, 23, 42, 0.15);
+    --w-20: rgba(15, 23, 42, 0.2);
+    --w-25: rgba(15, 23, 42, 0.25);
+    --w-30: rgba(15, 23, 42, 0.38);
+    --w-35: rgba(15, 23, 42, 0.43);
+    --w-40: rgba(15, 23, 42, 0.48);
+    --w-45: rgba(15, 23, 42, 0.53);
+    --w-50: rgba(15, 23, 42, 0.58);
+    --w-55: rgba(15, 23, 42, 0.63);
+    --w-60: rgba(15, 23, 42, 0.68);
+    --w-65: rgba(15, 23, 42, 0.73);
+    --w-70: rgba(15, 23, 42, 0.78);
+    --w-80: rgba(15, 23, 42, 0.88);
+    --w-85: rgba(15, 23, 42, 0.92);
+    --d-1: #e9edf3;
+    --d-2: #eef1f6;
+    --d-3: #ffffff;
+    --d-4: #f6f8fc;
+    --d-5: #f0f3f8;
+    --d-6: #ffffff;
+}
+
+/* theme toggle button (injected in index.html + dashboard.html) */
+.theme-toggle {
+    position: fixed; top: 14px; right: 16px; z-index: 9999;
+    width: 40px; height: 40px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; line-height: 1; cursor: pointer;
+    background: var(--glass); border: 1px solid var(--glass-border);
+    color: var(--text-light); backdrop-filter: blur(10px);
+    box-shadow: var(--shadow); transition: transform .15s ease, background .2s ease;
+}
+.theme-toggle:hover { transform: scale(1.08); }
