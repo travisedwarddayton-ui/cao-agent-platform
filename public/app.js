@@ -502,30 +502,18 @@ function switchAgent(btn) {
     } else if (agent.autoBrief && !agentBriefed[agentId]) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
-        // Try to restore prior conversation first; only fall back to autoBrief
-        // when there's nothing to restore. The persisted thread IS the briefing
-        // when the user has talked to this agent before.
-        restoreConversation(agentId).then(restored => {
-            if (!restored && currentAgent === agentId) {
-                requestBriefing(agentId, agent.autoBrief);
-            }
-        });
+        // Clean chat each login: do NOT restore prior history (it's still
+        // persisted server-side for later analysis). Just show a fresh briefing.
+        if (currentAgent === agentId) requestBriefing(agentId, agent.autoBrief);
     } else {
         thread.innerHTML = '';
-        // Pure-chat agents with no autoBrief — restore in place.
-        restoreConversation(agentId);
+        // Pure-chat agents — start clean (history persisted server-side, not shown).
     }
 
-    // For dashboard agents the dashboard render owns the top of the thread;
-    // we still want the past chat to show below it. hasSaved already covers
-    // re-entry from the in-memory cache, so only fire when we haven't either
-    // restored above or pulled from cache.
-    //
-    // EXCEPT bakery-uber, which has NO chat surface at all — the dashboard
-    // IS the entire view. Don't append a conversation tail below it.
-    if (!hasSaved && liveAgents.has(agentId) && agentId !== 'bakery-uber') {
-        restoreConversation(agentId);
-    }
+    // Clean chat each login — no prior conversation tail is loaded below the
+    // dashboard. Turns are still persisted server-side for later analysis; the
+    // in-memory `hasSaved` cache still preserves the CURRENT session's chat when
+    // switching between agents and back.
 
     thread.scrollTop = thread.scrollHeight;
     // The Uber surface has no chat input so the focus call is a no-op there.
@@ -1612,7 +1600,7 @@ function renderEmailBody(msg) {
   a { color: #1a73e8; }
   table { max-width: 100% !important; }
   pre, code { white-space: pre-wrap; }
-  blockquote { border-left: 3px solid rgba(0,0,0,0.15); margin: 8px 0; padding: 4px 12px; color: #555; }
+  blockquote { border-left: 3px solid var(--k-15); margin: 8px 0; padding: 4px 12px; color: #555; }
 </style>
 </head><body>${msg.bodyHtml}</body></html>`;
 
@@ -2040,7 +2028,7 @@ function renderOpsDashboard() {
 }
 
 function opsKpiSkeleton(label) {
-    return `<div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+    return `<div style="background:var(--w-06);border-radius:10px;padding:14px 16px">
         <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">${label}</div>
         <div style="font-size:1.35rem;font-weight:700;opacity:0.5">…</div>
         <div style="font-size:0.72rem;opacity:.45;margin-top:3px">&nbsp;</div>
@@ -2094,7 +2082,7 @@ function paintOpsKpis(toast) {
     const kpis = document.getElementById('ops-kpis');
     if (!kpis) return;
     kpis.innerHTML = `
-        <div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px;cursor:pointer" onclick="toggleTodayDrill('ops-today-drill','ops-today-chev')">
+        <div style="background:var(--w-06);border-radius:10px;padding:14px 16px;cursor:pointer" onclick="toggleTodayDrill('ops-today-drill','ops-today-chev')">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
                 <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5">Today Revenue</div>
                 <svg id="ops-today-chev" width="18" height="18" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -2102,12 +2090,12 @@ function paintOpsKpis(toast) {
             <div style="font-size:1.35rem;font-weight:700">${_opsFmt(todayRev)}${_opsDeltaSpan(todayRev, yestRev)}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">vs. yesterday · tap to expand</div>
         </div>
-        <div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+        <div style="background:var(--w-06);border-radius:10px;padding:14px 16px">
             <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">7-Day Revenue</div>
             <div style="font-size:1.35rem;font-weight:700">${_opsFmt(total7d)}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${totalOrders7d.toLocaleString()} orders</div>
         </div>
-        <div style="background:rgba(255,255,255,0.06);border-radius:10px;padding:14px 16px">
+        <div style="background:var(--w-06);border-radius:10px;padding:14px 16px">
             <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.06em;opacity:.5;margin-bottom:4px">Avg Check (7d)</div>
             <div style="font-size:1.35rem;font-weight:700">${avgCheck7d != null ? '$' + avgCheck7d.toFixed(2) : '—'}</div>
             <div style="font-size:0.72rem;opacity:.45;margin-top:3px">${ranking.length} locations</div>
@@ -2230,7 +2218,7 @@ function buildReconPanelHtml(recon, _brief) {
         { label: 'Missing Toast', value: stats.missing_toast || 0, color: '#8b8b8b' },
     ];
     for (const cell of statCells) {
-        html += `<div style="background:rgba(255,255,255,0.05);border-radius:8px;padding:10px 12px;text-align:center">
+        html += `<div style="background:var(--w-05);border-radius:8px;padding:10px 12px;text-align:center">
             <div style="font-size:1.3rem;font-weight:700;color:${cell.color}">${cell.value}</div>
             <div style="font-size:0.65rem;opacity:.5;text-transform:uppercase;letter-spacing:.04em;margin-top:2px">${cell.label}</div>
         </div>`;
@@ -2262,7 +2250,7 @@ function buildReconPanelHtml(recon, _brief) {
 
             const fmtDelta = v => v == null ? '—' : (v > 0 ? '+' : '') + '$' + Math.abs(v).toFixed(0);
 
-            html += `<tr style="border-top:1px solid rgba(255,255,255,0.06)">
+            html += `<tr style="border-top:1px solid var(--w-06)">
                 <td style="padding:5px 8px;font-weight:600">${loc.location}</td>
                 <td style="padding:5px 8px;text-align:right;color:${mrColor}">${mr.toFixed(0)}%</td>
                 <td style="padding:5px 8px;text-align:right;color:${deltaColor}">${fmtDelta(loc.totalDelta)}</td>
@@ -2395,9 +2383,9 @@ async function renderReportsDashboard() {
                     font-size: 0.75rem;
                     font-weight: 600;
                     cursor: pointer;
-                    border: 1px solid ${isActive2 ? 'rgba(79,143,247,0.6)' : 'rgba(255,255,255,0.1)'};
+                    border: 1px solid ${isActive2 ? 'rgba(79,143,247,0.6)' : 'var(--w-10)'};
                     background: ${isActive2 ? 'rgba(79,143,247,0.15)' : 'transparent'};
-                    color: ${isActive2 ? '#7cb8ff' : 'rgba(255,255,255,0.45)'};
+                    color: ${isActive2 ? '#7cb8ff' : 'var(--w-45)'};
                     transition: all .15s;
                 ">${label}</div>`;
             }
@@ -2413,8 +2401,8 @@ async function renderReportsDashboard() {
             ];
             for (const k of kpis) {
                 html += `<div style="
-                    background: rgba(255,255,255,0.05);
-                    border: 1px solid rgba(255,255,255,0.08);
+                    background: var(--w-05);
+                    border: 1px solid var(--w-08);
                     border-top: 2px solid ${k.accent};
                     border-radius: 12px;
                     padding: 14px 16px;
@@ -2435,7 +2423,7 @@ async function renderReportsDashboard() {
                     const it = topItemsToday[i];
                     const color = CAT_COLORS[i % CAT_COLORS.length];
                     html += `<div style="
-                        background: rgba(255,255,255,0.05);
+                        background: var(--w-05);
                         border: 1px solid ${color}40;
                         border-left: 3px solid ${color};
                         border-radius: 8px;
@@ -2464,7 +2452,7 @@ async function renderReportsDashboard() {
             // ── Items table ──────────────────────────────────────────────────────
             html += `<div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.08em;opacity:.45;margin:14px 0 8px">28-Day Item Detail</div>`;
             html += `<table style="width:100%;border-collapse:collapse;font-size:0.8rem">`;
-            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.08)">
+            html += `<thead><tr style="border-bottom:1px solid var(--w-08)">
                 <th style="text-align:left;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">#</th>
                 <th style="text-align:left;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">Item</th>
                 <th style="text-align:right;padding:7px 8px;opacity:.4;font-weight:600;font-size:.7rem;text-transform:uppercase">Qty</th>
@@ -2479,7 +2467,7 @@ async function renderReportsDashboard() {
                 const avg = it.totalQty > 0 ? it.totalRevenue / it.totalQty : null;
                 const pct = totalRev > 0 ? (it.totalRevenue / totalRev * 100) : 0;
                 const barW = Math.round(pct / (totalRev > 0 ? (topItems[0].totalRevenue / totalRev * 100) : 1) * 100);
-                html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.04)" class="menu-row">
+                html += `<tr style="border-bottom:1px solid var(--w-04)" class="menu-row">
                     <td style="padding:7px 8px;opacity:.35;font-size:.75rem">${i < 3 ? medal[i] : i+1}</td>
                     <td style="padding:7px 8px;font-weight:${i < 3 ? 600 : 400}">${it.item}${it.category ? `<span style="font-size:.65rem;opacity:.35;margin-left:6px">${it.category}</span>` : ''}</td>
                     <td style="padding:7px 8px;text-align:right">${(it.totalQty||0).toLocaleString()}</td>
@@ -2487,7 +2475,7 @@ async function renderReportsDashboard() {
                     <td style="padding:7px 8px;text-align:right;opacity:.6">${fmtD(avg)}</td>
                     <td style="padding:7px 8px;text-align:right">
                         <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px">
-                            <div style="width:40px;height:4px;background:rgba(255,255,255,.1);border-radius:2px;overflow:hidden">
+                            <div style="width:40px;height:4px;background:var(--w-10);border-radius:2px;overflow:hidden">
                                 <div style="width:${barW}%;height:100%;background:${CAT_COLORS[i % CAT_COLORS.length]};border-radius:2px"></div>
                             </div>
                             <span style="font-size:.72rem;opacity:.5;min-width:28px;text-align:right">${pct.toFixed(1)}%</span>
@@ -2536,7 +2524,7 @@ async function renderReportsDashboard() {
             </div>`;
         }
 
-        html += `<div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.07);font-size:0.75rem;opacity:.35">
+        html += `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--w-07);font-size:0.75rem;opacity:.35">
             Ask about item trends, slow movers, pricing, or category mix
         </div>`;
         html += `</div></div>`;
@@ -2694,7 +2682,7 @@ async function loadBakeryData() {
 function _bkFmt(n)  { return n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 function _bkFmtN(n) { return n == null ? '—' : Number(n).toLocaleString('en-US'); }
 function _bkFmtP(n) { return n == null ? '—' : Number(n).toFixed(1) + '%'; }
-function _bkLaborColor(p) { return p == null ? 'rgba(255,255,255,0.3)' : p > 35 ? '#ff6b6b' : p > 30 ? '#f0a500' : '#00b894'; }
+function _bkLaborColor(p) { return p == null ? 'var(--w-30)' : p > 35 ? '#ff6b6b' : p > 30 ? '#f0a500' : '#00b894'; }
 function _bkFmtBD(num) {
     if (!num) return '';
     const s = String(num);
@@ -2791,10 +2779,10 @@ function _buildTodayDrillHtml(d) {
     const tblStyle  = 'width:100%;border-collapse:collapse;font-size:0.78rem';
     const hdrStyle  = 'font-size:0.61rem;font-weight:800;text-transform:uppercase;letter-spacing:.07em;opacity:.35;margin:14px 0 5px';
     const thStyle   = 'padding:3px 8px;opacity:.4;font-weight:600;white-space:nowrap';
-    const tdL       = 'padding:5px 8px;border-top:1px solid rgba(255,255,255,0.05)';
+    const tdL       = 'padding:5px 8px;border-top:1px solid var(--w-05)';
     const tdR       = tdL + ';text-align:right';
 
-    let html = `<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:10px;padding:10px 14px 14px">`;
+    let html = `<div style="background:var(--w-03);border:1px solid var(--w-07);border-radius:10px;padding:10px 14px 14px">`;
 
     // ── By Location ────────────────────────────────────────────────────
     if (ranking.length > 0) {
@@ -2834,7 +2822,7 @@ function _buildTodayDrillHtml(d) {
         for (const it of items) {
             const mix      = totalRevItems > 0 ? ((it.totalRevenue / totalRevItems) * 100).toFixed(1) + '%' : '—';
             const unitPrice = it.totalQty > 0  ? fmt(it.totalRevenue / it.totalQty) : '—';
-            const stripe = 'border-top:1px solid rgba(255,255,255,0.05)';
+            const stripe = 'border-top:1px solid var(--w-05)';
             html += `<tr style="${stripe}">
                 <td style="${tdL}">${it.item}</td>
                 <td style="${tdR};opacity:.6">${fmtN(it.totalQty)}</td>
@@ -2902,7 +2890,7 @@ async function drillIntoPeriod(period) {
         // Summary row
         html += `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin:10px 0">`;
         const mkCard = (label, val, color) => `
-            <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);border-top:2px solid ${color};border-radius:10px;padding:10px 12px">
+            <div style="background:var(--w-04);border:1px solid var(--w-07);border-top:2px solid ${color};border-radius:10px;padding:10px 12px">
                 <div style="font-size:1.15rem;font-weight:800;color:${color}">${val}</div>
                 <div style="font-size:0.68rem;opacity:0.4;margin-top:2px">${label}</div>
             </div>`;
@@ -2918,7 +2906,7 @@ async function drillIntoPeriod(period) {
             const totalRev = items.reduce((s, i) => s + (i.totalRevenue || 0), 0);
             html += `<div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;margin:14px 0 6px">Top Items</div>`;
             html += `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.8rem">`;
-            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.08)">
+            html += `<thead><tr style="border-bottom:1px solid var(--w-08)">
                 <th style="text-align:left;padding:5px 8px;opacity:0.4;font-weight:600">Item</th>
                 <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Qty</th>
                 <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Revenue</th>
@@ -2927,7 +2915,7 @@ async function drillIntoPeriod(period) {
             for (let i = 0; i < Math.min(items.length, 20); i++) {
                 const it = items[i];
                 const mix = totalRev > 0 ? ((it.totalRevenue / totalRev) * 100).toFixed(1) + '%' : '—';
-                const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.015)' : 'transparent';
+                const stripe = i % 2 === 0 ? 'var(--w-02)' : 'transparent';
                 html += `<tr style="background:${stripe}">
                     <td style="padding:5px 8px;font-weight:600">${it.item}</td>
                     <td style="padding:5px 8px;text-align:right;opacity:0.7">${fmtN(it.totalQty)}</td>
@@ -2943,7 +2931,7 @@ async function drillIntoPeriod(period) {
         if (ranking.length > 0) {
             html += `<div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;margin:14px 0 6px">By Location</div>`;
             html += `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.8rem">`;
-            html += `<thead><tr style="border-bottom:1px solid rgba(255,255,255,0.08)">
+            html += `<thead><tr style="border-bottom:1px solid var(--w-08)">
                 <th style="text-align:left;padding:5px 8px;opacity:0.4;font-weight:600">Location</th>
                 <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Revenue</th>
                 <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Orders</th>
@@ -2951,7 +2939,7 @@ async function drillIntoPeriod(period) {
                 <th style="text-align:right;padding:5px 8px;opacity:0.4;font-weight:600">Labor</th>
             </tr></thead><tbody>`;
             ranking.forEach((r, i) => {
-                const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.015)' : 'transparent';
+                const stripe = i % 2 === 0 ? 'var(--w-02)' : 'transparent';
                 html += `<tr style="background:${stripe}">
                     <td style="padding:5px 8px;font-weight:600">${r.location}</td>
                     <td style="padding:5px 8px;text-align:right;color:${accent}">${fmt(r.totalRevenue)}</td>
@@ -3030,9 +3018,9 @@ function renderFinanceDashboard() {
 
                 <div style="display:flex;align-items:center;gap:10px;margin:20px 0 10px;cursor:pointer;user-select:none" onclick="toggleTodayDrill('fin-today-drill','fin-today-chev')">
                     <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;white-space:nowrap">Today</div>
-                    <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
+                    <div style="flex:1;height:1px;background:var(--w-07)"></div>
                     <div style="display:flex;align-items:center;gap:6px;background:rgba(0,184,148,0.1);border:1px solid rgba(0,184,148,0.2);border-radius:20px;padding:3px 10px">
-                        <div style="font-size:0.68rem;color:rgba(255,255,255,0.6);white-space:nowrap">${todayStr}</div>
+                        <div style="font-size:0.68rem;color:var(--w-60);white-space:nowrap">${todayStr}</div>
                         <svg id="fin-today-chev" width="16" height="16" viewBox="0 0 18 18" fill="none" style="flex-shrink:0;transition:transform .2s;transform:rotate(0deg)"><polyline points="5,7 9,11 13,7" stroke="#00b894" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
                     </div>
                 </div>
@@ -3062,7 +3050,7 @@ function renderFinanceDashboard() {
 
                 ${finSectionHeader('Location Performance', 'Month-to-date')}
                 <div style="overflow-x:auto;margin:4px 0 8px"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">
-                    <thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                    <thead><tr style="border-bottom:1px solid var(--w-10)">
                         <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Location</th>
                         <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue</th>
                         <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Orders</th>
@@ -3098,7 +3086,7 @@ function renderFinanceDashboard() {
 function finSectionHeader(title, subtitle) {
     return `<div style="display:flex;align-items:baseline;gap:10px;margin:20px 0 10px">
         <div style="font-size:0.65rem;font-weight:800;text-transform:uppercase;letter-spacing:0.08em;opacity:0.35;white-space:nowrap">${title}</div>
-        <div style="flex:1;height:1px;background:rgba(255,255,255,0.07)"></div>
+        <div style="flex:1;height:1px;background:var(--w-07)"></div>
         <div style="font-size:0.7rem;opacity:0.35;white-space:nowrap">${subtitle}</div>
     </div>`;
 }
@@ -3114,7 +3102,7 @@ function _finFmtBD(num) {
         .toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 function _finKpiCard(label, value, color, sublabel) {
-    return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${color};border-radius:12px;padding:12px 14px;min-width:0">
+    return `<div style="background:var(--w-04);border:1px solid var(--w-08);border-top:3px solid ${color};border-radius:12px;padding:12px 14px;min-width:0">
         <div style="font-size:1.3rem;font-weight:800;color:${color};letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${value}</div>
         <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
         ${sublabel ? `<div style="font-size:0.68rem;opacity:0.3;margin-top:1px">${sublabel}</div>` : ''}
@@ -3278,8 +3266,8 @@ function paintFinTable(ranking) {
     for (let i = 0; i < ranking.length; i++) {
         const r = ranking[i];
         const lc = _finLaborColor(r.laborPct);
-        const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
-        html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
+        const stripe = i % 2 === 0 ? 'var(--w-02)' : 'transparent';
+        html += `<tr style="background:${stripe};border-bottom:1px solid var(--w-04)">
             <td style="padding:7px 10px;font-weight:600">${i + 1}. ${r.location}</td>
             <td style="padding:7px 10px;text-align:right;color:#00b894">${_finFmt(r.totalRevenue)}</td>
             <td style="padding:7px 10px;text-align:right;opacity:0.7">${_finFmtN(r.totalOrders)}</td>
@@ -3330,7 +3318,7 @@ function paintFinInsights(insights) {
         const supportEntries = Object.entries(c.supportingData || {})
             .filter(([k, v]) => k !== 'worst_3' && k !== 'same_dow_history' && typeof v !== 'object')
             .slice(0, 4)
-            .map(([k, v]) => `<span style="display:inline-block;font-size:0.65rem;padding:2px 7px;background:rgba(255,255,255,0.05);border-radius:4px;margin-right:4px;opacity:.75">${escapeHtml(k)}: ${escapeHtml(String(v))}</span>`)
+            .map(([k, v]) => `<span style="display:inline-block;font-size:0.65rem;padding:2px 7px;background:var(--w-05);border-radius:4px;margin-right:4px;opacity:.75">${escapeHtml(k)}: ${escapeHtml(String(v))}</span>`)
             .join('');
 
         html += `
@@ -3434,8 +3422,8 @@ function renderWininLedger() {
                         the transaction. Mismatches (phone not found, name doesn't match) cannot be approved.
                     </p>
                     <div id="winin-summary" style="margin-bottom:14px"></div>
-                    <div id="winin-table-wrap" style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:0;overflow:hidden">
-                        <div id="winin-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:rgba(255,255,255,0.4);font-size:0.85rem">
+                    <div id="winin-table-wrap" style="background:var(--k-25);border:1px solid var(--w-07);border-radius:12px;padding:0;overflow:hidden">
+                        <div id="winin-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:var(--w-40);font-size:0.85rem">
                             Loading ledger…
                         </div>
                     </div>
@@ -3555,7 +3543,7 @@ function renderWininCfoDashboard(d) {
     };
 
     const tile = (label, value, sub, tip) => `
-        <div title="${tip || ''}" style="flex:1;min-width:140px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+        <div title="${tip || ''}" style="flex:1;min-width:140px;background:var(--w-04);border:1px solid var(--w-06);border-radius:10px;padding:10px 14px">
             <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">${label}</div>
             <div style="font-size:1.1rem;font-weight:800;font-variant-numeric:tabular-nums">${value}</div>
             ${sub ? `<div style="font-size:0.7rem;opacity:0.55;margin-top:2px">${sub}</div>` : ''}
@@ -3566,7 +3554,7 @@ function renderWininCfoDashboard(d) {
     const totalMixCents = d.sourceMix.reduce((s, r) => s + r.totalCents, 0) || 1;
     const colors = { 'ATH Movil': '#00b894', 'Cash App': '#7fa9ff', 'unknown': '#f0a500', 'quarantine': '#ff6b6b' };
     const mixBar = d.sourceMix.length > 0 ? `
-        <div style="display:flex;height:6px;border-radius:3px;overflow:hidden;background:rgba(255,255,255,0.04);margin-top:6px">
+        <div style="display:flex;height:6px;border-radius:3px;overflow:hidden;background:var(--w-04);margin-top:6px">
             ${d.sourceMix.map(r => `<div title="${escapeHtml(r.source)}: ${fmt$(r.totalCents)} (${r.count})" style="width:${(r.totalCents / totalMixCents * 100).toFixed(1)}%;background:${colors[r.source] || '#888'}"></div>`).join('')}
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;font-size:0.7rem">
@@ -3601,11 +3589,11 @@ function renderWininCfoDashboard(d) {
 
         <!-- Row 2: source mix + sparkline side by side -->
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-            <div style="flex:2;min-width:280px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+            <div style="flex:2;min-width:280px;background:var(--w-04);border:1px solid var(--w-06);border-radius:10px;padding:10px 14px">
                 <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">SOURCE MIX (${d.windowDays}d)</div>
                 ${mixBar}
             </div>
-            <div style="flex:1;min-width:200px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+            <div style="flex:1;min-width:200px;background:var(--w-04);border:1px solid var(--w-06);border-radius:10px;padding:10px 14px">
                 <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">7-DAY VOLUME</div>
                 ${spark}
             </div>
@@ -3852,14 +3840,14 @@ async function forceWininSweep() {
  *  closes the loop on "I can see the email but not if it was processed." */
 function _renderProcessedCell(p) {
     if (!p) {
-        return `<span style="color:rgba(255,255,255,0.35)">—</span>
+        return `<span style="color:var(--w-35)">—</span>
                 <div style="font-size:0.62rem;opacity:0.35;margin-top:2px">no proposal</div>`;
     }
     const palette = {
         pending:  { bg: 'rgba(240,165,0,0.15)',  fg: '#f0a500' },
         approved: { bg: 'rgba(74,144,217,0.18)', fg: '#4a90d9' },
         executed: { bg: 'rgba(0,184,148,0.18)',  fg: '#00b894' },
-        rejected: { bg: 'rgba(255,255,255,0.10)',fg: 'rgba(255,255,255,0.55)' },
+        rejected: { bg: 'var(--w-10)',fg: 'var(--w-55)' },
         failed:   { bg: 'rgba(255,107,107,0.18)',fg: '#ff6b6b' },
     };
     const c = palette[p.status] || palette.pending;
@@ -3927,12 +3915,12 @@ async function previewWininInbox() {
                 : `<span style="background:rgba(240,165,0,0.12);color:#f0a500;border:1px solid rgba(240,165,0,0.3);border-radius:5px;padding:1px 8px;font-size:0.66rem;font-weight:700">${escapeHtml(x.quarantine || 'quarantine')}</span>`;
             const when = x.receivedAt ? new Date(x.receivedAt).toLocaleString() : '';
             const processedCell = _renderProcessedCell(x.processed);
-            return `<tr style="border-top:1px solid rgba(255,255,255,0.04)">
+            return `<tr style="border-top:1px solid var(--w-04)">
                 <td style="padding:6px 10px">${sourceBadge}</td>
-                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.85);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.from)}">${escapeHtml(x.from)}</td>
-                <td style="padding:6px 10px;font-size:0.78rem;color:rgba(255,255,255,0.7);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.subject)}">${escapeHtml(x.subject)}</td>
+                <td style="padding:6px 10px;font-size:0.78rem;color:var(--w-85);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.from)}">${escapeHtml(x.from)}</td>
+                <td style="padding:6px 10px;font-size:0.78rem;color:var(--w-70);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(x.subject)}">${escapeHtml(x.subject)}</td>
                 <td style="padding:6px 10px;font-size:0.72rem;white-space:nowrap;vertical-align:top">${processedCell}</td>
-                <td style="padding:6px 10px;font-size:0.72rem;color:rgba(255,255,255,0.5);white-space:nowrap">${escapeHtml(when)}</td>
+                <td style="padding:6px 10px;font-size:0.72rem;color:var(--w-50);white-space:nowrap">${escapeHtml(when)}</td>
             </tr>`;
         }).join('');
 
@@ -3948,7 +3936,7 @@ async function previewWininInbox() {
             .join(' · ');
 
         const html = `
-            <div id="winin-preview-result" style="margin:10px 0;background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px">
+            <div id="winin-preview-result" style="margin:10px 0;background:var(--w-02);border:1px solid var(--w-08);border-radius:10px;padding:12px">
                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
                     <div style="font-size:0.84rem;font-weight:700">Inbox preview — ${data.fetched} unread</div>
                     <div style="font-size:0.74rem;opacity:0.65">${summaryParts || '(empty inbox)'}</div>
@@ -4001,7 +3989,7 @@ function renderWininSummary(s) {
     const host = document.getElementById('winin-summary');
     if (!host) return;
     const stat = (label, value, color) => `
-        <div style="flex:1;min-width:110px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+        <div style="flex:1;min-width:110px;background:var(--w-04);border:1px solid var(--w-06);border-radius:10px;padding:10px 14px">
             <div style="font-size:0.68rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">${label}</div>
             <div style="font-size:1.1rem;font-weight:800;color:${color || '#f1f5f9'};font-variant-numeric:tabular-nums">${value}</div>
         </div>`;
@@ -4042,7 +4030,7 @@ function renderWininTable(deposits) {
 
     if (!deposits || deposits.length === 0) {
         host.innerHTML = `
-            <div style="text-align:center;padding:36px;color:rgba(255,255,255,0.45);font-size:0.88rem">
+            <div style="text-align:center;padding:36px;color:var(--w-45);font-size:0.88rem">
                 No deposit proposals yet today.<br>
                 <span style="font-size:0.76rem;opacity:0.6">The Winin worker will post here as accounting emails arrive.</span>
             </div>`;
@@ -4054,7 +4042,7 @@ function renderWininTable(deposits) {
     host.innerHTML = `
         <table style="width:100%;border-collapse:collapse;font-size:0.82rem">
             <thead>
-                <tr style="background:rgba(255,255,255,0.04);text-align:left">
+                <tr style="background:var(--w-04);text-align:left">
                     ${th('Email')}${th('Name')}${th('Value (email)')}${th('Deposit ($)')}${th('Note')}${th('Status')}${th('Action / Audit')}
                 </tr>
             </thead>
@@ -4074,7 +4062,7 @@ function renderWininRow(d) {
         pending:  { bg: 'rgba(240,165,0,0.08)',  badge: '#f0a500', text: '#422006' },
         approved: { bg: 'rgba(74,144,217,0.10)', badge: '#4a90d9', text: '#0b1220' },
         executed: { bg: 'rgba(0,184,148,0.10)',  badge: '#00b894', text: '#042f2e' },
-        rejected: { bg: 'transparent',           badge: 'rgba(255,255,255,0.25)', text: '#0f172a' },
+        rejected: { bg: 'transparent',           badge: 'var(--w-25)', text: '#0f172a' },
         failed:   { bg: 'rgba(255,107,107,0.10)',badge: '#ff6b6b', text: '#fff' },
     };
     const sc = statusColors[d.status] || statusColors.pending;
@@ -4182,7 +4170,7 @@ function renderWininRow(d) {
                        data-email-amount="${emailAmount}"
                        ${canApprove ? '' : 'disabled'}
                        oninput="onWininAmountChange('${encodeURIComponent(id)}')"
-                       style="width:110px;padding:5px 8px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;color:#f1f5f9;font-weight:600;font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums;font-size:13px${canApprove ? '' : ';opacity:0.4'}">
+                       style="width:110px;padding:5px 8px;background:var(--w-06);border:1px solid var(--w-12);border-radius:6px;color:#f1f5f9;font-weight:600;font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums;font-size:13px${canApprove ? '' : ';opacity:0.4'}">
                 <div id="${amountId}-hint" class="name-sub" style="margin-top:4px;opacity:0.55">deposit amount</div>`;
         }
         const shown = approvedAmount !== null ? approvedAmount : emailAmount;
@@ -4206,7 +4194,7 @@ function renderWininRow(d) {
                 ${canApprove ? `onclick="approveWininDeposit('${encodeURIComponent(id)}')"` : 'disabled title="Cannot approve: IWCS did not verify this customer"'}
                 ${pending ? 'disabled' : ''}>${pending ? '…' : 'Approve'}</button>
             <button
-                style="${btnStyle};background:#ef4444;color:#fff"
+                style="${btnStyle};background:#ef4444;color:var(--text-light)"
                 onclick="rejectWininDeposit('${encodeURIComponent(id)}')"
                 ${pending ? 'disabled' : ''}>${pending ? '…' : 'Reject'}</button>
         `;
@@ -4243,7 +4231,7 @@ function renderWininRow(d) {
                        value="${escapeHtml(defaultNote)}"
                        data-default-note="${escapeHtml(defaultNote)}"
                        ${canApprove ? '' : 'disabled'}
-                       style="width:210px;padding:5px 8px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;color:#f1f5f9;font-family:ui-monospace,monospace;font-size:11.5px${canApprove ? '' : ';opacity:0.4'}">
+                       style="width:210px;padding:5px 8px;background:var(--w-06);border:1px solid var(--w-12);border-radius:6px;color:#f1f5f9;font-family:ui-monospace,monospace;font-size:11.5px${canApprove ? '' : ';opacity:0.4'}">
                 <div class="name-sub" style="margin-top:4px;opacity:0.55">IWCS deposit note</div>`;
         }
         const shown = storedNote || defaultNote;
@@ -4256,7 +4244,7 @@ function renderWininRow(d) {
     // with the email ID + timestamp below it as secondary audit metadata.
     const senderFrom = d.emailFrom || '(unknown sender)';
     return `
-        <tr style="background:${sc.bg};border-top:1px solid rgba(255,255,255,0.05)">
+        <tr style="background:${sc.bg};border-top:1px solid var(--w-05)">
             <td style="padding:12px 14px;vertical-align:top">
                 <div style="font-weight:600;color:#f1f5f9;word-break:break-word;max-width:200px">${escapeHtml(senderFrom)}</div>
                 <div style="font-size:0.7rem;opacity:0.5;margin-top:3px;font-family:ui-monospace,monospace">${escapeHtml(d.emailId || id)}</div>
@@ -4371,7 +4359,7 @@ function _renderGraphNodeChip(ev) {
         <div style="display:flex;align-items:center;gap:8px;padding:3px 0;font-size:0.74rem">
             <span style="color:${color};font-weight:700">${icon}</span>
             <span style="color:#e2e8f0">${escapeHtml(meta.label)}</span>
-            <span style="color:rgba(255,255,255,0.4);font-size:0.66rem">${escapeHtml(meta.hint)}</span>
+            <span style="color:var(--w-40);font-size:0.66rem">${escapeHtml(meta.hint)}</span>
         </div>`;
 }
 
@@ -4509,7 +4497,7 @@ function _ensureWininGraphOverlay() {
     if (document.getElementById('winin-graph-overlay')) return;
     const el = document.createElement('div');
     el.id = 'winin-graph-overlay';
-    el.style.cssText = 'position:fixed;bottom:20px;right:20px;width:420px;max-height:60vh;overflow-y:auto;background:rgba(15,23,42,0.97);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:14px;box-shadow:0 12px 32px rgba(0,0,0,0.6);z-index:9999;font-family:inherit';
+    el.style.cssText = 'position:fixed;bottom:20px;right:20px;width:420px;max-height:60vh;overflow-y:auto;background:rgba(15,23,42,0.97);border:1px solid var(--w-12);border-radius:12px;padding:14px;box-shadow:0 12px 32px var(--k-60);z-index:9999;font-family:inherit';
     el.innerHTML = '<div id="winin-graph-overlay-inner"></div>';
     document.body.appendChild(el);
 }
@@ -4526,11 +4514,11 @@ function _showWininGraphRun(id, amount, note) {
         ? `<div style="font-size:0.74rem;color:#cbd5e1;font-variant-numeric:tabular-nums">crediting <b>${formatMoney(amount)}</b></div>`
         : '';
     const noteLine = note
-        ? `<div style="font-size:0.66rem;color:rgba(255,255,255,0.5);font-family:ui-monospace,monospace;margin-top:2px;word-break:break-all">note: ${escapeHtml(note)}</div>`
+        ? `<div style="font-size:0.66rem;color:var(--w-50);font-family:ui-monospace,monospace;margin-top:2px;word-break:break-all">note: ${escapeHtml(note)}</div>`
         : '';
     const card = document.createElement('div');
     card.id = cardId;
-    card.style.cssText = 'background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:10px 12px;margin-bottom:10px';
+    card.style.cssText = 'background:var(--w-04);border:1px solid var(--w-08);border-radius:10px;padding:10px 12px;margin-bottom:10px';
     card.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
             <div>
@@ -4538,7 +4526,7 @@ function _showWininGraphRun(id, amount, note) {
                 ${amtLine}
                 ${noteLine}
             </div>
-            <button onclick="_dismissWininGraphRun('${encodeURIComponent(id)}')" style="background:transparent;border:none;color:rgba(255,255,255,0.4);cursor:pointer;font-size:1rem;padding:0 4px" title="Dismiss">×</button>
+            <button onclick="_dismissWininGraphRun('${encodeURIComponent(id)}')" style="background:transparent;border:none;color:var(--w-40);cursor:pointer;font-size:1rem;padding:0 4px" title="Dismiss">×</button>
         </div>
         <div id="${_wininGraphFeedId(id)}"></div>
     `;
@@ -4707,7 +4695,7 @@ function renderReconciliationDashboard() {
                     </p>
 
                     <!-- Streaming queue summary — refreshes every 30s while tile is open -->
-                    <div style="background:rgba(0,0,0,0.2);border:1px solid rgba(255,255,255,0.05);border-radius:12px;padding:14px 16px;margin-bottom:18px">
+                    <div style="background:var(--k-20);border:1px solid var(--w-05);border-radius:12px;padding:14px 16px;margin-bottom:18px">
                         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
                             <div style="font-size:0.7rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.5">Reconciliation Queue · Last 7 Days</div>
                             <div style="font-size:0.7rem;opacity:0.4" id="recon-queue-fetched">syncing…</div>
@@ -4718,7 +4706,7 @@ function renderReconciliationDashboard() {
                     <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">
                         <label style="font-size:0.82rem;opacity:0.6">Date:</label>
                         <input type="date" id="recon-date-input" value="${yesterday}"
-                            style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:white;padding:6px 10px;font-size:0.82rem;font-family:inherit">
+                            style="background:var(--w-06);border:1px solid var(--w-12);border-radius:8px;color:white;padding:6px 10px;font-size:0.82rem;font-family:inherit">
                         <button onclick="startReconciliation()"
                             style="background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:8px 18px;font-size:0.82rem;font-weight:800;cursor:pointer;letter-spacing:0.04em">
                             Run Reconciliation
@@ -4728,12 +4716,12 @@ function renderReconciliationDashboard() {
                         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
                             <div style="font-size:0.78rem;opacity:0.5" id="recon-progress-msg">Starting...</div>
                         </div>
-                        <div style="height:3px;background:rgba(255,255,255,0.08);border-radius:2px;overflow:hidden">
+                        <div style="height:3px;background:var(--w-08);border-radius:2px;overflow:hidden">
                             <div id="recon-progress-bar" style="height:100%;background:#00b894;width:0%;transition:width 0.4s"></div>
                         </div>
                     </div>
                     <!-- Live comparison feed -->
-                    <div id="recon-feed" style="display:none;margin-bottom:20px;background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:14px 16px;font-family:'SF Mono','Fira Code','Consolas',monospace;font-size:0.78rem;max-height:420px;overflow-y:auto;scroll-behavior:smooth"></div>
+                    <div id="recon-feed" style="display:none;margin-bottom:20px;background:var(--k-25);border:1px solid var(--w-07);border-radius:12px;padding:14px 16px;font-family:'SF Mono','Fira Code','Consolas',monospace;font-size:0.78rem;max-height:420px;overflow-y:auto;scroll-behavior:smooth"></div>
                     <div id="recon-results" style="display:none"></div>
                 </div>
             </div>
@@ -4829,7 +4817,7 @@ function startReconciliation() {
                 if (!feed) break;
                 feed.style.display = 'block';
                 const { location, label, value, flag } = event;
-                const color = flag === 'ok' ? '#00b894' : flag === 'warn' ? '#ff6b6b' : 'rgba(255,255,255,0.5)';
+                const color = flag === 'ok' ? '#00b894' : flag === 'warn' ? '#ff6b6b' : 'var(--w-50)';
 
                 if (label === 'start') {
                     // Location header — add spacer between locations
@@ -4837,7 +4825,7 @@ function startReconciliation() {
                         feed.insertAdjacentHTML('beforeend', '<div style="height:10px"></div>');
                     }
                     feed.insertAdjacentHTML('beforeend',
-                        `<div style="color:rgba(255,255,255,0.9);font-weight:700;font-size:0.82rem;margin-bottom:4px;letter-spacing:0.02em">${value}</div>`
+                        `<div style="color:var(--w-90);font-weight:700;font-size:0.82rem;margin-bottom:4px;letter-spacing:0.02em">${value}</div>`
                     );
                 } else if (label === 'status') {
                     const statusLabels = {
@@ -4850,7 +4838,7 @@ function startReconciliation() {
                     const icon = flag === 'ok' ? '✓' : '⚠';
                     const label2 = statusLabels[value] || value.toUpperCase();
                     feed.insertAdjacentHTML('beforeend',
-                        `<div style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.07);color:${color};font-weight:700;font-size:0.76rem;letter-spacing:0.06em">${icon} ${label2}</div>`
+                        `<div style="margin-top:5px;padding-top:5px;border-top:1px solid var(--w-07);color:${color};font-weight:700;font-size:0.76rem;letter-spacing:0.06em">${icon} ${label2}</div>`
                     );
                 } else {
                     // Comparison row
@@ -4865,7 +4853,7 @@ function startReconciliation() {
                     })();
                     feed.insertAdjacentHTML('beforeend',
                         `<div style="display:flex;gap:8px;padding:1px 0 1px 12px;line-height:1.6">
-                            <span style="color:rgba(255,255,255,0.35);min-width:110px;flex-shrink:0">${label}</span>
+                            <span style="color:var(--w-35);min-width:110px;flex-shrink:0">${label}</span>
                             <span style="color:${color}">${value}${deltaNote}</span>
                         </div>`
                     );
@@ -4949,7 +4937,7 @@ function buildReconResultsHtml(summary) {
                     <div style="font-size:1.4rem;font-weight:900;color:#ff6b6b">${needsReview}</div>
                     <div style="font-size:0.68rem;opacity:0.5;text-transform:uppercase;letter-spacing:.06em">Needs Review</div>
                 </div>
-                <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:8px 14px;text-align:center">
+                <div style="background:var(--w-04);border:1px solid var(--w-08);border-radius:10px;padding:8px 14px;text-align:center">
                     <div style="font-size:1.4rem;font-weight:900;opacity:0.8">${entries.length}</div>
                     <div style="font-size:0.68rem;opacity:0.5;text-transform:uppercase;letter-spacing:.06em">Total</div>
                 </div>
@@ -4990,13 +4978,13 @@ function buildReconResultsHtml(summary) {
                          : '—';
         const statusColor = status === 'tied' ? '#00b894'
                           : status === 'pending' ? '#f0a500'
-                          : status === 'flagged' ? '#ff6b6b' : 'rgba(255,255,255,0.4)';
+                          : status === 'flagged' ? '#ff6b6b' : 'var(--w-40)';
         const fmtCell = (v) => v == null ? `<span style="opacity:0.4">—</span>` : fmtCur(v);
         const fmtVarCell = (v) => {
             if (v == null) return `<span style="opacity:0.4">—</span>`;
             if (Math.abs(v) < 0.01) return `<span style="opacity:0.7">$0.00</span>`;
             const sign = v < 0 ? '−' : '+';
-            const colour = status === 'tied' ? 'rgba(255,255,255,0.7)' : statusColor;
+            const colour = status === 'tied' ? 'var(--w-70)' : statusColor;
             return `<span style="color:${colour}">(${sign}${fmtCur(Math.abs(v))})</span>`;
         };
         return `
@@ -5193,7 +5181,7 @@ function buildReconResultsHtml(summary) {
               </button>`
             : `<button disabled
                 title="${holdReasons.join(' · ')}"
-                style="background:rgba(255,255,255,0.04);color:rgba(255,255,255,0.4);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:6px 18px;font-size:0.78rem;font-weight:800;cursor:not-allowed;white-space:nowrap">
+                style="background:var(--w-04);color:var(--w-40);border:1px solid var(--w-08);border-radius:8px;padding:6px 18px;font-size:0.78rem;font-weight:800;cursor:not-allowed;white-space:nowrap">
                 Hold
               </button>`;
 
@@ -5210,7 +5198,7 @@ function buildReconResultsHtml(summary) {
                 : '';
             dispositionText = `${tied} tied · ${pending} pending · ${flagged} flagged. ${tail}`;
         }
-        const dispositionLine = `<div style="font-size:0.78rem;color:rgba(255,255,255,${canPost ? '0.7' : '0.7'})">${dispositionText}</div>`;
+        const dispositionLine = `<div style="font-size:0.78rem;color:var(--w-70)">${dispositionText}</div>`;
 
         // Refusal banner — empty until approveLocation fires. Populated post-click
         // with the structured reasonCode + human reason so operators don't have
@@ -5219,7 +5207,7 @@ function buildReconResultsHtml(summary) {
         const refusalBanner = `<div id="recon-refusal-${e.location.replace(/\s+/g,'-')}" style="display:none;margin-top:6px;font-size:0.74rem;padding:6px 8px;border-radius:6px;background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.25);color:#ff8a8a"></div>`;
 
         html += `
-            <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 14px" id="recon-row-${e.location.replace(/\s+/g,'-')}">
+            <div style="background:var(--w-02);border:1px solid var(--w-08);border-radius:10px;padding:12px 14px" id="recon-row-${e.location.replace(/\s+/g,'-')}">
                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
                     <div style="display:flex;align-items:center;gap:10px">
                         <span style="font-weight:700;font-size:0.95rem">${e.location}</span>
@@ -5394,7 +5382,7 @@ function renderComplianceTile() {
                         </div>
                         <div style="display:flex;align-items:center;gap:10px">
                             <button id="compliance-refresh-btn" onclick="manualComplianceRefresh()"
-                                    style="background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.14);color:#fff;padding:7px 13px;border-radius:8px;font-size:0.78rem;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.15s">
+                                    style="background:var(--w-07);border:1px solid var(--w-14);color:var(--text-light);padding:7px 13px;border-radius:8px;font-size:0.78rem;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background 0.15s">
                                 <span style="font-size:0.95rem">↻</span> Refresh
                             </button>
                         </div>
@@ -5405,8 +5393,8 @@ function renderComplianceTile() {
                     <div style="display:grid;grid-template-columns:1fr;gap:18px">
                         <div>
                             <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.5;margin-bottom:8px">📅 Upcoming Deadlines</div>
-                            <div id="compliance-deadlines" style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:0;overflow:hidden">
-                                <div style="padding:24px;color:rgba(255,255,255,0.4);font-size:0.85rem;text-align:center">Loading deadlines…</div>
+                            <div id="compliance-deadlines" style="background:var(--k-25);border:1px solid var(--w-07);border-radius:12px;padding:0;overflow:hidden">
+                                <div style="padding:24px;color:var(--w-40);font-size:0.85rem;text-align:center">Loading deadlines…</div>
                             </div>
                         </div>
                         <div>
@@ -5503,17 +5491,17 @@ function renderComplianceCounts(digest, sources) {
     const ok = sources.filter(s => s.lastFetch && s.lastFetch.ok).length;
 
     const pill = (label, value, color, sub) => `
-        <div style="background:rgba(0,0,0,0.25);border:1px solid ${color};border-radius:10px;padding:11px 13px">
+        <div style="background:var(--k-25);border:1px solid ${color};border-radius:10px;padding:11px 13px">
             <div style="font-size:0.65rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;opacity:.55">${label}</div>
             <div style="font-size:1.45rem;font-weight:700;color:${color};margin-top:2px">${value}</div>
             ${sub ? `<div style="font-size:0.7rem;opacity:.5;margin-top:2px">${sub}</div>` : ''}
         </div>`;
 
     el.innerHTML = [
-        pill('Overdue',          c.overdue,           c.overdue           > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.12)', c.overdue > 0 ? 'needs attention' : 'all clear'),
-        pill('This Week',        c.deadlinesThisWeek, c.deadlinesThisWeek > 0 ? '#f0a500' : 'rgba(255,255,255,0.12)', 'next 7 days'),
-        pill('This Month',       c.deadlinesThisMonth, 'rgba(255,255,255,0.7)',                                      'next 30 days'),
-        pill('New Items (24h)',  c.newItems,           c.newItems          > 0 ? '#4a90d9' : 'rgba(255,255,255,0.12)', 'across all sources'),
+        pill('Overdue',          c.overdue,           c.overdue           > 0 ? '#ff6b6b' : 'var(--w-12)', c.overdue > 0 ? 'needs attention' : 'all clear'),
+        pill('This Week',        c.deadlinesThisWeek, c.deadlinesThisWeek > 0 ? '#f0a500' : 'var(--w-12)', 'next 7 days'),
+        pill('This Month',       c.deadlinesThisMonth, 'var(--w-70)',                                      'next 30 days'),
+        pill('New Items (24h)',  c.newItems,           c.newItems          > 0 ? '#4a90d9' : 'var(--w-12)', 'across all sources'),
         pill('Sources OK',       `${ok}/${sources.length}`, ok === sources.length ? '#00b894' : '#f0a500',           'last fetch'),
     ].join('');
 }
@@ -5524,8 +5512,8 @@ function severityColor(sev) {
         high:     '#f0a500',
         medium:   '#f5c542',
         low:      '#4a90d9',
-        info:     'rgba(255,255,255,0.4)',
-    })[sev] || 'rgba(255,255,255,0.4)';
+        info:     'var(--w-40)',
+    })[sev] || 'var(--w-40)';
 }
 function severityEmoji(sev) {
     return ({ critical: '🔴', high: '🟠', medium: '🟡', low: '🔵', info: '⚪' })[sev] || '⚪';
@@ -5535,7 +5523,7 @@ function renderComplianceDeadlines(deadlines) {
     const el = document.getElementById('compliance-deadlines');
     if (!el) return;
     if (!deadlines || deadlines.length === 0) {
-        el.innerHTML = `<div style="padding:24px;color:rgba(255,255,255,0.4);font-size:0.85rem;text-align:center">No deadlines in the next 90 days. ✅</div>`;
+        el.innerHTML = `<div style="padding:24px;color:var(--w-40);font-size:0.85rem;text-align:center">No deadlines in the next 90 days. ✅</div>`;
         return;
     }
     const now = Date.now();
@@ -5546,9 +5534,9 @@ function renderComplianceDeadlines(deadlines) {
         const daysLabel = overdue ? `${Math.abs(days)}d ago` : days === 0 ? 'today' : `in ${days}d`;
         const color = severityColor(d.severity);
         return `
-            <div style="display:grid;grid-template-columns:90px 90px 1fr 110px;gap:12px;align-items:center;padding:12px 14px;border-bottom:1px solid rgba(255,255,255,0.05)">
+            <div style="display:grid;grid-template-columns:90px 90px 1fr 110px;gap:12px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--w-05)">
                 <div style="font-weight:700;color:${color}">${formatShortDate(due)}</div>
-                <div style="font-size:0.75rem;font-weight:600;color:${overdue ? '#ff6b6b' : 'rgba(255,255,255,0.7)'}">${overdue ? '⚠ ' : ''}${daysLabel}</div>
+                <div style="font-size:0.75rem;font-weight:600;color:${overdue ? '#ff6b6b' : 'var(--w-70)'}">${overdue ? '⚠ ' : ''}${daysLabel}</div>
                 <div style="font-size:0.88rem;line-height:1.45">
                     <div style="font-weight:600">${severityEmoji(d.severity)} ${escapeHtml(d.label || d.itemTitle || 'Deadline')}</div>
                     <div style="font-size:0.72rem;opacity:0.55;margin-top:2px">${escapeHtml(d.sourceName || '')} · ${escapeHtml(d.type)}</div>
@@ -5579,7 +5567,7 @@ function renderComplianceJurisdictionFilter(items) {
     el.innerHTML = tags.map(t => {
         const active = t.key === _complianceJurisdictionFilter;
         return `<button onclick="setComplianceJurisdiction(${t.key === null ? 'null' : `'${t.key}'`})"
-                style="font-size:0.7rem;padding:4px 9px;border-radius:6px;border:1px solid ${active ? '#4a90d9' : 'rgba(255,255,255,0.12)'};background:${active ? 'rgba(74,144,217,0.15)' : 'transparent'};color:#fff;cursor:pointer;transition:all 0.15s">${t.label}</button>`;
+                style="font-size:0.7rem;padding:4px 9px;border-radius:6px;border:1px solid ${active ? '#4a90d9' : 'var(--w-12)'};background:${active ? 'rgba(74,144,217,0.15)' : 'transparent'};color:var(--text-light);cursor:pointer;transition:all 0.15s">${t.label}</button>`;
     }).join('');
 }
 
@@ -5596,7 +5584,7 @@ function renderComplianceNews(items) {
         filtered = filtered.filter(i => i.jurisdiction === _complianceJurisdictionFilter);
     }
     if (filtered.length === 0) {
-        el.innerHTML = `<div style="padding:24px;color:rgba(255,255,255,0.4);font-size:0.85rem;text-align:center;background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px">No items match this filter.</div>`;
+        el.innerHTML = `<div style="padding:24px;color:var(--w-40);font-size:0.85rem;text-align:center;background:var(--k-25);border:1px solid var(--w-07);border-radius:12px">No items match this filter.</div>`;
         return;
     }
     el.innerHTML = filtered.slice(0, 25).map(i => {
@@ -5604,21 +5592,21 @@ function renderComplianceNews(items) {
         const published = new Date(i.publishedAt);
         const isNew = i.firstSeenAt && (Date.now() - new Date(i.firstSeenAt).getTime()) < 24 * 3600 * 1000;
         const topics = (i.topics || []).slice(0, 4).map(t =>
-            `<span style="font-size:0.66rem;padding:2px 7px;background:rgba(255,255,255,0.06);border-radius:4px;opacity:.75">${escapeHtml(t)}</span>`,
+            `<span style="font-size:0.66rem;padding:2px 7px;background:var(--w-06);border-radius:4px;opacity:.75">${escapeHtml(t)}</span>`,
         ).join(' ');
         return `
-            <div style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-left:3px solid ${sevColor};border-radius:10px;padding:13px 15px">
+            <div style="background:var(--k-25);border:1px solid var(--w-07);border-left:3px solid ${sevColor};border-radius:10px;padding:13px 15px">
                 <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:6px">
                     <div style="font-weight:600;font-size:0.95rem;line-height:1.35">
                         ${severityEmoji(i.severity)} ${escapeHtml(i.title)}
-                        ${isNew ? '<span style="font-size:0.6rem;background:#4a90d9;color:#fff;padding:1px 6px;border-radius:4px;margin-left:6px;vertical-align:middle">NEW</span>' : ''}
+                        ${isNew ? '<span style="font-size:0.6rem;background:#4a90d9;color:var(--text-light);padding:1px 6px;border-radius:4px;margin-left:6px;vertical-align:middle">NEW</span>' : ''}
                     </div>
                     <div style="font-size:0.7rem;opacity:0.55;white-space:nowrap">${formatShortDate(published)}</div>
                 </div>
                 <div style="font-size:0.85rem;opacity:0.78;line-height:1.5;margin-bottom:8px">${escapeHtml(i.summary || '(no summary)')}</div>
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
                     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-                        <span style="font-size:0.7rem;padding:2px 8px;background:rgba(255,255,255,0.08);border-radius:4px;font-weight:600">${escapeHtml(i.source)}</span>
+                        <span style="font-size:0.7rem;padding:2px 8px;background:var(--w-08);border-radius:4px;font-weight:600">${escapeHtml(i.source)}</span>
                         ${topics}
                         ${i.actionableForWinin ? '<span style="font-size:0.65rem;padding:2px 7px;background:rgba(240,165,0,0.2);color:#ffb84a;border-radius:4px;font-weight:700">ACTION</span>' : ''}
                     </div>
@@ -5638,7 +5626,7 @@ function renderComplianceFooter(pollerStatus, sources) {
     const failing = sources.filter(s => s.lastFetch && !s.lastFetch.ok);
     el.innerHTML = `
         <div>${last ? `Last hourly poll: ${formatRelativeTime(last)}` : 'No poll completed yet'}${pollerStatus?.running ? ' · <span style="color:#4a90d9">running now</span>' : ''}</div>
-        <div>${failing.length > 0 ? `<span style="color:#f0a500">⚠ ${failing.length} source${failing.length === 1 ? '' : 's'} failing</span>` : `${sources.length} sources tracked`} · <a href="https://github.com/" style="color:rgba(255,255,255,0.4);text-decoration:none">view ${sources.length} sources</a></div>`;
+        <div>${failing.length > 0 ? `<span style="color:#f0a500">⚠ ${failing.length} source${failing.length === 1 ? '' : 's'} failing</span>` : `${sources.length} sources tracked`} · <a href="https://github.com/" style="color:var(--w-40);text-decoration:none">view ${sources.length} sources</a></div>`;
 }
 
 async function manualComplianceRefresh() {
@@ -5680,7 +5668,7 @@ function markdownInline(text) {
         .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" style="color:#88c0ff">$1</a>')
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
         .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-        .replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:3px;font-size:0.85em">$1</code>');
+        .replace(/`([^`]+)`/g, '<code style="background:var(--w-08);padding:1px 4px;border-radius:3px;font-size:0.85em">$1</code>');
 }
 
 // Default agent + badge poll are triggered inside loadSession() after auth is confirmed
@@ -5726,7 +5714,7 @@ function renderMenuDashboard() {
 
                 ${finSectionHeader("Today's Movers", 'Top 10 items today')}
                 <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">
-                    <thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                    <thead><tr style="border-bottom:1px solid var(--w-10)">
                         <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Item</th>
                         <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Category</th>
                         <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Qty</th>
@@ -5754,7 +5742,7 @@ function renderMenuDashboard() {
 }
 
 function _kpiSkeleton(label) {
-    return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid rgba(255,255,255,0.1);border-radius:12px;padding:12px 14px">
+    return `<div style="background:var(--w-04);border:1px solid var(--w-08);border-top:3px solid var(--w-10);border-radius:12px;padding:12px 14px">
         <div style="font-size:1.0rem;font-weight:700;opacity:0.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">…</div>
         <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
     </div>`;
@@ -5802,10 +5790,10 @@ function paintMenuKpis(data) {
     if (!el) return;
     const top = (arr) => arr && arr.length > 0 ? arr[0] : null;
     const cell = (item, accent) => {
-        if (!item) return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid rgba(255,255,255,0.1);border-radius:12px;padding:12px 14px">
+        if (!item) return `<div style="background:var(--w-04);border:1px solid var(--w-08);border-top:3px solid var(--w-10);border-radius:12px;padding:12px 14px">
             <div style="font-size:1.0rem;font-weight:700;opacity:0.4">No data yet</div>
             <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">&nbsp;</div></div>`;
-        return `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px">
+        return `<div style="background:var(--w-04);border:1px solid var(--w-08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px">
             <div style="font-size:1.0rem;font-weight:700;color:${accent};white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml(item.item)}">${escapeHtml(item.item)}</div>
             <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${item.totalQty.toLocaleString()} sold · $${item.totalRevenue.toLocaleString('en-US', { maximumFractionDigits: 0 })}</div>
         </div>`;
@@ -5873,8 +5861,8 @@ function paintMenuTodayTable(items) {
     let html = '';
     for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
-        html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
+        const stripe = i % 2 === 0 ? 'var(--w-02)' : 'transparent';
+        html += `<tr style="background:${stripe};border-bottom:1px solid var(--w-04)">
             <td style="padding:7px 10px;font-weight:600">${escapeHtml(it.item)}</td>
             <td style="padding:7px 10px;opacity:0.7">${escapeHtml(it.category)}</td>
             <td style="padding:7px 10px;text-align:right">${it.totalQty.toLocaleString()}</td>
@@ -5920,7 +5908,7 @@ function renderLaborDashboard() {
 
                 ${finSectionHeader('Labor Concerns', 'Locations exceeding 35%')}
                 <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.82rem">
-                    <thead><tr style="border-bottom:1px solid rgba(255,255,255,0.1)">
+                    <thead><tr style="border-bottom:1px solid var(--w-10)">
                         <th style="text-align:left;padding:8px 10px;opacity:0.5;font-weight:600">Location</th>
                         <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Revenue (MTD)</th>
                         <th style="text-align:right;padding:8px 10px;opacity:0.5;font-weight:600">Labor %</th>
@@ -5987,7 +5975,7 @@ function paintLaborKpis(data) {
     const critical = ranking.filter(r => r.laborPct > 40).length;
     const warning  = ranking.filter(r => r.laborPct > 35).length;
 
-    const kpi = (label, value, accent, sub) => `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px">
+    const kpi = (label, value, accent, sub) => `<div style="background:var(--w-04);border:1px solid var(--w-08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px">
         <div style="font-size:1.3rem;font-weight:800;color:${accent};letter-spacing:-0.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${value}</div>
         <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
         ${sub ? `<div style="font-size:0.68rem;opacity:0.3;margin-top:1px">${sub}</div>` : ''}
@@ -6035,9 +6023,9 @@ function paintLaborTable(ranking) {
     let html = '';
     for (let i = 0; i < concerns.length; i++) {
         const r = concerns[i];
-        const stripe = i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent';
+        const stripe = i % 2 === 0 ? 'var(--w-02)' : 'transparent';
         const status = r.laborPct > 40 ? '<span style="color:#ff6b6b;font-weight:700">CRITICAL</span>' : '<span style="color:#f0a500;font-weight:700">WARNING</span>';
-        html += `<tr style="background:${stripe};border-bottom:1px solid rgba(255,255,255,0.04)">
+        html += `<tr style="background:${stripe};border-bottom:1px solid var(--w-04)">
             <td style="padding:7px 10px;font-weight:600">${escapeHtml(r.location)}</td>
             <td style="padding:7px 10px;text-align:right;opacity:0.7">${_finFmt(r.totalRevenue)}</td>
             <td style="padding:7px 10px;text-align:right;color:${_finLaborColor(r.laborPct)};font-weight:700">${_finFmtPct(r.laborPct)}</td>
@@ -6093,7 +6081,7 @@ function paintReconQueue(data) {
     const pillColor = discrepancy > 0 ? '#ff6b6b' : r365Pending > 0 ? '#f0a500' : '#00b894';
     const pillText  = discrepancy > 0 ? 'discrepancies' : r365Pending > 0 ? 'pending' : 'all clear';
 
-    const kpi = (label, value, accent) => `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px;flex:1;min-width:120px">
+    const kpi = (label, value, accent) => `<div style="background:var(--w-04);border:1px solid var(--w-08);border-top:3px solid ${accent};border-radius:12px;padding:12px 14px;flex:1;min-width:120px">
         <div style="font-size:1.4rem;font-weight:800;color:${accent}">${value}</div>
         <div style="font-size:0.7rem;opacity:0.45;margin-top:3px">${label}</div>
     </div>`;
@@ -6102,8 +6090,8 @@ function paintReconQueue(data) {
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
             ${kpi('Match Rate (7d)', matchRate + '%', matchRate >= 95 ? '#00b894' : matchRate >= 85 ? '#f0a500' : '#ff6b6b')}
             ${kpi('Matched', matched, '#00b894')}
-            ${kpi('Discrepancies', discrepancy, discrepancy > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.1)')}
-            ${kpi('R365 Pending', r365Pending, r365Pending > 0 ? '#f0a500' : 'rgba(255,255,255,0.1)')}
+            ${kpi('Discrepancies', discrepancy, discrepancy > 0 ? '#ff6b6b' : 'var(--w-10)')}
+            ${kpi('R365 Pending', r365Pending, r365Pending > 0 ? '#f0a500' : 'var(--w-10)')}
         </div>
         <div style="font-size:0.78rem;opacity:0.6">
             <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${pillColor};margin-right:6px;vertical-align:middle"></span>
@@ -6160,8 +6148,8 @@ function renderUberLedger() {
                     </p>
                     <div id="uber-banner" style="margin-bottom:10px"></div>
                     <div id="uber-summary" style="margin-bottom:14px"></div>
-                    <div id="uber-table-wrap" style="background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:0;overflow:hidden">
-                        <div id="uber-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:rgba(255,255,255,0.4);font-size:0.85rem">
+                    <div id="uber-table-wrap" style="background:var(--k-25);border:1px solid var(--w-07);border-radius:12px;padding:0;overflow:hidden">
+                        <div id="uber-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:var(--w-40);font-size:0.85rem">
                             Loading ledger…
                         </div>
                     </div>
@@ -6271,7 +6259,7 @@ function renderUberLedgerHeader(status, board) {
                  ondragleave="onUberDragLeave(event)"
                  ondrop="onUberDrop(event)"
                  onclick="document.getElementById('uber-csv-file').click()"
-                 style="border:2px dashed rgba(255,255,255,0.18);border-radius:12px;padding:34px 24px;text-align:center;cursor:pointer;margin-bottom:12px;transition:background 0.15s, border-color 0.15s">
+                 style="border:2px dashed var(--w-18);border-radius:12px;padding:34px 24px;text-align:center;cursor:pointer;margin-bottom:12px;transition:background 0.15s, border-color 0.15s">
               <div style="font-size:1.8rem;margin-bottom:8px">📂</div>
               <div style="font-size:0.94rem;font-weight:700;margin-bottom:4px">Drop a UEM payout export to populate the ledger</div>
               <div style="font-size:0.76rem;opacity:0.55">Payments → Payouts → Statements → Download in Uber Eats Manager. CSV up to 15 MB.</div>
@@ -6292,7 +6280,7 @@ function renderUberLedgerHeader(status, board) {
                ondragleave="onUberDragLeave(event)"
                ondrop="onUberDrop(event)"
                onclick="document.getElementById('uber-csv-file').click()"
-               style="flex:1;min-width:240px;border:1.5px dashed rgba(255,255,255,0.15);border-radius:10px;padding:10px 14px;cursor:pointer;display:flex;align-items:center;gap:10px;transition:background 0.15s, border-color 0.15s">
+               style="flex:1;min-width:240px;border:1.5px dashed var(--w-15);border-radius:10px;padding:10px 14px;cursor:pointer;display:flex;align-items:center;gap:10px;transition:background 0.15s, border-color 0.15s">
             <span style="font-size:1.05rem">📂</span>
             <span style="font-size:0.82rem;font-weight:600">Drop another UEM export</span>
             <span style="font-size:0.72rem;opacity:0.5">— or click to choose a file</span>
@@ -6305,7 +6293,7 @@ function renderUberLedgerHeader(status, board) {
                 style="padding:6px 12px;border-radius:10px;background:rgba(127,169,255,0.14);color:#7fa9ff;font-size:0.74rem;font-weight:600">● R365 · server creds</span>
           <button onclick="rescanR365Bds()"
                   title="Force a fresh scan of R365 for existing Bank Deposits. Used to refresh the cache that disables the Approve button when a BD already exists (R-UBER-7)."
-                  style="padding:6px 12px;border-radius:10px;background:rgba(255,255,255,0.06);color:rgba(255,255,255,0.85);font-size:0.74rem;font-weight:600;border:1px solid rgba(255,255,255,0.12);cursor:pointer;font-family:inherit">↻ Re-scan R365</button>
+                  style="padding:6px 12px;border-radius:10px;background:var(--w-06);color:var(--w-85);font-size:0.74rem;font-weight:600;border:1px solid var(--w-12);cursor:pointer;font-family:inherit">↻ Re-scan R365</button>
         </div>
         <div id="uber-csv-status" style="font-size:0.82rem;min-height:18px;margin-bottom:6px"></div>`;
 }
@@ -6428,18 +6416,18 @@ function renderUberSetupCsv(opts = {}) {
                ondragover="onUberDragOver(event)"
                ondragleave="onUberDragLeave(event)"
                ondrop="onUberDrop(event)"
-               style="border:2px dashed rgba(255,255,255,0.18);border-radius:12px;padding:36px 24px;text-align:center;transition:background 0.15s, border-color 0.15s;cursor:pointer"
+               style="border:2px dashed var(--w-18);border-radius:12px;padding:36px 24px;text-align:center;transition:background 0.15s, border-color 0.15s;cursor:pointer"
                onclick="document.getElementById('uber-csv-file').click()">
             <div style="font-size:2rem;margin-bottom:8px">📂</div>
             <div style="font-size:0.92rem;font-weight:600;margin-bottom:4px">Drop CSV here or click to choose</div>
-            <div style="font-size:0.74rem;opacity:0.5">Typical file: <code style="background:rgba(255,255,255,0.06);padding:1px 5px;border-radius:3px">[UUID]-united_states.csv</code>, up to ~10 MB</div>
+            <div style="font-size:0.74rem;opacity:0.5">Typical file: <code style="background:var(--w-06);padding:1px 5px;border-radius:3px">[UUID]-united_states.csv</code>, up to ~10 MB</div>
             <input type="file" id="uber-csv-file" accept=".csv,text/csv" style="display:none"
                    onchange="onUberFilePicked(event)" />
           </div>
 
           <div id="uber-csv-status" style="margin-top:18px;font-size:0.84rem;min-height:22px"></div>
 
-          <div style="margin-top:24px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.06);font-size:0.72rem;opacity:0.45;line-height:1.55">
+          <div style="margin-top:24px;padding-top:14px;border-top:1px solid var(--w-06);font-size:0.72rem;opacity:0.45;line-height:1.55">
             ${opts.envFallbackNote ? 'Note: an environment-variable storage state is configured but the dashboard could not read it. A CSV upload will populate the ledger directly.<br><br>' : ''}
             Power users: an <a href="#" onclick="renderUberSetupExtension();return false;" style="color:#7fa9ff">extension-based cookie capture</a> + a <a href="#" onclick="renderUberSetupCredentials();return false;" style="color:#7fa9ff">password fallback</a> still exist.
           </div>
@@ -6455,7 +6443,7 @@ function onUberDragOver(ev) {
 function onUberDragLeave(ev) {
     ev.preventDefault();
     const zone = document.getElementById('uber-dropzone');
-    if (zone) { zone.style.background = ''; zone.style.borderColor = 'rgba(255,255,255,0.18)'; }
+    if (zone) { zone.style.background = ''; zone.style.borderColor = 'var(--w-18)'; }
 }
 function onUberDrop(ev) {
     ev.preventDefault();
@@ -6482,7 +6470,7 @@ function onUberFilePicked(ev) {
 // never sees "nothing happens" again. `kind` ∈ info | success | warn | error.
 function showUberUploadStatus(kind, html) {
     const palette = {
-        info:    { color: 'rgba(255,255,255,0.85)', bg: 'rgba(255,255,255,0.06)', border: 'rgba(255,255,255,0.18)' },
+        info:    { color: 'var(--w-85)', bg: 'var(--w-06)', border: 'var(--w-18)' },
         success: { color: '#00b894',                bg: 'rgba(0,184,148,0.10)',   border: 'rgba(0,184,148,0.50)' },
         warn:    { color: '#f0a500',                bg: 'rgba(240,165,0,0.10)',   border: 'rgba(240,165,0,0.50)' },
         error:   { color: '#ff6b6b',                bg: 'rgba(255,107,107,0.10)', border: 'rgba(255,107,107,0.50)' },
@@ -6498,7 +6486,7 @@ function showUberUploadStatus(kind, html) {
     if (!toast) {
         toast = document.createElement('div');
         toast.id = 'uber-csv-toast';
-        toast.style.cssText = 'position:fixed;top:16px;right:16px;max-width:520px;padding:12px 16px;border-radius:8px;font-size:0.85rem;line-height:1.45;z-index:10000;box-shadow:0 6px 28px rgba(0,0,0,0.35);';
+        toast.style.cssText = 'position:fixed;top:16px;right:16px;max-width:520px;padding:12px 16px;border-radius:8px;font-size:0.85rem;line-height:1.45;z-index:10000;box-shadow:0 6px 28px var(--k-35);';
         document.body.appendChild(toast);
     }
     toast.style.background    = palette.bg;
@@ -6630,8 +6618,8 @@ async function renderUberSetupExtension(opts = {}) {
           <div style="margin-bottom:20px">
             <div style="font-size:0.76rem;font-weight:700;opacity:0.5;margin-bottom:6px">STEP 1 · INSTALL (one time)</div>
             <ol style="font-size:0.88rem;line-height:1.7;margin:0;padding-left:22px;opacity:0.88">
-              <li>Open <code style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px">chrome://extensions</code> in Chrome, toggle <b>Developer mode</b> on (top-right).</li>
-              <li>Click <b>Load unpacked</b>, pick the <code style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px">extension/cao-uber-bridge/</code> folder.</li>
+              <li>Open <code style="background:var(--w-07);padding:1px 6px;border-radius:4px">chrome://extensions</code> in Chrome, toggle <b>Developer mode</b> on (top-right).</li>
+              <li>Click <b>Load unpacked</b>, pick the <code style="background:var(--w-07);padding:1px 6px;border-radius:4px">extension/cao-uber-bridge/</code> folder.</li>
               <li>The 🥡 icon will appear in your Chrome toolbar.</li>
             </ol>
           </div>
@@ -6646,7 +6634,7 @@ async function renderUberSetupExtension(opts = {}) {
             </ol>
           </div>
 
-          <div style="margin-top:24px;padding:12px 14px;background:rgba(0,184,148,0.06);border:1px solid rgba(0,184,148,0.15);border-radius:8px;font-size:0.78rem;line-height:1.5;color:rgba(255,255,255,0.78)">
+          <div style="margin-top:24px;padding:12px 14px;background:rgba(0,184,148,0.06);border:1px solid rgba(0,184,148,0.15);border-radius:8px;font-size:0.78rem;line-height:1.5;color:var(--w-78)">
             <strong style="color:#00b894">Zero config.</strong> The extension reads your current Restaurant sign-in
             from this browser automatically. No URLs to paste, no tokens to manage.
           </div>
@@ -6669,11 +6657,11 @@ function renderUberSetupCredentials({ envFallbackNote = false, errorMessage = nu
           <form id="uber-login-form" onsubmit="submitUberCredentials(event);return false;">
             <label style="display:block;font-size:0.78rem;opacity:0.65;margin-bottom:4px">Email</label>
             <input type="email" id="uber-login-email" autocomplete="username" required
-                   style="width:100%;padding:10px 12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:0.9rem;margin-bottom:14px" />
+                   style="width:100%;padding:10px 12px;background:var(--w-06);border:1px solid var(--w-12);border-radius:8px;color:#f1f5f9;font-size:0.9rem;margin-bottom:14px" />
 
             <label style="display:block;font-size:0.78rem;opacity:0.65;margin-bottom:4px">Password</label>
             <input type="password" id="uber-login-password" autocomplete="current-password" required
-                   style="width:100%;padding:10px 12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:0.9rem;margin-bottom:18px" />
+                   style="width:100%;padding:10px 12px;background:var(--w-06);border:1px solid var(--w-12);border-radius:8px;color:#f1f5f9;font-size:0.9rem;margin-bottom:18px" />
 
             ${errorMessage ? `<div style="margin-bottom:14px;padding:10px 14px;background:rgba(255,107,107,0.10);border:1px solid rgba(255,107,107,0.25);border-radius:8px;color:#ff6b6b;font-size:0.82rem">${escapeHtml(errorMessage)}</div>` : ''}
 
@@ -6685,7 +6673,7 @@ function renderUberSetupCredentials({ envFallbackNote = false, errorMessage = nu
 
           <div id="uber-login-status" style="margin-top:16px;font-size:0.82rem;min-height:18px;opacity:0.75"></div>
 
-          <div style="margin-top:22px;padding-top:18px;border-top:1px solid rgba(255,255,255,0.06);font-size:0.72rem;opacity:0.55">
+          <div style="margin-top:22px;padding-top:18px;border-top:1px solid var(--w-06);font-size:0.72rem;opacity:0.55">
             Uber may ask for a verification code or a CAPTCHA — we'll show it here when it does.
             Credentials are sent to the server over the existing Restaurant session; the server logs in to UEM
             on your behalf and stores the resulting session cookies in Mongo.
@@ -6706,7 +6694,7 @@ function renderUberSetupTwoFactor(snap) {
           <form onsubmit="submitUberLoginCode(event);return false;">
             <input type="text" id="uber-login-code" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code"
                    placeholder="123456" required
-                   style="width:100%;padding:14px 16px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:1.4rem;font-variant-numeric:tabular-nums;text-align:center;letter-spacing:0.5em;margin-bottom:18px" />
+                   style="width:100%;padding:14px 16px;background:var(--w-06);border:1px solid var(--w-12);border-radius:8px;color:#f1f5f9;font-size:1.4rem;font-variant-numeric:tabular-nums;text-align:center;letter-spacing:0.5em;margin-bottom:18px" />
 
             <button type="submit"
                     style="width:100%;background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:11px 22px;font-size:0.9rem;font-weight:800;cursor:pointer">
@@ -6740,7 +6728,7 @@ function renderUberSetupCaptcha(snap) {
 
           <form onsubmit="submitUberLoginCode(event);return false;">
             <input type="text" id="uber-login-code" placeholder="Type what you see" autocomplete="off" required
-                   style="width:100%;padding:12px 14px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:8px;color:#f1f5f9;font-size:1rem;margin-bottom:18px" />
+                   style="width:100%;padding:12px 14px;background:var(--w-06);border:1px solid var(--w-12);border-radius:8px;color:#f1f5f9;font-size:1rem;margin-bottom:18px" />
 
             <button type="submit"
                     style="width:100%;background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:11px 22px;font-size:0.9rem;font-weight:800;cursor:pointer">
@@ -7008,18 +6996,18 @@ function renderUberSummary(board) {
         expected:  (board.expected  || []).length,
     };
     const tile = (label, value, color) => `
-        <div style="flex:1;min-width:110px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 14px">
+        <div style="flex:1;min-width:110px;background:var(--w-04);border:1px solid var(--w-06);border-radius:10px;padding:10px 14px">
             <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.45;margin-bottom:4px">${label}</div>
             <div style="font-size:1.1rem;font-weight:800;font-variant-numeric:tabular-nums;color:${color}">${value}</div>
         </div>`;
     host.innerHTML = `
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-            ${tile('Ready',     counts.ready,     counts.ready     > 0 ? '#7fa9ff' : 'rgba(255,255,255,0.4)')}
-            ${tile('Running',   counts.running,   counts.running   > 0 ? '#f0a500' : 'rgba(255,255,255,0.4)')}
-            ${tile('Escalated', counts.escalated, counts.escalated > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.4)')}
-            ${tile('Failed',    counts.failed,    counts.failed    > 0 ? '#ff6b6b' : 'rgba(255,255,255,0.4)')}
+            ${tile('Ready',     counts.ready,     counts.ready     > 0 ? '#7fa9ff' : 'var(--w-40)')}
+            ${tile('Running',   counts.running,   counts.running   > 0 ? '#f0a500' : 'var(--w-40)')}
+            ${tile('Escalated', counts.escalated, counts.escalated > 0 ? '#ff6b6b' : 'var(--w-40)')}
+            ${tile('Failed',    counts.failed,    counts.failed    > 0 ? '#ff6b6b' : 'var(--w-40)')}
             ${tile('Approved',  counts.approved,  '#00b894')}
-            ${tile('Expected',  counts.expected,  'rgba(255,255,255,0.5)')}
+            ${tile('Expected',  counts.expected,  'var(--w-50)')}
         </div>`;
 }
 
@@ -7048,7 +7036,7 @@ function renderUberTable(board) {
 
     if (all.length === 0) {
         host.innerHTML = `
-            <div style="padding:28px;color:rgba(255,255,255,0.5);font-size:0.85rem;text-align:center">
+            <div style="padding:28px;color:var(--w-50);font-size:0.85rem;text-align:center">
                 No reconciliation rows yet. Drop a UEM payout export above to populate the ledger.
             </div>`;
         return;
@@ -7084,7 +7072,7 @@ function renderUberTransactionCard(row) {
 
     return `
         <div data-uber-row-key="${escapeHtml(key)}"
-             style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:12px;padding:14px 18px">
+             style="background:var(--w-03);border:1px solid var(--w-07);border-radius:12px;padding:14px 18px">
             ${header}
             ${notes ? `<div style="margin-bottom:12px">${notes}</div>` : ''}
             ${body}
@@ -7098,15 +7086,15 @@ function uberStateBadge(state) {
         approved:  ['rgba(0,184,148,0.18)',   '#00b894'],
         escalated: ['rgba(255,107,107,0.20)', '#ff6b6b'],
         failed:    ['rgba(255,107,107,0.20)', '#ff6b6b'],
-        expected:  ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.55)'],
+        expected:  ['var(--w-06)', 'var(--w-55)'],
     };
-    const [bg, fg] = colorMap[state] || ['rgba(255,255,255,0.06)', 'rgba(255,255,255,0.6)'];
+    const [bg, fg] = colorMap[state] || ['var(--w-06)', 'var(--w-60)'];
     return `<span style="display:inline-block;padding:3px 10px;border-radius:10px;font-size:0.7rem;font-weight:700;background:${bg};color:${fg};text-transform:uppercase;letter-spacing:0.05em">${state}</span>`;
 }
 
 function uberCardNotes(row) {
     const parts = [];
-    if (row.lastReasonCode) parts.push(`<code style="background:rgba(255,255,255,0.06);padding:1px 6px;border-radius:4px;font-size:0.72rem">${escapeHtml(row.lastReasonCode)}</code>`);
+    if (row.lastReasonCode) parts.push(`<code style="background:var(--w-06);padding:1px 6px;border-radius:4px;font-size:0.72rem">${escapeHtml(row.lastReasonCode)}</code>`);
     if (row.lastReason)     parts.push(`<span style="font-size:0.78rem;opacity:0.65">${escapeHtml(String(row.lastReason).slice(0, 240))}</span>`);
     if (row.operatorNote)   parts.push(`<span style="font-size:0.78rem;opacity:0.6;font-style:italic">operator note: "${escapeHtml(row.operatorNote.slice(0, 240))}"</span>`);
     return parts.length > 0
@@ -7136,7 +7124,7 @@ function uberCardActions(row, pending, key) {
     const existingApproved = row.existingBdInR365 && row.existingBdInR365.status === 'Approved';
     const previewBtn = btn(hasPreview ? '↻ Refresh' : '🔍 Compute preview',
         `previewUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
-        'rgba(255,255,255,0.08)', 'rgba(255,255,255,0.85)',
+        'var(--w-08)', 'var(--w-85)',
         { disabled: pending, title: hasPreview ? 'Re-run the preview against current UEM/R365 data' : 'Fetch UEM + R365 and compute the proposed line-items' });
 
     const approveBtn = btn('Approve & post', `approveUberRow('${encodeURIComponent(row.locationCode)}','${row.payPeriodStart}')`,
@@ -7209,7 +7197,7 @@ function uberCardBody(row, pending) {
     if (!row.previewedAt) {
         return `
             ${r365Banner}
-            <div style="padding:18px;background:rgba(0,0,0,0.18);border:1px dashed rgba(255,255,255,0.08);border-radius:8px;text-align:center">
+            <div style="padding:18px;background:var(--k-18);border:1px dashed var(--w-08);border-radius:8px;text-align:center">
                 <div style="font-size:0.82rem;opacity:0.55;margin-bottom:4px">No preview yet</div>
                 <div style="font-size:0.74rem;opacity:0.45">Click <strong>Compute preview</strong> to fetch the proposed Bank Deposit from UEM + R365. Read-only — no R365 mutation.</div>
             </div>`;
@@ -7221,7 +7209,7 @@ function uberCardBody(row, pending) {
             ${r365Banner}
             <div style="padding:14px 18px;background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.18);border-radius:8px">
                 <div style="font-size:0.78rem;font-weight:700;color:#ff6b6b;margin-bottom:6px">Preview ${escapeHtml(row.previewOutcome || 'refused')}</div>
-                ${row.previewReasonCode ? `<div style="font-size:0.74rem;margin-bottom:4px"><code style="background:rgba(0,0,0,0.2);padding:1px 6px;border-radius:4px">${escapeHtml(row.previewReasonCode)}</code></div>` : ''}
+                ${row.previewReasonCode ? `<div style="font-size:0.74rem;margin-bottom:4px"><code style="background:var(--k-20);padding:1px 6px;border-radius:4px">${escapeHtml(row.previewReasonCode)}</code></div>` : ''}
                 ${row.previewReason ? `<div style="font-size:0.78rem;opacity:0.7">${escapeHtml(row.previewReason)}</div>` : ''}
                 <div style="font-size:0.72rem;opacity:0.45;margin-top:8px">Previewed ${formatRelativeTime(row.previewedAt)}.</div>
             </div>`;
@@ -7252,7 +7240,7 @@ function uberCardBody(row, pending) {
         ${r365Banner}
         <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,auto);gap:18px">
           <!-- LEFT: the proposed Bank Deposit's line items -->
-          <div style="background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.05);border-radius:8px;padding:14px 18px">
+          <div style="background:var(--k-18);border:1px solid var(--w-05);border-radius:8px;padding:14px 18px">
             <div style="font-size:0.72rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:8px">Proposed Bank Deposit</div>
             <table style="width:100%;border-collapse:collapse">
               <tbody>
@@ -7260,7 +7248,7 @@ function uberCardBody(row, pending) {
                 ${adjustmentRows}
               </tbody>
               <tfoot>
-                <tr style="border-top:1px solid rgba(255,255,255,0.10)">
+                <tr style="border-top:1px solid var(--w-10)">
                   <td style="padding:8px 14px 0 0;font-size:0.85rem;font-weight:700">Deposit Total</td>
                   <td style="padding:8px 0 0 0;text-align:right;font-variant-numeric:tabular-nums;font-weight:800;font-size:0.92rem;color:${tiesToCent ? '#00b894' : '#f0a500'}">${fmt$(depositTotal)}</td>
                 </tr>
@@ -7270,7 +7258,7 @@ function uberCardBody(row, pending) {
 
           <!-- RIGHT: the Uber target + tie-check + metadata -->
           <div style="display:flex;flex-direction:column;gap:8px;min-width:180px">
-            <div style="background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.05);border-radius:8px;padding:10px 14px">
+            <div style="background:var(--k-18);border:1px solid var(--w-05);border-radius:8px;padding:10px 14px">
               <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:0.08em;opacity:0.5;margin-bottom:4px">Uber Total Payout</div>
               <div style="font-size:1.05rem;font-weight:800;font-variant-numeric:tabular-nums">${fmt$(uberTarget)}</div>
               <div style="font-size:0.7rem;opacity:0.55;margin-top:2px">target · settle ${escapeHtml(settlement || '?')}</div>

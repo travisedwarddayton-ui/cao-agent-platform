@@ -658,10 +658,11 @@ body {
 
 /* Phase 2 LOBs — dimmed */
 .lob-phase2 .agent-item {
-    opacity: 0.45;
+    opacity: 0.9;   /* near-full so white intensity matches active rows; the
+                       PHASE 2 badge marks them as not-yet-built */
 }
 .lob-phase2 .agent-item:hover {
-    opacity: 0.7;
+    opacity: 1;
 }
 .lob-phase2 .agent-item.active {
     opacity: 1;
@@ -1734,3 +1735,110 @@ body {
    the plumbing. Covers both live-streamed and restored/cached bubbles. */
 .msg-stream-status,
 .msg-tool-trail { display: none !important; }
+
+/* Theme toggle lives INSIDE the dashboard topbar, right side, left of the
+   account name (on the login page it stays the floating .theme-toggle). */
+.teams-topbar .theme-toggle {
+    position: static; top: auto; right: auto; margin-left: auto;
+    width: 30px; height: 30px; border-radius: 8px;
+    font-size: 15px; box-shadow: none; background: var(--w-08);
+}
+.teams-topbar .theme-toggle:hover { transform: none; background: var(--w-12); }
+.teams-topbar .topbar-account { margin-left: 0; }
+
+/* Light mode: elements whose background flips to light need dark text.
+   (Their base rules hardcode `color: white`, invisible on a light surface.) */
+:root[data-theme="light"] .teams-topbar { color: var(--text); }
+:root[data-theme="light"] .input,
+:root[data-theme="light"] .chat-compose input,
+:root[data-theme="light"] .email-reply-textarea,
+:root[data-theme="light"] textarea { color: var(--text-light); }
+:root[data-theme="light"] .chat-agent-name { color: var(--text-light); }
+:root[data-theme="light"] .teams-logo {
+    background: none; -webkit-text-fill-color: initial; color: var(--text-light);
+}
+:root[data-theme="light"] .teams-user { color: var(--text-muted); }
+:root[data-theme="light"] .md-h2 { color: var(--text-light); }
+
+/* Charts render white text/gridlines (set in app.js), so in light mode give the
+   container a crisp DARK card instead of the translucent-black-on-light grey —
+   labels stay readable and the series colors pop. */
+:root[data-theme="light"] .chart-container {
+    background: #0f172a;
+    border-color: rgba(15, 23, 42, 0.18);
+}
+:root[data-theme="light"] .conversation-restore-sep span {
+    background: rgba(15, 23, 42, 0.06);
+    color: var(--text-muted);
+}
+/* subtle white cards for message/panel surfaces instead of grey tints */
+:root[data-theme="light"] .msg-body p:not(.msg-user .msg-body p) {
+    color: var(--text);
+}
+
+/* Light mode: the secondary-text band mapped too pale (agent descriptions,
+   section headers, message senders were ~48% grey). Darken those tokens so all
+   text reads as solid dark, consistent with the names. Placeholders use the
+   lighter w-25/w-30 and are intentionally left subtle. */
+:root[data-theme="light"] {
+    --text-muted: #3b4658;
+    --w-40: rgba(15, 23, 42, 0.74);
+    --w-45: rgba(15, 23, 42, 0.77);
+    --w-50: rgba(15, 23, 42, 0.80);
+    --w-55: rgba(15, 23, 42, 0.83);
+    --w-60: rgba(15, 23, 42, 0.86);
+    --w-65: rgba(15, 23, 42, 0.88);
+    --w-70: rgba(15, 23, 42, 0.90);
+    --w-80: rgba(15, 23, 42, 0.93);
+    --w-85: rgba(15, 23, 42, 0.95);
+}
+
+
+:root {  /* app.js inline-color tokens (dark defaults) */
+    --w-18: rgba(255, 255, 255, 0.18);
+    --w-78: rgba(255, 255, 255, 0.78);
+    --w-90: rgba(255, 255, 255, 0.9);
+    --k-15: rgba(0, 0, 0, 0.15);
+    --k-18: rgba(0, 0, 0, 0.18);
+    --k-20: rgba(0, 0, 0, 0.2);
+    --k-25: rgba(0, 0, 0, 0.25);
+    --k-35: rgba(0, 0, 0, 0.35);
+    --k-60: rgba(0, 0, 0, 0.6);
+}
+
+:root[data-theme="light"] {  /* app.js token light mappings */
+    --w-02: rgba(15, 23, 42, 0.02);
+    --w-03: rgba(15, 23, 42, 0.03);
+    --w-04: rgba(15, 23, 42, 0.04);
+    --w-05: rgba(15, 23, 42, 0.05);
+    --w-06: rgba(15, 23, 42, 0.06);
+    --w-07: rgba(15, 23, 42, 0.07);
+    --w-08: rgba(15, 23, 42, 0.08);
+    --w-09: rgba(15, 23, 42, 0.09);
+    --w-10: rgba(15, 23, 42, 0.1);
+    --w-12: rgba(15, 23, 42, 0.12);
+    --w-14: rgba(15, 23, 42, 0.14);
+    --w-15: rgba(15, 23, 42, 0.15);
+    --w-18: rgba(15, 23, 42, 0.18);
+    --w-20: rgba(15, 23, 42, 0.2);
+    --w-25: rgba(15, 23, 42, 0.25);
+    --w-30: rgba(15, 23, 42, 0.6);
+    --w-35: rgba(15, 23, 42, 0.65);
+    --w-40: rgba(15, 23, 42, 0.7);
+    --w-45: rgba(15, 23, 42, 0.75);
+    --w-50: rgba(15, 23, 42, 0.8);
+    --w-55: rgba(15, 23, 42, 0.85);
+    --w-60: rgba(15, 23, 42, 0.9);
+    --w-65: rgba(15, 23, 42, 0.95);
+    --w-70: rgba(15, 23, 42, 0.95);
+    --w-78: rgba(15, 23, 42, 0.95);
+    --w-80: rgba(15, 23, 42, 0.95);
+    --w-85: rgba(15, 23, 42, 0.95);
+    --w-90: rgba(15, 23, 42, 0.95);
+    --k-15: rgba(255, 255, 255, 0.68);
+    --k-18: rgba(255, 255, 255, 0.72);
+    --k-20: rgba(255, 255, 255, 0.74);
+    --k-25: rgba(255, 255, 255, 0.8);
+    --k-35: rgba(255, 255, 255, 0.9);
+    --k-60: rgba(0, 0, 0, 0.6);
+}
