@@ -14,13 +14,13 @@ import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { upsertUser, upsertEmailAccount } from './db/mongo.js';
 
-// Combined scopes: profile + Gmail access in one consent screen
+// LOGIN uses only NON-SENSITIVE scopes (email + profile) so sign-in needs no
+// Google app-verification and never trips the restricted-scope "Something went
+// wrong" screen. Gmail access (restricted: readonly/modify/send) is requested
+// SEPARATELY when a user explicitly connects an inbox — see src/email/oauth.ts.
 const LOGIN_SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
-  'https://www.googleapis.com/auth/gmail.readonly',
-  'https://www.googleapis.com/auth/gmail.modify',
-  'https://www.googleapis.com/auth/gmail.send',
 ];
 
 export interface UserSession {
