@@ -118,12 +118,13 @@ def normalize(display: str = ":99") -> NormalizeResult:
     w, h = _geometry(display, wid)
     maximized = False
     if (w, h) != (TARGET_W, TARGET_H):
+        ow, oh = w, h   # capture the pre-resize size before it's overwritten
         _xdo(display, ["windowmove", wid, "0", "0"])
         _xdo(display, ["windowsize", wid, str(TARGET_W), str(TARGET_H)])
         _xdo(display, ["sleep", "1"])
         w, h = _geometry(display, wid)
         maximized = (w, h) == (TARGET_W, TARGET_H)
-        log.info("normalize_window: resized to %dx%d (was %dx%d)", w, h, w, h)
+        log.info("normalize_window: resized to %dx%d (was %dx%d)", w, h, ow, oh)
 
     banner_dismissed = False
     target = _banner_dismiss_target(display)

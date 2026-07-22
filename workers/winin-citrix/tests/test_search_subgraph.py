@@ -386,3 +386,36 @@ def test_home_phone_retry_clears_mobile_first():
     i_home = page.clicks.index(FORM["Home phone"])
     assert i_clear < i_home, "must clear the mobile field before typing home"
     assert "Delete" in page.presses
+
+
+# ─── Resolution gate: determine AND refuse (added 2026-07-22) ────────────────
+
+def test_normalize_layout_fails_closed_on_wrong_resolution(monkeypatch):
+    """Search feeds the money gate, so a non-census window must refuse rather
+    than read the customer name from the wrong pixels (2026-07-22)."""
+    from winin_worker import normalize_window as NW
+    monkeypatch.setattr(NW, "normalize", lambda *a, **k: NW.NormalizeResult(
+        ok=False, maximized=False, banner_dismissed=False,
+        width=931, height=1053, reason="window is 931x1053, expected 1920x1080"))
+    out = S.normalize_layout({})   # no reader/locate_form_fn → real-display path
+    assert out.get("error")
+    assert "census resolution" in out["error"]
+    assert out.get("window_normalized") is False
+
+
+def test_normalize_layout_passes_at_census_resolution(monkeypatch):
+    from winin_worker import normalize_window as NW
+    monkeypatch.setattr(NW, "normalize", lambda *a, **k: NW.NormalizeResult(
+        ok=True, maximized=True, banner_dismissed=False,
+        width=1920, height=1080, reason=""))
+    out = S.normalize_layout({})
+    assert not out.get("error")
+    assert out.get("window_normalized") is True
+
+
+def test_normalize_layout_skips_for_injected_test_state():
+    """When a reader/locate_form_fn is injected (unit-test path) there is no real
+    display to size, so normalization is skipped without erroring."""
+    out = S.normalize_layout({"reader": object()})
+    assert not out.get("error")
+    assert "window_normalized" not in out

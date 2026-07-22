@@ -47,6 +47,11 @@ services:
       - "3100:3100"
     volumes:
       - tokens_data:/app/tokens
+      # Read-only view of the engineered winin monitor verdict (latest.json), so
+      # the dashboard can surface real IWCS connection health. The reconnect
+      # go-ahead flows the other way via tokens_data (shared with the host
+      # winin-reconnect.path unit); the app never gets docker access.
+      - /var/lib/winin-worker/monitor:/monitor:ro
     env_file:
       - .env
     environment:

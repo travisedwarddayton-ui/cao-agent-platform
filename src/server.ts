@@ -125,7 +125,7 @@ app.use(session({
 }));
 // Build hash changes on every deploy — forces browsers to reload JS/CSS
 const BUILD_HASH = Date.now().toString(36);
-import { readFileSync } from 'fs';
+import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'fs';
 
 // dashboard.html route MUST come before express.static so the route handler wins
 app.get('/dashboard.html', (_req, res) => {
@@ -1984,6 +1984,56 @@ app.post('/api/winin/ledger/sync', async (req, res) => {
     console.error('[/api/winin/ledger/sync] Error:', err.message);
     res.status(502).json({ error: err.message });
   }
+});
+
+// ─── IWCS connection: status (from the engineered monitor) + human reconnect ───
+// The winin access chain is a compose stack (winin-vpn sidecar + winin-worker).
+// The monitor cron writes /monitor/latest.json (mounted read-only). Reconnect is
+// a HUMAN, ONE-attempt decision: we drop a go-ahead flag on the shared tokens
+// volume and a host systemd .path unit runs the single engineered
+// `docker compose up -d winin-vpn winin-worker`. The public app never holds
+// docker access; it can only READ health and REQUEST a reconnect.
+const WININ_IPC_DIR = '/app/tokens/winin';
+const WININ_MONITOR_LATEST = '/monitor/latest.json';
+
+function readWininConnection(): any {
+  let monitor: any = null, reconnect: any = null;
+  try { if (existsSync(WININ_MONITOR_LATEST)) monitor = JSON.parse(readFileSync(WININ_MONITOR_LATEST, 'utf-8')); } catch { /* monitor not mounted / not written yet */ }
+  try { const p = `${WININ_IPC_DIR}/reconnect.result`; if (existsSync(p)) reconnect = JSON.parse(readFileSync(p, 'utf-8')); } catch { /* no reconnect yet */ }
+  return {
+    overall: monitor?.overall ?? 'UNKNOWN',
+    action: monitor?.action ?? 'The connection monitor has not reported yet.',
+    tunnel_up: !!(monitor && monitor.tunnel_up),
+    app_running: monitor?.app_running ?? null,
+    vpn_container_running: monitor?.vpn_container_running ?? null,
+    budget_remaining_s: monitor?.tunnel_budget_remaining_s ?? null,
+    ts: monitor?.ts ?? null,
+    reconnect_requested: existsSync(`${WININ_IPC_DIR}/reconnect.request`),
+    reconnect,
+  };
+}
+
+function requestWininReconnect(source: string): void {
+  try { mkdirSync(WININ_IPC_DIR, { recursive: true }); } catch { /* exists */ }
+  // The host systemd .path unit fires the instant this file appears; the handler
+  // performs exactly ONE engineered attempt and consumes the flag.
+  writeFileSync(`${WININ_IPC_DIR}/reconnect.request`,
+    JSON.stringify({ at: Math.floor(Date.now() / 1000), source }));
+}
+
+app.get('/api/winin/connection/status', (_req, res) => {
+  res.json(readWininConnection());
+});
+
+let _wininReconnectAt = 0;
+app.post('/api/winin/connection/reconnect', (_req, res) => {
+  // Debounce so a double-click can never queue back-to-back attempts against the
+  // FortiGate (the single-attempt rule). One request, one attempt.
+  const now = Date.now();
+  if (now - _wininReconnectAt < 30_000) { res.json({ started: false, reason: 'a reconnect was just requested — give it a moment' }); return; }
+  _wininReconnectAt = now;
+  requestWininReconnect('operator');
+  res.json({ started: true });
 });
 
 // GET /api/winin/deposits/:id — single proposal
@@ -4392,4 +4442,22 @@ app.listen(PORT, () => {
   import('./reconciliation/uem-login.js')
     .then(({ preflightUberLiveDriverEnv }) => preflightUberLiveDriverEnv())
     .catch((err) => console.warn(`[uber preflight] check skipped: ${String(err)}`));
+
+  // App-alive trigger: IFF the app is up, the IWCS connection is created. On
+  // boot, if the monitor shows the tunnel down (and no reconnect already
+  // pending), request ONE engineered reconnect. Maintenance = the monitor +
+  // the operator re-prompt on failure; nothing here loops or auto-retries.
+  setTimeout(() => {
+    try {
+      const c = readWininConnection();
+      if (!c.tunnel_up && !c.reconnect_requested) {
+        requestWininReconnect('app-startup');
+        console.log('[winin] app-alive: IWCS connection is down at startup — requested ONE reconnect (host winin-reconnect.path will run it)');
+      } else {
+        console.log(`[winin] app-alive: connection ${c.tunnel_up ? 'up' : 'reconnect already pending'} — no action`);
+      }
+    } catch (err) {
+      console.warn('[winin] app-alive connection check skipped:', String(err));
+    }
+  }, 15_000);
 });

@@ -636,9 +636,20 @@ def normalize_layout(state: DepositState) -> DepositState:
         nr = normalize(os.environ.get("WININ_DISPLAY", ":99"))
         state["window_normalized"] = nr.ok
         if not nr.ok:
-            log.warning("deposit.normalize_layout: window not normalized (%s)", nr.reason)
+            # FAIL CLOSED. Every coord/region is calibrated on the census layout;
+            # an un-normalizable window means every click/read below is aimed at
+            # the wrong pixels. Refuse rather than post against a mis-calibrated
+            # screen — this exact geometry miss auto-rejected 19 real deposits on
+            # 2026-07-21. A determined-wrong resolution is a hard stop, not a warning.
+            state["error"] = (
+                f"deposit.normalize_layout: window not at census resolution "
+                f"({nr.reason}) — refusing (coords would miss)")
+            log.error(state["error"])
     except Exception as err:  # pragma: no cover
-        log.warning("deposit.normalize_layout: skipped (%s)", err)
+        # Could not even DETERMINE the resolution → cannot trust any coordinate.
+        state["window_normalized"] = False
+        state["error"] = f"deposit.normalize_layout: resolution check failed ({err}) — refusing"
+        log.error(state["error"])
     return state
 
 

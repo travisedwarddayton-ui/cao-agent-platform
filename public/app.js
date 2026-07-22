@@ -3436,6 +3436,7 @@ function renderWininLedger() {
                         Approve to queue the IWCS deposit; the worker completes it via Citrix and records
                         the transaction. Mismatches (phone not found, name doesn't match) cannot be approved.
                     </p>
+                    <div id="winin-conn-banner" style="margin-bottom:14px"></div>
                     <div id="winin-summary" style="margin-bottom:14px"></div>
                     <div id="winin-table-wrap" style="background:var(--k-25);border:1px solid var(--w-07);border-radius:12px;padding:0;overflow:hidden">
                         <div id="winin-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:var(--w-40);font-size:0.85rem">
@@ -3463,9 +3464,54 @@ function renderWininLedger() {
     }, 4000);
 }
 
+// ─── IWCS connection banner — real health from the engineered monitor ────────
+// Reads /api/winin/connection/status (the monitor's latest.json). When the
+// tunnel is down it NOTIFIES and PROMPTS; the button fires ONE engineered
+// reconnect (host winin-reconnect.path → docker compose up -d winin-vpn). Never
+// auto-reconnects — that's the FortiGate single-attempt / lockout rule.
+async function pollWininConnection() {
+    const el = document.getElementById('winin-conn-banner');
+    if (!el) return;
+    let c;
+    try { c = await (await fetch('/api/winin/connection/status')).json(); }
+    catch { return; }
+    const up = c.tunnel_up === true;
+    const pending = c.reconnect_requested === true || (c.reconnect && c.reconnect.state === 'running');
+    if (up) {
+        const mins = c.budget_remaining_s != null ? Math.round(c.budget_remaining_s / 60) : null;
+        el.innerHTML = `<div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;
+            background:rgba(0,184,148,0.10);border:1px solid rgba(0,184,148,0.35);font-size:0.82rem;color:var(--text)">
+            <span style="width:8px;height:8px;border-radius:50%;background:#00b894"></span>
+            <b style="color:#0a8f6f">IWCS connected</b>
+            ${mins != null ? `<span style="opacity:0.7">&middot; session budget ~${mins} min</span>` : ''}</div>`;
+        return;
+    }
+    const action = c.action || 'IWCS connection is down.';
+    el.innerHTML = `<div style="padding:10px 12px;border-radius:8px;
+        background:rgba(240,165,0,0.10);border:1px solid rgba(240,165,0,0.45);font-size:0.82rem;color:var(--text)">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+            <span style="width:8px;height:8px;border-radius:50%;background:#f0a500"></span>
+            <b style="color:#b57d00">IWCS connection down</b></div>
+        <div style="opacity:0.85;margin-bottom:8px">${escapeHtml(action)}</div>
+        ${pending
+            ? `<div style="font-weight:700;color:#b57d00">&#8635; Reconnecting&hellip; (one attempt in progress)</div>`
+            : `<button onclick="reconnectWinin()" style="padding:6px 14px;border:none;border-radius:6px;background:#f0a500;color:#241a05;font-weight:800;cursor:pointer;font-family:inherit;font-size:0.78rem">Reconnect IWCS</button>
+               <span style="opacity:0.6;margin-left:8px">One attempt, on your go-ahead.</span>`}
+    </div>`;
+}
+
+async function reconnectWinin() {
+    if (!confirm('Reconnect IWCS?\n\nThis fires ONE engineered connection attempt (VPN → Citrix → login). '
+        + 'It will not retry on its own — if it fails you will be prompted again.')) return;
+    try { await fetch('/api/winin/connection/reconnect', { method: 'POST' }); }
+    catch (e) { const el = document.getElementById('winin-conn-banner'); if (el) el.insertAdjacentHTML('beforeend', `<div style="color:#c0392b;font-size:0.78rem;margin-top:6px">Reconnect request failed: ${escapeHtml(String(e))}</div>`); }
+    pollWininConnection();
+}
+
 async function loadWininLedger() {
     const agentId = 'sportsbook-finance';
     if (currentAgent !== agentId) return;
+    pollWininConnection();   // refresh the connection banner on every ledger tick
 
     try {
         // Before loading the ledger we check whether a deposit inbox is
@@ -4121,7 +4167,7 @@ function renderWininRow(d) {
             const trailing = tied
                 ? ' <span style="color:#00b894;font-weight:700" title="Projected matches IWCS-confirmed actual">≡ tied</span>'
                 : ` <span style="color:#ff6b6b;font-weight:700" title="Drift: projected ${formatMoney(projected)}">≠ DRIFT</span>`;
-            return `<div style="font-size:0.7rem;color:#cbd5e1;margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:${tied ? '#00b894' : '#ff6b6b'}">${formatMoney(after)}</span>${trailing}</div>`;
+            return `<div style="font-size:0.7rem;color:var(--text-light);margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:${tied ? '#00b894' : '#ff6b6b'}">${formatMoney(after)}</span>${trailing}</div>`;
         }
 
         // Failed: surface the after-balance if IWCS reported one even
@@ -4129,7 +4175,7 @@ function renderWininRow(d) {
         // diagnose without leaving the row.
         if (d.status === 'failed' && execution && execution.balanceAfter != null) {
             const after = Number(execution.balanceAfter);
-            return `<div style="font-size:0.7rem;color:#cbd5e1;margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:#ff6b6b">${formatMoney(after)}</span> <span style="color:#ff6b6b;font-weight:700">✗ failed</span></div>`;
+            return `<div style="font-size:0.7rem;color:var(--text-light);margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:#ff6b6b">${formatMoney(after)}</span> <span style="color:#ff6b6b;font-weight:700">✗ failed</span></div>`;
         }
 
         // Pending / approved / rejected: show the live projection. For
@@ -4137,26 +4183,26 @@ function renderWininRow(d) {
         const emailAmt = Number((email && email.amount) || 0);
         const projectedAmt = (d.status === 'pending') ? emailAmt : (d.approvedAmount != null ? Number(d.approvedAmount) : emailAmt);
         const after = before + projectedAmt;
-        return `<div style="font-size:0.7rem;color:#cbd5e1;margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:#00b894">${formatMoney(after)}</span> <span style="opacity:0.45">projected</span></div>`;
+        return `<div style="font-size:0.7rem;color:var(--text-light);margin-top:3px;font-variant-numeric:tabular-nums" id="winin-bal-${id}" data-balance-before="${before}">${formatMoney(before)} → <span style="font-weight:700;color:#00b894">${formatMoney(after)}</span> <span style="opacity:0.45">projected</span></div>`;
     })();
 
     const nameCell =
         !wallet.customer
             ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#ff6b6b;margin-top:2px">⚠ phone not in IWCS</div>
-               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
+               <div style="font-size:0.7rem;color:var(--text-muted);font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
                ${balLineFor}`
         : matchOverall === 'match'
             ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#00b894;margin-top:2px">✓ matches IWCS${
                    email.customerName.toLowerCase() !== wallet.customer.toLowerCase()
                        ? ` (${escapeHtml(wallet.customer)})` : ''}</div>
-               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
+               <div style="font-size:0.7rem;color:var(--text-muted);font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
                ${balLineFor}`
         /* mismatch with a found customer */
             : `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#ff6b6b;margin-top:2px">⚠ IWCS: ${escapeHtml(wallet.customer)}</div>
-               <div style="font-size:0.7rem;opacity:0.5;font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
+               <div style="font-size:0.7rem;color:var(--text-muted);font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
                ${balLineFor}`;
 
     const valueCell = `
@@ -4185,14 +4231,14 @@ function renderWininRow(d) {
                        data-email-amount="${emailAmount}"
                        ${canApprove ? '' : 'disabled'}
                        oninput="onWininAmountChange('${encodeURIComponent(id)}')"
-                       style="width:110px;padding:5px 8px;background:var(--w-06);border:1px solid var(--w-12);border-radius:6px;color:#f1f5f9;font-weight:600;font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums;font-size:13px${canApprove ? '' : ';opacity:0.4'}">
-                <div id="${amountId}-hint" class="name-sub" style="margin-top:4px;opacity:0.55">deposit amount</div>`;
+                       style="width:110px;padding:5px 8px;background:var(--w-06);border:1px solid var(--w-12);border-radius:6px;color:var(--text-light);font-weight:600;font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums;font-size:13px${canApprove ? '' : ';opacity:0.4'}">
+                <div id="${amountId}-hint" class="name-sub" style="margin-top:4px;color:var(--text-muted)">deposit amount</div>`;
         }
         const shown = approvedAmount !== null ? approvedAmount : emailAmount;
         const override = approvedAmount !== null && Math.abs(approvedAmount - emailAmount) > 0.001;
         return `
             <div style="font-weight:600;font-variant-numeric:tabular-nums">${formatMoney(shown)}</div>
-            <div class="name-sub" style="margin-top:2px;opacity:0.55">
+            <div class="name-sub" style="margin-top:2px;color:var(--text-muted)">
               ${override ? `<span style="color:#f0a500">overrode email ($${emailAmount.toFixed(2)})</span>` : 'deposit amount'}
             </div>`;
     })();
@@ -4246,13 +4292,13 @@ function renderWininRow(d) {
                        value="${escapeHtml(defaultNote)}"
                        data-default-note="${escapeHtml(defaultNote)}"
                        ${canApprove ? '' : 'disabled'}
-                       style="width:210px;padding:5px 8px;background:var(--w-06);border:1px solid var(--w-12);border-radius:6px;color:#f1f5f9;font-family:ui-monospace,monospace;font-size:11.5px${canApprove ? '' : ';opacity:0.4'}">
-                <div class="name-sub" style="margin-top:4px;opacity:0.55">IWCS deposit note</div>`;
+                       style="width:210px;padding:5px 8px;background:var(--w-06);border:1px solid var(--w-12);border-radius:6px;color:var(--text-light);font-family:ui-monospace,monospace;font-size:11.5px${canApprove ? '' : ';opacity:0.4'}">
+                <div class="name-sub" style="margin-top:4px;color:var(--text-muted)">IWCS deposit note</div>`;
         }
         const shown = storedNote || defaultNote;
         return `
-            <div class="name-sub" style="font-family:ui-monospace,monospace;color:#cbd5e1;font-size:11px;max-width:210px;white-space:normal;word-break:break-word">${escapeHtml(shown)}</div>
-            <div class="name-sub" style="margin-top:2px;opacity:0.55">${storedNote ? 'captured' : 'default'}</div>`;
+            <div class="name-sub" style="font-family:ui-monospace,monospace;color:var(--text-light);font-size:11px;max-width:210px;white-space:normal;word-break:break-word">${escapeHtml(shown)}</div>
+            <div class="name-sub" style="margin-top:2px;color:var(--text-muted)">${storedNote ? 'captured' : 'default'}</div>`;
     })();
 
     // Email column: show the sender's address as the primary identifier,
@@ -4261,9 +4307,9 @@ function renderWininRow(d) {
     return `
         <tr style="background:${sc.bg};border-top:1px solid var(--w-05)">
             <td style="padding:12px 14px;vertical-align:top">
-                <div style="font-weight:600;color:#f1f5f9;word-break:break-word;max-width:200px">${escapeHtml(senderFrom)}</div>
-                <div style="font-size:0.7rem;opacity:0.5;margin-top:3px;font-family:ui-monospace,monospace">${escapeHtml(d.emailId || id)}</div>
-                <div style="font-size:0.7rem;opacity:0.5;margin-top:1px">${formatWininTimestamp(d.receivedAt)}</div>
+                <div style="font-weight:600;color:var(--text-light);word-break:break-word;max-width:200px">${escapeHtml(senderFrom)}</div>
+                <div style="font-size:0.7rem;color:var(--text-muted);margin-top:3px;font-family:ui-monospace,monospace">${escapeHtml(d.emailId || id)}</div>
+                <div style="font-size:0.7rem;color:var(--text-muted);margin-top:1px">${formatWininTimestamp(d.receivedAt)}</div>
             </td>
             <td style="padding:12px 14px;vertical-align:top">${nameCell}</td>
             <td style="padding:12px 14px;vertical-align:top">${valueCell}</td>

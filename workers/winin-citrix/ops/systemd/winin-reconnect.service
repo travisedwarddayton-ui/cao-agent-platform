@@ -1,0 +1,6 @@
+[Unit]
+Description=Winin engineered reconnect (ONE attempt) triggered by dashboard go-ahead flag
+[Service]
+Type=oneshot
+User=root
+ExecStart=/mnt/projects/dev/cao-agent-platform/workers/winin-citrix/ops/winin_reconnect.sh

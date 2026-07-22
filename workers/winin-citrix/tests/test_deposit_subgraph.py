@@ -489,3 +489,51 @@ def test_click_raise_marks_dispatched_and_fails_closed_not_silent():
     assert out.get("submitted") is not True
     assert "submit dispatch error" in out["error"]
     assert "money may have moved" in out["error"]
+
+
+# ─── Resolution gate: determine AND refuse (added 2026-07-22) ────────────────
+
+def test_normalize_layout_fails_closed_on_wrong_resolution(monkeypatch):
+    """A window that can't be forced to the census 1920x1080 must REFUSE. Every
+    coord/region is calibrated on that layout, and a reflowed window is exactly
+    what auto-rejected 19 real deposits (2026-07-21) — determined-wrong is a hard
+    stop, not a warning."""
+    from winin_worker import normalize_window as NW
+    monkeypatch.setattr(NW, "normalize", lambda *a, **k: NW.NormalizeResult(
+        ok=False, maximized=False, banner_dismissed=False,
+        width=931, height=1053, reason="window is 931x1053, expected 1920x1080"))
+    # A plain object is NOT the FakePage/Mock skip path, so normalize() runs.
+    out = deposit_subgraph.normalize_layout({"page": object()})
+    assert out.get("error"), "wrong resolution must set an error (fail closed)"
+    assert "census resolution" in out["error"]
+    assert out.get("window_normalized") is False
+
+
+def test_normalize_layout_passes_at_census_resolution(monkeypatch):
+    from winin_worker import normalize_window as NW
+    monkeypatch.setattr(NW, "normalize", lambda *a, **k: NW.NormalizeResult(
+        ok=True, maximized=True, banner_dismissed=False,
+        width=1920, height=1080, reason=""))
+    out = deposit_subgraph.normalize_layout({"page": object()})
+    assert not out.get("error")
+    assert out.get("window_normalized") is True
+
+
+def test_normalize_layout_refuses_when_resolution_undeterminable(monkeypatch):
+    """If we can't even DETERMINE the resolution (xdotool blows up), refuse —
+    a coordinate we can't trust must never drive a money click."""
+    from winin_worker import normalize_window as NW
+    def _boom(*a, **k):
+        raise RuntimeError("xdotool not found")
+    monkeypatch.setattr(NW, "normalize", _boom)
+    out = deposit_subgraph.normalize_layout({"page": object()})
+    assert out.get("error")
+    assert "refusing" in out["error"].lower()
+    assert out.get("window_normalized") is False
+
+
+def test_normalize_layout_skips_for_mock_page():
+    """Unit-test pages (Mock/FakePage) skip normalization — no real display."""
+    out = deposit_subgraph.normalize_layout({"page": MagicMock()})
+    assert not out.get("error")
+    assert "window_normalized" not in out

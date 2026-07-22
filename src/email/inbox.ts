@@ -193,7 +193,7 @@ export async function getInbox(
           .then(msgs => ({ account, msgs, authError: false, errMsg: '' }))
           .catch(err => {
             const errMsg: string = err?.message || String(err);
-            const authError = /invalid_grant|invalid_credentials|401|unauthorized|token.*expired|refresh.*failed/i.test(errMsg);
+            const authError = /invalid_grant|invalid_credentials|401|403|unauthorized|token.*expired|refresh.*failed|insufficient.*scope|insufficient authentication/i.test(errMsg);
             console.error(`[inbox] Failed to fetch ${account.id} (authError=${authError}):`, errMsg);
             return { account, msgs: [] as GmailMessage[], authError, errMsg };
           });

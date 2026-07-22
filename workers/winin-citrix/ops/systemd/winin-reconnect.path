@@ -1,0 +1,7 @@
+[Unit]
+Description=Watch for the winin reconnect go-ahead flag from the dashboard
+[Path]
+PathExists=/var/lib/docker/volumes/cao-agent-platform_tokens_data/_data/winin/reconnect.request
+Unit=winin-reconnect.service
+[Install]
+WantedBy=multi-user.target

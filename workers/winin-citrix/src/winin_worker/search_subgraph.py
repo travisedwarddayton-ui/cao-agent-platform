@@ -330,12 +330,22 @@ def normalize_layout(state: SearchState) -> SearchState:
         nr = normalize(os.environ.get("WININ_DISPLAY", ":99"))
         state["window_normalized"] = nr.ok
         if not nr.ok:
-            log.warning("search.normalize_layout: window not normalized (%s)", nr.reason)
+            # FAIL CLOSED. The search result gates money (the deposit graph trusts
+            # this identity read), so a mis-sized window that reflows the page must
+            # refuse, not proceed — a 931-wide window put the customer name where
+            # the region reader found nothing (2026-07-22).
+            state["error"] = (
+                f"search.normalize_layout: window not at census resolution "
+                f"({nr.reason}) — refusing (coords/regions would miss)")
+            log.error(state["error"])
         else:
             log.info("search.normalize_layout: window %dx%d, banner_dismissed=%s",
                      nr.width, nr.height, nr.banner_dismissed)
     except Exception as err:  # pragma: no cover
-        log.warning("search.normalize_layout: skipped (%s)", err)
+        # Could not even DETERMINE the resolution → the identity read is untrustworthy.
+        state["window_normalized"] = False
+        state["error"] = f"search.normalize_layout: resolution check failed ({err}) — refusing"
+        log.error(state["error"])
     return state
 
 

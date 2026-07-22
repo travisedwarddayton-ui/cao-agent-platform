@@ -61,7 +61,7 @@ async function refreshOne(acc: EmailAccountDoc): Promise<'ok' | 'reauth' | 'erro
     return 'ok';
   } catch (err: any) {
     const msg: string = err?.message || String(err);
-    const isAuth = /invalid_grant|invalid_credentials|401|unauthorized|token.*expired|refresh.*failed/i.test(msg);
+    const isAuth = /invalid_grant|invalid_credentials|401|403|unauthorized|token.*expired|refresh.*failed|insufficient.*scope|insufficient authentication/i.test(msg);
     if (isAuth) {
       await markAccountNeedsReauth(acc._id, msg);
       return 'reauth';
