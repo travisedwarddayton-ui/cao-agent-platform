@@ -33,6 +33,7 @@ vi.mock('../src/winin/store.js', () => ({
 
 vi.mock('../src/winin/customer-store.js', () => ({
   updateTransactionFields:      vi.fn().mockResolvedValue(null),
+  appendTransactionAudit:       vi.fn().mockResolvedValue(null),
   getCustomerByTransactionId:   vi.fn(),
   pluckTransaction: (customer: any, txId: string) =>
     customer?.transactions?.find((t: any) => t._id === txId) ?? null,
@@ -45,7 +46,7 @@ import {
 } from '../src/winin/reconcile-graph.js';
 import { listRecentDeposits } from '../src/winin/iwcs-driver.js';
 import { listProposals } from '../src/winin/store.js';
-import { updateTransactionFields, getCustomerByTransactionId } from '../src/winin/customer-store.js';
+import { updateTransactionFields, appendTransactionAudit, getCustomerByTransactionId } from '../src/winin/customer-store.js';
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
@@ -169,6 +170,7 @@ beforeEach(() => {
   vi.mocked(listRecentDeposits).mockReset();
   vi.mocked(listProposals).mockReset();
   vi.mocked(updateTransactionFields).mockReset().mockResolvedValue(null as any);
+  vi.mocked(appendTransactionAudit).mockReset().mockResolvedValue(null as any);
   vi.mocked(getCustomerByTransactionId).mockReset();
 });
 
@@ -240,8 +242,12 @@ describe('runReconcileGraph — hard match → executed with recoverySource=cron
   });
 });
 
-describe('runReconcileGraph — soft match → executed with recoverySource=carlos_manual', () => {
-  it('matches by (phone, amount, ±2hr) for a manual-posted deposit and flips proposal', async () => {
+describe('runReconcileGraph — soft match is HUMAN REVIEW, never auto-executed (2026-07-22)', () => {
+  // Money-safety: phone+amount+±2h is NOT a unique identity. For active betting
+  // accounts a same-amount stake/payout or a repeat deposit false-matches, and
+  // auto-flipping silently marked un-posted deposits executed (Adbiel/Luis/Brian).
+  // A soft match must be surfaced for human confirmation, not auto-reconciled.
+  it('does NOT flip a (phone,amount,±2hr) soft match to executed; records a needs-review audit', async () => {
     const proposal = proposalPending({
       _id:        'winin-msg-soft',
       receivedAt: t('2026-05-13T18:00:00Z'),
@@ -261,7 +267,7 @@ describe('runReconcileGraph — soft match → executed with recoverySource=carl
     });
     vi.mocked(listProposals)
       .mockResolvedValueOnce([proposal] as any)
-      .mockResolvedValueOnce([] as any);
+      .mockResolvedValueOnce([proposal] as any);   // still backlog — NOT reconciled
     vi.mocked(getCustomerByTransactionId).mockResolvedValue({
       _id: 'winin-cust-7875551234',
       transactions: [proposal],
@@ -269,10 +275,17 @@ describe('runReconcileGraph — soft match → executed with recoverySource=carl
 
     const r = await runReconcileGraph(30);
 
+    // The soft match is still FOUND (operator sees a candidate) …
     expect(r.matches).toHaveLength(1);
     expect(r.matches[0].matchType).toBe('soft');
-    expect(r.matches[0].recoverySource).toBe('carlos_manual');
-    expect((vi.mocked(updateTransactionFields).mock.calls[0][1] as any).execution.txId).toContain('RECON-carlos_manual');
+    // … but it is NEVER auto-flipped to executed.
+    expect(updateTransactionFields).not.toHaveBeenCalled();
+    // Instead, a non-status-changing review audit is recorded on the proposal.
+    expect(appendTransactionAudit).toHaveBeenCalledTimes(1);
+    const [txId, audit] = vi.mocked(appendTransactionAudit).mock.calls[0] as any;
+    expect(txId).toBe('winin-msg-soft');
+    expect(audit.reasonCode).toBe('soft_match_needs_review');
+    expect(audit.toStatus).toBe(audit.fromStatus);   // no status change
   });
 });
 

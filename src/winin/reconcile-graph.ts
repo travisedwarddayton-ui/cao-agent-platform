@@ -45,7 +45,7 @@ import { Annotation, StateGraph, START, END } from '@langchain/langgraph';
 import { listRecentDeposits, isAuthLatchTrippedSignature, isStorefrontAuthFailedSignature } from './iwcs-driver.js';
 import type { IwcsDepositRecord } from './iwcs-driver.js';
 import { listProposals } from './store.js';
-import { updateTransactionFields, getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
+import { updateTransactionFields, getCustomerByTransactionId, pluckTransaction, appendTransactionAudit } from './customer-store.js';
 import type { WininDepositDoc } from './store.js';
 import type { TransactionAudit } from './customer-store.js';
 import { extractIdempotencyKey } from './idempotency.js';
@@ -243,32 +243,52 @@ function matchAll(s: State): Partial<State> {
   return { matches };
 }
 
-async function writeReconciliations(s: State): Promise<Partial<State>> {
+export async function writeReconciliations(s: State): Promise<Partial<State>> {
   for (const m of s.matches ?? []) {
     // Re-read the current proposal to ensure status hasn't already
     // transitioned (Travis's autonomous flow might have executed it in
     // the window between pullLocalPending and writeReconciliations).
-    // Idempotent: if it's already 'executed', skip.
+    // Idempotent: if it's already terminal, skip.
     const customer = await getCustomerByTransactionId(m.proposalId);
     const tx = pluckTransaction(customer, m.proposalId);
     if (!tx || tx.status === 'executed' || tx.status === 'rejected' || tx.status === 'failed') {
       continue;
     }
 
+    // ── SOFT match must NEVER auto-flip to executed (2026-07-22) ──────────────
+    // phone + amount + ±2h is NOT a unique identity. For active betting accounts
+    // a same-amount stake/payout or a legit repeat deposit false-matches, and
+    // this node could even flip a `pending` row the safety gates deliberately
+    // held — silently marking un-posted deposits executed (proven: Adbiel/Luis/
+    // Brian). Only a HARD match (our unique idempotency key in the IWCS Note) is
+    // a genuine 1:1 identity and may auto-reconcile. A soft match is a
+    // HUMAN-REVIEW candidate only: record a non-status-changing audit note and
+    // leave the proposal in its gated state. A same-amount credit is never, by
+    // itself, proof this deposit was posted.
+    if (m.matchType !== 'hard') {
+      await appendTransactionAudit(m.proposalId, {
+        at:         new Date(),
+        by:         'system',
+        fromStatus: tx.status,
+        toStatus:   tx.status,
+        reasonCode: 'soft_match_needs_review',
+        note:       `possible existing IWCS credit (soft match: phone+amount+±2h) ` +
+                    `ledgerRef=${m.iwcsLedgerRef ?? 'unknown'} postedAt=${m.iwcsPostedAt} ` +
+                    `memo=${m.iwcsOperatorMemo ?? 'n/a'} — NOT auto-reconciled; a human must ` +
+                    `confirm whether this deposit was already credited before it is marked executed.`,
+      });
+      continue;
+    }
+
+    // ── HARD match — our unique key in the IWCS Note; safe to auto-reconcile ──
     const audit: TransactionAudit = {
       at:         new Date(),
       by:         'system',
       fromStatus: tx.status,
       toStatus:   'executed',
       reasonCode: 'reconciled_iwcs_truth',
-      note:       `${m.matchType}-matched to IWCS ledgerRef=${m.iwcsLedgerRef ?? 'unknown'} postedAt=${m.iwcsPostedAt} memo=${m.iwcsOperatorMemo ?? 'n/a'} recoverySource=${m.recoverySource}`,
+      note:       `hard-matched to IWCS ledgerRef=${m.iwcsLedgerRef ?? 'unknown'} postedAt=${m.iwcsPostedAt} memo=${m.iwcsOperatorMemo ?? 'n/a'} recoverySource=${m.recoverySource}`,
     };
-
-    // Synthetic execution receipt: we don't know IWCS balances (the
-    // reconcile list doesn't expose them), but we do know the deposit
-    // landed. Mark balances null and surface ledgerRef + a synthetic
-    // txId that names the recoverySource — that's what the dashboard
-    // uses to distinguish auto-posted from reconciled rows.
     await updateTransactionFields(m.proposalId, {
       status: 'executed',
       execution: {
