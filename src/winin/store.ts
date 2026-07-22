@@ -47,6 +47,11 @@ export interface WininExtractedFields {
   // The CUSTOMER's email address, parsed from the ATH body ("*Email:* ...").
   // Used as a fallback identity signal when the name is absent ("null null").
   customerEmail?:  string;
+  // The ATH PAYMENT timestamp (ISO), parsed from the body's "*Fecha:*". Precise
+  // to the second and identical across resends of the same payment, so
+  // (phone, amount, athTimestamp) is the resend-stable dedup identity — unlike
+  // the Gmail message-id. Undefined for pre-2026-07-22 rows / unparseable bodies.
+  athTimestamp?:   string;
   // D-005: deposit source label that feeds the canonical IWCS Reason
   // ("ATH Movil <date> <time> <nickname>"). The Python parser sets it
   // per branch — "ATH Movil" today, "Cash App" once that parser lands.

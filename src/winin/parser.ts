@@ -110,6 +110,44 @@ function extractCustomerEmail(body: string): string | undefined {
   return m ? m[1].toLowerCase() : undefined;
 }
 
+const ATH_MONTHS: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+/** Parse the ATH PAYMENT timestamp from the body ("*Fecha:* Jul/22/2026, 11:36:34 AM")
+ *  into an ISO instant.
+ *
+ *  Why this matters (2026-07-22): the ATH email carries NO confirmation/reference
+ *  number, but `Fecha` is precise to the second and is the PAYMENT's identity — a
+ *  resend of the same payment carries the SAME Fecha, whereas the Gmail message-id
+ *  changes. So `(phone, amount, athTimestamp)` is the resend-stable dedup key; the
+ *  message-id is NOT (proven: derives a new idempotency key per resend → the double-
+ *  credit the design claims to prevent). ATH renders Fecha in Puerto Rico local time
+ *  (AST, UTC-4, no DST). Returns undefined when absent/unparseable (caller falls back
+ *  to the message-id, preserving today's behavior). */
+function extractAthTimestamp(body: string): string | undefined {
+  const m = (body ?? '').match(
+    /Fecha\*?\s*:?\s*\*?\s*([A-Za-z]{3})\/(\d{1,2})\/(\d{4}),?\s+(\d{1,2}):(\d{2}):(\d{2})\s*([AP]M)/i,
+  );
+  if (!m) return undefined;
+  const mon = ATH_MONTHS[m[1].toLowerCase()];
+  if (!mon) return undefined;
+  const day = Number(m[2]);
+  const year = Number(m[3]);
+  let hour = Number(m[4]);
+  const min = Number(m[5]);
+  const sec = Number(m[6]);
+  const ampm = m[7].toUpperCase();
+  if (ampm === 'PM' && hour !== 12) hour += 12;
+  if (ampm === 'AM' && hour === 12) hour = 0;
+  if (hour > 23 || min > 59 || sec > 59 || day < 1 || day > 31) return undefined;
+  const p2 = (n: number) => String(n).padStart(2, '0');
+  // PR is AST (UTC-4) year-round — encode the offset so the instant is exact.
+  const d = new Date(`${year}-${p2(mon)}-${p2(day)}T${p2(hour)}:${p2(min)}:${p2(sec)}-04:00`);
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
 function parseAthMovil(input: ParserInput): ParseResult {
   // Try deposit (Spanish OR English) first — the common case (~21/25 in the
   // 2026-05-13 sample).
@@ -128,6 +166,9 @@ function parseAthMovil(input: ParserInput): ParseResult {
       return { ok: false, reason: 'amount_unparseable', detail: `amount string "${rawAmount}" → ${amount}` };
     }
     const customerEmail = extractCustomerEmail(input.body);
+    // The ATH payment timestamp — the resend-stable payment identity (see
+    // extractAthTimestamp). Undefined falls back downstream to the message-id.
+    const athTimestamp = extractAthTimestamp(input.body);
     // Canonical IWCS reason: "ATH Movil M/D/YYYY h:MM AM/PM Devo".
     const defaultReason = buildDefaultReason('ATH Movil', input.receivedAt);
     return {
@@ -144,6 +185,7 @@ function parseAthMovil(input: ParserInput): ParseResult {
         source:         'ATH Movil',  // literal label the IWCS Reason expects
         defaultReason,
         ...(customerEmail ? { customerEmail } : {}),
+        ...(athTimestamp ? { athTimestamp } : {}),
       },
     };
   }
