@@ -51,7 +51,7 @@ import type { CustomerBalanceHistoryReceipt } from './iwcs-driver.js';
 import { recordExecution } from './store.js';
 import { getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
 import { retryWithBackoff } from './retry.js';
-import { namesMatch } from './name-match.js';
+import { identityConfirmed, hasUsableName } from './name-match.js';
 import type {
   DepositCandidate,
   DepositGraphInput,
@@ -614,7 +614,7 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
   // The operator-confirmed nickname/variant escape hatch (operatorOverrides
   // .nameVariant) remains for the rare case the tolerant matcher still can't
   // reconcile two legitimate variants of the same person.
-  if (!namesMatch(s.candidate.customer_name, wallet.customer)) {
+  if (!identityConfirmed(s.candidate.customer_name, wallet.customer, s.candidate.customer_email)) {
     if (s.candidate.operatorOverrides?.nameVariant) {
       console.warn(
         `[deposit-graph/verify_customer] name_variant override honored for ` +
@@ -623,13 +623,24 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
         `operator confirmed same person via proposal audit log.`,
       );
       // fall through to the rest of verify_customer
+    } else if (!hasUsableName(s.candidate.customer_name)) {
+      // The ATH email carried no name (sender has none) and the email address
+      // didn't corroborate — but a human explicitly approved this pending row.
+      // Post on the identity gate that DID hold: phone-exact + single-match +
+      // operator approval. (No-name rows are held as 'pending', never auto-run.)
+      console.warn(
+        `[deposit-graph/verify_customer] no-name deposit posted on phone-exact + ` +
+        `operator approval for tx ${s.candidate.transaction_ref}: ` +
+        `phone=${s.candidate.customer_phone} IWCS="${wallet.customer}".`,
+      );
+      // fall through to the rest of verify_customer
     } else {
       return {
         iwcsCustomer: wallet,
         balanceBefore: wallet.balance,
         outcome:    'failed',
         reasonCode: 'name_mismatch',
-        reason:     `First name in email "${s.candidate.customer_name}" does not match IWCS record "${wallet.customer}". Refusing to credit — operator must verify identity.`,
+        reason:     `First name in email "${s.candidate.customer_name}" does not match IWCS record "${wallet.customer}" (email address did not corroborate either). Refusing to credit — operator must verify identity.`,
       };
     }
   }

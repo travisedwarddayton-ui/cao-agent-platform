@@ -171,3 +171,38 @@ export function namesMatch(a: string, b: string): boolean {
   if ([...smaller].every(t => larger.has(t))) return true; // subset (extra middle name)
   return firstNamesMatch(a, b);
 }
+
+/** Is there a usable name to match on? ATH renders a sender with no display
+ *  name as the literal "null null", which is an ABSENT name, not a wrong one. */
+export function hasUsableName(name: string): boolean {
+  const folded = foldName(name);
+  return folded.split(' ').some(t => t && t !== 'null');
+}
+
+/** Letters of an email's local-part: alamop64@gmail.com -> "alamop". */
+export function emailLocalLetters(email: string): string {
+  const local = (email ?? '').split('@')[0] ?? '';
+  return local.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z]/g, '');
+}
+
+/** Fallback confirmation: does the sender's email local-part contain a
+ *  substantial (>=4-letter) token of the IWCS name? People routinely put their
+ *  real name in their email (alamop64 -> "alamo"). Weak on its own, but layered
+ *  on phone-exact + single-match it's a sound secondary confirmation — and a
+ *  wrong person's email won't contain the right customer's name. */
+export function emailLocalMatchesName(email: string, iwcsName: string): boolean {
+  const local = emailLocalLetters(email);
+  if (local.length < 4) return false;
+  return foldName(iwcsName).split(' ').filter(t => t.length >= 4).some(t => local.includes(t));
+}
+
+/** Canonical identity confirmation for the deposit gate. Phone-exact +
+ *  single-match is the identity; this confirms the NAME by the tolerant
+ *  first-name matcher OR, when the email carries no usable name, by the
+ *  sender's email local-part. Returns false for a genuinely different name
+ *  that the email also doesn't corroborate (wrong-person guard). */
+export function identityConfirmed(emailName: string, iwcsName: string, senderEmail?: string): boolean {
+  if (hasUsableName(emailName) && namesMatch(emailName, iwcsName)) return true;
+  if (senderEmail && emailLocalMatchesName(senderEmail, iwcsName)) return true;
+  return false;
+}

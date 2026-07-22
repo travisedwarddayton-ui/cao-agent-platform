@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { namesMatch, firstNamesMatch, foldName } from '../src/winin/name-match.js';
+import {
+  namesMatch, firstNamesMatch, foldName,
+  identityConfirmed, emailLocalMatchesName, hasUsableName,
+} from '../src/winin/name-match.js';
 
 describe('winin name matcher — tolerant first-name policy', () => {
   it('exact match passes', () => {
@@ -46,5 +49,33 @@ describe('winin name matcher — tolerant first-name policy', () => {
 
   it('foldName strips accents and punctuation', () => {
     expect(foldName('José Ángel Núñez-Díaz')).toBe('jose angel nunez diaz');
+  });
+});
+
+describe('identity confirmation — email-address fallback for no-name deposits', () => {
+  it('hasUsableName treats "null null" (ATH no-name) as absent', () => {
+    expect(hasUsableName('null null')).toBe(false);
+    expect(hasUsableName('')).toBe(false);
+    expect(hasUsableName('Pedro Alamo')).toBe(true);
+  });
+
+  it('emailLocalMatchesName finds the name in the sender address', () => {
+    expect(emailLocalMatchesName('alamop64@gmail.com', 'Pedro Alamo')).toBe(true);   // "alamo"
+    expect(emailLocalMatchesName('pedroa@gmail.com', 'Pedro Alamo')).toBe(true);      // "pedro"
+    expect(emailLocalMatchesName('xyz123@gmail.com', 'Pedro Alamo')).toBe(false);
+    expect(emailLocalMatchesName('', 'Pedro Alamo')).toBe(false);
+  });
+
+  it('identityConfirmed: null-name deposit is confirmed by the email address', () => {
+    expect(identityConfirmed('null null', 'Pedro Alamo', 'alamop64@gmail.com')).toBe(true);
+  });
+
+  it('identityConfirmed: tolerant name still confirms without needing email', () => {
+    expect(identityConfirmed('Antonio Rigual', 'Antonio Rigu')).toBe(true);
+  });
+
+  it('identityConfirmed: wrong person is NOT rescued by an unrelated email', () => {
+    expect(identityConfirmed('Franklin Mejia', 'Maria Garcia', 'franklin99@gmail.com')).toBe(false);
+    expect(identityConfirmed('null null', 'Maria Garcia', 'franklin99@gmail.com')).toBe(false);
   });
 });

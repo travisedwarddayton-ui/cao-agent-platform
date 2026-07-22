@@ -154,9 +154,9 @@ export function mapDocToCandidate(doc: WininDepositDoc): DepositCandidate {
   if (!doc.extracted.phone) {
     throw new DepositMappingError(`proposal ${doc._id} has empty extracted.phone — cannot deposit without a phone`);
   }
-  if (!doc.extracted.customerName) {
-    throw new DepositMappingError(`proposal ${doc._id} has empty extracted.customerName — cannot deposit without a name to match`);
-  }
+  // An empty name is now VALID: ATH sends no display name for some senders
+  // ("null null"). The verify_customer gate handles it — phone-exact +
+  // single-match + email-address corroboration, or explicit operator approval.
 
   const received_at =
     doc.receivedAt instanceof Date ? doc.receivedAt : new Date(doc.receivedAt);
@@ -175,10 +175,10 @@ export function mapDocToCandidate(doc: WininDepositDoc): DepositCandidate {
   return {
     customer_name:   doc.extracted.customerName,
     customer_phone:  doc.extracted.phone,
-    // We don't store a separate customer_email — emailFrom is the
-    // closest stable identifier. The graph uses customer_email only
-    // for diagnostics today, never for routing decisions.
-    customer_email:  doc.emailFrom,
+    // The CUSTOMER's email (parsed from the ATH body) is the fallback identity
+    // signal for the name gate when the display name is absent; fall back to
+    // the sender header for diagnostics when the body had none.
+    customer_email:  doc.extracted.customerEmail ?? doc.emailFrom,
     source:          route.source,
     amount_cents,
     // (source, transaction_ref) is the audit-row idempotency key in

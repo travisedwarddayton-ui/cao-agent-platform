@@ -486,3 +486,21 @@ describe('computeMatch — verified flag gates the reject branch', () => {
     expect(m.overall).toBe('match');
   });
 });
+
+describe('computeMatch — no-name (ATH null) uses email fallback / holds for review', () => {
+  const base = { phone: '7879670491', amount: 5, promoCode: null, isFirstDeposit: false, rawMessage: '' };
+  const wallet = { phone: '7879670491', customer: 'Pedro Alamo', balance: 5, lookedUpAt: new Date(), verified: true };
+
+  it('email address confirms identity → match', () => {
+    const m = computeMatch({ ...base, customerName: '', customerEmail: 'alamop64@gmail.com' } as any, { ...wallet } as any);
+    expect(m.overall).toBe('match');
+  });
+  it('no name and email does NOT confirm → unverified (held, not rejected)', () => {
+    const m = computeMatch({ ...base, customerName: '', customerEmail: 'xyz123@gmail.com' } as any, { ...wallet } as any);
+    expect(m.overall).toBe('unverified');
+  });
+  it('genuinely different name still rejects', () => {
+    const m = computeMatch({ ...base, customerName: 'Maria Garcia', customerEmail: 'maria@gmail.com' } as any, { ...wallet } as any);
+    expect(m.overall).toBe('mismatch');
+  });
+});

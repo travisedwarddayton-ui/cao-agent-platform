@@ -133,11 +133,13 @@ describe('mapDocToCandidate', () => {
     })).toThrow(/phone/);
   });
 
-  it('throws DepositMappingError when customerName is empty', () => {
-    expect(() => mapDocToCandidate({
+  it('allows an empty customerName (ATH no-name senders) — the verify gate handles it', () => {
+    const c = mapDocToCandidate({
       ...validDoc,
       extracted: { ...validDoc.extracted, customerName: '' },
-    })).toThrow(/customerName/);
+    });
+    expect(c.customer_name).toBe('');
+    expect(c.customer_phone).toBe(validDoc.extracted.phone);
   });
 
   it('rounds cents half-up to defeat float drift', () => {

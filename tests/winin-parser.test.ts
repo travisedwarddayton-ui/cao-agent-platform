@@ -201,3 +201,20 @@ describe('buildDefaultReason — Carlos\'s IWCS Reason format', () => {
     expect(r).toBe('ATH Movil 4/22/2026 11:45 PM NightOps');
   });
 });
+
+describe('parseDepositEmail — ATH no-name sender ("null null")', () => {
+  it('treats "null null" as an empty name and parses the customer email from the body', () => {
+    const r = parseDepositEmail({
+      source:     'ATH-Móvil',
+      subject:    'null null-(787) 967-0491 te pagó $5.00',
+      body:       '¡Hola!\r\n*Cantidad:* $5.00\r\n*Desde:* null null-(787) 967-0491\r\n*Email:* alamop64@gmail.com\r\n',
+      receivedAt: '2026-07-21T20:30:07-04:00',
+    } as any);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.extracted.customerName).toBe('');            // absent, not "null null"
+    expect(r.extracted.phone).toBe('7879670491');
+    expect(r.extracted.amount).toBe(5.00);
+    expect(r.extracted.customerEmail).toBe('alamop64@gmail.com');
+  });
+});

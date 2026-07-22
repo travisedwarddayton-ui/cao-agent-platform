@@ -24,7 +24,7 @@ import {
 } from './customer-store.js';
 import type { WininTransaction } from './customer-store.js';
 import type { DepositSource } from './types.js';
-import { namesMatch } from './name-match.js';
+import { namesMatch, identityConfirmed, hasUsableName } from './name-match.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -44,6 +44,9 @@ export interface WininExtractedFields {
   promoCode:       string | null;
   isFirstDeposit:  boolean;
   rawMessage:      string;   // body of the email, preserved for audit
+  // The CUSTOMER's email address, parsed from the ATH body ("*Email:* ...").
+  // Used as a fallback identity signal when the name is absent ("null null").
+  customerEmail?:  string;
   // D-005: deposit source label that feeds the canonical IWCS Reason
   // ("ATH Movil <date> <time> <nickname>"). The Python parser sets it
   // per branch — "ATH Movil" today, "Cash App" once that parser lands.
@@ -238,15 +241,33 @@ export function computeMatch(extracted: WininExtractedFields, wallet: WininWalle
   if (!wallet.customer) {
     return { overall: 'mismatch', nameMatch: false, phoneFound: false, notes: 'phone not found in IWCS' };
   }
-  const ok = namesMatch(extracted.customerName, wallet.customer);
-  if (ok) {
-    return { overall: 'match', nameMatch: true, phoneFound: true, notes: null };
+  // Phone found (single match) = identity. Confirm the NAME via the tolerant
+  // matcher OR the sender-email fallback. A missing name ("null null") the email
+  // can't corroborate is UNVERIFIED (held for review), never an auto-reject.
+  const confirmed = identityConfirmed(extracted.customerName, wallet.customer, extracted.customerEmail);
+  if (confirmed) {
+    const direct = hasUsableName(extracted.customerName) && namesMatch(extracted.customerName, wallet.customer);
+    return {
+      overall:    'match',
+      nameMatch:  direct,
+      phoneFound: true,
+      notes:      direct ? null
+        : `identity confirmed via email address (${extracted.customerEmail ?? '?'}) — email carried no matching name`,
+    };
+  }
+  if (!hasUsableName(extracted.customerName)) {
+    return {
+      overall:    'unverified',
+      nameMatch:  false,
+      phoneFound: true,
+      notes:      `no name in the ATH email and the email address did not confirm — held for review, NOT rejected (phone matches ${wallet.customer})`,
+    };
   }
   return {
-    overall: 'mismatch',
-    nameMatch: false,
+    overall:    'mismatch',
+    nameMatch:  false,
     phoneFound: true,
-    notes: `name mismatch: email says "${extracted.customerName}" but IWCS says "${wallet.customer}"`,
+    notes:      `name mismatch: email says "${extracted.customerName}" but IWCS says "${wallet.customer}"`,
   };
 }
 

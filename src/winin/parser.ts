@@ -103,21 +103,31 @@ export interface ParserInput {
 const ATHMOVIL_DEPOSIT_SUBJECT = /^(.+?)\s*-\s*\(?(\d{3})\)?\s*(\d{3})-(\d{4})\s+(te\s+pag[óo]|paid\s+you)\s+\$([\d,]+\.\d{2})/i;
 const ATHMOVIL_REFUND_SUBJECT  = /^You\s+refunded\s+\$([\d,]+\.\d{2})\s+to\s+(.+?)\s*$/i;
 
+/** Pull the CUSTOMER's email from the ATH body ("*Email:* alamop64@gmail.com").
+ *  A fallback identity signal used when the display name is absent. */
+function extractCustomerEmail(body: string): string | undefined {
+  const m = (body ?? '').match(/Email\*?\s*:?\s*\*?\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/i);
+  return m ? m[1].toLowerCase() : undefined;
+}
+
 function parseAthMovil(input: ParserInput): ParseResult {
   // Try deposit (Spanish OR English) first — the common case (~21/25 in the
   // 2026-05-13 sample).
   const dep = input.subject.match(ATHMOVIL_DEPOSIT_SUBJECT);
   if (dep) {
     const [, rawName, area, prefix, line, /* verb */, rawAmount] = dep;
-    const customerName = rawName.trim().replace(/\s+/g, ' ');
-    if (!customerName) {
-      return { ok: false, reason: 'name_missing', detail: 'name capture empty after trim' };
-    }
+    // ATH renders a sender with no display name as the literal "null null".
+    // Treat that as ABSENT (empty) — the phone (and the customer email below)
+    // are the identity; downstream holds it for review rather than rejecting
+    // it as a name mismatch.
+    const trimmedName = rawName.trim().replace(/\s+/g, ' ');
+    const customerName = /^(?:null\s+)*null$/i.test(trimmedName) ? '' : trimmedName;
     const phone = `${area}${prefix}${line}`;
     const amount = Number(rawAmount.replace(/,/g, ''));
     if (!Number.isFinite(amount) || amount <= 0) {
       return { ok: false, reason: 'amount_unparseable', detail: `amount string "${rawAmount}" → ${amount}` };
     }
+    const customerEmail = extractCustomerEmail(input.body);
     // Canonical IWCS reason: "ATH Movil M/D/YYYY h:MM AM/PM Devo".
     const defaultReason = buildDefaultReason('ATH Movil', input.receivedAt);
     return {
@@ -133,6 +143,7 @@ function parseAthMovil(input: ParserInput): ParseResult {
         rawMessage:     input.body,
         source:         'ATH Movil',  // literal label the IWCS Reason expects
         defaultReason,
+        ...(customerEmail ? { customerEmail } : {}),
       },
     };
   }
