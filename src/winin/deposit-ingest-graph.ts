@@ -360,6 +360,14 @@ async function submitProposalNode(s: State): Promise<Partial<State>> {
               phone:    parsed.extracted.phone,
               customer: s.walletLookup!.customer,
               balance:  s.walletLookup!.balance,
+              // The sidecar returns HTTP 200 with customer=null AND a
+              // complianceBlock when its search graph fail-closed (session not
+              // warm, uncalibrated region, ambiguous result set). That is NOT
+              // evidence the phone is absent from IWCS, so it must not reach
+              // computeMatch's reject branch. A customer that WAS read and is
+              // merely compliance-blocked keeps customer non-null and stays
+              // conclusive.
+              verified: !(s.walletLookup!.customer === null && s.walletLookup!.complianceBlock),
             },
           }),
           { label: `submit_proposal write (autonomous) ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },

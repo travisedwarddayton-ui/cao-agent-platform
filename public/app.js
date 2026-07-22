@@ -141,6 +141,12 @@ const AGENTS = {
         greeting: null,            // renderWininLedger handles the initial view
         autoBrief: null,
     },
+    'sportsbook-ledger': {
+        name: 'Ledger',
+        icon: '\uD83D\uDCD2',
+        hint: 'Sportsbook \u00b7 IWCS ledger mirror & reconciliation',
+        greeting: null,
+    },
     'sportsbook-compliance': {
         name: 'Compliance',
         icon: '\u2696',
@@ -271,6 +277,11 @@ let userPicture = null;
                 topbarUser.textContent = userName;
             }
         }
+
+        // On-login initial sync: kick a background refresh of the IWCS ledger
+        // mirror (serialized on the sidecar; results appear in the Ledger tile
+        // and via the 5-min cron). Fire-and-forget — never blocks login.
+        fetch('/api/winin/ledger/sync-all', { method: 'POST' }).catch(() => {});
 
         // Session loaded — Bakery master is the default view; everything else pre-loads in background
         loadAccountMenu();
@@ -438,7 +449,7 @@ function switchAgent(btn) {
 
     // Agents with a live data view always re-render on entry so the user
     // sees fresh state, not a cached snapshot from the previous visit.
-    const liveAgents = new Set(['sportsbook-finance', 'sportsbook-compliance', 'bakery-sales', 'bakery-finance', 'bakery', 'bakery-menu', 'bakery-labor', 'bakery-reconciliation', 'bakery-uber']);
+    const liveAgents = new Set(['sportsbook-finance', 'sportsbook-ledger', 'sportsbook-compliance', 'bakery-sales', 'bakery-finance', 'bakery', 'bakery-menu', 'bakery-labor', 'bakery-reconciliation', 'bakery-uber']);
     const hasSaved = !liveAgents.has(agentId)
                    && agentThreads[agentId] && agentThreads[agentId].trim();
     if (hasSaved) {
@@ -484,6 +495,10 @@ function switchAgent(btn) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderWininLedger();
+    } else if (agentId === 'sportsbook-ledger') {
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderIwcsLedger();
     } else if (agentId === 'sportsbook-compliance') {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
@@ -7442,3 +7457,58 @@ async function runAllReadyUber() {
 }
 
 document.getElementById('chat-input')?.focus();
+
+// ─── IWCS Ledger view (mirror of the IWCS Balance-history ledger) ────────────
+// Shows the full ledger scraped into the lakehouse CAO db, with each row's
+// reconciliation status (clean = running-balance math checks out; quarantined =
+// it did not and the row is NOT trusted). Data via /api/winin/ledger, refreshed
+// by the 5-min cron + the on-login sync trigger.
+async function renderIwcsLedger() {
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+    thread.innerHTML = '<div class="msg msg-agent"><div class="msg-avatar">📒</div>'
+        + '<div class="msg-body"><span class="msg-sender">Ledger</span>'
+        + '<p>Loading the IWCS ledger mirror…</p></div></div>';
+    let data;
+    try {
+        const r = await fetch('/api/winin/ledger?limit=500');
+        data = await r.json();
+    } catch (e) {
+        thread.innerHTML = `<div class="msg msg-agent"><div class="msg-body">`
+            + `<p>Could not load the ledger: ${e.message}</p></div></div>`;
+        return;
+    }
+    const s = data.summary || {};
+    const rows = data.rows || [];
+    const money = (c) => c == null ? '' : '$' + (c / 100).toFixed(2);
+    const badge = (v) => v === 'clean'
+        ? '<span style="color:#1a8f3c;font-weight:600">✓ reconciled</span>'
+        : v === 'quarantined_math'
+        ? '<span style="color:#c0392b;font-weight:600">⚠ needs review</span>'
+        : '<span style="color:#888">— unverified</span>';
+    const when = s.last_scrape_at ? new Date(s.last_scrape_at * 1000).toLocaleString() : 'never';
+    const head = `<div class="ledger-summary" style="display:flex;gap:1.5rem;flex-wrap:wrap;margin-bottom:1rem;font-size:0.9rem">
+        <div><strong>${s.n ?? 0}</strong> transactions</div>
+        <div style="color:#1a8f3c"><strong>${s.clean ?? 0}</strong> reconciled</div>
+        <div style="color:#c0392b"><strong>${s.quarantined ?? 0}</strong> need review</div>
+        <div><strong>${s.ours ?? 0}</strong> posted by us</div>
+        <div>${s.customers ?? 0} customer(s)</div>
+        <div style="color:#888">last sync: ${when}</div>
+    </div>`;
+    const body = rows.length ? `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.85rem">
+        <thead><tr style="text-align:left;border-bottom:2px solid rgba(0,0,0,0.1)">
+            <th style="padding:4px 8px">Txn ID</th><th>Date</th><th>Type</th><th>Reference</th>
+            <th>Ext ref</th><th style="text-align:right">Debit</th><th style="text-align:right">Credit</th>
+            <th style="text-align:right">Balance</th><th>Reconciled</th><th>Ours</th></tr></thead>
+        <tbody>${rows.map(r => `<tr style="border-bottom:1px solid rgba(0,0,0,0.06)">
+            <td style="padding:4px 8px">${r.transaction_id}</td><td>${r.value_date ?? ''}</td>
+            <td>${r.tx_type ?? ''}</td><td>${r.reference ?? ''}</td><td>${r.ext_reference ?? ''}</td>
+            <td style="text-align:right">${money(r.debit_cents)}</td>
+            <td style="text-align:right">${money(r.credit_cents)}</td>
+            <td style="text-align:right">${money(r.current_balance_cents)}</td>
+            <td>${badge(r.reconciled)}</td><td>${r.is_ours ? '✓' : ''}</td></tr>`).join('')}
+        </tbody></table></div>` : '<p>No ledger rows yet. Run a sync from a warm session.</p>';
+    thread.innerHTML = `<div class="msg msg-agent"><div class="msg-avatar">📒</div>
+        <div class="msg-body" style="width:100%"><span class="msg-sender">IWCS Ledger</span>
+        ${head}${body}</div></div>`;
+}

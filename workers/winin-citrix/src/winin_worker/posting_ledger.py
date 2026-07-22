@@ -227,6 +227,19 @@ class SqlitePostingLedger:
         ).fetchone()
         return self._row_to_entry(row) if row else None
 
+    def find_by_ledger_ref(self, ledger_ref: str) -> Optional[LedgerEntry]:
+        """Match an IWCS Balance-history row back to OUR post: our posting ledger
+        records the journal ref IWCS assigned on the Save. A ledger row whose
+        Reference equals that ref is a deposit WE made. Used to flag is_ours in
+        the mirror — never a self-lookup against the mirror itself."""
+        if not (ledger_ref or "").strip():
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM postings WHERE ledger_ref=? AND status=?",
+            (ledger_ref, STATUS_COMMITTED),
+        ).fetchone()
+        return self._row_to_entry(row) if row else None
+
     def sum_and_count(self, customer_id, since_ts, status=STATUS_COMMITTED):
         row = self._conn.execute(
             "SELECT COALESCE(SUM(amount_cents),0) AS s, COUNT(*) AS c "

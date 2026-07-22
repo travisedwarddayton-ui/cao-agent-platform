@@ -1907,6 +1907,85 @@ app.get('/api/winin/deposits/summary', async (req, res) => {
   }
 });
 
+// ─── IWCS ledger mirror (lakehouse CAO) — proxied from the Python sidecar ────
+// The sidecar owns the LanceDB store + the scrape RPA; the browser can't reach
+// it, so the TS server proxies. GET serves the ledger view; POST /sync triggers
+// a scrape (the on-login initial sync + the 5-min cron both hit /sync).
+function wininSidecarBase(): string | null {
+  const u = process.env.WININ_SIDECAR_URL;
+  return u ? u.replace(/\/+$/, '') : null;
+}
+async function sidecarFetch(path: string, init?: RequestInit): Promise<Response> {
+  const base = wininSidecarBase();
+  if (!base) throw new Error('WININ_SIDECAR_URL not set');
+  const headers: Record<string, string> = { ...(init?.headers as any) };
+  if (process.env.WININ_SIDECAR_TOKEN) headers.Authorization = `Bearer ${process.env.WININ_SIDECAR_TOKEN}`;
+  return fetch(`${base}${path}`, { ...init, headers });
+}
+
+app.get('/api/winin/ledger', async (req, res) => {
+  try {
+    const qs = new URLSearchParams();
+    if (typeof req.query.phone === 'string') qs.set('phone', req.query.phone);
+    if (typeof req.query.account === 'string') qs.set('account', req.query.account);
+    if (typeof req.query.limit === 'string') qs.set('limit', req.query.limit);
+    const r = await sidecarFetch(`/ledger?${qs.toString()}`);
+    const body = await r.json();
+    res.status(r.status).json(body);
+  } catch (err: any) {
+    console.error('[/api/winin/ledger] Error:', err.message);
+    res.status(502).json({ error: err.message, rows: [], summary: null });
+  }
+});
+
+// POST /api/winin/ledger/sync-all — the ON-LOGIN initial sync + manual refresh.
+// Kicks a BACKGROUND, serialized scrape of our deposit customers (the Citrix
+// session is single-user, so one at a time). Returns immediately; the ledger
+// view + the 5-min cron surface the results as they land.
+let _ledgerSyncAllRunning = false;
+app.post('/api/winin/ledger/sync-all', async (_req, res) => {
+  if (_ledgerSyncAllRunning) { res.json({ started: false, reason: 'already running' }); return; }
+  _ledgerSyncAllRunning = true;
+  res.json({ started: true });
+  (async () => {
+    try {
+      const { wininCustomersCol } = await import('./winin/customer-store.js');
+      const col = await wininCustomersCol();
+      const custs = await col.find({}, { projection: { identity: 1 } }).limit(500).toArray();
+      for (const c of custs) {
+        const phone = String((c as any)?.identity?.phone ?? '').replace(/\D/g, '');
+        if (phone.length < 7) continue;
+        try {
+          await sidecarFetch('/ledger/sync', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone, expected_name: (c as any)?.identity?.canonicalName }),
+          });
+        } catch (e: any) {
+          console.error(`[ledger sync-all] ${phone}: ${e.message}`);
+        }
+      }
+    } catch (err: any) {
+      console.error('[ledger sync-all] Error:', err.message);
+    } finally {
+      _ledgerSyncAllRunning = false;
+    }
+  })();
+});
+
+app.post('/api/winin/ledger/sync', async (req, res) => {
+  try {
+    const r = await sidecarFetch('/ledger/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: req.body?.phone, expected_name: req.body?.expected_name }),
+    });
+    res.status(r.status).json(await r.json());
+  } catch (err: any) {
+    console.error('[/api/winin/ledger/sync] Error:', err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
 // GET /api/winin/deposits/:id — single proposal
 app.get('/api/winin/deposits/:id', async (req, res) => {
   try {

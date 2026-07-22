@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Winin access-chain state monitor — a read-only LangGraph observer.
+
+WHAT THIS IS
+    A fail-closed StateGraph that samples every layer of the winin access chain
+    (app container -> VPN sidecar -> ppp0 tunnel -> StoreFront reachability) and
+    appends the verdict to a JSONL ledger. Designed to be driven by cron.
+
+WHAT THIS IS NOT
+    It NEVER connects, reconnects, restarts, or logs in to anything. There is no
+    remediation node and no code path from a DOWN verdict to a connect attempt.
+    That is a hard requirement, not an oversight:
+
+      - Rapid-connect churn on 2026-07-04 poisoned the shared `cdevarona`
+        FortiGate account into an authenticate-but-won't-finalize state that did
+        not self-heal for hours. A cron loop is exactly the mechanism that would
+        reproduce that at scale, unattended, overnight.
+      - A successful auth that fails to establish a tunnel within login-timeout
+        counts as a FAILED login against login-attempt-limit, so even "harmless"
+        probing attempts feed a lockout of an account Carlos also uses.
+
+    When this monitor sees the tunnel down it records NEEDS_GO_AHEAD and stops.
+    A human decides whether to reconnect. One go-ahead = one attempt.
+
+THE 8-HOUR CEILING
+    FortiGate's auth-timeout (28800s) is a hard cap on session age. The tunnel
+    WILL be torn down at 8 hours regardless of traffic, keepalives, app liveness
+    or login state -- confirmed live: the 2026-07-14 sidecar died at exactly
+    "Connect time 480.0 minutes". So monitoring cannot keep a session alive; it
+    can only tell you how much of the 8h budget is left, which this graph
+    reports as `tunnel_budget_remaining_s` while the tunnel is up.
+
+All OS effects sit behind the injectable MonitorOps protocol so the graph is
+testable offline with no docker, no network and no VPN.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import time
+from typing import Any, Dict, Optional, Protocol
+
+try:
+    from typing import TypedDict
+except ImportError:  # pragma: no cover
+    from typing_extensions import TypedDict
+
+from langgraph.graph import END, StateGraph
+
+
+class MonitorState(TypedDict, total=False):
+    """Per-key state channels. A plain `dict` schema would make every node's
+    return REPLACE the whole state, dropping the injected `ops` handle after the
+    first node; naming the keys gives last-value-per-key merge instead."""
+    ops: Any
+    app: Dict[str, Any]
+    app_running: bool
+    vpn_container: Dict[str, Any]
+    vpn_container_running: bool
+    vpn_exit_code: Optional[int]
+    vpn_finished_at: Optional[str]
+    tunnel_up: bool
+    tunnel_unknown: bool
+    tunnel_age_s: Optional[int]
+    tunnel_budget_remaining_s: Optional[int]
+    expiry_imminent: bool
+    storefront_reachable: Optional[bool]
+    overall: str
+    action: str
+    row: Dict[str, Any]
+
+# FortiGate auth-timeout: hard session ceiling, not an idle timer.
+AUTH_TIMEOUT_S = int(os.environ.get("WININ_AUTH_TIMEOUT_S", "28800"))
+# Warn once the session is this close to the ceiling, so a human can schedule a
+# deliberate re-connect instead of being surprised by a mid-flow drop.
+EXPIRY_WARN_S = int(os.environ.get("WININ_EXPIRY_WARN_S", "3600"))
+
+APP_CONTAINER = os.environ.get("WININ_APP_CONTAINER", "cao-agent-platform-agents-1")
+VPN_CONTAINER = os.environ.get("WININ_VPN_CONTAINER", "cao-agent-platform-winin-vpn-1")
+STOREFRONT_IP = os.environ.get("WININ_STOREFRONT_IP", "10.101.116.41")
+# Same URL the sidecar's own healthcheck uses, so the monitor and the container
+# agree on what "StoreFront is answering" means.
+STOREFRONT_URL = os.environ.get(
+    "WININ_STOREFRONT_URL", f"http://{STOREFRONT_IP}/Citrix/PR-STWeb/")
+
+STATE_DIR = pathlib.Path(os.environ.get("WININ_MONITOR_DIR", "/var/lib/winin-worker/monitor"))
+LEDGER = STATE_DIR / "state.jsonl"
+LATEST = STATE_DIR / "latest.json"
+
+
+# ── effects boundary ─────────────────────────────────────────────────────────
+
+class MonitorOps(Protocol):
+    def container(self, name: str) -> Dict[str, Any]:
+        """{running: bool, status: str, exit_code: int|None, started_at: str|None,
+        finished_at: str|None}. Absent container -> running False, status 'absent'."""
+
+    def tunnel_up_in(self, container: str) -> Optional[bool]:
+        """ppp0 present in the container's routing table. None = cannot tell
+        (container not running), which is NOT the same as False."""
+
+    def storefront_ok_in(self, container: str, url: str, timeout: float) -> Optional[bool]:
+        """HTTP 200 from StoreFront, probed FROM INSIDE the tunnel's network
+        namespace. None = could not run the probe at all."""
+
+    def now(self) -> float:
+        ...
+
+
+class SubprocessMonitorOps:
+    """Production impl. Read-only docker/inspect/exec + one TCP connect."""
+
+    def __init__(self, docker: Optional[list] = None):
+        # sudo because the monitor runs as deathstar, who is not in the docker
+        # group on this box (verified: docker.sock permission denied).
+        self._docker = docker or ["sudo", "-n", "docker"]
+
+    def _run(self, args: list, timeout: int = 20) -> subprocess.CompletedProcess:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+    def container(self, name: str) -> Dict[str, Any]:
+        fmt = "{{.State.Running}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.StartedAt}}|{{.State.FinishedAt}}"
+        r = self._run(self._docker + ["inspect", "-f", fmt, name])
+        if r.returncode != 0:
+            return {"running": False, "status": "absent", "exit_code": None,
+                    "started_at": None, "finished_at": None}
+        running, status, exit_code, started, finished = (r.stdout.strip().split("|") + [""] * 5)[:5]
+        return {
+            "running": running == "true",
+            "status": status or "unknown",
+            "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None,
+            "started_at": started or None,
+            "finished_at": finished or None,
+        }
+
+    def tunnel_up_in(self, container: str) -> Optional[bool]:
+        r = self._run(self._docker + ["exec", container, "ip", "route"])
+        if r.returncode != 0:
+            return None
+        return "ppp0" in (r.stdout or "")
+
+    def storefront_ok_in(self, container: str, url: str, timeout: float) -> Optional[bool]:
+        # Must run inside the container: the ppp0 routes to 10.101.116.0/25 live
+        # in that netns only. Probing from the host always fails and would
+        # report a false DEGRADED against a perfectly healthy tunnel.
+        r = self._run(
+            self._docker + ["exec", container, "curl", "-s", "-o", "/dev/null",
+                            "-w", "%{http_code}", "--max-time", str(int(timeout)), url],
+            timeout=int(timeout) + 10,
+        )
+        if r.returncode != 0:
+            return None
+        return (r.stdout or "").strip() == "200"
+
+    def now(self) -> float:
+        return time.time()
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def _parse_docker_ts(ts: Optional[str]) -> Optional[float]:
+    """Docker RFC3339 with nanoseconds -> epoch seconds. None on the zero value."""
+    if not ts or ts.startswith("0001-01-01"):
+        return None
+    cleaned = ts.replace("Z", "+00:00")
+    if "." in cleaned:
+        head, rest = cleaned.split(".", 1)
+        frac = "".join(c for c in rest if c.isdigit())[:6]
+        tail = rest[len(frac):] if not rest[len(frac):].isdigit() else ""
+        offset = ""
+        for marker in ("+", "-"):
+            if marker in rest:
+                offset = rest[rest.index(marker):]
+                break
+        cleaned = f"{head}.{frac}{offset or tail}"
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(cleaned).timestamp()
+    except ValueError:
+        return None
+
+
+# ── nodes ────────────────────────────────────────────────────────────────────
+
+def probe_app(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Is the CAO agents container serving? This is the layer that holds the
+    Gmail OAuth grant, and it is INDEPENDENT of the VPN -- it reaches Google
+    over the public internet, so it stays healthy while the tunnel is dead."""
+    ops: MonitorOps = state["ops"]
+    c = ops.container(APP_CONTAINER)
+    return {"app": c, "app_running": bool(c["running"])}
+
+
+def probe_vpn_container(state: Dict[str, Any]) -> Dict[str, Any]:
+    ops: MonitorOps = state["ops"]
+    c = ops.container(VPN_CONTAINER)
+    out: Dict[str, Any] = {"vpn_container": c, "vpn_container_running": bool(c["running"])}
+    if not c["running"]:
+        # Exit code 1 after a long uptime is the signature of the gateway's own
+        # 8h auth-timeout hangup, not a crash. Record it, never act on it.
+        out["vpn_exit_code"] = c["exit_code"]
+        out["vpn_finished_at"] = c["finished_at"]
+    return out
+
+
+def probe_tunnel(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Tunnel liveness keys ONLY on the ppp0 interface, never on an app-layer
+    probe. Conflating a busy StoreFront with a dead tunnel tore down a healthy
+    6-minute session on 2026-07-05."""
+    ops: MonitorOps = state["ops"]
+    if not state.get("vpn_container_running"):
+        return {"tunnel_up": False, "tunnel_unknown": False}
+    up = ops.tunnel_up_in(VPN_CONTAINER)
+    if up is None:
+        # Cannot determine -> fail closed to "unknown", not to "up".
+        return {"tunnel_up": False, "tunnel_unknown": True}
+    return {"tunnel_up": bool(up), "tunnel_unknown": False}
+
+
+def probe_session_budget(state: Dict[str, Any]) -> Dict[str, Any]:
+    """How much of the FortiGate 8h session ceiling is left. Only meaningful
+    while the tunnel is actually up."""
+    ops: MonitorOps = state["ops"]
+    if not state.get("tunnel_up"):
+        return {"tunnel_age_s": None, "tunnel_budget_remaining_s": None, "expiry_imminent": False}
+    started = _parse_docker_ts((state.get("vpn_container") or {}).get("started_at"))
+    if started is None:
+        return {"tunnel_age_s": None, "tunnel_budget_remaining_s": None, "expiry_imminent": False}
+    age = max(0.0, ops.now() - started)
+    remaining = max(0.0, AUTH_TIMEOUT_S - age)
+    return {
+        "tunnel_age_s": round(age),
+        "tunnel_budget_remaining_s": round(remaining),
+        "expiry_imminent": remaining <= EXPIRY_WARN_S,
+    }
+
+
+def probe_storefront(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Reachability THROUGH the tunnel. Reported as its own layer and never
+    folded into the tunnel verdict. Skipped entirely when the tunnel is down --
+    probing a dead tunnel tells us nothing and costs 8s per cron tick."""
+    ops: MonitorOps = state["ops"]
+    if not state.get("tunnel_up"):
+        return {"storefront_reachable": None}
+    return {"storefront_reachable": ops.storefront_ok_in(VPN_CONTAINER, STOREFRONT_URL, 8.0)}
+
+
+def classify(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Collapse the layers into one verdict plus the action a HUMAN should take.
+    `action` is advisory text written to the ledger; nothing consumes it to
+    trigger an effect."""
+    app = state.get("app_running")
+    tunnel = state.get("tunnel_up")
+    unknown = state.get("tunnel_unknown")
+    sf = state.get("storefront_reachable")
+
+    if not app:
+        overall, action = "DOWN", "APP_DOWN: CAO agents container is not running. Inbox polling is stopped."
+    elif unknown:
+        overall, action = "UNKNOWN", "PROBE_FAILED: could not read the tunnel state. Investigate before assuming either way."
+    elif not tunnel:
+        overall, action = "DEGRADED", (
+            "NEEDS_GO_AHEAD: app and inbox are healthy, VPN tunnel is down. "
+            "Email ingest and the ledger keep working; only IWCS execute is blocked. "
+            "Reconnect is a HUMAN decision -- one attempt, on explicit go-ahead."
+        )
+    elif sf is False:
+        overall, action = "DEGRADED", "TUNNEL_UP_STOREFRONT_UNREACHABLE: tunnel healthy, StoreFront not answering. Do NOT cycle the tunnel."
+    elif state.get("expiry_imminent"):
+        mins = round((state.get("tunnel_budget_remaining_s") or 0) / 60)
+        overall, action = "GREEN", f"EXPIRY_WARNING: FortiGate will force-drop this session in ~{mins} min (8h auth-timeout). Schedule a deliberate reconnect."
+    else:
+        overall, action = "GREEN", "OK"
+
+    return {"overall": overall, "action": action}
+
+
+def record(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Append-only ledger + a latest.json for the dashboard to read."""
+    ops: MonitorOps = state["ops"]
+    row = {
+        "ts": ops.now(),
+        "overall": state.get("overall"),
+        "action": state.get("action"),
+        "app_running": state.get("app_running"),
+        "app_status": (state.get("app") or {}).get("status"),
+        "vpn_container_running": state.get("vpn_container_running"),
+        "vpn_container_status": (state.get("vpn_container") or {}).get("status"),
+        "vpn_exit_code": state.get("vpn_exit_code"),
+        "vpn_finished_at": state.get("vpn_finished_at"),
+        "tunnel_up": state.get("tunnel_up"),
+        "tunnel_unknown": state.get("tunnel_unknown"),
+        "tunnel_age_s": state.get("tunnel_age_s"),
+        "tunnel_budget_remaining_s": state.get("tunnel_budget_remaining_s"),
+        "expiry_imminent": state.get("expiry_imminent"),
+        "storefront_reachable": state.get("storefront_reachable"),
+    }
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with LEDGER.open("a") as fh:
+            fh.write(json.dumps(row) + "\n")
+        LATEST.write_text(json.dumps(row, indent=2))
+        row["_persisted"] = True
+    except OSError as e:
+        # Never let a full/unwritable disk turn the monitor into a failure that
+        # someone might "fix" by restarting the access chain.
+        row["_persisted"] = False
+        row["_persist_error"] = str(e)
+    return {"row": row}
+
+
+def build_graph():
+    g = StateGraph(MonitorState)
+    g.add_node("probe_app", probe_app)
+    g.add_node("probe_vpn_container", probe_vpn_container)
+    g.add_node("probe_tunnel", probe_tunnel)
+    g.add_node("probe_session_budget", probe_session_budget)
+    g.add_node("probe_storefront", probe_storefront)
+    g.add_node("classify", classify)
+    g.add_node("record", record)
+
+    g.set_entry_point("probe_app")
+    g.add_edge("probe_app", "probe_vpn_container")
+    g.add_edge("probe_vpn_container", "probe_tunnel")
+    g.add_edge("probe_tunnel", "probe_session_budget")
+    g.add_edge("probe_session_budget", "probe_storefront")
+    g.add_edge("probe_storefront", "classify")
+    g.add_edge("classify", "record")
+    g.add_edge("record", END)
+    # No remediation node, and no edge out of classify that reaches an effect.
+    return g.compile()
+
+
+def run_once(ops: Optional[MonitorOps] = None) -> Dict[str, Any]:
+    graph = build_graph()
+    final = graph.invoke({"ops": ops or SubprocessMonitorOps()})
+    return final.get("row", {})
+
+
+if __name__ == "__main__":
+    r = run_once()
+    print(json.dumps(r))

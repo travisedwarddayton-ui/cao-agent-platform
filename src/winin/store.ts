@@ -61,6 +61,20 @@ export interface WininWalletLookup {
   customer:    string | null;     // null when IWCS returned "not found"
   balance:     number | null;     // USD; null when not found
   lookedUpAt:  Date;
+  /** Did the lookup CONCLUSIVELY determine whether this phone is in IWCS?
+   *
+   *  `customer: null` is ambiguous on its own: it means either "IWCS was read
+   *  and the phone genuinely is not enrolled" (a real mismatch) or "the read
+   *  never conclusively happened" (session not warm, uncalibrated region,
+   *  search graph fail-closed). The sidecar's /verify returns HTTP 200 with
+   *  `customer: null` + a `compliance_block` for the SECOND case by design, so
+   *  the null alone cannot be trusted to mean "not enrolled".
+   *
+   *  Conflating them auto-REJECTED 19 real customer deposits on 2026-07-21 in
+   *  a single 60ms burst. False = we do not know → 'unverified' → stays pending
+   *  for a human. Undefined is treated as true only for backwards-compat with
+   *  rows written before this field existed. */
+  verified?:   boolean;
   // G-6 / G-7: customer-banner reads. All optional — older proposals
   // (pre-G-6) do not have these. Treat undefined as "not yet captured."
   accountStatus?:     string | null;
@@ -223,6 +237,17 @@ function namesMatch(a: string, b: string): boolean {
 }
 
 export function computeMatch(extracted: WininExtractedFields, wallet: WininWalletLookup): WininMatch {
+  // Order matters: an INCONCLUSIVE lookup must never fall through to the
+  // "phone not found" branch below, which auto-rejects. Only an affirmative
+  // read of IWCS may reject a customer's deposit.
+  if (wallet.verified === false) {
+    return {
+      overall:   'unverified',
+      nameMatch: false,
+      phoneFound: false,
+      notes:     'IWCS lookup did not complete — deposit held for review, NOT rejected',
+    };
+  }
   if (!wallet.customer) {
     return { overall: 'mismatch', nameMatch: false, phoneFound: false, notes: 'phone not found in IWCS' };
   }
@@ -340,6 +365,10 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
     customer:    input.wallet.customer ?? null,
     balance:     input.wallet.balance === null || input.wallet.balance === undefined ? null : round2(input.wallet.balance),
     lookedUpAt:  input.wallet.lookedUpAt ? coerceDate(input.wallet.lookedUpAt) : now,
+    // Absent → true, so rows written before this field existed keep their
+    // previous meaning. Callers that cannot prove the read happened MUST pass
+    // false explicitly.
+    verified:    input.wallet.verified ?? true,
   };
 
   const match = computeMatch(extracted, wallet);

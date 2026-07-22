@@ -57,6 +57,7 @@ import type {
   CustomerIwcsState, WininTransaction,
 } from '../src/winin/customer-store.js';
 import type { WininDepositDoc } from '../src/winin/store.js';
+import { computeMatch } from '../src/winin/store.js';
 
 beforeEach(() => {
   updateOne.mockClear();
@@ -437,5 +438,51 @@ describe('reads', () => {
     find.mockReturnValueOnce({ sort });
     await listCustomers({ complianceBlock: true });
     expect(find).toHaveBeenCalledWith({ 'compliance.verdict': 'block' });
+  });
+});
+
+// ─── computeMatch: inconclusive lookups are never a rejection ──────────────
+// See the 2026-07-21 incident note in winin-deposit-ingest-graph.test.ts.
+describe('computeMatch — verified flag gates the reject branch', () => {
+  const extracted = {
+    customerName: 'Pedro Ithier',
+    phone: '7875034109',
+    amount: 50,
+    promoCode: null,
+    isFirstDeposit: false,
+    rawMessage: '',
+  } as any;
+
+  it('returns unverified (NOT mismatch) when the lookup was inconclusive', () => {
+    const m = computeMatch(extracted, {
+      phone: '7875034109', customer: null, balance: null,
+      lookedUpAt: new Date(), verified: false,
+    } as any);
+    expect(m.overall).toBe('unverified');
+    expect(m.notes).toMatch(/NOT rejected/);
+  });
+
+  it('still returns mismatch for a conclusive "not enrolled" read', () => {
+    const m = computeMatch(extracted, {
+      phone: '7875034109', customer: null, balance: null,
+      lookedUpAt: new Date(), verified: true,
+    } as any);
+    expect(m.overall).toBe('mismatch');
+    expect(m.notes).toBe('phone not found in IWCS');
+  });
+
+  it('treats a legacy row with no verified field as conclusive', () => {
+    const m = computeMatch(extracted, {
+      phone: '7875034109', customer: null, balance: null, lookedUpAt: new Date(),
+    } as any);
+    expect(m.overall).toBe('mismatch');
+  });
+
+  it('still matches a found customer regardless of the flag', () => {
+    const m = computeMatch(extracted, {
+      phone: '7875034109', customer: 'Pedro Ithier', balance: 10,
+      lookedUpAt: new Date(), verified: true,
+    } as any);
+    expect(m.overall).toBe('match');
   });
 });

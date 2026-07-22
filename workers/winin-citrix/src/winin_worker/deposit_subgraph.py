@@ -90,6 +90,16 @@ class DepositState(TypedDict, total=False):
     note:            Optional[str]
     external_ref:    Optional[str]
     idempotency_key: Optional[str]
+    # OBSERVE MODE: fill the Adjust Balance form and run the pre-commit money
+    # gate, then STOP — the irreversible Save click is made structurally
+    # unreachable (the graph routes to END instead of click_adjust_account).
+    # This is the plan's S4 dry-run: prove the form fills correctly on a real
+    # customer with ZERO money risk. No money can move when this is True because
+    # the click node is never on the executed path.
+    observe_only:    Optional[bool]
+    window_normalized: Optional[bool]
+    observed:        Optional[bool]   # set when an observe-mode run completed the fill
+    _dup_store:      Any             # test injection for the double-post gate
 
     # ── Coordinates (populated from DEFAULT_COORDS at start, optionally
     #     overridden by discover_coords on retry/fallback). All values are
@@ -557,6 +567,81 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
     return state
 
 
+def check_no_duplicate(state: DepositState) -> DepositState:
+    """MONEY GATE — refuse if this deposit already exists in the IWCS ledger.
+
+    Queries the local mirror (lakehouse CAO), which the 5-min cron keeps fresh,
+    NOT the live IWCS filter (whose fields don't match displayed values — proven
+    2026-07-22). Two authoritative (clean-rows-only) checks:
+      • find_by_ext_reference(idempotency_key/external_ref) — catches OUR own
+        re-post (we write the idempotency key as the IWCS external reference).
+      • find_matching_deposit(phone, amount) — catches a manual/out-of-band
+        deposit of the same amount in the recent window.
+    Either hit → fail closed (refuse). This is defence beyond the executor
+    idempotency ledger, which only knows OUR posts; the mirror also sees manual
+    ones. A miss is NOT proof of safety on its own, but combined with the
+    post-condition balance verify it closes the double-credit gap."""
+    if state.get("error"):
+        return state
+    if state.get("observe_only"):
+        return state   # dry run never posts; skip the guard's store dependency
+    try:
+        store = state.get("_dup_store")   # test injection
+        if store is None:
+            from .iwcs_ledger_store import get_store
+            store = get_store()
+    except Exception as err:
+        # Mirror unavailable → cannot clear the deposit as non-duplicate. Fail
+        # closed: better to refuse and let a human check than risk a double-post.
+        state["error"] = f"duplicate-check: ledger mirror unavailable ({err}) — refusing"
+        return state
+
+    phone = "".join(ch for ch in str(state.get("phone", "")) if ch.isdigit())
+    amount_cents = int(round(float(state.get("amount") or 0) * 100))
+    ext = (state.get("external_ref") or state.get("idempotency_key") or "").strip()
+
+    try:
+        if ext and store.find_by_ext_reference(ext):
+            state["error"] = (
+                f"duplicate-check: a ledger row already carries our reference "
+                f"{ext!r} — this deposit was already posted. Refusing.")
+            return state
+        matches = store.find_matching_deposit(phone=phone, amount_cents=amount_cents,
+                                              since_days=int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3")))
+        if matches:
+            tids = ", ".join(str(m.get("transaction_id")) for m in matches[:3])
+            state["error"] = (
+                f"duplicate-check: {len(matches)} matching ${amount_cents/100:.2f} "
+                f"credit(s) to {phone} in the recent ledger (txn {tids}). "
+                f"Possible double-post — refusing, needs human review.")
+            return state
+    except Exception as err:
+        state["error"] = f"duplicate-check: mirror query failed ({err}) — refusing"
+    return state
+
+
+def normalize_layout(state: DepositState) -> DepositState:
+    """Enforce the census resolution (maximized 1920x1080 + no Chrome banner)
+    before any coordinate is used. Every coord/region here was calibrated on the
+    census layout; a live window at another size reflows the page and every
+    click/read misses (proven 2026-07-22). Idempotent; skipped when there is no
+    real display (unit tests inject a fake page)."""
+    if state.get("error"):
+        return state
+    page = state.get("page")
+    if page is None or type(page).__name__ in ("FakePage", "Mock", "MagicMock"):
+        return state
+    try:
+        from .normalize_window import normalize
+        nr = normalize(os.environ.get("WININ_DISPLAY", ":99"))
+        state["window_normalized"] = nr.ok
+        if not nr.ok:
+            log.warning("deposit.normalize_layout: window not normalized (%s)", nr.reason)
+    except Exception as err:  # pragma: no cover
+        log.warning("deposit.normalize_layout: skipped (%s)", err)
+    return state
+
+
 def init_coords(state: DepositState) -> DepositState:
     """Load calibrated coords into state. Future enhancement: detect IWCS layout
     drift here and trigger a discover_coords fallback before failing."""
@@ -842,6 +927,16 @@ def type_external_ref(state: DepositState) -> DepositState:
     return state
 
 
+def _mark_observed(state: DepositState) -> DepositState:
+    """Terminal node for an observe-mode run: the form was filled and the
+    pre-commit gate passed, but no Save was clicked. Records that outcome so the
+    caller can distinguish 'dry-run OK' from a real post."""
+    state["observed"] = True
+    log.info("deposit.observe: form filled + gate passed, Save NOT clicked "
+             "(observe_only) — no money moved")
+    return state
+
+
 def click_adjust_account(state: DepositState) -> DepositState:
     """The single irreversible click. After this, money has either moved
     or the form rejected. Either way IWCS state will reflect it.
@@ -856,6 +951,11 @@ def click_adjust_account(state: DepositState) -> DepositState:
     process death here is covered separately by the orchestrator's durable pending-intent
     record, which the NEXT run recovers.)"""
     if state.get("error"):
+        return state
+    if state.get("observe_only"):
+        # Defence in depth: the graph edge already routes observe-mode runs away
+        # from this node. If one ever reaches here, refuse rather than post.
+        state["error"] = "observe_only run reached the Save click — refusing (no money moved)"
         return state
     x, y = state["coords"]["adjust_account_button"]
     state["submit_dispatched"] = True    # evidence BEFORE the irreversible action
@@ -958,6 +1058,8 @@ def build_deposit_graph():
     builder = StateGraph(DepositState)
 
     builder.add_node("verify_parse_layer",    verify_parse_layer)     # entry money gate
+    builder.add_node("check_no_duplicate",    check_no_duplicate)     # double-post gate
+    builder.add_node("normalize_layout",      normalize_layout)       # census-match window
     builder.add_node("init_coords",           init_coords)
     builder.add_node("read_balance_before",   read_balance_before)
     builder.add_node("open_wallet_dropdown",  open_wallet_dropdown)
@@ -974,7 +1076,9 @@ def build_deposit_graph():
     builder.add_node("strict_zero_check",     strict_zero_check)
 
     builder.set_entry_point("verify_parse_layer")
-    builder.add_edge("verify_parse_layer",    "init_coords")
+    builder.add_edge("verify_parse_layer",    "check_no_duplicate")
+    builder.add_edge("check_no_duplicate",    "normalize_layout")
+    builder.add_edge("normalize_layout",      "init_coords")
     builder.add_edge("init_coords",           "read_balance_before")
     builder.add_edge("read_balance_before",   "open_wallet_dropdown")
     builder.add_edge("open_wallet_dropdown",  "click_adjust_balance")
@@ -985,7 +1089,25 @@ def build_deposit_graph():
     builder.add_edge("type_amount",           "type_reason")
     builder.add_edge("type_reason",           "type_external_ref")
     builder.add_edge("type_external_ref",     "assert_ready_to_post")
-    builder.add_edge("assert_ready_to_post",  "click_adjust_account")
+
+    # OBSERVE MODE gate: after the pre-commit money gate passes, an observe-only
+    # run routes to END, so the irreversible Save click (click_adjust_account)
+    # is NEVER on the executed path. A live post routes to it as normal. This is
+    # the structural guarantee that a dry-run cannot move money — not a flag the
+    # click node politely checks, but an edge it can't be reached through.
+    def _after_gate(state: DepositState) -> str:
+        if state.get("error"):
+            return END          # gate failed closed — never post
+        if state.get("observe_only"):
+            return "mark_observed"
+        return "click_adjust_account"
+
+    builder.add_node("mark_observed", _mark_observed)
+    builder.add_conditional_edges(
+        "assert_ready_to_post", _after_gate,
+        {"mark_observed": "mark_observed", "click_adjust_account": "click_adjust_account", END: END},
+    )
+    builder.add_edge("mark_observed",         END)
     builder.add_edge("click_adjust_account",  "read_confirmation")
     builder.add_edge("read_confirmation",     "strict_zero_check")
     builder.add_edge("strict_zero_check",     END)

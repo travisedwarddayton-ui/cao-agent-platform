@@ -13,7 +13,10 @@
     "coord_convention": "click-center (x,y) at page default (unscrolled) load position",
     "read_backend_note": "coords resolved here at calibration; prod drives blind (no OCR/vision) via WININ_READ_BACKEND=rpa_clipboard",
     "deploy_to": "/etc/winin-worker/iwcs-coords.json",
-    "safety": "NEVER click any element with \"mutating\": true during atlas/calibration"
+    "safety": "NEVER click any element with \"mutating\": true during atlas/calibration",
+    "quick_search_box_note": "quick box matches ACCOUNT NUMBER / USERNAME only \u2014 a phone typed here returns 'No records found' for existing customers. Phone lookups MUST use mobile_phone_field + search_button (verified 2026-07-21, Test Customer 5555550100).",
+    "regions_note_20260722": "Read regions re-measured live against Test Customer's Customer details page. Read via OCR crop+upscale (field_locator.read_region_cropped), NOT the clipboard: Citrix does not mirror the HDX clipboard to the local X selection on this deployment.",
+    "regions_note_normalized": "Read regions measured on the NORMALIZED (maximized 1920x1080 + banner-dismissed) layout matching the atlas census; normalize_window runs at bring-up. Test Customer 5555550100, 2026-07-22."
   },
   "chrome": {
     "url_bar": [
@@ -575,7 +578,7 @@
         "then": "amount=<deposit>; value_date=today; external_reference=<ATH ref>; reason=<note>; click adjust_account (confirm; expect follow-on confirmation dialog)"
       },
       "deposit_layout": {
-        "_note": "Financial-adjustment class DROPS the bank_account row; every field below it sits ~25px higher than `fields` (which is the Payment/bank-present layout). THESE are the coords the RPA deposit path drives — verified vs 13-finadj-form.png (Amount label y~321, External y~376, (Adjust account) button y~513) and locked by test_coords_contract.py.",
+        "_note": "Financial-adjustment class DROPS the bank_account row; every field below it sits ~25px higher than `fields` (which is the Payment/bank-present layout). THESE are the coords the RPA deposit path drives \u2014 verified vs 13-finadj-form.png (Amount label y~321, External y~376, (Adjust account) button y~513) and locked by test_coords_contract.py.",
         "transaction_class": [
           405,
           275
@@ -732,5 +735,71 @@
         }
       }
     }
-  }
+  },
+  "quick_search_box": [
+    186,
+    383
+  ],
+  "mobile_phone_field": [
+    544,
+    403
+  ],
+  "search_button": [
+    451,
+    519
+  ],
+  "customer_name_region": [
+    211,
+    643,
+    292,
+    655
+  ],
+  "voucher_customer_name_region": [
+    211,
+    643,
+    292,
+    655
+  ],
+  "balance_region": [
+    108,
+    205,
+    170,
+    216
+  ],
+  "balance_after_region": [
+    108,
+    205,
+    170,
+    216
+  ],
+  "account_status_region": [
+    1444,
+    169,
+    1478,
+    182
+  ],
+  "can_log_on_region": [
+    1444,
+    183,
+    1470,
+    194
+  ],
+  "excluded_areas_region": [
+    1444,
+    194,
+    1560,
+    205
+  ],
+  "suspension_region": [
+    1444,
+    204,
+    1560,
+    215
+  ],
+  "failed_clawbacks_region": [
+    1444,
+    228,
+    1476,
+    241
+  ]
 }

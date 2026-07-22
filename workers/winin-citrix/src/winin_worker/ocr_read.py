@@ -454,9 +454,20 @@ def read_form_state_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
     node's output so deposit_subgraph.verify_form_visible is backend-agnostic."""
     title = classify_page(tokens)
     submit = submit_button_label(tokens)
-    has_amount_label = _contains_phrase(tokens, "Amount to be credited")
-    # Adjust Balance is the only page with title 'Adjust Balance' AND the
-    # 'Adjust account' button AND an amount field — all three, same as vision.
+    # The amount input is labelled by transaction CLASS: 'Amount to be credited'
+    # under 'Financial adjustment', but 'Cheque amount' under the DEFAULT
+    # 'Payment' class the form loads with. verify_form_visible runs on ARRIVAL,
+    # before select_transaction_class switches to Financial adjustment, so
+    # requiring the credited-label rejected a form that had simply not had its
+    # class set yet (proven live 2026-07-22). Accept either amount label.
+    has_amount_label = (
+        _contains_phrase(tokens, "Amount to be credited")
+        or _contains_phrase(tokens, "Cheque amount")
+    )
+    # The load-bearing discriminator vs the look-alike pages (Transactions
+    # search / Balance history) is the 'Adjust account' submit button — those
+    # siblings submit with 'Search'. Title + that button uniquely identify the
+    # Adjust Balance form regardless of which class is currently selected.
     form_visible = (
         title == "Adjust Balance"
         and submit == ADJUST_SUBMIT_LABEL

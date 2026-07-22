@@ -70,6 +70,10 @@ class SearchState(TypedDict, total=False):
     balance:          Optional[float]
     name_read_quality: Optional[str]  # 'ok' | 'garbled' | 'empty' — diagnoses region-miss vs mismatch
     result_count:     Optional[int]   # rows in the results list (None → unverifiable → fail closed)
+    searched_field:   str             # 'mobile' | 'home' — which phone field was queried
+    locate_form_fn:   Any             # test seam: returns the located form dict
+    compliance_fields: dict           # account_status/can_log_on/excluded_areas/suspension/failed_clawbacks
+    window_normalized: bool
 
     # ── Terminal markers ──
     found:            bool
@@ -83,8 +87,14 @@ class SearchState(TypedDict, total=False):
 # ─── Calibrated coords (from atlas-emitted iwcs-coords.json) ──────────────────
 
 SEARCH_DEFAULT_COORDS: dict[str, tuple[int, int]] = {
-    "quick_search_box": (0, 0),   # 'Account number or username' box (type phone + Enter)
-    "result_row1_open": (0, 0),   # leading open-icon of the first results row
+    # 'Account number or username' box. NOT usable for a phone lookup — see
+    # enter_phone. Kept because the atlas censuses it and other flows may want it.
+    "quick_search_box":   (0, 0),
+    # The full search form's 'Mobile phone:' input + its 'Search' button. This is
+    # the ONLY pair that resolves a phone number to a customer.
+    "mobile_phone_field": (0, 0),
+    "search_button":      (0, 0),
+    "result_row1_open":   (0, 0),   # leading open-icon of the first results row
 }
 
 
@@ -98,6 +108,23 @@ def _load_calibrated_coords() -> dict[str, tuple[int, int]]:
         loaded = load_coords()
         if loaded:
             merged.update({k: v for k, v in loaded.items() if k in SEARCH_DEFAULT_COORDS})
+        # Read RECTANGLES (x1,y1,x2,y2) for the OCR region backend. load_coords
+        # deliberately returns only 2-element CLICK POINTS, so the rects have to
+        # come straight from the file.
+        try:
+            import json as _json
+
+            from .iwcs_calibrate import COORDS_PATH
+            if COORDS_PATH.exists():
+                raw = _json.loads(COORDS_PATH.read_text())
+                # Any 4-element rect is a read region (name, balance, and the
+                # compliance-banner cells). load_coords returns only 2-tuples.
+                for rk, v in raw.items():
+                    if (rk.endswith("_region")
+                            and isinstance(v, (list, tuple)) and len(v) == 4):
+                        merged[rk] = tuple(int(n) for n in v)
+        except Exception as err:  # pragma: no cover - defensive
+            log.warning("search_subgraph: couldn't load read regions (%s)", err)
     except Exception as err:  # pragma: no cover - defensive
         log.warning("search_subgraph: couldn't load calibration (%s); using placeholders", err)
     return merged
@@ -108,6 +135,12 @@ _CALIBRATED_COORDS = _load_calibrated_coords()
 # How long to wait after submitting the lookup / opening a row for JSF to post
 # and repaint. The Winin link is ~180ms RTT; 2.5s covers a JSF nav comfortably.
 _SETTLE_MS = int(os.environ.get("WININ_SEARCH_SETTLE_MS", "2500"))
+
+# Pause between finishing the keystrokes and clicking Search. JSF commits an
+# input's value on blur/change; submitting in the same instant as the last
+# keystroke can post the form with the field still empty, which comes back as
+# "No records found" for a customer who is plainly there.
+_TYPE_SETTLE_MS = int(os.environ.get("WININ_TYPE_SETTLE_MS", "800"))
 
 _READ_BACKEND = os.environ.get("WININ_READ_BACKEND", "rpa_clipboard").strip().lower()
 
@@ -178,6 +211,73 @@ def _digits(phone: str) -> str:
 # ─── Read boundary (rpa_clipboard in prod; injected reader in tests) ─────────
 
 
+
+def _read_customer_ocr(state: SearchState) -> tuple[Optional[str], Optional[float], str]:
+    """Read name + balance from the pixels, by measured region.
+
+    Used because Citrix does not mirror the HDX clipboard onto the local X
+    selection on this deployment, so `rpa_clipboard` returns nothing however
+    correctly it selects (proven 2026-07-22). The regions are the SAME ones the
+    clipboard backend drag-selects; only the read mechanism differs. Both values
+    are confidence-gated and fail closed — this feeds the identity gate.
+    """
+    import tempfile
+
+    from .field_locator import read_region_cropped
+    from .ocr_read import parse_money
+
+    coords = state.get("coords") or {}
+
+    def rect(key):
+        return coords.get(key) or _CALIBRATED_COORDS.get(key)
+
+    name_rect = rect("customer_name_region")
+    if not name_rect:
+        return None, None, "customer_name_region not calibrated"
+
+    page = state.get("page")
+    shot = page.screenshot()
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+        fh.write(shot)
+        path = fh.name
+    try:
+        # crop+upscale read — validated on the normalized (census-matching)
+        # layout; read_region_text's token approach misses the small header font.
+        name, nconf, nreason = read_region_cropped(tuple(name_rect), path)
+        balance = None
+        bal_rect = rect("balance_region")
+        if bal_rect:
+            btxt, _bc, _br = read_region_cropped(tuple(bal_rect), path)
+            if btxt:
+                balance = parse_money(btxt)
+        if not name:
+            return None, balance, f"ocr name read failed: {nreason}"
+
+        # Compliance banner fields, same crop+upscale, same fail-closed contract.
+        # A blank cell reads as "" (customer genuinely has no exclusion/suspension);
+        # an UNREADABLE cell reads as None and the compliance gate refuses.
+        compliance = {}
+        for field, key in (
+            ("account_status", "account_status_region"),
+            ("can_log_on", "can_log_on_region"),
+            ("excluded_areas", "excluded_areas_region"),
+            ("suspension", "suspension_region"),
+            ("failed_clawbacks", "failed_clawbacks_region"),
+        ):
+            r = rect(key)
+            compliance[field] = read_region_cropped(tuple(r), path)[0] if r else None
+        state["compliance_fields"] = compliance
+
+        log.info("search._read_customer_ocr: name=%r conf=%.2f balance=%r compliance=%r",
+                 name, nconf, balance, compliance)
+        return name, balance, ""
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _read_customer(state: SearchState) -> tuple[Optional[str], Optional[float], str]:
     """Read the banner customer name (+ balance) deterministically. Returns
     (name, balance, reason). name/balance are None on a failed read; reason is ""
@@ -185,6 +285,8 @@ def _read_customer(state: SearchState) -> tuple[Optional[str], Optional[float], 
     pixel/vision read). A reader injected via state['reader'] (tests / opt-in) is
     used as-is."""
     reader = state.get("reader")
+    if reader is None and _READ_BACKEND in ("ocr", "ocr_region"):
+        return _read_customer_ocr(state)
     if reader is None:
         if _READ_BACKEND not in ("rpa_clipboard", "rpa", "rpa+vision"):
             return None, None, f"unsupported WININ_READ_BACKEND={_READ_BACKEND!r} for search read"
@@ -207,6 +309,34 @@ def _read_customer(state: SearchState) -> tuple[Optional[str], Optional[float], 
 
 
 # ─── Nodes ─────────────────────────────────────────────────────────────────────
+
+
+def normalize_layout(state: SearchState) -> SearchState:
+    """Enforce the census resolution BEFORE any coordinate is used.
+
+    Every coordinate/region in iwcs-coords.json was measured on a maximized
+    1920x1080 window with no Chrome banner. A live window at any other size
+    reflows the page and every coordinate misses (proven 2026-07-22: a 931-wide
+    window put the customer name where the region reader found nothing). This
+    node makes the window match the census first, so the rest of the graph can
+    trust the calibration. Idempotent; a test-injected page has no display so it
+    is skipped."""
+    if state.get("error"):
+        return state
+    if state.get("reader") is not None or state.get("locate_form_fn") is not None:
+        return state  # unit test path — no real display to normalize
+    try:
+        from .normalize_window import normalize
+        nr = normalize(os.environ.get("WININ_DISPLAY", ":99"))
+        state["window_normalized"] = nr.ok
+        if not nr.ok:
+            log.warning("search.normalize_layout: window not normalized (%s)", nr.reason)
+        else:
+            log.info("search.normalize_layout: window %dx%d, banner_dismissed=%s",
+                     nr.width, nr.height, nr.banner_dismissed)
+    except Exception as err:  # pragma: no cover
+        log.warning("search.normalize_layout: skipped (%s)", err)
+    return state
 
 
 def init_search(state: SearchState) -> SearchState:
@@ -239,29 +369,142 @@ def assert_on_search_page(state: SearchState) -> SearchState:
     screen = classify_screen(_windows(state))
     log.info("search.assert_on_search_page: visible screen=%r (gate requires 'search')", screen)
     if screen != "search":
+        # Self-navigate: click the 'Search' nav item (fixed on the normalized
+        # page) to return to Customer search from wherever we are, then re-check.
+        # This makes the graph re-entrant for the cron/on-login sync, which
+        # starts from an arbitrary screen (Balance history, details, ...).
+        page = state.get("page")
+        if page is not None and not (state.get("reader") or state.get("locate_form_fn")):
+            try:
+                page.mouse.click(50, 128)   # 'Search' nav, normalized layout
+                page.wait_for_timeout(_SETTLE_MS)
+                screen = classify_screen(_windows(state))
+                log.info("search.assert_on_search_page: after Search-nav click, screen=%r", screen)
+            except Exception as err:
+                log.warning("search.assert_on_search_page: nav click failed (%s)", err)
+    if screen != "search":
         state["error"] = (
-            f"search: expected to start on the Customer search page but the "
-            f"visible screen is {screen!r}. Ensure the session is on Customer "
-            f"search (post-login) before search_subgraph runs."
+            f"search: could not reach the Customer search page (visible screen "
+            f"is {screen!r}) even after clicking the Search nav."
         )
     return state
 
 
+def _locate_form_now(state: SearchState) -> Optional[dict]:
+    """Screenshot the live console and locate the form by label.
+
+    Absolute coords are NOT used: the form shifts ~87px vertically when a result
+    banner is present, which silently redirects a click meant for 'Mobile phone'
+    into 'Last name'. Tests inject `locate_form_fn` and never touch OCR.
+    """
+    fn = state.get("locate_form_fn")
+    if fn is not None:
+        return fn(state)
+
+    import tempfile
+
+    from .field_locator import locate_form
+
+    page = state["page"]
+    shot = page.screenshot()
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+        fh.write(shot)
+        path = fh.name
+    try:
+        return locate_form(path)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def enter_phone(state: SearchState) -> SearchState:
-    """Click the quick 'Account number or username' box, clear it, type the phone
-    digits, press Enter. Deterministic — effecting goes through the injected
-    page so this tests offline."""
+    """Type the phone into the form's 'Mobile phone:' field and click Search.
+
+    NOT the quick 'Account number or username' box. That box matches only on
+    account number or username, so a phone number typed there returns "No
+    records found" for customers who plainly exist — verified live 2026-07-21
+    against Test Customer (5555550100): the quick box found nothing, the Mobile
+    phone field landed straight on his Customer details page. Combined with
+    computeMatch reading a fail-closed lookup as "not enrolled", that wrong
+    field auto-REJECTED 19 real deposits.
+
+    Deterministic — effects go through the injected page so this tests offline.
+    """
     if state.get("error"):
         return state
     page = state["page"]
-    x, y = state["coords"]["quick_search_box"]
-    log.info("search.enter_phone: quick_search_box=(%d,%d) typing %d digit(s) + Enter",
-             x, y, len(state["digits"]))
-    page.mouse.click(x, y)
+
+    form = _locate_form_now(state)
+    if form is None:
+        state["error"] = (
+            "search: could not locate the search form on screen (OCR anchor "
+            "'Mobile phone' not found) — refusing to click a guessed target"
+        )
+        return state
+
+    fx, fy = form["Mobile phone"]
+    bx, by = form["Search"]
+    # Clear the whole form first. IWCS ANDs all populated criteria, so a stale
+    # value in ANY field (e.g. a Home phone left from a prior lookup) silently
+    # returns "No records found" for a customer who exists. Clicking Clear
+    # resets every field to empty before we set only Mobile phone.
+    clear = form.get("Clear")
+    if clear:
+        page.mouse.click(clear[0], clear[1])
+        page.wait_for_timeout(_TYPE_SETTLE_MS)
+    log.info("search.enter_phone: located Mobile phone=(%d,%d) Search=(%d,%d) Clear=%s; "
+             "typing %d digit(s)", fx, fy, bx, by, clear, len(state["digits"]))
+    page.mouse.click(fx, fy)
     page.keyboard.press("ctrl+a")
     page.keyboard.type(state["digits"], delay=30)
-    page.keyboard.press("Return")
+    page.wait_for_timeout(_TYPE_SETTLE_MS)
+    page.mouse.click(bx, by)
     page.wait_for_timeout(_SETTLE_MS)
+    state["searched_field"] = "mobile"
+    return state
+
+
+def retry_on_home_phone(state: SearchState) -> SearchState:
+    """A number absent from 'Mobile phone' may still be filed under 'Home phone'.
+
+    IWCS stores the two separately and matches only the field you search, so a
+    Mobile-phone miss is NOT proof the customer is absent — verified live on
+    2026-07-21: Test Customer resolves on Mobile phone and returns "No records
+    found" on Home phone. Concluding "not enrolled" after searching one field
+    would repeat the mistake that rejected 19 real deposits, just more subtly.
+
+    Runs only when the mobile search landed nowhere; re-locates the form because
+    the result banner shifts it.
+    """
+    if state.get("error") or state.get("landing") != "search":
+        return state
+    if state.get("searched_field") == "home":
+        return state
+
+    page = state["page"]
+    form = _locate_form_now(state)
+    if form is None:
+        state["error"] = "search: form not locatable for the Home-phone retry"
+        return state
+
+    hx, hy = form["Home phone"]
+    mx, my = form["Mobile phone"]
+    bx, by = form["Search"]
+    log.info("search.retry_on_home_phone: mobile found nothing; retrying "
+             "Home phone=(%d,%d)", hx, hy)
+    # Clear the mobile field first, or the two criteria AND together to nothing.
+    page.mouse.click(mx, my)
+    page.keyboard.press("ctrl+a")
+    page.keyboard.press("Delete")
+    page.mouse.click(hx, hy)
+    page.keyboard.press("ctrl+a")
+    page.keyboard.type(state["digits"], delay=30)
+    page.wait_for_timeout(_TYPE_SETTLE_MS)
+    page.mouse.click(bx, by)
+    page.wait_for_timeout(_SETTLE_MS)
+    state["searched_field"] = "home"
     return state
 
 
@@ -430,10 +673,16 @@ def build_search_graph():
 
     b = StateGraph(SearchState)
     order = [
+        ("normalize_layout",     normalize_layout),
         ("init_search",          init_search),
         ("assert_on_search_page", assert_on_search_page),
         ("enter_phone",          enter_phone),
         ("classify_landing",     classify_landing),
+        # A Mobile-phone miss is not proof of absence — the number may be filed
+        # under Home phone. Retry, then re-classify, before anyone concludes
+        # "not enrolled".
+        ("retry_on_home_phone",  retry_on_home_phone),
+        ("classify_after_retry", classify_landing),
         ("verify_result_set",    verify_result_set),   # results-list money gate
         ("open_result_if_list",  open_result_if_list),
         ("verify_match",         verify_match),

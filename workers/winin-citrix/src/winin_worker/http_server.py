@@ -602,11 +602,18 @@ def verify(
         # the Approve stage, and ingest verify_customer is best-effort context.
         customer_name      = final.get("customer")
         trading_balance    = final.get("balance")
-        account_status     = None
-        can_log_on         = None
-        excluded_areas     = None
-        suspension         = None
-        failed_clawbacks   = None
+        # Compliance banner fields read from measured regions on the same
+        # Customer-details page (search_subgraph._read_customer_ocr). Blank cell
+        # → "" (no exclusion/suspension); unreadable → None → gate refuses.
+        _cf                = final.get("compliance_fields") or {}
+        account_status     = _cf.get("account_status")
+        can_log_on_raw     = _cf.get("can_log_on")
+        can_log_on         = (can_log_on_raw.strip().lower() == "yes"
+                              if isinstance(can_log_on_raw, str) and can_log_on_raw.strip()
+                              else None)
+        excluded_areas     = _cf.get("excluded_areas")
+        suspension         = _cf.get("suspension")
+        failed_clawbacks   = _cf.get("failed_clawbacks")
         verification_state = None
 
     # Construct a minimal Wallet shape for the compliance computation.
@@ -3009,3 +3016,95 @@ async def _config_error_handler(_req: Request, exc: ConfigError) -> JSONResponse
     on misconfiguration."""
     log.error("config error: %s", exc)
     return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+# ─── Ledger view + sync (IWCS Balance-history mirror in lakehouse CAO) ────────
+
+@app.get("/ledger")
+def ledger_view(
+    phone: Optional[str] = None,
+    account: Optional[str] = None,
+    limit: int = 500,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Serve the mirrored IWCS ledger for the app's ledger view. Read-only.
+    Rows carry `reconciled` (clean / quarantined_math / unverifiable) so the UI
+    can show which transactions reconciled cleanly."""
+    _check_auth(authorization)
+    from .iwcs_ledger_store import get_store
+    store = get_store()
+    return {
+        "summary": store.summary(),
+        "rows": store.ledger_for(phone=phone, account=account, limit=limit),
+    }
+
+
+@app.post("/ledger/sync")
+def ledger_sync(
+    req: VerifyRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Trigger a ledger scrape for one customer (the on-login initial sync and
+    the 5-min cron both call this). Drives the read-only scrape LangGraph on the
+    warm session and upserts into the lakehouse. Money never moves here."""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+    from .xvfb_page import XvfbPage
+    from .search_subgraph import build_search_graph
+    from .ledger_scrape_subgraph import build_ledger_scrape_graph
+
+    phone = "".join(ch for ch in req.phone if ch.isdigit())
+    page = XvfbPage(display=":99", viewport=(1920, 1080))
+    # Land on the customer's details page (search graph normalizes + verifies),
+    # then scrape their Balance history.
+    s = build_search_graph().invoke({"phone": phone,
+                                     "expected_name": req.expected_name, "page": page})
+    if not s.get("found"):
+        raise HTTPException(status_code=404,
+                            detail=f"ledger sync: customer {phone} not found ({s.get('error')})")
+    out = build_ledger_scrape_graph().invoke({
+        "phone": phone, "account": phone, "page": page,
+        "date_from": os.environ.get("WININ_LEDGER_FROM", ""),   # default recent window
+        "max_pages": int(os.environ.get("WININ_LEDGER_MAX_PAGES", "80")),
+    })
+    if out.get("error"):
+        raise HTTPException(status_code=502, detail=f"ledger scrape: {out['error']}")
+    return {"phone": phone, "account": s.get("customer"),
+            "pages": out.get("pages_walked"), "rows": len(out.get("rows") or []),
+            "stored": out.get("stored"), "clean": out.get("clean"),
+            "quarantined": out.get("quarantined")}
+
+
+@app.post("/ledger/check-duplicate")
+def ledger_check_duplicate(
+    req: dict,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Fast, RPA-free double-post check against the mirror (lakehouse CAO).
+    Belt-and-suspenders for the TS pre-write check — the deposit LangGraph also
+    gates on this internally. Body: {phone, amount_cents, ext_reference?}.
+    Returns {duplicate, by, matches} — only CLEAN mirror rows are authoritative."""
+    _check_auth(authorization)
+    from .iwcs_ledger_store import get_store
+    store = get_store()
+    phone = "".join(ch for ch in str(req.get("phone", "")) if ch.isdigit())
+    amount_cents = int(req.get("amount_cents") or 0)
+    ext = (req.get("ext_reference") or "").strip()
+    by = None
+    matches = []
+    try:
+        if ext:
+            m = store.find_by_ext_reference(ext)
+            if m:
+                by, matches = "ext_reference", m
+        if not matches and amount_cents > 0 and phone:
+            m = store.find_matching_deposit(phone=phone, amount_cents=amount_cents)
+            if m:
+                by, matches = "amount_recent", m
+    except Exception as err:
+        raise HTTPException(status_code=503, detail=f"mirror unreadable: {err}")
+    return {"duplicate": bool(matches), "by": by,
+            "matches": [{"transaction_id": r.get("transaction_id"),
+                         "credit_cents": r.get("credit_cents"),
+                         "reference": r.get("reference"),
+                         "value_date": r.get("value_date")} for r in matches[:5]]}

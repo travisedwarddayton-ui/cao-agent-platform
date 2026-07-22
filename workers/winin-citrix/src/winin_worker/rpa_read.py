@@ -247,9 +247,16 @@ def _xdo(display: str, args: list[str], *, timeout: int = 30) -> None:
 def _clipboard_set(display: str, value: str) -> None:
     env = os.environ.copy()
     env["DISPLAY"] = display
+    # NOT capture_output: `xclip -i` forks a daemon that keeps serving the
+    # selection after the parent exits, and that child INHERITS the stdout/
+    # stderr pipes. subprocess.run then blocks waiting for an EOF that only
+    # arrives when the daemon dies — i.e. it always hits the timeout. Sending
+    # both streams to /dev/null leaves the daemon holding nothing to wait on.
     subprocess.run(
         ["xclip", "-selection", "clipboard", "-i"],
-        input=value.encode(), env=env, capture_output=True, timeout=10, check=True,
+        input=value.encode(), env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=10, check=True,
     )
 
 

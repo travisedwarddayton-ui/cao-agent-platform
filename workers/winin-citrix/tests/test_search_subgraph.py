@@ -30,13 +30,25 @@ from winin_worker.search_subgraph import (  # noqa: E402
     init_search,
     assert_on_search_page,
     enter_phone,
+    retry_on_home_phone,
     classify_landing,
     verify_result_set,
     open_result_if_list,
     verify_match,
 )
 
-CAL = {"quick_search_box": (168, 317), "result_row1_open": (13, 231)}
+CAL = {"quick_search_box": (186, 383), "mobile_phone_field": (544, 403),
+       "search_button": (451, 519), "result_row1_open": (13, 231)}
+
+# What field_locator.locate_form returns on the live console, injected so tests
+# exercise the graph without OCR, a screenshot or a display.
+FORM = {"Mobile phone": (481, 491), "Home phone": (481, 467),
+        "Last name": (481, 395), "Search": (451, 608)}
+
+
+def fake_locator(form=FORM):
+    """state -> located form dict. None models 'anchor not found'."""
+    return lambda _state: form
 
 SEARCH_T   = ["Integrated Wallet :: Customer search"]
 RESULTS_T  = ["Integrated Wallet :: Customer search results"]
@@ -50,6 +62,8 @@ class _Mouse:
     def __init__(self, page): self.page = page
     def click(self, x, y, *, button="left"):
         self.page.clicks.append((x, y))
+        if self.page.submit_xy == (x, y) and self.page.after_submit is not None:
+            self.page.titles = list(self.page.after_submit)
         if self.page.row_open_xy == (x, y) and self.page.after_row_open is not None:
             self.page.titles = list(self.page.after_row_open)
     def move(self, x, y): self.page.moves.append((x, y))
@@ -60,8 +74,7 @@ class _Kbd:
     def type(self, text, *, delay=20): self.page.typed.append(text)
     def press(self, key):
         self.page.presses.append(key)
-        if key == "Return" and self.page.after_submit is not None:
-            self.page.titles = list(self.page.after_submit)
+        # Submission is a Search-button CLICK now; Return no longer navigates.
 
 
 class FakePage:
@@ -69,11 +82,13 @@ class FakePage:
     and on clicking the results row-open coord — mimicking IWCS navigation."""
 
     def __init__(self, *, start=None, after_submit=None,
-                 after_row_open=None, row_open_xy=(13, 231)):
+                 after_row_open=None, row_open_xy=(13, 231),
+                 submit_xy=(451, 608)):
         self.titles = list(start if start is not None else SEARCH_T)
         self.after_submit = after_submit
         self.after_row_open = after_row_open
         self.row_open_xy = row_open_xy
+        self.submit_xy = submit_xy
         self.clicks: list = []
         self.moves: list = []
         self.typed: list = []
@@ -102,7 +117,8 @@ class FakeReader:
 
 
 NODES = [init_search, assert_on_search_page, enter_phone,
-         classify_landing, verify_result_set, open_result_if_list, verify_match]
+         classify_landing, retry_on_home_phone, classify_landing,
+         verify_result_set, open_result_if_list, verify_match]
 
 
 def run_flow(state):
@@ -113,10 +129,11 @@ def run_flow(state):
 
 def base_state(page, reader=None, **over):
     st = {
-        "phone": "787-347-4976",
-        "expected_name": "Abdiel Navarro",
+        "phone": "555-555-0199",
+        "expected_name": "Sample Customer",
         "page": page,
         "coords": dict(CAL),
+        "locate_form_fn": fake_locator(),
     }
     if reader is not None:
         st["reader"] = reader
@@ -137,19 +154,19 @@ def test_classify_screen_precedence_and_none():
 
 
 def test_name_matches_gate():
-    assert name_matches("Abdiel Navarro", "Abdiel Navarro")
+    assert name_matches("Sample Customer", "Sample Customer")
     assert name_matches("ABDIEL  NAVARRO", "abdiel navarro")          # case/space
-    assert name_matches("Abdiel Luis Navarro", "Abdiel Navarro")      # extra middle
-    assert name_matches("Navarro Abdiel", "Abdiel Navarro")           # order-insensitive
-    assert name_matches("Abdiel Navarro", None)                       # no expectation
-    assert not name_matches("John Smith", "Abdiel Navarro")           # different person
-    assert not name_matches(None, "Abdiel Navarro")                   # unreadable
-    assert not name_matches("Abdiel", "Abdiel Navarro")               # only first name
+    assert name_matches("Sample Luis Customer", "Sample Customer")      # extra middle
+    assert name_matches("Customer Sample", "Sample Customer")           # order-insensitive
+    assert name_matches("Sample Customer", None)                       # no expectation
+    assert not name_matches("John Smith", "Sample Customer")           # different person
+    assert not name_matches(None, "Sample Customer")                   # unreadable
+    assert not name_matches("Sample", "Sample Customer")               # only first name
 
 
 def test_digits_strip():
-    assert _digits("787-347-4976") == "7873474976"
-    assert _digits("(787) 347 4976") == "7873474976"
+    assert _digits("555-555-0199") == "5555550199"
+    assert _digits("(555) 555 0199") == "5555550199"
     assert _digits("abc") == ""
 
 
@@ -158,22 +175,23 @@ def test_digits_strip():
 
 def test_happy_direct_details():
     page = FakePage(after_submit=DETAILS_T)
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", balance=8.28)))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer", balance=8.28)))
     assert st.get("error") is None
     assert st["found"] is True
     assert st["on_customer_details"] is True
-    assert st["customer"] == "Abdiel Navarro"
+    assert st["customer"] == "Sample Customer"
     assert st["balance"] == 8.28
     assert st["landing"] == "details"
     # typed the phone digits and submitted with Enter; clicked only the quick box
-    assert page.typed == ["7873474976"]
-    assert "Return" in page.presses and "ctrl+a" in page.presses
-    assert page.clicks == [(168, 317)]
+    assert page.typed == ["5555550199"]
+    assert "ctrl+a" in page.presses
+    # Phone goes into the Mobile phone field, then the Search button is clicked.
+    assert page.clicks == [FORM["Mobile phone"], FORM["Search"]]
 
 
 def test_happy_via_results_list_opens_row1():
     page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", balance=0.0, result_count=1)))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer", balance=0.0, result_count=1)))
     assert st.get("error") is None
     assert st["found"] is True
     assert st["landing"] == "results"
@@ -184,7 +202,7 @@ def test_happy_via_results_list_opens_row1():
 
 def test_results_zero_matches_fails_closed():
     page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=0)))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer", result_count=0)))
     assert st["found"] is False
     assert "0 results" in st["error"]
     assert (13, 231) not in page.clicks          # never opened a row
@@ -192,7 +210,7 @@ def test_results_zero_matches_fails_closed():
 
 def test_results_multiple_matches_refuses_to_guess():
     page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=3)))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer", result_count=3)))
     assert st["found"] is False
     assert "ambiguous" in st["error"] and "3 results" in st["error"]
     assert (13, 231) not in page.clicks          # refused to open a row
@@ -202,7 +220,7 @@ def test_results_uncalibrated_count_fails_closed():
     """Production reader returns None (search_results region live-gated) → the gate
     fails closed on a results list rather than blindly opening row 1."""
     page = FakePage(after_submit=RESULTS_T, after_row_open=DETAILS_T, row_open_xy=(13, 231))
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=None)))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer", result_count=None)))
     assert st["found"] is False
     assert "could not verify the result set" in st["error"]
     assert (13, 231) not in page.clicks
@@ -221,16 +239,22 @@ def test_no_expected_name_accepts_any_named_customer():
 
 def test_not_found_stays_on_search():
     page = FakePage(after_submit=SEARCH_T)   # lookup returned nothing
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro")))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer")))
     assert st["found"] is False
     assert "did not resolve" in st["error"]
-    assert page.clicks == [(168, 317)]        # never clicked a result row
+    # Mobile search found nothing, so the Home-phone retry also ran (clear
+    # mobile → type home → Search). A result row is still never clicked.
+    assert FORM["result_row1_open"] not in page.clicks if "result_row1_open" in FORM else True
+    assert CAL["result_row1_open"] not in page.clicks
+    assert page.clicks[:2] == [FORM["Mobile phone"], FORM["Search"]]
+    assert FORM["Home phone"] in page.clicks
+    assert st["searched_field"] == "home"
 
 
 def test_name_mismatch_fails_closed():
     page = FakePage(after_submit=DETAILS_T)
     st = run_flow(base_state(page, FakeReader(name="Someone Else"),
-                             expected_name="Abdiel Navarro"))
+                             expected_name="Sample Customer"))
     assert st["found"] is False
     assert "mismatched customer" in st["error"]
     assert st["customer"] == "Someone Else"   # captured, but not accepted
@@ -250,7 +274,7 @@ def test_garbled_name_diagnosed_not_called_mismatch():
     provisional — a misaligned read must not masquerade as a different person)."""
     page = FakePage(after_submit=DETAILS_T)
     st = run_flow(base_state(page, FakeReader(name="999888777"),
-                             expected_name="Abdiel Navarro"))
+                             expected_name="Sample Customer"))
     assert st["found"] is False
     assert st["name_read_quality"] == "garbled"
     assert "calibration miss" in st["error"]
@@ -259,15 +283,16 @@ def test_garbled_name_diagnosed_not_called_mismatch():
 
 def test_results_open_but_not_details_fails_closed():
     page = FakePage(after_submit=RESULTS_T, after_row_open=RESULTS_T)  # row-open didn't navigate
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro", result_count=1)))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer", result_count=1)))
     assert st["found"] is False
     assert "did not reach Customer details" in st["error"]
 
 
 def test_uncalibrated_coords_fail_fast_no_effecting():
     page = FakePage(after_submit=DETAILS_T)
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro"),
-                             coords={"quick_search_box": (0, 0), "result_row1_open": (0, 0)}))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer"),
+                             coords={"quick_search_box": (0, 0), "mobile_phone_field": (0, 0),
+                                     "search_button": (0, 0), "result_row1_open": (0, 0)}))
     assert st["found"] is False
     assert "not calibrated" in st["error"]
     assert page.typed == [] and page.clicks == []   # never touched the UI
@@ -275,7 +300,7 @@ def test_uncalibrated_coords_fail_fast_no_effecting():
 
 def test_no_digits_fail_fast():
     page = FakePage(after_submit=DETAILS_T)
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro"), phone="no-digits-here"))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer"), phone="no-digits-here"))
     assert st["found"] is False
     assert "no digits" in st["error"]
     assert page.typed == []
@@ -283,7 +308,7 @@ def test_no_digits_fail_fast():
 
 def test_wrong_start_page_fails_closed():
     page = FakePage(start=DETAILS_T, after_submit=DETAILS_T)  # not on Customer search
-    st = run_flow(base_state(page, FakeReader(name="Abdiel Navarro")))
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer")))
     assert st["found"] is False
     assert "Customer search page" in st["error"]
     assert page.typed == []                          # never typed the phone
@@ -296,6 +321,68 @@ def test_compiled_graph_happy_smoke():
     pytest.importorskip("langgraph")
     graph = S.build_search_graph()
     page = FakePage(after_submit=DETAILS_T)
-    out = graph.invoke(base_state(page, FakeReader(name="Abdiel Navarro", balance=8.28)))
+    out = graph.invoke(base_state(page, FakeReader(name="Sample Customer", balance=8.28)))
     assert out["found"] is True
-    assert out["customer"] == "Abdiel Navarro"
+    assert out["customer"] == "Sample Customer"
+
+
+# ─── 2026-07-21 incident regressions ────────────────────────────────────────
+# The quick 'Account number or username' box matches only account number or
+# username. A phone typed there returns "No records found" for customers who
+# demonstrably exist (verified live against Test Customer, 5555550100). Combined
+# with computeMatch treating a fail-closed lookup as "not enrolled", that wrong
+# field auto-REJECTED 19 real customer deposits.
+
+def test_phone_goes_to_the_mobile_field_not_the_quick_box():
+    page = FakePage(after_submit=DETAILS_T)
+    run_flow(base_state(page, FakeReader(name="Sample Customer")))
+    assert FORM.get("quick_search_box") is None and CAL["quick_search_box"] not in page.clicks, \
+        "phone lookup must never use the account-number/username quick box"
+    assert page.clicks[0] == FORM["Mobile phone"]
+    assert page.clicks[1] == FORM["Search"]
+
+
+def test_unlocatable_form_refuses_rather_than_clicking_blind():
+    """When the OCR anchor is not found we cannot know where the fields are. An
+    off-target click types into nothing and reads back as 'not found' —
+    indistinguishable from a real absence. Refuse instead of guessing."""
+    page = FakePage(after_submit=DETAILS_T)
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer"),
+                             locate_form_fn=fake_locator(None)))
+    assert st["found"] is False
+    assert "could not locate the search form" in st["error"]
+    assert page.clicks == []
+
+
+# ─── Form drift + Home-phone fallback ───────────────────────────────────────
+
+SHIFTED_FORM = {k: (x, y + 89) for k, (x, y) in FORM.items()}
+
+
+def test_clicks_follow_the_form_when_it_shifts():
+    """The form moves ~87px when a result banner renders. Clicks must follow it;
+    fixed coords sent a phone number into 'Last name' on 2026-07-21."""
+    page = FakePage(after_submit=DETAILS_T, submit_xy=SHIFTED_FORM["Search"])
+    run_flow(base_state(page, FakeReader(name="Sample Customer"),
+                        locate_form_fn=fake_locator(SHIFTED_FORM)))
+    assert page.clicks[0] == SHIFTED_FORM["Mobile phone"]
+    assert page.clicks[0] != FORM["Mobile phone"]
+    assert FORM["Last name"] not in page.clicks
+
+
+def test_home_phone_retry_runs_only_after_a_mobile_miss():
+    page = FakePage(after_submit=DETAILS_T)      # mobile search lands on details
+    st = run_flow(base_state(page, FakeReader(name="Sample Customer")))
+    assert st["searched_field"] == "mobile"
+    assert FORM["Home phone"] not in page.clicks
+
+
+def test_home_phone_retry_clears_mobile_first():
+    """Both criteria AND together, so a stale mobile value would guarantee zero
+    rows even when the home-phone match is real."""
+    page = FakePage(after_submit=SEARCH_T)       # mobile finds nothing
+    run_flow(base_state(page, FakeReader(name="Sample Customer")))
+    i_clear = page.clicks.index(FORM["Mobile phone"], 1)
+    i_home = page.clicks.index(FORM["Home phone"])
+    assert i_clear < i_home, "must clear the mobile field before typing home"
+    assert "Delete" in page.presses

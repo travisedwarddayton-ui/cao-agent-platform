@@ -407,3 +407,69 @@ describe('runDepositIngestGraph — verify_customer (live IWCS lookup at ingest)
     expect(verifyCustomer).not.toHaveBeenCalled();
   });
 });
+
+// ─── Regression: inconclusive lookup must NOT auto-reject ──────────────────
+//
+// 2026-07-21 incident: 19 real customer deposits were auto-rejected inside a
+// single 60ms burst with "phone not found in IWCS". None of them had actually
+// been looked up. The sidecar's /verify returns HTTP 200 with customer=null
+// AND a complianceBlock when its search graph fail-closes (session not warm,
+// uncalibrated read region, ambiguous result set) — deliberately, so it does
+// not trip the self-heal relaunch. computeMatch read that null as "IWCS says
+// this phone is not enrolled" and rejected.
+//
+// The rule these tests pin: ONLY an affirmative read of IWCS may reject a
+// customer's deposit. Anything inconclusive stays pending for a human.
+
+describe('runDepositIngestGraph — inconclusive verify must not reject', () => {
+  it('passes verified:false to submitProposal when /verify fail-closed (200 + null customer + complianceBlock)', async () => {
+    vi.mocked(verifyCustomer).mockResolvedValueOnce({
+      phone:             '7875034109',
+      customer:          null,          // ← ambiguous on its own
+      balance:           null,
+      accountStatus:     null,
+      canLogOn:          null,
+      excludedAreas:     null,
+      suspension:        null,
+      failedClawbacks:   null,
+      verificationState: null,
+      language:          null,
+      complianceBlock:   'verify: customer not verified',   // ← the tell
+    } as any);
+
+    await runDepositIngestGraph(baseInput());
+
+    expect(submitProposal).toHaveBeenCalledTimes(1);
+    const arg = vi.mocked(submitProposal).mock.calls[0][0] as any;
+    expect(arg.wallet.verified).toBe(false);
+  });
+
+  it('keeps verified:true for a genuine "not enrolled" read (200 + null customer, NO complianceBlock)', async () => {
+    // Default mock is exactly this shape: a real read that found nothing.
+    await runDepositIngestGraph(baseInput());
+
+    const arg = vi.mocked(submitProposal).mock.calls[0][0] as any;
+    expect(arg.wallet.verified).toBe(true);
+  });
+
+  it('keeps verified:true when the customer WAS read but is compliance-blocked', async () => {
+    vi.mocked(verifyCustomer).mockResolvedValueOnce({
+      phone:             '7875034109',
+      customer:          'Pedro Ithier',   // ← conclusive read
+      balance:           12.5,
+      accountStatus:     'Open',
+      canLogOn:          true,
+      excludedAreas:     null,
+      suspension:        null,
+      failedClawbacks:   null,
+      verificationState: null,
+      language:          null,
+      complianceBlock:   'self-excluded',  // blocked, but NOT inconclusive
+    } as any);
+
+    await runDepositIngestGraph(baseInput());
+
+    const arg = vi.mocked(submitProposal).mock.calls[0][0] as any;
+    expect(arg.wallet.verified).toBe(true);
+  });
+});
