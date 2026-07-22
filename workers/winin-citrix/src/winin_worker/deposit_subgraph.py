@@ -1079,19 +1079,15 @@ def strict_zero_check(state: DepositState) -> DepositState:
     """
     if state.get("error"):
         return state                      # rejection banner / upstream abort already flagged
-    # AUTHORITATIVE-CONFIRMATION short-circuit: IWCS's own "Journal posted.
-    # ID=<n>" banner + a captured journal/ledger ref IS the transaction record,
-    # a STRONGER proof than the balance delta (whose OCR is unreliable on this
-    # form — proven 2026-07-22: Juan journal 97255 posted, balance read 0->202).
-    # The exact form we submitted (amount/class/type verified by
-    # assert_ready_to_post immediately before the single click) is what IWCS
-    # journalled, so trust the journal rather than fail-close a genuine success.
-    conf = (state.get("confirmation_text") or "").lower()
-    if state.get("submitted") and state.get("ledger_ref") and "journal posted" in conf:
-        state["effect_verified"] = True
-        log.info("strict_zero_check: verified via IWCS journal %s (authoritative confirmation)",
-                 state.get("ledger_ref"))
-        return state
+    # NOTE: a captured "Journal posted. ID=<n>" ref proves the post LANDED, not
+    # that the AMOUNT is right — so it does NOT short-circuit this gate. The ref
+    # is carried through to the TS layer regardless (fd.ledgerRef), where a
+    # readable balance-delta mismatch is routed to human reconciliation rather
+    # than auto-accepted. Auto-verifying on the journal alone masked a genuine
+    # wrong-amount post (proven by the $4-stated/$5-moved case); the reconcile
+    # queue is the correct home for a landed-but-unverifiable deposit. The real
+    # fix for false-positives here is a reliable post-submit balance read, not a
+    # weaker gate.
     bb = state.get("balance_before")
     ba = state.get("balance_after")
     amt = state.get("amount")

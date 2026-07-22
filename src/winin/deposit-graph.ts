@@ -961,32 +961,20 @@ async function balanceDriftCheck(s: State): Promise<Partial<State>> {
   const drift    = observed - expected;
   const epsilon  = strictZeroEpsilon();
 
-  // AUTHORITATIVE: an IWCS journal ref means the sidecar read "Journal posted.
-  // ID=<n>" and its own strict_zero_check already accepted the post via that
-  // journal. The post-submit balance OCR is unreliable on the reset Adjust
-  // Balance form (proven 2026-07-22: $20.28 read as 825, $23.12 as 202), so a
-  // journal-confirmed post must NOT be failed on a balance-delta mismatch — the
-  // journal id is the transaction record, and the amount was asserted in the
-  // form immediately before the single click. Log the disagreement for
-  // reconcile visibility, but pass.
-  if (s.ledgerRef) {
-    if (Math.abs(drift) > epsilon) {
-      console.warn(
-        `[balanceDriftCheck] journal ${s.ledgerRef} confirmed the post; the ` +
-        `post-submit balance-delta read $${observed.toFixed(2)} vs expected ` +
-        `$${expected.toFixed(2)} disagrees (unreliable balance OCR on the reset ` +
-        `form) — trusting the journal.`,
-      );
-    }
-    return {};
-  }
-
-  // No journal ref → the balance delta is the ONLY effect proof: require it.
+  // A journal ref proves the post HAPPENED, not that the AMOUNT is right. When
+  // the post-submit balance delta disagrees with the email amount we must NOT
+  // auto-accept (that would mask a genuine wrong-amount post — proven by the
+  // $4-stated/$5-moved case) NOR silently retry (the money already moved).
+  // 'failed' + balance_drift is the safe outcome: it blocks auto-retry AND
+  // routes to human reconciliation — which is exactly the review a
+  // journal-posted-but-unverifiable deposit needs. (The false-positives from
+  // unreliable post-submit balance OCR are safe — they land in the same review
+  // queue; the real fix is a reliable balance read, not weakening this gate.)
   if (Math.abs(drift) > epsilon) {
     return {
       outcome:    'failed',
       reasonCode: 'balance_drift',
-      reason:     `Post-submit balance delta $${observed.toFixed(2)} differs from email-stated amount $${expected.toFixed(2)} by $${drift.toFixed(2)} (epsilon $${epsilon.toFixed(3)}), and NO IWCS journal ref was captured to confirm the post. IWCS has no un-top-up operation — manual operator reconciliation required.`,
+      reason:     `Post-submit balance delta $${observed.toFixed(2)} differs from email-stated amount $${expected.toFixed(2)} by $${drift.toFixed(2)} (epsilon $${epsilon.toFixed(3)}). IWCS has no un-top-up operation — the customer balance may be wrong and requires manual operator reconciliation. Ledger ref: ${s.ledgerRef ?? '(unknown)'}.`,
     };
   }
   return {};
