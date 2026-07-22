@@ -257,6 +257,13 @@ class DepositRequest(BaseModel):
     # key). Accepting the field here keeps the contract explicit and
     # prevents extra=forbid from 422-ing the /deposit call.
     idempotency_key: Optional[str] = None
+    # TEST MODE (no money). When true the graph logs in, navigates, fills the
+    # form, and runs the pre-commit money gate (assert_ready_to_post) against
+    # REAL IWCS, then routes to END *before* click_adjust_account — which is
+    # structurally unreachable on this path (build_deposit_graph._after_gate),
+    # not a flag the click politely checks. Proves the RPA end-to-end without
+    # moving a cent. Requires WININ_EXECUTE_ENABLED (else /deposit no-ops first).
+    observe_only:    bool = False
 
 
 class DepositResponse(BaseModel):
@@ -903,6 +910,7 @@ def deposit(
         "page":            page,
         "submitted":       False,
         "error":           None,
+        "observe_only":    bool(req.observe_only),
     }
 
     try:
