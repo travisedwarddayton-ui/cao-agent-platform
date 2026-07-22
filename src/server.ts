@@ -155,6 +155,7 @@ import { startPoller as startCompliancePoller, runOnce as runCompliancePollOnce,
 import { startBakeryPoller, runToastDeltaOnce, runToastBackfillOnce, runR365SyncOnce, getBakeryPollerStatus } from './bakery/poller.js';
 import { startWininPoller, runDepositIngestSweepOnce, getWininPollerStatus } from './winin/poller.js';
 import { startReconcilePoller, getLatestReconcileResult, forceReconcileNow } from './winin/reconcile-poller.js';
+import { startExecutor, getExecutorStatus } from './winin/executor.js';
 import { startTokenRefresher, getTokenRefresherStatus, runTokenRefresherOnce } from './email/refresher.js';
 import { listItems as listComplianceItems, getItem as getComplianceItem, listUpcomingDeadlines as listComplianceDeadlines, getLatestDigest as getLatestComplianceDigest, lastFetchPerSource as complianceLastFetches } from './compliance/store.js';
 import { COMPLIANCE_SOURCES } from './compliance/sources.js';
@@ -192,6 +193,9 @@ Promise.all([
   // pre-fix problem where the local ledger had no way to know Carlos
   // had been manually posting these deposits in IWCS.
   startReconcilePoller();
+  // Drains status='approved' deposits by running the execute graph on each —
+  // the "queued for Citrix execution" queue that previously had no drainer.
+  startExecutor();
   startTokenRefresher();
 });
 
@@ -1881,7 +1885,22 @@ app.get('/api/winin/cfo/dashboard', async (req, res) => {
     const { buildCfoDashboard } = await import('./winin/cfo-aggregate.js');
     const { wininCustomersCol } = await import('./winin/customer-store.js');
     const col = await wininCustomersCol();
-    const data = await buildCfoDashboard(col, windowDays);
+    const data: any = await buildCfoDashboard(col, windowDays);
+    // POSTED TODAY = sum of deposit inserts in the LanceDB IWCS ledger with an
+    // IWCS value_date of today (ET). That ledger (fed by the deterministic
+    // per-customer balance-history sync) is the source of truth for what's
+    // actually posted in IWCS — not the Mongo 'executed' proposal status.
+    try {
+      const r = await sidecarFetch('/ledger?limit=1', { method: 'GET' });
+      if (r.ok) {
+        const lj: any = await r.json();
+        const s = lj?.summary;
+        if (s && typeof s.posted_today_cents === 'number' && data?.today?.posted) {
+          data.today.posted.totalCents = s.posted_today_cents;
+          data.today.posted.count      = s.posted_today_count ?? data.today.posted.count;
+        }
+      }
+    } catch { /* ledger unreachable — fall back to the Mongo figure */ }
     res.json(data);
   } catch (err: any) {
     console.error('[/api/winin/cfo/dashboard]', err.message);
@@ -2837,6 +2856,11 @@ app.get('/api/winin/poller/status', requireSessionUser, async (_req, res) => {
  *  count is a best-effort upper bound. */
 app.get('/api/winin/reconcile/status', requireSessionUser, async (_req, res) => {
   res.json(getLatestReconcileResult());
+});
+
+// GET /api/winin/executor/status — last autonomous-executor drain result.
+app.get('/api/winin/executor/status', requireSessionUser, (_req, res) => {
+  res.json(getExecutorStatus() ?? { at: null, found: 0, posted: 0, failed: 0, skipped: 0, notes: [] });
 });
 
 /** POST /api/winin/reconcile/force — operator-triggered one-shot reconcile.

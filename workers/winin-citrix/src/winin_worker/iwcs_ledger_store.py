@@ -199,6 +199,38 @@ class IwcsLedgerStore:
             if srows:
                 last = max(r.get("at", 0) for r in srows)
         d["last_scrape_at"] = last
+
+        # posted_today = sum of deposit credits whose IWCS value_date is TODAY
+        # in Eastern time. Deposits are 'top-up' / 'Account top-up' / 'Dp'; the
+        # amount is credit_cents; value_date renders as "MM/DD/YYYY <label>".
+        try:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            today_et = datetime.now(ZoneInfo("America/New_York")).strftime("%m/%d/%Y")
+        except Exception:
+            today_et = None
+        pt_cents = 0
+        pt_count = 0
+        pt_quarantined = 0
+        if today_et:
+            for r in rows:
+                tt = str(r.get("tx_type") or "").strip().lower()
+                if not (("top-up" in tt) or tt in ("dp", "deposit")):
+                    continue
+                if not str(r.get("value_date") or "").strip().startswith(today_et):
+                    continue
+                # Trust model: only CLEAN rows carry a validated amount. A
+                # quarantined row is counted but never summed (its credit read
+                # is not trustworthy) — surfaced separately so the UI can flag it.
+                if r.get("reconciled") == RECON_CLEAN:
+                    pt_cents += int(r.get("credit_cents") or 0)
+                    pt_count += 1
+                else:
+                    pt_quarantined += 1
+        d["posted_today_cents"] = pt_cents
+        d["posted_today_count"] = pt_count
+        d["posted_today_quarantined"] = pt_quarantined
+        d["posted_today_et_date"] = today_et
         return d
 
 

@@ -45,7 +45,9 @@ def customers() -> list[dict]:
     try:
         out = subprocess.run(
             ["sudo", "docker", "exec", "cao-agent-platform-agents-1", "sh", "-lc",
-             f"cd /app && cat > /tmp/_cl.cjs <<'X'\n{js}\nX\nnode /tmp/_cl.cjs; rm -f /tmp/_cl.cjs"],
+             # Run from /app (its node_modules holds 'mongodb'); a script under
+             # /tmp resolves modules from /tmp and dies with "Cannot find module".
+             f"cd /app && cat > /tmp/_cl.cjs <<'X'\n{js}\nX\nNODE_PATH=/app/node_modules node /tmp/_cl.cjs; rm -f /tmp/_cl.cjs"],
             capture_output=True, text=True, timeout=60)
         line = [l for l in out.stdout.splitlines() if l.strip().startswith("[")]
         return json.loads(line[-1]) if line else []

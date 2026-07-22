@@ -946,6 +946,42 @@ def deposit(
     # moved — never auto-retry), surfaced by /find-deposit.
     idem.settle(get_ledger(), req.idempotency_key, submitted=True,
                 error=error, ledger_ref=ledger_ref)
+
+    # Mirror the KNOWN posted value into the LanceDB ledger — the SAME amount we
+    # just credited in winin, so no OCR read-back is needed. Marked is_ours + clean
+    # by construction (we know it's correct). This is what feeds the ledger view /
+    # posted-today. Best-effort: a mirror-write failure must never fail the deposit.
+    if not error and ledger_ref is not None:
+        try:
+            import zlib
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            from .iwcs_ledger_store import get_store, LedgerRow, RECON_CLEAN
+            now_et = datetime.now(ZoneInfo("America/New_York"))
+            seed = (req.idempotency_key or str(ledger_ref) or f"{phone_digits}:{req.amount}")
+            get_store().upsert_rows([LedgerRow(
+                customer_account=phone_digits,
+                customer_phone=phone_digits,
+                transaction_id=int(zlib.crc32(seed.encode())),
+                value_date=now_et.strftime("%m/%d/%Y") + " top-up",
+                tx_type="top-up",
+                reference=str(ledger_ref),
+                ext_reference=req.external_ref,
+                description=(req.note or "")[:200] or None,
+                created_by_user="winin-bot",
+                ccy="USD",
+                debit_cents=0,
+                credit_cents=int(round(req.amount * 100)),
+                current_balance_cents=(int(round(bal_after * 100)) if bal_after is not None else None),
+                trading_balance_cents=None,
+                reconciled=RECON_CLEAN,
+                is_ours=1,
+                scraped_at=now_et.timestamp(),
+            )])
+            log.info("deposit: mirrored $%.2f to ledger (is_ours, clean) ref=%s", req.amount, ledger_ref)
+        except Exception as _e:
+            log.warning("deposit: ledger mirror-insert failed (non-fatal): %s", _e)
+
     return DepositResponse(
         phone=phone_digits,
         amount=req.amount,
