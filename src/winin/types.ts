@@ -110,8 +110,9 @@ export type WininDepositReason =
 
   // Customer verification (lookup + compliance gate)
   | 'customer_not_found'             // sidecar returned customer=null
+  | 'phone_mismatch'                 // IWCS resolved a different phone than queried (phone-exact gate)
   | 'compliance_refused'             // G-6: sidecar's wallet_compliance_block returned a reason
-  | 'name_mismatch'                  // email name doesn't match IWCS name
+  | 'name_mismatch'                  // email FIRST name doesn't match IWCS name (tolerant matcher)
 
   // Pre-write duplicate detection (Travis 2026-05-18 — protects against
   // double-credit when Carlos has manually processed the same deposit).

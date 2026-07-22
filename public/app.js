@@ -3475,24 +3475,33 @@ async function pollWininConnection() {
     let c;
     try { c = await (await fetch('/api/winin/connection/status')).json(); }
     catch { return; }
-    const up = c.tunnel_up === true;
+    // "Connected to IWCS" means a live, LOGGED-IN session (worker session warm) —
+    // NOT merely that the VPN tunnel is up. tunnel_up alone was the misleading part.
+    const connected = c.iwcs_connected === true;
+    const tunnel = c.tunnel_up === true;
     const pending = c.reconnect_requested === true || (c.reconnect && c.reconnect.state === 'running');
-    if (up) {
+    if (connected) {
         const mins = c.budget_remaining_s != null ? Math.round(c.budget_remaining_s / 60) : null;
         el.innerHTML = `<div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:8px;
             background:rgba(0,184,148,0.10);border:1px solid rgba(0,184,148,0.35);font-size:0.82rem;color:var(--text)">
             <span style="width:8px;height:8px;border-radius:50%;background:#00b894"></span>
-            <b style="color:#0a8f6f">IWCS connected</b>
-            ${mins != null ? `<span style="opacity:0.7">&middot; session budget ~${mins} min</span>` : ''}</div>`;
+            <b style="color:#0a8f6f">Connected to IWCS</b>
+            <span style="opacity:0.7">&middot; logged in${mins != null ? ` &middot; session budget ~${mins} min` : ''}</span></div>`;
         return;
     }
-    const action = c.action || 'IWCS connection is down.';
+    // Not connected. Distinguish "tunnel up but not logged in" from "tunnel down",
+    // so the banner never implies an IWCS session that does not exist.
+    const reason = tunnel
+        ? (c.iwcs_session === 'unreachable'
+            ? 'VPN tunnel is up, but the IWCS worker is not running &mdash; no logged-in session.'
+            : 'VPN tunnel is up, but there is no logged-in IWCS session (session cold).')
+        : (c.action || 'IWCS connection is down (VPN tunnel not up).');
     el.innerHTML = `<div style="padding:10px 12px;border-radius:8px;
         background:rgba(240,165,0,0.10);border:1px solid rgba(240,165,0,0.45);font-size:0.82rem;color:var(--text)">
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
             <span style="width:8px;height:8px;border-radius:50%;background:#f0a500"></span>
-            <b style="color:#b57d00">IWCS connection down</b></div>
-        <div style="opacity:0.85;margin-bottom:8px">${escapeHtml(action)}</div>
+            <b style="color:#b57d00">Not connected to IWCS</b></div>
+        <div style="opacity:0.85;margin-bottom:8px">${reason}</div>
         ${pending
             ? `<div style="font-weight:700;color:#b57d00">&#8635; Reconnecting&hellip; (one attempt in progress)</div>`
             : `<button onclick="reconnectWinin()" style="padding:6px 14px;border:none;border-radius:6px;background:#f0a500;color:#241a05;font-weight:800;cursor:pointer;font-family:inherit;font-size:0.78rem">Reconnect IWCS</button>

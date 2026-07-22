@@ -118,6 +118,20 @@ def main() -> int:
         except Exception as err:  # pragma: no cover
             print(f"WARM_SESSION_NORMALIZE_ERROR {err}", file=sys.stderr)
 
+    # Publish a warm-session marker the dashboard reads to show "Connected to
+    # IWCS". Lives in the monitor dir (already mounted read-only into the agents
+    # container). Staleness (past the ~8h ceiling) or a dropped tunnel reads as
+    # disconnected on the dashboard side.
+    if result.get("session_ready"):
+        try:
+            import time
+            marker_dir = "/var/lib/winin-worker/monitor"
+            os.makedirs(marker_dir, exist_ok=True)
+            with open(os.path.join(marker_dir, "session_warm.json"), "w") as f:
+                json.dump({"session_ready": True, "ts": int(time.time())}, f)
+        except Exception as err:  # pragma: no cover
+            print(f"WARM_SESSION_MARKER_ERROR {err}", file=sys.stderr)
+
     summary = {
         "session_ready": bool(result.get("session_ready")),
         "ica_valid": bool(result.get("ica_valid")),

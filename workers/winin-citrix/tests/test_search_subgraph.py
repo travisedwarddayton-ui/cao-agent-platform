@@ -161,7 +161,9 @@ def test_name_matches_gate():
     assert name_matches("Sample Customer", None)                       # no expectation
     assert not name_matches("John Smith", "Sample Customer")           # different person
     assert not name_matches(None, "Sample Customer")                   # unreadable
-    assert not name_matches("Sample", "Sample Customer")               # only first name
+    # Tolerant policy (2026-07-22): a first-name match now suffices — phone-exact
+    # + single-match is the identity gate and IWCS truncates the display.
+    assert name_matches("Sample", "Sample Customer")                   # first name matches
 
 
 def test_digits_strip():

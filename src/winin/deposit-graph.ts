@@ -51,6 +51,7 @@ import type { CustomerBalanceHistoryReceipt } from './iwcs-driver.js';
 import { recordExecution } from './store.js';
 import { getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
 import { retryWithBackoff } from './retry.js';
+import { namesMatch } from './name-match.js';
 import type {
   DepositCandidate,
   DepositGraphInput,
@@ -546,9 +547,7 @@ async function citrixConnectNode(_s: State): Promise<Partial<State>> {
 // not found, compliance block, name mismatch) are NOT retried — they
 // won't change on a repeat read of the same state.
 
-function normalizeName(s: string): string {
-  return s.trim().replace(/\s+/g, ' ').toLowerCase();
-}
+const onlyDigits = (s: string): string => String(s ?? '').replace(/\D/g, '');
 
 async function verifyCustomerNode(s: State): Promise<Partial<State>> {
   let wallet: WalletReceipt;
@@ -580,6 +579,20 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
     };
   }
 
+  // Phone-exact gate: the ATH-Móvil funds are keyed to THIS phone. Refuse if
+  // IWCS somehow resolved a record with a different number (defence against a
+  // fuzzy/partial search). Combined with the sidecar's single-match rule
+  // (>1 result → refuse), this is the identity gate; the name is secondary.
+  if (onlyDigits(wallet.phone) && onlyDigits(wallet.phone) !== onlyDigits(s.candidate.customer_phone)) {
+    return {
+      iwcsCustomer: wallet,
+      balanceBefore: wallet.balance,
+      outcome:    'failed',
+      reasonCode: 'phone_mismatch',
+      reason:     `IWCS resolved phone "${wallet.phone}" for a lookup of "${s.candidate.customer_phone}" — refusing (phone-exact gate).`,
+    };
+  }
+
   // G-6 compliance gate — server-computed in the sidecar so both sides
   // can't drift on what counts as a refusal. Non-null = refuse.
   if (wallet.complianceBlock) {
@@ -592,23 +605,17 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
     };
   }
 
-  // Email-vs-IWCS name strict equality. Normalized: trim, collapse
-  // whitespace, lowercase. No fuzzy match — anti-requirement §4.6.3.
+  // Email-vs-IWCS name confirmation via the canonical tolerant matcher
+  // (Travis 2026-07-22): phone-exact + single-match is the identity gate; the
+  // NAME is a secondary check, matched on FIRST name with tolerance for
+  // accents, Spanish nicknames, and IWCS display truncation. A genuinely
+  // different first name (shared-phone / wrong-person) still refuses.
   //
-  // Travis 2026-05-19: operator-confirmed nickname/variant escape hatch.
-  // When the proposal carries operatorOverrides.nameVariant=true (set by
-  // mapDocToCandidate when the audit log shows a manual_override_name_variant
-  // entry), skip the refusal but log the override into the audit trail.
-  // This honors a human operator who has independently verified that the
-  // IWCS-side name and the email-side name refer to the same person
-  // (typical case — legal name vs ATH-Móvil display nickname).
-  const emailName = normalizeName(s.candidate.customer_name);
-  const iwcsName  = normalizeName(wallet.customer);
-  if (emailName !== iwcsName) {
+  // The operator-confirmed nickname/variant escape hatch (operatorOverrides
+  // .nameVariant) remains for the rare case the tolerant matcher still can't
+  // reconcile two legitimate variants of the same person.
+  if (!namesMatch(s.candidate.customer_name, wallet.customer)) {
     if (s.candidate.operatorOverrides?.nameVariant) {
-      // Honored override — do NOT refuse. The audit row will reflect the
-      // mismatch was bypassed by operator confirmation (visible via the
-      // proposal's audit log entry that triggered the override).
       console.warn(
         `[deposit-graph/verify_customer] name_variant override honored for ` +
         `tx ${s.candidate.transaction_ref}: ` +
@@ -622,7 +629,7 @@ async function verifyCustomerNode(s: State): Promise<Partial<State>> {
         balanceBefore: wallet.balance,
         outcome:    'failed',
         reasonCode: 'name_mismatch',
-        reason:     `Name on IWCS record "${wallet.customer}" does not match name in email "${s.candidate.customer_name}". Refusing to credit — operator must verify identity.`,
+        reason:     `First name in email "${s.candidate.customer_name}" does not match IWCS record "${wallet.customer}". Refusing to credit — operator must verify identity.`,
       };
     }
   }

@@ -24,6 +24,7 @@ import {
 } from './customer-store.js';
 import type { WininTransaction } from './customer-store.js';
 import type { DepositSource } from './types.js';
+import { namesMatch } from './name-match.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -217,24 +218,10 @@ export async function wininDepositsCol() {
 // ─── Match computation ───────────────────────────────────────────────────────
 
 /** Normalize a name for comparison — lowercase, collapse whitespace, strip punctuation. */
-function normalizeName(s: string): string {
-  return s.toLowerCase().replace(/[^\p{L}\s]/gu, ' ').split(/\s+/).filter(Boolean).join(' ');
-}
-
-/** Are two names the same human, tolerating word-order and extra middle names? */
-function namesMatch(a: string, b: string): boolean {
-  const na = normalizeName(a);
-  const nb = normalizeName(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  const sa = new Set(na.split(' '));
-  const sb = new Set(nb.split(' '));
-  // Full token-set equality, OR one is a subset of the other (middle-name difference)
-  if (sa.size === sb.size && [...sa].every(t => sb.has(t))) return true;
-  const smaller = sa.size < sb.size ? sa : sb;
-  const larger  = sa.size < sb.size ? sb : sa;
-  return [...smaller].every(t => larger.has(t));
-}
+// Name matching is the canonical winin gate — phone-exact + single-match for
+// identity, plus a tolerant FIRST-name check (accents, Spanish nicknames, IWCS
+// display truncation, minor spelling). See ./name-match.ts (mirrored in the
+// Python worker's name_match.py).
 
 export function computeMatch(extracted: WininExtractedFields, wallet: WininWalletLookup): WininMatch {
   // Order matters: an INCONCLUSIVE lookup must never fall through to the

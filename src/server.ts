@@ -1995,6 +1995,11 @@ app.post('/api/winin/ledger/sync', async (req, res) => {
 // docker access; it can only READ health and REQUEST a reconnect.
 const WININ_IPC_DIR = '/app/tokens/winin';
 const WININ_MONITOR_LATEST = '/monitor/latest.json';
+// Warm-session marker written by ops/warm_session.py on a successful OCR login.
+// This is the authoritative "we are logged into IWCS" signal — the worker's
+// /healthz session_state is an internal flag that stays cold when the window is
+// warmed by a separate process, so it must NOT be used to judge connectivity.
+const WININ_SESSION_WARM = '/monitor/session_warm.json';
 
 function readWininConnection(): any {
   let monitor: any = null, reconnect: any = null;
@@ -2022,7 +2027,18 @@ function requestWininReconnect(source: string): void {
 }
 
 app.get('/api/winin/connection/status', (_req, res) => {
-  res.json(readWininConnection());
+  const base = readWininConnection();
+  // "Connected to IWCS" = the sidecar tunnel is up AND we hold a warm, logged-in
+  // console. Warmth is owned by ops/warm_session.py (it writes the marker below
+  // on a successful OCR login). The marker goes stale past the FortiGate ~8h
+  // ceiling; a dropped tunnel (tunnel_up=false) also clears "connected".
+  let warm: any = null;
+  try { if (existsSync(WININ_SESSION_WARM)) warm = JSON.parse(readFileSync(WININ_SESSION_WARM, 'utf-8')); } catch { /* no marker yet */ }
+  const warmAgeS = warm?.ts ? (Math.floor(Date.now() / 1000) - Number(warm.ts)) : null;
+  const warmFresh = !!(warm?.session_ready && warmAgeS != null && warmAgeS < 8 * 3600);
+  const iwcs_connected = base.tunnel_up && warmFresh;
+  const iwcs_session = iwcs_connected ? 'warm' : (base.tunnel_up ? 'cold' : 'down');
+  res.json({ ...base, iwcs_session, iwcs_connected, session_warm_age_s: warmAgeS });
 });
 
 let _wininReconnectAt = 0;

@@ -182,26 +182,23 @@ def _norm_name(s: Optional[str]) -> str:
 
 
 def name_matches(read_name: Optional[str], expected: Optional[str]) -> bool:
-    """Safety-gate name comparison. STRICT by design — this decides whether we
-    operate on this customer's money.
+    """Safety-gate name comparison — canonical tolerant matcher.
+
+    Identity is phone-exact + single-match; the name is a SECONDARY check on the
+    FIRST name, tolerant of accents, Spanish nicknames, IWCS display truncation
+    and minor spelling variation (winin_worker.name_match, mirrored in the TS
+    src/winin/name-match.ts). A genuinely different first name still refuses.
 
     - No expectation provided → True (caller still requires a non-empty name).
-    - Normalized-equal → True.
-    - Every token of `expected` (needs first+last) present in `read_name` → True
-      (order-insensitive; tolerates a middle name / suffix on the banner).
-    - Else a high-ratio fuzzy fallback (0.90) for minor typos — otherwise False.
+    - Empty read → False.
     """
-    r, e = _norm_name(read_name), _norm_name(expected)
-    if not e:
+    from winin_worker.name_match import names_match as _canonical
+
+    if not _norm_name(expected):
         return True
-    if not r:
+    if not _norm_name(read_name):
         return False
-    if r == e:
-        return True
-    rt, et = set(r.split()), set(e.split())
-    if len(et) >= 2 and et <= rt:
-        return True
-    return difflib.SequenceMatcher(None, e, r).ratio() >= 0.90
+    return _canonical(read_name, expected)
 
 
 def _digits(phone: str) -> str:
