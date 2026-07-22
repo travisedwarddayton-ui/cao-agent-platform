@@ -16,7 +16,8 @@
     "safety": "NEVER click any element with \"mutating\": true during atlas/calibration",
     "quick_search_box_note": "quick box matches ACCOUNT NUMBER / USERNAME only \u2014 a phone typed here returns 'No records found' for existing customers. Phone lookups MUST use mobile_phone_field + search_button (verified 2026-07-21, Test Customer 5555550100).",
     "regions_note_20260722": "Read regions re-measured live against Test Customer's Customer details page. Read via OCR crop+upscale (field_locator.read_region_cropped), NOT the clipboard: Citrix does not mirror the HDX clipboard to the local X selection on this deployment.",
-    "regions_note_normalized": "Read regions measured on the NORMALIZED (maximized 1920x1080 + banner-dismissed) layout matching the atlas census; normalize_window runs at bring-up. Test Customer 5555550100, 2026-07-22."
+    "regions_note_normalized": "Read regions measured on the NORMALIZED (maximized 1920x1080 + banner-dismissed) layout matching the atlas census; normalize_window runs at bring-up. Test Customer 5555550100, 2026-07-22.",
+    "regions_note_compliance_20260722b": "Compliance-banner value regions (account_status/can_log_on/excluded_areas/suspension/failed_clawbacks) re-measured on the LIVE Customer details top banner: labels right-align to a colon at x~1441 and VALUES start at x~1447. The prior regions started at x=1444 and clipped, reading the label tail ('count :', 'cks (R') and fail-closing every OPEN account. New regions validated with field_locator.read_region_cropped on Xavier Ortiz details page: Open/yes/blank/blank/0/0 all read cleanly. Fail-safe by construction: any misread -> None/garbled -> gate refuses (never a false clear)."
   },
   "chrome": {
     "url_bar": [
@@ -773,33 +774,33 @@
     216
   ],
   "account_status_region": [
-    1444,
+    1443,
     169,
-    1478,
+    1495,
     182
   ],
   "can_log_on_region": [
-    1444,
-    183,
-    1470,
-    194
+    1443,
+    182,
+    1485,
+    195
   ],
   "excluded_areas_region": [
-    1444,
-    194,
-    1560,
-    205
+    1443,
+    192,
+    1566,
+    206
   ],
   "suspension_region": [
-    1444,
+    1443,
     204,
-    1560,
-    215
+    1566,
+    218
   ],
   "failed_clawbacks_region": [
-    1444,
-    228,
-    1476,
-    241
+    1446,
+    230,
+    1469,
+    240
   ]
 }

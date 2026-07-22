@@ -48,6 +48,7 @@ class NormalizeResult:
     width: int
     height: int
     reason: str = ""
+    alerts_dismissed: int = 0
 
 
 def _xdo(display: str, args: list[str], *, timeout: int = 15) -> str:
@@ -107,9 +108,75 @@ def _banner_dismiss_target(display: str) -> Optional[tuple[int, int]]:
     return (TARGET_W - 36, y)
 
 
+def _alert_present(display: str) -> bool:
+    """True iff a Chrome JavaScript ``alert()`` dialog is currently up.
+
+    Why this matters (proven 2026-07-22)
+    ------------------------------------
+    IWCS pops a native Chrome dialog "``<origin>`` says / Please specify at least
+    one search criteria" whenever Search is clicked with every field empty (which
+    happens when a phone fails to land in the Mobile-phone box). That dialog is
+    MODAL: it dims the whole page and blocks all interaction. Nothing dismissed it,
+    so once it appeared EVERY subsequent lookup fail-closed at "OCR anchor 'Mobile
+    phone' not found" — the entire deposit queue froze behind one dialog.
+
+    Detection is the "``<origin>`` says" header Chrome paints atop every JS
+    alert(); the OK button's white-on-blue label does NOT OCR reliably, so we do
+    NOT try to locate it — dismissal is by keyboard (see dismiss_blocking_alerts).
+    """
+    try:
+        from .field_locator import _tokens_from_screenshot
+    except Exception:
+        return False
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+        path = fh.name
+    try:
+        subprocess.run(["import", "-window", "root", path],
+                       capture_output=True, env={**os.environ, "DISPLAY": display}, timeout=20)
+        toks = _tokens_from_screenshot(path)
+    except Exception:
+        return False
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return any(t.text.strip().lower().rstrip(".") == "says" and t.cy < 260 for t in toks)
+
+
+def dismiss_blocking_alerts(display: str, max_rounds: int = 4) -> int:
+    """Dismiss any stuck Chrome JS alert() dialog(s). Returns how many were
+    cleared. A no-op (returns 0) on a clean screen, so it is safe to call on
+    every bring-up / before every lookup.
+
+    Dismissal method (proven live 2026-07-22): activate the IWCS window, then send
+    Return to the FOCUSED dialog (``key --clearmodifiers Return``, NOT
+    ``key --window`` which targets the page and does not reach the dialog). Enter
+    accepts the alert's default OK button. Escape is sent as a belt-and-braces
+    fallback for confirm()-style dialogs.
+    """
+    cleared = 0
+    for _ in range(max_rounds):
+        if not _alert_present(display):
+            break
+        wid = _window_id(display)
+        if wid:
+            _xdo(display, ["windowactivate", "--sync", wid])
+        _xdo(display, ["key", "--clearmodifiers", "Return"])
+        _xdo(display, ["sleep", "1"])
+        if _alert_present(display):
+            # Some dialogs default-focus Cancel; Escape closes those too.
+            _xdo(display, ["key", "--clearmodifiers", "Escape"])
+            _xdo(display, ["sleep", "1"])
+        cleared += 1
+        log.warning("normalize_window: dismissed a stuck JS alert() via keyboard")
+    return cleared
+
+
 def normalize(display: str = ":99") -> NormalizeResult:
-    """Maximize the IWCS window to the census size and dismiss the Chrome nag
-    banner. Idempotent: a window already 1920x1080 with no banner is left as-is.
+    """Maximize the IWCS window to the census size, clear any stuck JS alert
+    dialog, and dismiss the Chrome nag banner. Idempotent: a clean, already
+    1920x1080 window is left as-is.
     """
     wid = _window_id(display)
     if not wid:
@@ -126,6 +193,10 @@ def normalize(display: str = ":99") -> NormalizeResult:
         maximized = (w, h) == (TARGET_W, TARGET_H)
         log.info("normalize_window: resized to %dx%d (was %dx%d)", w, h, ow, oh)
 
+    # Clear a stuck JS alert() BEFORE reading the page — while it is up it dims
+    # the whole console and every OCR anchor read (banner, form, name) fails.
+    alerts_dismissed = dismiss_blocking_alerts(display)
+
     banner_dismissed = False
     target = _banner_dismiss_target(display)
     if target is not None:
@@ -140,6 +211,7 @@ def normalize(display: str = ":99") -> NormalizeResult:
         ok=ok, maximized=maximized or ok, banner_dismissed=banner_dismissed,
         width=w, height=h,
         reason="" if ok else f"window is {w}x{h}, expected {TARGET_W}x{TARGET_H}",
+        alerts_dismissed=alerts_dismissed,
     )
 
 

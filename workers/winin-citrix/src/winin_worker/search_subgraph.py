@@ -445,6 +445,19 @@ def enter_phone(state: SearchState) -> SearchState:
 
     form = _locate_form_now(state)
     if form is None:
+        # A stuck Chrome JS alert() ("Please specify at least one search
+        # criteria") dims the console and hides the form anchor — the exact
+        # symptom here. Clear it and retry the locate ONCE before failing, so a
+        # dialog left by a prior empty-criteria Search self-heals in-run rather
+        # than freezing the whole queue (proven 2026-07-22).
+        if not (state.get("reader") or state.get("locate_form_fn")):
+            try:
+                from .normalize_window import dismiss_blocking_alerts
+                if dismiss_blocking_alerts(os.environ.get("WININ_DISPLAY", ":99")):
+                    form = _locate_form_now(state)
+            except Exception as err:
+                log.warning("search.enter_phone: alert-dismiss retry failed (%s)", err)
+    if form is None:
         state["error"] = (
             "search: could not locate the search form on screen (OCR anchor "
             "'Mobile phone' not found) — refusing to click a guessed target"

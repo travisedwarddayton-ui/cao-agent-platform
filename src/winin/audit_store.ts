@@ -86,42 +86,62 @@ export interface RecordDepositInput {
   idempotencyKey?:  string;
 }
 
-/** Insert a 'pending' deposit event. Returns the event id (used by
- *  completeDepositAttempt to close it out). Computes attemptNumber as
- *  `1 + count(prior events for the same (source, transaction_ref))`. */
+/** Open a fresh 'pending' deposit event for this candidate and return its id
+ *  (used by completeDepositAttempt to close it out).
+ *
+ *  IDEMPOTENT by (source, transaction_ref) — one row per deposit, `attemptNumber`
+ *  counts retries. This is the shape BOTH unique indexes enforce (source+
+ *  transaction_ref AND the partial-unique idempotencyKey), so a plain insert on
+ *  the 2nd attempt E11000'd and froze every safe-retry deposit (customer_not_found
+ *  etc.) — proven 2026-07-22. We therefore UPSERT: first attempt inserts
+ *  (attemptNumber=1); a retry resets the SAME row to a clean pending state and
+ *  bumps attemptNumber. Terminal fields from the prior failed attempt are cleared
+ *  so completeDepositAttempt writes onto a fresh slate. recoverOpenAttempts has
+ *  already gated that retrying is safe (no IWCS write happened) before we get here. */
 export async function recordDepositAttempt(input: RecordDepositInput): Promise<string> {
   const col = await wininDepositsCol();
-  const priorCount = await col.countDocuments({
-    source:          input.source,
-    transaction_ref: input.transaction_ref,
-  });
-  const doc: WininDepositEventDoc = {
-    _id:                  randomUUID(),
-    startedAt:            new Date(),
-    completedAt:          null,
-    transaction_ref:      input.transaction_ref,
-    source:               input.source,
-    raw_email_id:         input.raw_email_id,
-    idempotencyKey:       input.idempotencyKey,
-    customer_phone:       input.customer_phone,
-    customer_name_email:  input.customer_name_email,
-    customer_name_iwcs:   undefined,
-    amount_cents:         input.amount_cents,
-    approvedBy:           input.approvedBy,
-    approvedByName:       input.approvedByName,
-    approvedByEmail:      input.approvedByEmail,
-    operatorMemo:         input.operatorMemo,
-    status:               'pending',
-    reasonCode:           null,
-    errorMessage:         null,
-    ledgerRef:            null,
-    balanceBefore:        null,
-    balanceAfter:         null,
-    screenshotUri:        null,
-    attemptNumber:        priorCount + 1,
-  };
-  await col.insertOne(doc);
-  return doc._id;
+  const result = await col.findOneAndUpdate(
+    { source: input.source, transaction_ref: input.transaction_ref },
+    {
+      // Stable identity — set once, never overwritten by a retry.
+      $setOnInsert: {
+        _id:              randomUUID(),
+        raw_email_id:     input.raw_email_id,
+        customer_phone:   input.customer_phone,
+        amount_cents:     input.amount_cents,
+      },
+      // Fresh attempt: (re)set the mutable/attempt fields and CLEAR any terminal
+      // state left by a prior failed attempt.
+      $set: {
+        startedAt:            new Date(),
+        completedAt:          null,
+        idempotencyKey:       input.idempotencyKey,
+        customer_name_email:  input.customer_name_email,
+        customer_name_iwcs:   undefined,
+        approvedBy:           input.approvedBy,
+        approvedByName:       input.approvedByName,
+        approvedByEmail:      input.approvedByEmail,
+        operatorMemo:         input.operatorMemo,
+        status:               'pending',
+        reasonCode:           null,
+        errorMessage:         null,
+        ledgerRef:            null,
+        balanceBefore:        null,
+        balanceAfter:         null,
+        screenshotUri:        null,
+      },
+      // 1 on first insert; +1 on each retry.
+      $inc: { attemptNumber: 1 },
+    },
+    { upsert: true, returnDocument: 'after' },
+  );
+  if (!result?._id) {
+    throw new Error(
+      `recordDepositAttempt: upsert returned no document for ` +
+      `(${input.source}, ${input.transaction_ref})`,
+    );
+  }
+  return result._id;
 }
 
 /** Look up a single ledger row by its idempotency key. Used by the
