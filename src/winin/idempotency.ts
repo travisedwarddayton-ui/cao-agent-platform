@@ -44,6 +44,52 @@ import type { DepositCandidate, WininDepositEventDoc, DepositSource } from './ty
 
 const IDEMPOTENCY_KEY_PREFIX = 'WININ';
 
+// ─── Resend-stable payment identity (ATH) ───────────────────────────────────
+//
+// THE KEYSTONE BUG (G3): today mapDocToCandidate sets transaction_ref =
+// doc.emailId (the Gmail message-id). That id changes on every RESEND of the
+// same ATH payment, so the audit index (source, transaction_ref) AND the
+// idempotency key both change on a resend — the exact "ATH resends → we
+// double-credit" case the dedup gate was built to stop (architecture.md §3.D).
+//
+// The fix is an identity that is STABLE across resends of one payment yet
+// DISTINCT across separate payments. The ATH email carries no reference
+// number, but its "*Fecha:*" is precise to the second and identical across
+// resends (parser.extractAthTimestamp → athTimestamp), whereas the Gmail id is
+// not. So (phone, amount, athTimestamp) IS the payment's identity. We fold all
+// three into the ref (not the timestamp alone) so the audit index cannot
+// collide two DIFFERENT customers who happen to pay in the same second.
+//
+// NOT YET wired into the live transaction_ref/key: cutting over is a money
+// MIGRATION — a deposit already recorded under an emailId-ref (or posted with
+// an old-hash key) would, on re-run, miss the lookup and DOUBLE-POST. The
+// cutover therefore requires a dual-lookup (recognise both the legacy emailId
+// ref and this payment ref) so in-flight deposits stay deduped across the
+// boundary. This function is the tested building block that cutover will use.
+
+/**
+ * Resend-stable payment ref for an ATH deposit, or null when the payment
+ * timestamp is absent (non-ATH source, or an unparseable/legacy body) — in
+ * which case callers fall back to the per-email ref (today's behavior).
+ *
+ * Stable across resends of one payment (same phone+amount+athTimestamp →
+ * identical ref); distinct across separate payments (any field differs → a
+ * different ref).
+ */
+export function athPaymentRef(input: {
+  source:         DepositSource;
+  customer_phone: string;
+  amount_cents:   number;
+  athTimestamp?:  string;
+}): string | null {
+  if (!input.athTimestamp) return null;
+  // Only ATH payments carry a Fecha; guard the source so a future source that
+  // also populated athTimestamp can't silently borrow ATH's identity scheme.
+  if (!/ath/i.test(input.source)) return null;
+  const phone = input.customer_phone.replace(/\D/g, '');
+  return `ATH-${phone}-${input.amount_cents}-${input.athTimestamp}`;
+}
+
 /**
  * Compute the deterministic idempotency key for a deposit attempt.
  *

@@ -10,7 +10,7 @@ vi.mock('../src/winin/audit_store.js', () => ({
   getDepositHistory: vi.fn(),
 }));
 
-import { checkIdempotency, computeIdempotencyKey, isIdempotencyKey } from '../src/winin/idempotency.js';
+import { checkIdempotency, computeIdempotencyKey, isIdempotencyKey, athPaymentRef } from '../src/winin/idempotency.js';
 import { getDepositHistory } from '../src/winin/audit_store.js';
 import type { DepositCandidate, WininDepositEventDoc } from '../src/winin/types.js';
 
@@ -290,5 +290,38 @@ describe('extractIdempotencyKey', () => {
     const key = 'WININ-20260514-abcdef123456';
     const composed = formatNoteWithIdempotencyKey('canonical reason', key);
     expect(extractIdempotencyKey(composed)).toBe(key);
+  });
+});
+
+describe('athPaymentRef — resend-stable payment identity (keystone G3 building block)', () => {
+  const ath = (over: Partial<Parameters<typeof athPaymentRef>[0]> = {}) =>
+    athPaymentRef({ source: 'ATH-Móvil', customer_phone: '939-555-1234', amount_cents: 2312, athTimestamp: '2026-07-22T15:36:34.000Z', ...over });
+
+  it('is IDENTICAL for two resends of one payment (the double-credit fix)', () => {
+    // Same payment, two Gmail ids — the ref must not depend on the message-id.
+    expect(ath()).toBe(ath());
+    expect(ath()).toBe('ATH-9395551234-2312-2026-07-22T15:36:34.000Z');
+  });
+
+  it('DIFFERS when the payment instant differs (two real payments, same amount)', () => {
+    expect(ath({ athTimestamp: '2026-07-22T15:36:34.000Z' }))
+      .not.toBe(ath({ athTimestamp: '2026-07-22T18:02:10.000Z' }));
+  });
+
+  it('DIFFERS on amount and on phone (no cross-payment / cross-customer collision)', () => {
+    expect(ath({ amount_cents: 2312 })).not.toBe(ath({ amount_cents: 2028 }));
+    expect(ath({ customer_phone: '939-555-1234' })).not.toBe(ath({ customer_phone: '787-450-3261' }));
+  });
+
+  it('normalizes phone formatting so a reformatted resend still matches', () => {
+    expect(ath({ customer_phone: '(939) 555-1234' })).toBe(ath({ customer_phone: '939-555-1234' }));
+  });
+
+  it('returns null without a Fecha (falls back to the per-email ref)', () => {
+    expect(ath({ athTimestamp: undefined })).toBeNull();
+  });
+
+  it('returns null for non-ATH sources (Cash App must not borrow ATH identity)', () => {
+    expect(ath({ source: 'Cash App', athTimestamp: '2026-07-22T15:36:34.000Z' })).toBeNull();
   });
 });
