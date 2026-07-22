@@ -46,6 +46,16 @@ async function approvedDocs(): Promise<WininDepositDoc[]> {
 
 async function tick(): Promise<void> {
   if (_inFlight) return;
+  // Operator pause switch (no restart needed): a flag file on the shared
+  // /monitor mount lets an engineer freeze autonomous posting while
+  // calibrating/testing the deposit write path, then resume by deleting it.
+  try {
+    const { existsSync } = await import('fs');
+    if (existsSync('/monitor/executor.paused')) {
+      console.log('[winin-executor] paused (/monitor/executor.paused present) — skipping tick');
+      return;
+    }
+  } catch { /* fs unavailable — proceed */ }
   _inFlight = true;
   const at = new Date().toISOString();
   let posted = 0, failed = 0, skipped = 0;

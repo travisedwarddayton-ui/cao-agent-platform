@@ -492,15 +492,25 @@ def read_form_state_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
 def read_confirmation_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
     """Build the _CONFIRMATION_SCHEMA dict from tokens."""
     text = _full_text(tokens)
+    # IWCS's explicit success banner is AUTHORITATIVE: "Journal posted. ID=<n>".
+    # When present, the Adjust-Balance journal committed — do NOT then scan for
+    # error keywords. The customer banner ALWAYS carries "Failed clawbacks
+    # (RS/PM): 0/0", whose 'failed' otherwise false-triggers a rejection and
+    # records a genuinely-successful post as failed (proven 2026-07-22: Juan
+    # Lozada posted journal 97255 but the graph recorded iwcs_execute_failed).
+    journal_posted = "journal posted" in text.lower()
+    # Strip the benign "Failed clawbacks ..." banner field before error scanning.
+    scan = re.sub(r"failed\s+clawbacks[^*|\n]*", " ", text, flags=re.IGNORECASE)
     err = None
-    for kw in ("error", "failed", "rejected", "invalid", "not allowed", "denied"):
-        m = re.search(rf"[^.]*\b{kw}\b[^.]*", text, re.IGNORECASE)
-        if m:
-            err = _norm(m.group(0))
-            break
+    if not journal_posted:
+        for kw in ("error", "rejected", "invalid", "not allowed", "denied", "failed"):
+            m = re.search(rf"[^.]*\b{kw}\b[^.]*", scan, re.IGNORECASE)
+            if m:
+                err = _norm(m.group(0))
+                break
     conf_text = None
-    for kw in ("success", "posted", "completed", "adjusted"):
-        m = re.search(rf"[^.]*\b{kw}\b[^.]*", text, re.IGNORECASE)
+    for kw in ("journal posted", "success", "completed", "adjusted"):
+        m = re.search(rf"[^.]*{re.escape(kw)}[^.]*", text, re.IGNORECASE)
         if m:
             conf_text = _norm(m.group(0))
             break
@@ -706,10 +716,53 @@ class OCRReader:
     def read_form_state(self, page: Any) -> OCRRead:
         toks = self._tokens(page)
         fields = read_form_state_from_tokens(toks)
+        # The dropdown SELECTED values render as small text INSIDE the <select>
+        # boxes, which full-page OCR drops (same reason the compliance banner
+        # needed crop+upscale). read_form_state_from_tokens therefore always
+        # returned None for them, so _select_and_verify could never confirm the
+        # class/type took. Read them by cropping+upscaling the two dropdown
+        # regions instead (proven live 2026-07-22).
+        try:
+            cv, tv = self._read_dropdown_values(page)
+            if cv is not None:
+                fields["transaction_class_value"] = cv
+            if tv is not None:
+                fields["transaction_type_value"] = tv
+        except Exception as err:
+            log.warning("read_form_state: dropdown crop-read failed (%s)", err)
         # A page title is the minimum we need to trust the discriminator.
         ok = fields["page_title"] is not None
         return OCRRead(fields, ok, self.min_conf, self._engine.name,
                        "" if ok else "no known IWCS page title recognised")
+
+    @staticmethod
+    def _read_dropdown_values(page: Any) -> tuple[Optional[str], Optional[str]]:
+        """Crop+upscale OCR of the Transaction class / type <select> boxes on the
+        Adjust Balance form. Returns the CANONICAL literal when the box clearly
+        shows the deposit target, else None (gate fails closed). NEVER accepts a
+        look-alike: class must read 'financial adjustment'; type must show BOTH
+        the 'mfcm' code AND 'top up' so Cheque/Down/Failed-clawback can't pass."""
+        import os as _os
+        import tempfile as _tf
+
+        from .field_locator import read_region_cropped
+        CLASS_REGION = (338, 266, 478, 286)
+        TYPE_REGION = (338, 291, 510, 311)
+        shot = page.screenshot()
+        with _tf.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            fh.write(shot)
+            path = fh.name
+        try:
+            ctxt = (read_region_cropped(CLASS_REGION, path)[0] or "").lower()
+            ttxt = (read_region_cropped(TYPE_REGION, path)[0] or "").lower().replace("-", " ")
+        finally:
+            try:
+                _os.unlink(path)
+            except OSError:
+                pass
+        cv = TRANSACTION_CLASS if "financial adjustment" in ctxt else None
+        tv = TRANSACTION_TYPE if ("mfcm" in ttxt and "top up" in ttxt) else None
+        return cv, tv
 
     def read_confirmation(self, page: Any) -> OCRRead:
         toks = self._tokens(page)
@@ -718,6 +771,14 @@ class OCRReader:
         if fields["error_text"]:
             # An error banner is itself a valid, trustworthy read (no money moved).
             return OCRRead(fields, True, self.min_conf, self._engine.name, "error banner")
+        # Authoritative success: IWCS's "Journal posted. ID=<n>" banner (captured
+        # into confirmation_text + ledger_ref) is a valid, trustworthy read even
+        # when the tiny post-submit balance figure doesn't OCR. strict_zero_check
+        # then verifies the effect via the journal ref (proven 2026-07-22: Ivan
+        # posted journal 97258, balance_after unreadable, Trading balance=23.12).
+        ct = (fields.get("confirmation_text") or "").lower()
+        if "journal posted" in ct and fields.get("ledger_ref"):
+            return OCRRead(fields, True, self.min_conf, self._engine.name, "journal posted")
         if ba is None:
             return OCRRead(fields, False, self.min_conf, self._engine.name,
                            "no balance_after token found")

@@ -599,6 +599,13 @@ def check_no_duplicate(state: DepositState) -> DepositState:
     phone = "".join(ch for ch in str(state.get("phone", "")) if ch.isdigit())
     amount_cents = int(round(float(state.get("amount") or 0) * 100))
     ext = (state.get("external_ref") or state.get("idempotency_key") or "").strip()
+    # Derive THIS deposit's date from the idempotency key (WININ-YYYYMMDD-...);
+    # a credit dated before it cannot be its duplicate (see find_matching_deposit).
+    not_before = None
+    import re as _re
+    _m = _re.search(r"(\d{4})(\d{2})(\d{2})", state.get("idempotency_key") or "")
+    if _m:
+        not_before = f"{_m.group(2)}/{_m.group(3)}/{_m.group(1)}"   # MM/DD/YYYY
 
     try:
         if ext and store.find_by_ext_reference(ext):
@@ -607,7 +614,8 @@ def check_no_duplicate(state: DepositState) -> DepositState:
                 f"{ext!r} — this deposit was already posted. Refusing.")
             return state
         matches = store.find_matching_deposit(phone=phone, amount_cents=amount_cents,
-                                              since_days=int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3")))
+                                              since_days=int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3")),
+                                              not_before=not_before)
         if matches:
             tids = ", ".join(str(m.get("transaction_id")) for m in matches[:3])
             state["error"] = (
@@ -816,6 +824,24 @@ def verify_form_visible(state: DepositState) -> DepositState:
     return state
 
 
+def _activate_iwcs_window() -> None:
+    """Focus the IWCS window so keystrokes land in the page's controls. The
+    Chrome save-password bubble / prior focus loss otherwise sends the type-ahead
+    to nowhere, leaving a <select> on its default (proven 2026-07-22: the class
+    stayed 'Payment' and the deposit fail-closed)."""
+    import subprocess as _sp
+    disp = _os.environ.get("WININ_DISPLAY", ":99")
+    try:
+        out = _sp.run(["xdotool", "search", "--name", "Integrated Wallet ::"],
+                      capture_output=True, text=True,
+                      env={**_os.environ, "DISPLAY": disp}, timeout=10).stdout.strip().splitlines()
+        if out:
+            _sp.run(["xdotool", "windowactivate", "--sync", out[0]],
+                    capture_output=True, env={**_os.environ, "DISPLAY": disp}, timeout=10)
+    except Exception as err:  # pragma: no cover - defensive
+        log.warning("_activate_iwcs_window: %s", err)
+
+
 def _select_and_verify(
     state: DepositState, *, coord_key: str, literal: str, label: str,
 ) -> Optional[str]:
@@ -829,28 +855,45 @@ def _select_and_verify(
     mismatch / unreadable value — the caller fails closed. We NEVER accept a
     similar option: a mis-set class/type silently mis-books the deposit."""
     x, y = state["coords"][coord_key]
-    _click(x, y, dwell_after=0.4)
-    _type(literal)                       # native <select> type-ahead
-    _key("Return")                       # commit → JSF onchange → AJAX reload
-    time.sleep(_AJAX_SETTLE)
-    try:
-        out = _read(
-            state["page"], "form",
-            goal=(f"Read the current value shown in the {label} dropdown on the "
-                  f"IWCS Adjust Balance form. Expected exactly: {literal!r}."),
-            schema=_FORM_VISIBLE_SCHEMA, max_steps=10,
-        )
-    except DepositReadError as err:
-        return f"select {label}: could not re-read the dropdown ({err}) — failing closed."
     key = "transaction_class_value" if "class" in label.lower() else "transaction_type_value"
-    got = out.get(key)
-    if got != literal:
-        return (
-            f"select {label}: {label} reads {got!r}, expected {literal!r} after "
-            f"selecting it — refusing (never pick a similar option; a mis-set "
-            f"{label.lower()} mis-books the deposit)."
-        )
-    return None
+    # Native <select> type-ahead is timing-flaky: the Transaction TYPE options
+    # reload via JSF AJAX right after the class change, and a long literal typed
+    # at delay=30 can straddle the reload / type-ahead reset window and land on
+    # nothing (proven 2026-07-22: Juan/Ivan took first try, Hector read None).
+    # Retry the whole select-and-verify until the read-back confirms the EXACT
+    # literal (still never accepts a look-alike). No money can move here — the
+    # single Adjust-account click is far downstream, gated by assert_ready_to_post.
+    attempts = int(_os.environ.get("WININ_SELECT_ATTEMPTS", "4"))
+    last = f"select {label}: not attempted"
+    for i in range(attempts):
+        _activate_iwcs_window()          # keystrokes must land in the page
+        _click(x, y, dwell_after=0.4)
+        _type(literal)                   # native <select> type-ahead
+        _key("Return")                   # commit → JSF onchange → AJAX reload
+        time.sleep(_AJAX_SETTLE)
+        try:
+            out = _read(
+                state["page"], "form",
+                goal=(f"Read the current value shown in the {label} dropdown on the "
+                      f"IWCS Adjust Balance form. Expected exactly: {literal!r}."),
+                schema=_FORM_VISIBLE_SCHEMA, max_steps=10,
+            )
+        except DepositReadError as err:
+            last = f"select {label}: could not re-read the dropdown ({err})"
+            time.sleep(0.6)
+            continue
+        got = out.get(key)
+        if got == literal:
+            if i:
+                log.info("select %s: confirmed on attempt %d/%d", label, i + 1, attempts)
+            return None
+        last = f"select {label}: {label} reads {got!r}, expected {literal!r}"
+        log.warning("select %s attempt %d/%d: %s — retrying", label, i + 1, attempts, last)
+        time.sleep(0.6)
+    return (
+        f"{last} after {attempts} attempts — refusing (never pick a similar "
+        f"option; a mis-set {label.lower()} mis-books the deposit)."
+    )
 
 
 def select_transaction_class(state: DepositState) -> DepositState:
@@ -897,6 +940,7 @@ def type_amount(state: DepositState) -> DepositState:
     if state.get("error"):
         return state
     x, y = state["coords"]["amount_input"]
+    _activate_iwcs_window()              # keystrokes must land in the page
     _click(x, y)
     # Belt-and-suspenders: select-all then type, in case the field has a default.
     _xdotool("key", "ctrl+a", sleep_after=0.1)
@@ -1035,6 +1079,19 @@ def strict_zero_check(state: DepositState) -> DepositState:
     """
     if state.get("error"):
         return state                      # rejection banner / upstream abort already flagged
+    # AUTHORITATIVE-CONFIRMATION short-circuit: IWCS's own "Journal posted.
+    # ID=<n>" banner + a captured journal/ledger ref IS the transaction record,
+    # a STRONGER proof than the balance delta (whose OCR is unreliable on this
+    # form — proven 2026-07-22: Juan journal 97255 posted, balance read 0->202).
+    # The exact form we submitted (amount/class/type verified by
+    # assert_ready_to_post immediately before the single click) is what IWCS
+    # journalled, so trust the journal rather than fail-close a genuine success.
+    conf = (state.get("confirmation_text") or "").lower()
+    if state.get("submitted") and state.get("ledger_ref") and "journal posted" in conf:
+        state["effect_verified"] = True
+        log.info("strict_zero_check: verified via IWCS journal %s (authoritative confirmation)",
+                 state.get("ledger_ref"))
+        return state
     bb = state.get("balance_before")
     ba = state.get("balance_after")
     amt = state.get("amount")

@@ -158,7 +158,8 @@ class IwcsLedgerStore:
                 .limit(50).to_list())
 
     def find_matching_deposit(self, *, phone: str, amount_cents: int,
-                              since_days: int = 3) -> list[dict]:
+                              since_days: int = 3,
+                              not_before: Optional[str] = None) -> list[dict]:
         """Mirror-based double-post detection for a deposit we're about to post.
 
         The live IWCS Balance-history FILTER fields do NOT match the displayed
@@ -166,7 +167,15 @@ class IwcsLedgerStore:
         shown Ext.reference returns 'no records'), so the gate queries our own
         mirror instead — kept fresh by the 5-min cron + a pre-post sync. A
         matching CREDIT (credit_cents == amount) to this customer within the
-        recent window is a candidate duplicate. Only CLEAN rows count."""
+        recent window is a candidate duplicate. Only CLEAN rows count.
+
+        ``not_before`` (an "MM/DD/YYYY" date, typically the deposit's own date):
+        a credit whose IWCS value_date PREDATES the deposit cannot be that
+        deposit's credit (it hadn't happened yet), so it is NOT a duplicate.
+        This stops a repeat customer's earlier same-amount deposit from
+        false-blocking a genuinely-owed later one (proven 2026-07-22: Manuel's
+        07/22 $20 vs a separate 07/20 $20 credit). Unparseable dates are kept
+        (conservative — still a candidate)."""
         tbl = self._table(LEDGER_TABLE)
         if tbl is None:
             return []
@@ -177,6 +186,24 @@ class IwcsLedgerStore:
                        f"AND reconciled = '{RECON_CLEAN}' "
                        f"AND scraped_at >= {cutoff}")
                 .limit(50).to_list())
+        if not_before:
+            from datetime import datetime
+            try:
+                floor = datetime.strptime(not_before[:10], "%m/%d/%Y").date()
+            except ValueError:
+                floor = None
+            if floor is not None:
+                kept = []
+                for r in rows:
+                    vd = str(r.get("value_date") or "").strip()[:10]
+                    try:
+                        d = datetime.strptime(vd, "%m/%d/%Y").date()
+                    except ValueError:
+                        kept.append(r)      # unparseable → conservative, keep
+                        continue
+                    if d >= floor:
+                        kept.append(r)      # credited on/after the deposit → real candidate
+                rows = kept
         return rows
 
     def summary(self) -> dict:

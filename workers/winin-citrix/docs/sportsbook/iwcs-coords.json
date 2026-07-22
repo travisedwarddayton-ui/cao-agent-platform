@@ -802,5 +802,38 @@
     230,
     1469,
     240
+  ],
+  "_deposit_coords_note": "Top-level click-points the deposit_subgraph loads via load_coords() (it only returns 2-tuples). Values mirror screens.adjust_balance.deposit_layout + nav.wallet + the Wallet->Adjust balance reached_via. Left-anchored form => stable across sessions (unlike the right-edge banner). Added 2026-07-22 to close the last 'coords not calibrated' gap.",
+  "wallet_tab": [
+    174,
+    128
+  ],
+  "adjust_balance_item": [
+    215,
+    204
+  ],
+  "transaction_class_dropdown": [
+    405,
+    275
+  ],
+  "transaction_type_dropdown": [
+    422,
+    300
+  ],
+  "amount_input": [
+    433,
+    324
+  ],
+  "external_ref_input": [
+    463,
+    380
+  ],
+  "reason_input": [
+    463,
+    448
+  ],
+  "adjust_account_button": [
+    382,
+    516
   ]
 }

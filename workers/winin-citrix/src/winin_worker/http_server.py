@@ -2962,6 +2962,30 @@ def customer_balance_history(
     as_of = datetime.now(timezone.utc).isoformat()
     phone_digits = "".join(ch for ch in req.phone if ch.isdigit())
 
+    # HARD RULE: winin/IWCS is deterministic RPA, NEVER vision. The Anthropic
+    # creds are stripped at worker launch (run_worker.py), so this legacy
+    # vision-driven Balance-history read cannot run — it would raise deep in the
+    # anthropic client and surface as HTTP 500, which the commit graph reads as
+    # "check threw" and fail-closes EVERY deposit. Report the endpoint as NOT
+    # implemented in this deployment instead, so the graph passes through in its
+    # documented shadow mode. Double-credit is still guarded deterministically:
+    # (1) the /deposit idempotency claim is the double-EXECUTE backstop, and
+    # (2) a manual Carlos credit is caught by the LanceDB reconcile ledger scrape
+    # (deterministic OCR), not this endpoint. See feedback_winin_no_vision_api.
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        log.info("customer-balance-history: vision disabled (no ANTHROPIC_API_KEY) "
+                 "— reporting endpoint_implemented=False (shadow-mode pass-through)")
+        return CustomerBalanceHistoryResponse(
+            endpoint_implemented=False,
+            phone=phone_digits,
+            since_days=req.since_days,
+            as_of=as_of,
+            history=[],
+            vision_steps=0,
+            error="vision disabled (deterministic RPA deployment) — balance-history "
+                  "duplicate check deferred to /deposit idempotency + LanceDB reconcile",
+        )
+
     page = XvfbPage(display=":99", viewport=(1920, 1080))
     titles = page.list_windows()
     iwcs_visible = any("Integrated Wallet" in t for t in titles)
