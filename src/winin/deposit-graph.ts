@@ -43,11 +43,11 @@ import {
   healthz,
   verifyCustomer,
   executeDeposit,
-  listCustomerBalanceHistory,
   findDeposit,
+  syncCustomerLedger,
+  checkLedgerDuplicate,
   isStorefrontAuthFailedSignature,
 } from './iwcs-driver.js';
-import type { CustomerBalanceHistoryReceipt } from './iwcs-driver.js';
 import { recordExecution } from './store.js';
 import { getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
 import { retryWithBackoff } from './retry.js';
@@ -739,83 +739,85 @@ async function checkAlreadyDoneManually(s: State): Promise<Partial<State>> {
   return balanceHistoryDuplicateCheck(s);
 }
 
-// Layer 2 — the IWCS per-customer Balance-history scrape (Travis 2026-05-18).
-// Catches deposits a human processed manually (a different idempotencyKey, so
-// invisible to /find-deposit). Unchanged from the original node body.
+// Layer 2 — DETERMINISTIC "look before insert" (2026-07-23). Replaces the
+// vision-driven /customer-balance-history path, which is disabled in this
+// deployment (winin is deterministic RPA, NEVER vision — feedback_winin_no_
+// vision_api) and had therefore degraded this whole manual-deposit check to a
+// silent no-op. Two steps on the warm session:
+//   1. /ledger/sync — scrape THIS customer's live IWCS Balance history (OCR)
+//      and upsert into the lakehouse mirror RIGHT NOW, so the duplicate gate
+//      reads fresh data. The 5-min cron mirror is both stale AND incomplete: a
+//      posted-but-unverified deposit may never have been mirror-written (the
+//      /deposit mirror-write used to skip the error path — the Juan/Ivan/Hector
+//      gap), which is exactly how a resend could slip past and double-post.
+//   2. /ledger/check-duplicate — read the fresh mirror. Refuse on a PRECISE
+//      ext_reference hit (our own prior post). A coarse amount-only hit is NOT
+//      failed here — it is deferred to the sidecar's own check_no_duplicate,
+//      which applies the not_before date filter (a credit dated before this
+//      deposit cannot be its duplicate) so it won't false-block a legit repeat
+//      of the same amount (proven 2026-07-22: Manuel's 07/22 $20 vs a separate
+//      07/20 $20).
+// Fail-closed: if the live sync itself fails, refuse rather than write blind.
 async function balanceHistoryDuplicateCheck(s: State): Promise<Partial<State>> {
-  let receipt: CustomerBalanceHistoryReceipt;
+  const phone  = s.candidate.customer_phone;
+  const extRef = s.idempotencyKey ?? undefined;   // our key == the IWCS external ref
+
+  // Step 1 — refresh the mirror from live IWCS (deterministic scrape).
+  let sync;
   try {
-    receipt = await listCustomerBalanceHistory({
-      phone:     s.candidate.customer_phone,
-      sinceDays: 7,
-    });
+    sync = await syncCustomerLedger({ phone, expectedName: s.candidate.customer_name });
   } catch (err: any) {
     if (isStorefrontAuthFailedSignature(err)) {
       return {
         outcome:    'failed',
         reasonCode: 'storefront_auth_failed',
-        reason:     `Citrix StoreFront rejected the bot credential during pre-write duplicate check. Rotate winin-citrix-password in Secret Manager (project=spring-iris-316216) and update /etc/winin-worker/env on winin-vpn-gw, then restart winin-worker.service.`,
+        reason:     `Citrix StoreFront rejected the bot credential during the pre-write ledger sync. Rotate winin-citrix-password in Secret Manager (project=spring-iris-316216) and update /etc/winin-worker/env on winin-vpn-gw, then restart winin-worker.service.`,
       };
     }
     return {
       outcome:    'failed',
       reasonCode: 'balance_history_check_failed',
-      reason:     `Pre-write Balance history check threw (fail-closed to prevent double-credit risk): ${err?.message ?? err}`,
+      reason:     `Pre-write live ledger sync threw (fail-closed to prevent double-credit risk): ${err?.message ?? err}`,
     };
   }
 
-  if (!receipt.endpointImplemented) {
-    // Sidecar feature not yet present — graph passes through. The audit
-    // row carries this in the reason field so the operator console can
-    // surface "duplicate check skipped — sidecar pre-dates the feature".
+  if (!sync.endpointImplemented) {
+    // Deterministic scrape not available here — pass through with the gap noted;
+    // the sidecar's own check_no_duplicate + execute-time idempotency claim
+    // still guard the write.
     return {
-      duplicateCheckSkippedReason: `sidecar /customer-balance-history not implemented (${receipt.error ?? 'no detail'})`,
+      duplicateCheckSkippedReason: `sidecar /ledger/sync not implemented (${sync.error ?? 'no detail'})`,
     } as Partial<State>;
   }
 
-  if (receipt.error) {
+  // Step 2 — check the FRESH mirror. Precise ext_reference hit → our own prior
+  // post → refuse. Amount-only hits are deferred to the sidecar's date-filtered
+  // gate (see header) rather than blocking a possible legit repeat.
+  let dup;
+  try {
+    dup = await checkLedgerDuplicate({ phone, amountCents: s.candidate.amount_cents, extReference: extRef });
+  } catch (err: any) {
     return {
       outcome:    'failed',
       reasonCode: 'balance_history_check_failed',
-      reason:     `IWCS Balance history scrape returned error (fail-closed): ${receipt.error}`,
+      reason:     `Pre-write duplicate check against the fresh mirror threw (fail-closed): ${err?.message ?? err}`,
     };
   }
 
-  // Match check. Amount: cents-exact. Date: ±48h around email.receivedAt
-  // (parsed from candidate.email_received_at_iso if present; otherwise
-  // amount-only match which is conservative — false-positives are safe,
-  // false-negatives are not).
-  const expCents = s.candidate.amount_cents;
-  const emailAtRaw = (s.candidate as any).email_received_at_iso
-                  ?? (s.candidate as any).email_received_at
-                  ?? null;
-  const emailAt = emailAtRaw ? new Date(emailAtRaw) : null;
-  const emailAtValid = emailAt && !isNaN(emailAt.getTime());
-
-  const match = receipt.history.find(row => {
-    if (row.amount == null) return false;
-    const rowCents = Math.round(Math.abs(row.amount) * 100);
-    if (rowCents !== expCents) return false;
-    if (!emailAtValid) return true;  // conservative: amount-only match
-    if (!row.postedAt) return true;  // conservative: amount-only when row date unparseable
-    const rowAt = new Date(row.postedAt);
-    if (isNaN(rowAt.getTime())) return true;
-    const hoursDiff = Math.abs(rowAt.getTime() - emailAt!.getTime()) / 36e5;
-    return hoursDiff <= 48;
-  });
-
-  if (match) {
-    const memoNote = match.operatorMemo ? ` (memo: "${match.operatorMemo}")` : '';
-    const refNote  = match.ledgerRef    ? ` [ledgerRef ${match.ledgerRef}]`  : '';
+  if (dup.duplicate && dup.by === 'ext_reference') {
+    const m = dup.matches[0];
+    const refNote = m?.ledgerRef ? ` [ledgerRef ${m.ledgerRef}]` : '';
     return {
       outcome:    'failed',
       reasonCode: 'already_done_manually',
-      reason:     `IWCS Balance history shows a matching deposit already posted for phone ${s.candidate.customer_phone}: ` +
-                  `$${(match.amount ?? 0).toFixed(2)} ${match.transactionClass ?? '(class unknown)'} ` +
-                  `at ${match.postedAt ?? '(time unknown)'}${refNote}${memoNote}. ` +
-                  `Skipping IWCS write to prevent double-credit. ` +
-                  `If this is wrong (genuinely two distinct deposits of the same amount within 48h), operator must override via UI.`,
+      reason:     `Fresh IWCS ledger already carries our reference ${extRef}${refNote} for phone ${phone} — this deposit was already posted. Skipping IWCS write to prevent double-credit.`,
     };
+  }
+
+  if (dup.duplicate && dup.by === 'amount_recent') {
+    return {
+      duplicateCheckSkippedReason: `fresh mirror shows a same-amount credit to ${phone}; deferring to the sidecar's date-filtered duplicate gate (not_before) rather than blocking a possible legit repeat`,
+    } as Partial<State>;
   }
 
   return {};

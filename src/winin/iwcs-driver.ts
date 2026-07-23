@@ -227,6 +227,41 @@ export interface CustomerBalanceHistoryReceipt {
   error:               string | null;
 }
 
+/** Returned by syncCustomerLedger. Drives the DETERMINISTIC (OCR, never
+ *  vision) per-customer Balance-history scrape LangGraph on the warm session
+ *  and upserts the rows into the lakehouse mirror. This is the "look before
+ *  insert" refresh: the 5-min cron mirror is stale/incomplete, so we sync THIS
+ *  customer's ledger from live IWCS right before the write, then the (fresh)
+ *  mirror is what check_no_duplicate reads. Money never moves. */
+export interface LedgerSyncReceipt {
+  /** False on the NotImplemented driver so the pre-write node degrades to an
+   *  audit-noted pass-through instead of fail-closing every deposit. */
+  endpointImplemented: boolean;
+  phone:               string;
+  /** Ledger rows scraped/upserted for this customer (best-effort). */
+  rows:                number | null;
+  /** Balance-history pages walked (best-effort diagnostic). */
+  pages:               number | null;
+  error:               string | null;
+}
+
+/** Returned by checkLedgerDuplicate. RPA-free check of the (freshly-synced)
+ *  lakehouse mirror for a same-amount / same-reference credit to this
+ *  customer. Only CLEAN mirror rows are authoritative (see
+ *  iwcs_ledger_store.find_*). `by` is the match basis: 'ext_reference' is a
+ *  precise our-own-post hit; 'amount_recent' is a coarse amount match. */
+export interface LedgerDuplicateReceipt {
+  endpointImplemented: boolean;
+  duplicate:           boolean;
+  by:                  'ext_reference' | 'amount_recent' | null;
+  matches:             Array<{
+    transactionId?: number | string | null;
+    ledgerRef?:     string | null;
+    creditCents?:   number | null;
+  }>;
+  error:               string | null;
+}
+
 /** Returned by iwcsFullLogin. Re-establishes the sidecar's persistent
  *  Citrix session end-to-end: StoreFront login → wfica on Xvfb → IWCS
  *  login via vision. Used by the self-healing wrapper when a verify or
@@ -361,6 +396,20 @@ export interface IwcsDriver {
    *  Balance-history scrape, which catches *manually*-processed deposits. Never mutates
    *  IWCS. `endpointImplemented:false` on a sidecar that predates the endpoint. */
   findDeposit(args: { idempotencyKey: string }): Promise<FindDepositReceipt>;
+
+  /** DETERMINISTIC (OCR, never vision) per-customer live ledger sync. Drives the
+   *  read-only Balance-history scrape LangGraph on the warm session and upserts
+   *  the rows into the lakehouse mirror (sidecar `/ledger/sync`). This is the
+   *  "look before insert" refresh run right before a write so the duplicate
+   *  gate reads live data, not a 5-min-stale/incomplete mirror. Money never
+   *  moves. Throws on a hard sidecar failure (caller fails closed). */
+  syncCustomerLedger(args: { phone: string; expectedName?: string }): Promise<LedgerSyncReceipt>;
+
+  /** RPA-free duplicate check against the (freshly-synced) lakehouse mirror
+   *  (sidecar `/ledger/check-duplicate`). Only CLEAN rows are authoritative.
+   *  Complements syncCustomerLedger: sync refreshes, this reads. Never mutates
+   *  IWCS. */
+  checkLedgerDuplicate(args: { phone: string; amountCents: number; extReference?: string }): Promise<LedgerDuplicateReceipt>;
 }
 
 // ─── The not-yet-implemented production default ────────────────────────────
@@ -482,6 +531,30 @@ export class NotImplementedDriver implements IwcsDriver {
       error:               NOT_IMPLEMENTED_REASON,
     };
   }
+  async syncCustomerLedger(args: { phone: string; expectedName?: string }): Promise<LedgerSyncReceipt> {
+    // Degrade cleanly: endpointImplemented=false tells the pre-write node the
+    // deterministic scrape isn't available here, so it passes through with an
+    // audit note (the sidecar's own check_no_duplicate + execute-time claim
+    // still guard) rather than fail-closing every deposit. No throw.
+    return {
+      endpointImplemented: false,
+      phone:               args.phone,
+      rows:                null,
+      pages:               null,
+      error:               NOT_IMPLEMENTED_REASON,
+    };
+  }
+  async checkLedgerDuplicate(args: { phone: string; amountCents: number; extReference?: string }): Promise<LedgerDuplicateReceipt> {
+    // Degrade cleanly: no duplicate asserted (endpointImplemented=false), so the
+    // node defers to the sidecar-internal gate rather than blocking.
+    return {
+      endpointImplemented: false,
+      duplicate:           false,
+      by:                  null,
+      matches:             [],
+      error:               NOT_IMPLEMENTED_REASON,
+    };
+  }
 }
 
 // ─── Default resolver ──────────────────────────────────────────────────────
@@ -528,6 +601,10 @@ export const listCustomerBalanceHistory = (args: { phone: string; sinceDays: num
   resolveIwcsDriver().listCustomerBalanceHistory(args);
 export const findDeposit = (args: { idempotencyKey: string }) =>
   resolveIwcsDriver().findDeposit(args);
+export const syncCustomerLedger = (args: { phone: string; expectedName?: string }) =>
+  resolveIwcsDriver().syncCustomerLedger(args);
+export const checkLedgerDuplicate = (args: { phone: string; amountCents: number; extReference?: string }) =>
+  resolveIwcsDriver().checkLedgerDuplicate(args);
 
 // ─── Self-healing wrappers ─────────────────────────────────────────────────
 //

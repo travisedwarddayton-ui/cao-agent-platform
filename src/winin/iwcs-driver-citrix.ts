@@ -32,6 +32,8 @@ import type {
   ListRecentDepositsReceipt,
   CustomerBalanceHistoryReceipt,
   FindDepositReceipt,
+  LedgerSyncReceipt,
+  LedgerDuplicateReceipt,
   ExecuteDepositArgs,
   IssueVoucherArgs,
 } from './iwcs-driver.js';
@@ -458,6 +460,101 @@ export class CitrixSidecarDriver implements IwcsDriver {
       if (err instanceof SidecarHttpError) throw err;
       if (err instanceof SidecarTransportError) throw err;
       throw new SidecarTransportError('/iwcs-full-login', err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async syncCustomerLedger(args: { phone: string; expectedName?: string }): Promise<LedgerSyncReceipt> {
+    // Deterministic per-customer Balance-history scrape (OCR, never vision) that
+    // walks the recent window and upserts into the lakehouse mirror. This is the
+    // "look before insert" refresh — kept on a generous ceiling like the
+    // balance-history scrape so the pre-write sync isn't truncated mid-walk.
+    const url = `${this.baseUrl}/ledger/sync`;
+    const headers: Record<string, string> = {
+      Accept:         'application/json',
+      'Content-Type': 'application/json',
+      Authorization:  `Bearer ${this.token}`,
+    };
+    const body: Record<string, unknown> = { phone: args.phone };
+    if (args.expectedName) body.expected_name = args.expectedName;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 480_000);
+    try {
+      const resp = await this.fetchImpl(url, {
+        method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal,
+      });
+      const text = await resp.text();
+      if (!resp.ok) throw new SidecarHttpError('/ledger/sync', resp.status, text);
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch (jsonErr) {
+        throw new SidecarTransportError('/ledger/sync',
+          new Error(`response was not JSON (status ${resp.status}): ${text.slice(0, 200)}`));
+      }
+      const norm = normalizeKeys<Record<string, unknown>>(parsed);
+      return {
+        endpointImplemented: true,
+        phone:               args.phone,
+        rows:                typeof norm.rows  === 'number' ? norm.rows  : null,
+        pages:               typeof norm.pages === 'number' ? norm.pages : null,
+        error:               null,
+      };
+    } catch (err) {
+      if (err instanceof SidecarHttpError) throw err;
+      if (err instanceof SidecarTransportError) throw err;
+      throw new SidecarTransportError('/ledger/sync', err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async checkLedgerDuplicate(args: { phone: string; amountCents: number; extReference?: string }): Promise<LedgerDuplicateReceipt> {
+    // RPA-free mirror read; fast. Only CLEAN rows are authoritative sidecar-side.
+    const url = `${this.baseUrl}/ledger/check-duplicate`;
+    const headers: Record<string, string> = {
+      Accept:         'application/json',
+      'Content-Type': 'application/json',
+      Authorization:  `Bearer ${this.token}`,
+    };
+    const body: Record<string, unknown> = { phone: args.phone, amount_cents: args.amountCents };
+    if (args.extReference) body.ext_reference = args.extReference;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const resp = await this.fetchImpl(url, {
+        method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal,
+      });
+      const text = await resp.text();
+      if (!resp.ok) throw new SidecarHttpError('/ledger/check-duplicate', resp.status, text);
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch (jsonErr) {
+        throw new SidecarTransportError('/ledger/check-duplicate',
+          new Error(`response was not JSON (status ${resp.status}): ${text.slice(0, 200)}`));
+      }
+      const norm = normalizeKeys<Record<string, unknown>>(parsed);
+      const matchesRaw = Array.isArray((norm as any).matches) ? (norm as any).matches : [];
+      return {
+        endpointImplemented: true,
+        duplicate:           Boolean((norm as any).duplicate),
+        by:                  (((norm as any).by ?? null) as LedgerDuplicateReceipt['by']),
+        matches:             matchesRaw.map((m: any) => {
+          const mm = normalizeKeys<any>(m);
+          return {
+            transactionId: mm.transactionId ?? null,
+            ledgerRef:     mm.ledgerRef ?? mm.reference ?? null,
+            creditCents:   mm.creditCents ?? null,
+          };
+        }),
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof SidecarHttpError) throw err;
+      if (err instanceof SidecarTransportError) throw err;
+      throw new SidecarTransportError('/ledger/check-duplicate', err);
     } finally {
       clearTimeout(timer);
     }

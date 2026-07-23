@@ -44,18 +44,23 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
   executeDeposit:  vi.fn(),
   issueVoucher:    vi.fn(),
   roleCheck:       vi.fn(),
-  // Default to "endpoint not implemented" so existing tests pass through
-  // the new checkAlreadyDoneManually node without changing their happy-
-  // path assertions. Tests that exercise the duplicate-check semantics
-  // explicitly override this mock via vi.mocked(...).mockResolvedValueOnce.
-  listCustomerBalanceHistory: vi.fn().mockResolvedValue({
-    endpointImplemented: false,
+  // Look-before-insert (2026-07-23): the pre-write node now refreshes the
+  // mirror via /ledger/sync then checks it via /ledger/check-duplicate. Default
+  // to a clean sync + no duplicate so existing happy-path tests flow straight
+  // through. Duplicate-check tests override checkLedgerDuplicate per-test.
+  syncCustomerLedger: vi.fn().mockResolvedValue({
+    endpointImplemented: true,
     phone:               '',
-    sinceDays:           7,
-    asOf:                new Date().toISOString(),
-    history:             [],
-    visionSteps:         0,
-    error:               'NotImplemented (test default)',
+    rows:                0,
+    pages:               1,
+    error:               null,
+  }),
+  checkLedgerDuplicate: vi.fn().mockResolvedValue({
+    endpointImplemented: true,
+    duplicate:           false,
+    by:                  null,
+    matches:             [],
+    error:               null,
   }),
   // Fast executor-ledger pre-check. Default to "endpoint not implemented"
   // so existing tests degrade straight to the Balance-history scrape and
@@ -112,7 +117,8 @@ import {
   healthz,
   verifyCustomer,
   executeDeposit,
-  listCustomerBalanceHistory,
+  syncCustomerLedger,
+  checkLedgerDuplicate,
   findDeposit,
 } from '../src/winin/iwcs-driver.js';
 import { recordExecution } from '../src/winin/store.js';
@@ -189,18 +195,14 @@ beforeEach(() => {
   });
   (verifyCustomer as Mock).mockResolvedValue(cleanWalletReceipt);
   (executeDeposit as Mock).mockResolvedValue(cleanDepositReceipt);
-  // Default the pre-write duplicate check to "endpoint not implemented"
-  // so existing happy-path / failure-path tests pass through unchanged.
-  // Tests exercising the duplicate-check semantics override this with
-  // mockResolvedValueOnce per-test.
-  (listCustomerBalanceHistory as Mock).mockResolvedValue({
-    endpointImplemented: false,
-    phone:               '',
-    sinceDays:           7,
-    asOf:                new Date().toISOString(),
-    history:             [],
-    visionSteps:         0,
-    error:               'NotImplemented (test default)',
+  // Default the look-before-insert pre-write check to "clean sync + no
+  // duplicate" so existing happy-path / failure-path tests pass through. Tests
+  // exercising the duplicate-check semantics override these per-test.
+  (syncCustomerLedger as Mock).mockResolvedValue({
+    endpointImplemented: true, phone: '', rows: 0, pages: 1, error: null,
+  });
+  (checkLedgerDuplicate as Mock).mockResolvedValue({
+    endpointImplemented: true, duplicate: false, by: null, matches: [], error: null,
   });
   // Fast executor-ledger pre-check default: endpoint not implemented →
   // checkAlreadyDoneManually degrades to the Balance-history scrape, so
@@ -897,134 +899,63 @@ describe('Node 5 — verifyCustomer', () => {
 // executeDeposit (which we assert is NOT called when the duplicate
 // check fires).
 
-describe('Node 5.5 — checkAlreadyDoneManually (pre-write duplicate check)', () => {
-  it('passes through to executeDeposit when no matching row exists in IWCS Balance history', async () => {
-    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
-      endpointImplemented: true,
-      phone:               '939-555-1234',
-      sinceDays:           7,
-      asOf:                new Date().toISOString(),
-      history: [
-        { postedAt: '2026-05-15 10:00', amount:  20, transactionClass: 'Receipt',  transactionType: null, ledgerRef: 'L100', operatorMemo: null },
-        { postedAt: '2026-05-14 09:30', amount: -10, transactionClass: 'Withdraw', transactionType: null, ledgerRef: 'L99',  operatorMemo: null },
-      ],
-      visionSteps: 8,
-      error:       null,
-    });
-
+describe('Node 5.5 — look-before-insert (deterministic pre-write duplicate check)', () => {
+  it('refreshes the mirror via /ledger/sync then proceeds to executeDeposit when the fresh mirror is clean', async () => {
     const r = await runHappyPath();
 
     expect(r.outcome).toBe('saved');
-    expect(listCustomerBalanceHistory).toHaveBeenCalledWith({
-      phone:     '939-555-1234',
-      sinceDays: 7,
-    });
+    expect(syncCustomerLedger).toHaveBeenCalledWith(
+      expect.objectContaining({ phone: '939-555-1234' }),
+    );
+    expect(checkLedgerDuplicate).toHaveBeenCalledTimes(1);
     expect(executeDeposit).toHaveBeenCalledTimes(1);   // the write actually happened
   });
 
-  it('aborts BEFORE executeDeposit when a cents-exact + within-48h match is found in IWCS', async () => {
-    // The email is for $4.00. Carlos already posted $4.00 yesterday.
-    // The graph MUST refuse to write a second credit.
-    const candidateAmountCents = 400;
-    const now = new Date('2026-05-18T12:00:00Z');
-    const yesterday = new Date(now.getTime() - 24 * 3600_000);
-    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
+  it('aborts BEFORE executeDeposit on a PRECISE ext_reference hit (our own prior post)', async () => {
+    // The fresh mirror already carries a row with OUR idempotency key as the
+    // external reference → we already posted this. Refuse the second credit.
+    (checkLedgerDuplicate as Mock).mockResolvedValueOnce({
       endpointImplemented: true,
-      phone:               '939-555-1234',
-      sinceDays:           7,
-      asOf:                now.toISOString(),
-      history: [
-        { postedAt: yesterday.toISOString(), amount: 4, transactionClass: 'Receipt', transactionType: 'MFCM Top up of credit account - manual', ledgerRef: 'L42', operatorMemo: 'ATH Movil 5/17/2026 11:58am Carlos' },
-      ],
-      visionSteps: 9,
-      error:       null,
-    });
-
-    const r = await runHappyPath({ amountCents: candidateAmountCents, emailReceivedAtIso: now.toISOString() });
-
-    expect(r.outcome).toBe('failed');
-    expect(r.reasonCode).toBe('already_done_manually');
-    expect(r.reason).toMatch(/\$4\.00 Receipt/);
-    expect(r.reason).toMatch(/L42/);
-    expect(r.reason).toMatch(/Skipping IWCS write to prevent double-credit/);
-    expect(executeDeposit).not.toHaveBeenCalled();   // CRITICAL — no IWCS write
-  });
-
-  it('does NOT match when amount is off by even one cent (avoids false-positive bailouts on near-amounts)', async () => {
-    // Email is for $4.00. IWCS shows $4.01. Different deposit. Proceed.
-    const now = new Date('2026-05-18T12:00:00Z');
-    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
-      endpointImplemented: true,
-      phone:               '939-555-1234',
-      sinceDays:           7,
-      asOf:                now.toISOString(),
-      history: [
-        { postedAt: now.toISOString(), amount: 4.01, transactionClass: 'Receipt', transactionType: null, ledgerRef: 'L43', operatorMemo: null },
-      ],
-      visionSteps: 7,
-      error:       null,
+      duplicate: true,
+      by: 'ext_reference',
+      matches: [{ transactionId: 99, ledgerRef: 'L42', creditCents: 400 }],
+      error: null,
     });
 
     const r = await runHappyPath();
 
-    expect(r.outcome).toBe('saved');
-    expect(executeDeposit).toHaveBeenCalledTimes(1);
-  });
-
-  it('does NOT match when the matching-amount row is OUTSIDE the ±48h window (genuinely-distinct prior deposit)', async () => {
-    // Email is for $4.00 today. IWCS shows $4.00 ten days ago. That's
-    // a different deposit, not a duplicate. Proceed.
-    const now = new Date('2026-05-18T12:00:00Z');
-    const tenDaysAgo = new Date(now.getTime() - 10 * 24 * 3600_000);
-    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
-      endpointImplemented: true,
-      phone:               '939-555-1234',
-      sinceDays:           7,
-      asOf:                now.toISOString(),
-      history: [
-        { postedAt: tenDaysAgo.toISOString(), amount: 4, transactionClass: 'Receipt', transactionType: null, ledgerRef: 'L0', operatorMemo: null },
-      ],
-      visionSteps: 7,
-      error:       null,
-    });
-
-    const r = await runHappyPath({ emailReceivedAtIso: now.toISOString() });
-
-    expect(r.outcome).toBe('saved');
-    expect(executeDeposit).toHaveBeenCalledTimes(1);
-  });
-
-  it('matches at the EDGE of the ±48h window (catches the just-barely-prior case)', async () => {
-    // Email is at 12:00 today. Carlos posted matching amount exactly 48h ago.
-    // Must catch it.
-    const now = new Date('2026-05-18T12:00:00Z');
-    const exactly48hAgo = new Date(now.getTime() - 48 * 3600_000);
-    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
-      endpointImplemented: true,
-      phone:               '939-555-1234',
-      sinceDays:           7,
-      asOf:                now.toISOString(),
-      history: [
-        { postedAt: exactly48hAgo.toISOString(), amount: 4, transactionClass: 'Receipt', transactionType: null, ledgerRef: 'L48', operatorMemo: null },
-      ],
-      visionSteps: 7,
-      error:       null,
-    });
-
-    const r = await runHappyPath({ emailReceivedAtIso: now.toISOString() });
-
     expect(r.outcome).toBe('failed');
     expect(r.reasonCode).toBe('already_done_manually');
-    expect(executeDeposit).not.toHaveBeenCalled();
+    expect(r.reason).toMatch(/already carries our reference/);
+    expect(r.reason).toMatch(/L42/);
+    expect(r.reason).toMatch(/prevent double-credit/);
+    expect(executeDeposit).not.toHaveBeenCalled();   // CRITICAL — no IWCS write
   });
 
-  it('FAIL-CLOSES when listCustomerBalanceHistory throws (never write under uncertainty)', async () => {
-    // Travis 2026-05-18: under any uncertainty about whether the deposit
-    // is already done, we MUST NOT write. Two correct strict-zero writes
-    // both pass — the only protection against double-credit is refusing
-    // the second write when we cannot verify it would be unique.
-    (listCustomerBalanceHistory as Mock).mockRejectedValueOnce(
-      new Error('sidecar /customer-balance-history: ECONNREFUSED'),
+  it('DEFERS a coarse amount_recent hit to the sidecar date-filtered gate (does not block a possible legit repeat)', async () => {
+    // A same-amount credit exists with no matching ext_reference. The TS layer
+    // must NOT block here — that would re-break the Manuel 07/22-vs-07/20 case.
+    // The sidecar's check_no_duplicate applies not_before on the now-fresh
+    // mirror and is the authoritative amount gate.
+    (checkLedgerDuplicate as Mock).mockResolvedValueOnce({
+      endpointImplemented: true,
+      duplicate: true,
+      by: 'amount_recent',
+      matches: [{ transactionId: 7, ledgerRef: null, creditCents: 400 }],
+      error: null,
+    });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('saved');       // deferred, not blocked, at the TS layer
+    expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  it('FAIL-CLOSES when the live /ledger/sync throws (never write under uncertainty)', async () => {
+    // Under any uncertainty about whether the deposit is already done, we MUST
+    // NOT write. If we cannot refresh the mirror from live IWCS, refuse.
+    (syncCustomerLedger as Mock).mockRejectedValueOnce(
+      new Error('sidecar /ledger/sync: ECONNREFUSED'),
     );
 
     const r = await runHappyPath();
@@ -1033,45 +964,40 @@ describe('Node 5.5 — checkAlreadyDoneManually (pre-write duplicate check)', ()
     expect(r.reasonCode).toBe('balance_history_check_failed');
     expect(r.reason).toMatch(/fail-closed/);
     expect(executeDeposit).not.toHaveBeenCalled();
+    expect(checkLedgerDuplicate).not.toHaveBeenCalled();  // never reached the check
   });
 
-  it('FAIL-CLOSES when the sidecar returns endpointImplemented=true but with an error field set', async () => {
-    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
-      endpointImplemented: true,
-      phone:               '939-555-1234',
-      sinceDays:           7,
-      asOf:                new Date().toISOString(),
-      history:             [],
-      visionSteps:         3,
-      error:               'vision agent navigated away from customer page',
-    });
+  it('FAIL-CLOSES when the duplicate check throws against the fresh mirror', async () => {
+    (checkLedgerDuplicate as Mock).mockRejectedValueOnce(
+      new Error('mirror unreadable: LanceDB timeout'),
+    );
 
     const r = await runHappyPath();
 
     expect(r.outcome).toBe('failed');
     expect(r.reasonCode).toBe('balance_history_check_failed');
-    expect(r.reason).toMatch(/vision agent navigated away/);
     expect(executeDeposit).not.toHaveBeenCalled();
   });
 
-  it('PASSES THROUGH (with audit note) when endpointImplemented=false — shadow mode keeps the graph functional', async () => {
-    // The default mock already returns endpointImplemented=false. Verify
-    // the happy path still runs end-to-end, and that the audit row
-    // captures the skipped-check signal.
+  it('PASSES THROUGH (with audit note) when /ledger/sync is not implemented — shadow mode stays functional', async () => {
+    (syncCustomerLedger as Mock).mockResolvedValueOnce({
+      endpointImplemented: false, phone: '939-555-1234', rows: null, pages: null,
+      error: 'NotImplemented',
+    });
+
     const r = await runHappyPath();
 
     expect(r.outcome).toBe('saved');
     expect(executeDeposit).toHaveBeenCalledTimes(1);
+    expect(checkLedgerDuplicate).not.toHaveBeenCalled();  // degraded before the check
   });
 
-  it('fast-fails with storefront_auth_failed when StoreFront cred is stale during the duplicate check', async () => {
-    // If the bot's Citrix credential is rotated server-side, every IWCS
-    // call surfaces the same "Incorrect user name or password" page.
-    // The duplicate-check node must route it to storefront_auth_failed
-    // so the operator sees the rotation message — not a generic
-    // balance_history_check_failed.
-    (listCustomerBalanceHistory as Mock).mockRejectedValueOnce(new Error(
-      'sidecar /customer-balance-history: HTTP 503 {"detail":"StoreFront login failed: TimeoutError: Page.wait_for_selector: Timeout 15000ms exceeded.\\nCall log:\\n  - waiting for locator(\\"text=PR-ST-IWCS\\") to be visible\\n--- page.innerText ---\\nIncorrect user name or password\\n"}',
+  it('fast-fails with storefront_auth_failed when the StoreFront cred is stale during the sync', async () => {
+    // If the bot's Citrix credential is rotated server-side, every IWCS call
+    // surfaces the same "Incorrect user name or password" page. The sync node
+    // must route it to storefront_auth_failed, not a generic check failure.
+    (syncCustomerLedger as Mock).mockRejectedValueOnce(new Error(
+      'sidecar /ledger/sync: HTTP 503 {"detail":"StoreFront login failed: TimeoutError: Page.wait_for_selector: Timeout 15000ms exceeded.\\nCall log:\\n  - waiting for locator(\\"text=PR-ST-IWCS\\") to be visible\\n--- page.innerText ---\\nIncorrect user name or password\\n"}',
     ));
 
     const r = await runHappyPath();
@@ -1111,7 +1037,7 @@ describe('Node 5.5a — /find-deposit fast pre-check', () => {
     expect(r.duplicateOfLedgerRef).toBe('PRIOR-JO-77');
     expect(r.reason).toMatch(/[Ii]dempotent replay/);
     expect(executeDeposit).not.toHaveBeenCalled();            // CRITICAL — no second IWCS write
-    expect(listCustomerBalanceHistory).not.toHaveBeenCalled(); // fast path skips the expensive scrape
+    expect(syncCustomerLedger).not.toHaveBeenCalled(); // fast path skips the expensive live sync
   });
 
   it('pending → fail-closed deposit_in_flight, does NOT re-drive (prior attempt unresolved)', async () => {
@@ -1146,41 +1072,36 @@ describe('Node 5.5a — /find-deposit fast pre-check', () => {
     const r = await runHappyPath();
 
     expect(r.outcome).toBe('saved');
-    expect(listCustomerBalanceHistory).toHaveBeenCalledTimes(1); // scrape ran (manual-deposit check)
+    expect(syncCustomerLedger).toHaveBeenCalledTimes(1); // live sync ran (look-before-insert)
     expect(executeDeposit).toHaveBeenCalledTimes(1);
   });
 
-  it('degrades to the scrape when /find-deposit is not implemented — MANUAL-deposit protection still fires', async () => {
-    // findDeposit default is endpointImplemented:false. The scrape must still
-    // catch a deposit Carlos posted by hand (a different key, invisible to
-    // /find-deposit). Proves the degrade path preserves the older protection.
-    const now = new Date('2026-05-18T12:00:00Z');
-    (listCustomerBalanceHistory as Mock).mockResolvedValueOnce({
+  it('degrades to the look-before-insert sync+check when /find-deposit is not implemented — our-own-repost protection still fires', async () => {
+    // findDeposit default is endpointImplemented:false. The deterministic live
+    // sync + check must still catch a prior post carrying our reference.
+    (checkLedgerDuplicate as Mock).mockResolvedValueOnce({
       endpointImplemented: true,
-      phone:               '939-555-1234',
-      sinceDays:           7,
-      asOf:                now.toISOString(),
-      history: [
-        { postedAt: now.toISOString(), amount: 4, transactionClass: 'Receipt', transactionType: null, ledgerRef: 'L-MANUAL', operatorMemo: 'Carlos' },
-      ],
-      visionSteps: 7,
-      error:       null,
+      duplicate: true,
+      by: 'ext_reference',
+      matches: [{ transactionId: 5, ledgerRef: 'L-PRIOR', creditCents: 400 }],
+      error: null,
     });
 
-    const r = await runHappyPath({ emailReceivedAtIso: now.toISOString() });
+    const r = await runHappyPath();
 
+    expect(syncCustomerLedger).toHaveBeenCalledTimes(1);
     expect(r.outcome).toBe('failed');
     expect(r.reasonCode).toBe('already_done_manually');
     expect(executeDeposit).not.toHaveBeenCalled();
   });
 
-  it('degrades to the scrape (no hard fail) when /find-deposit THROWS', async () => {
+  it('degrades to the sync+check (no hard fail) when /find-deposit THROWS', async () => {
     (findDeposit as Mock).mockRejectedValueOnce(new Error('sidecar ECONNRESET'));
 
     const r = await runHappyPath();
 
-    // Ledger read failed → inconclusive → scrape ran (default no-match) → write proceeds.
-    expect(listCustomerBalanceHistory).toHaveBeenCalledTimes(1);
+    // Ledger read failed → inconclusive → sync+check ran (default clean) → write proceeds.
+    expect(syncCustomerLedger).toHaveBeenCalledTimes(1);
     expect(executeDeposit).toHaveBeenCalledTimes(1);
     expect(r.outcome).toBe('saved');
   });

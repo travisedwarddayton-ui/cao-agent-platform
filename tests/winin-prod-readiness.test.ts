@@ -43,9 +43,15 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
     idempotencyKey: '', status: 'absent', ledgerRef: null, amount: null,
     endpointImplemented: false, error: 'not exercised in prod-readiness',
   }),
-  listCustomerBalanceHistory: async () => ({
-    endpointImplemented: false, phone: '', sinceDays: 7,
-    asOf: '', history: [], visionSteps: 0, error: 'not exercised in prod-readiness',
+  // Look-before-insert (2026-07-23): default the live sync to "not implemented"
+  // so these scenarios pass straight through to the deposit leg they exercise.
+  // Dedup semantics have dedicated coverage in winin-deposit-graph.test.ts.
+  syncCustomerLedger: async () => ({
+    endpointImplemented: false, phone: '', rows: null, pages: null,
+    error: 'not exercised in prod-readiness',
+  }),
+  checkLedgerDuplicate: async () => ({
+    endpointImplemented: false, duplicate: false, by: null, matches: [], error: null,
   }),
   isStorefrontAuthFailedSignature: (err: any) =>
     /Incorrect user name or password/.test(String(err?.message ?? err)),
