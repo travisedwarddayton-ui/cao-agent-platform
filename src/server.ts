@@ -156,6 +156,7 @@ import { startBakeryPoller, runToastDeltaOnce, runToastBackfillOnce, runR365Sync
 import { startWininPoller, runDepositIngestSweepOnce, getWininPollerStatus } from './winin/poller.js';
 import { startReconcilePoller, getLatestReconcileResult, forceReconcileNow } from './winin/reconcile-poller.js';
 import { startExecutor, getExecutorStatus } from './winin/executor.js';
+import { startReverifyPoller, getReverifyPollerStatus } from './winin/reverify-poller.js';
 import { startTokenRefresher, getTokenRefresherStatus, runTokenRefresherOnce } from './email/refresher.js';
 import { listItems as listComplianceItems, getItem as getComplianceItem, listUpcomingDeadlines as listComplianceDeadlines, getLatestDigest as getLatestComplianceDigest, lastFetchPerSource as complianceLastFetches } from './compliance/store.js';
 import { COMPLIANCE_SOURCES } from './compliance/sources.js';
@@ -196,6 +197,12 @@ Promise.all([
   // Drains status='approved' deposits by running the execute graph on each —
   // the "queued for Citrix execution" queue that previously had no drainer.
   startExecutor();
+  // Winin re-verify sweep (P2.1) — re-runs verification on rows stuck at
+  // status='pending' with wallet.customer=null (a failed one-shot ingest verify:
+  // cold sidecar / NotImplementedDriver / fail-closed search) and re-disposes the
+  // now-reachable ones. Live-gated (WININ_LIVE) + bounded attempts; recovers the
+  // "phone not in IWCS" backlog (WININ-002 / gap G4). Moves no money itself.
+  startReverifyPoller();
   startTokenRefresher();
 });
 
@@ -2861,6 +2868,11 @@ app.get('/api/winin/reconcile/status', requireSessionUser, async (_req, res) => 
 // GET /api/winin/executor/status — last autonomous-executor drain result.
 app.get('/api/winin/executor/status', requireSessionUser, (_req, res) => {
   res.json(getExecutorStatus() ?? { at: null, found: 0, posted: 0, failed: 0, skipped: 0, notes: [] });
+});
+
+// GET /api/winin/reverify/status — last stuck-pending re-verify sweep result (P2.1).
+app.get('/api/winin/reverify/status', requireSessionUser, (_req, res) => {
+  res.json(getReverifyPollerStatus());
 });
 
 /** POST /api/winin/reconcile/force — operator-triggered one-shot reconcile.
