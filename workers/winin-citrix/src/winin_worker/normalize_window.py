@@ -173,6 +173,55 @@ def dismiss_blocking_alerts(display: str, max_rounds: int = 4) -> int:
     return cleared
 
 
+def _dismiss_save_password_bubble(display: str) -> bool:
+    """Dismiss Chrome's "Save password?" bubble if it is up. It appears after the
+    login submit, steals keyboard focus, and covers the top-right compliance
+    banner. Escape closes it without saving. No-op when absent. Returns True if a
+    bubble was detected."""
+    try:
+        from .field_locator import _tokens_from_screenshot
+    except Exception:
+        return False
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+        path = fh.name
+    try:
+        subprocess.run(["import", "-window", "root", path],
+                       capture_output=True, env={**os.environ, "DISPLAY": display}, timeout=20)
+        toks = _tokens_from_screenshot(path)
+    except Exception:
+        return False
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    # Signature: Chrome paints "Save password?" top-right (cy < 260, cx > 1200).
+    present = any(t.text.strip().lower().rstrip("?") == "password"
+                  and t.cy < 260 and t.cx > 1200 for t in toks)
+    if not present:
+        return False
+    # Escape does NOT reliably close Chrome's save-password bubble (proven
+    # 2026-07-23: the log said "dismissed (Esc)" yet the bubble stayed up and
+    # kept intercepting the next click -> "click did not land on Balance
+    # history"). Click the "Never" button (OCR-located, top-right of the bubble),
+    # which definitively dismisses it without saving; fall back to "thanks"
+    # ("No thanks"), then Esc as a last resort.
+    for label in ("never", "thanks"):
+        btn = [t for t in toks
+               if t.text.strip().lower().strip(".,!") == label
+               and t.cy < 440 and t.cx > 1200]
+        if btn:
+            b = btn[0]
+            _xdo(display, ["mousemove", str(int(b.cx)), str(int(b.cy)), "click", "1"])
+            _xdo(display, ["sleep", "1"])
+            log.warning("normalize_window: dismissed Chrome 'Save password?' bubble (clicked %s)", label)
+            return True
+    _xdo(display, ["key", "--clearmodifiers", "Escape"])
+    _xdo(display, ["sleep", "1"])
+    log.warning("normalize_window: dismissed Chrome 'Save password?' bubble (Esc fallback)")
+    return True
+
+
 def normalize(display: str = ":99") -> NormalizeResult:
     """Maximize the IWCS window to the census size, clear any stuck JS alert
     dialog, and dismiss the Chrome nag banner. Idempotent: a clean, already
@@ -181,6 +230,14 @@ def normalize(display: str = ":99") -> NormalizeResult:
     wid = _window_id(display)
     if not wid:
         return NormalizeResult(False, False, False, 0, 0, "IWCS window not found")
+
+    # Focus the window so keystrokes land in the page's inputs. The Chrome
+    # "Save password?" bubble that pops after login STEALS focus, so the phone
+    # typed into nowhere and the search "landed on search" with no result
+    # (proven 2026-07-22). Activate first, then dismiss that bubble (Esc) so it
+    # neither steals focus nor covers the compliance banner.
+    _xdo(display, ["windowactivate", "--sync", wid])
+    _dismiss_save_password_bubble(display)
 
     w, h = _geometry(display, wid)
     maximized = False

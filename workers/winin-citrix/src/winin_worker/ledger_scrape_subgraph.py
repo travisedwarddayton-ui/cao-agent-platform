@@ -75,29 +75,54 @@ def normalize_layout(state: LedgerScrapeState) -> LedgerScrapeState:
     return state
 
 
+# 'Balance history' action button on the NORMALIZED customer-details page. Stable
+# position (measured live 2026-07-23), so a fixed click is robust — OCR-matching
+# the label was flaky (missed the token entirely, "button not found").
+BALANCE_HISTORY_BUTTON = (716, 269)
+
+
 def open_balance_history(state: LedgerScrapeState) -> LedgerScrapeState:
-    """From Customer details, click the 'Balance history' button (OCR-located)."""
+    """From Customer details, click the 'Balance history' button. Fixed-coord
+    click (robust on the normalized layout) with an OCR fallback, and dismiss any
+    Chrome save-password bubble FIRST so it can't intercept the click (the
+    2026-07-23 "click did not land" root cause)."""
     if state.get("error"):
         return state
     from .field_locator import _tokens_from_screenshot
+    from .normalize_window import _dismiss_save_password_bubble
 
     page = state["page"]
-    if "Balance history" in " ".join(page.list_windows()):
+
+    def _landed() -> bool:
+        return "Balance history" in " ".join(page.list_windows())
+
+    if _landed():
         return state  # already there
+
+    display = os.environ.get("WININ_DISPLAY", ":99")
+    _dismiss_save_password_bubble(display)   # clear the click-stealing bubble
+
+    # 1) Fixed coordinate — reliable on the normalized details page.
+    page.mouse.click(*BALANCE_HISTORY_BUTTON)
+    page.wait_for_timeout(_SETTLE_MS)
+    if _landed():
+        return state
+
+    # 2) OCR fallback — locate a 'Balance' token on the action-button row.
     path = _shot(page)
     try:
         toks = _tokens_from_screenshot(path)
     finally:
         _rm(path)
-    # 'Balance' then 'history' on the action-button row (y ~ 255-285 normalized).
-    bal = [t for t in toks if t.text.strip() == "Balance" and 250 < t.cy < 290]
+    bal = [t for t in toks
+           if t.text.strip().lower().startswith("balance") and 250 < t.cy < 290]
     if not bal:
         state["error"] = "ledger: 'Balance history' button not found on the details page"
         return state
     b = bal[0]
-    page.mouse.click(b.cx + 20, b.cy)   # click the label center-ish
+    page.mouse.click(int(b.cx) + 20, int(b.cy))
     page.wait_for_timeout(_SETTLE_MS)
-    if "Balance history" not in " ".join(page.list_windows()):
+    if not _landed():
         state["error"] = "ledger: click did not land on Balance history"
     return state
 
