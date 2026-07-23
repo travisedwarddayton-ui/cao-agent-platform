@@ -209,6 +209,73 @@ def _digits(phone: str) -> str:
 
 
 
+def _read_compliance_labeled(path: str) -> dict:
+    """Read the 5 G-6 compliance-banner fields by LABEL ANCHOR — robust to the
+    banner's horizontal drift between sessions.
+
+    Fixed pixel regions proved fragile: the top-right customer banner right-aligns
+    to the window edge, so its x-position shifts ~100px between logins (measured
+    2026-07-22: values at x1447 one session, x1555 the next). A region calibrated
+    on one session reads the LABEL tail ('count stat') on the next and fail-closes
+    every OPEN account. Here we crop the whole banner column generously, upscale,
+    OCR with word boxes, and read the value to the RIGHT of each label wherever it
+    rendered. Validated across two live sessions AND a blocked account
+    (suspension='Blocked fully' correctly surfaced). Blank cell -> "" (compliant);
+    unread label -> None (gate fail-closes)."""
+    import subprocess as _sp
+    import tempfile as _tf
+
+    CX, CY, CW, CH, S = 1285, 160, 460, 92, 5   # top-right banner column, normalized layout
+    with _tf.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+        crop = fh.name
+    try:
+        _sp.run(["convert", path, "-crop", f"{CW}x{CH}+{CX}+{CY}", "+repage",
+                 "-colorspace", "Gray", "-resize", f"{S * 100}%", crop],
+                capture_output=True, timeout=20)
+        tsv = _sp.run(["tesseract", crop, "-", "--psm", "6", "tsv"],
+                      capture_output=True, text=True, timeout=20).stdout
+    except Exception as err:
+        log.warning("search._read_compliance_labeled: OCR failed (%s)", err)
+        return {k: None for k in
+                ("account_status", "can_log_on", "excluded_areas", "suspension", "failed_clawbacks")}
+    finally:
+        try:
+            os.unlink(crop)
+        except OSError:
+            pass
+
+    toks = []
+    for ln in tsv.splitlines()[1:]:
+        f = ln.split("\t")
+        if len(f) < 12 or not f[11].strip():
+            continue
+        try:
+            l, t, w, h = int(f[6]), int(f[7]), int(f[8]), int(f[9])
+        except ValueError:
+            continue
+        toks.append({"text": f[11], "x": CX + l / S, "cy": CY + (t + h / 2) / S})
+
+    def _value(first_word: str) -> Optional[str]:
+        anchors = [t for t in toks if t["text"].strip().lower().rstrip(":") == first_word.lower()]
+        if not anchors:
+            return None   # label not read -> gate fail-closes
+        a = anchors[0]
+        row = sorted([t for t in toks if abs(t["cy"] - a["cy"]) <= 6], key=lambda t: t["x"])
+        last_colon = -1
+        for i, t in enumerate(row):
+            if t["text"].rstrip().endswith(":"):
+                last_colon = i
+        return " ".join(t["text"] for t in row[last_colon + 1:] if t["text"].strip()).strip()
+
+    return {
+        "account_status":   _value("Account"),
+        "can_log_on":       _value("Can"),
+        "excluded_areas":   _value("Excluded"),
+        "suspension":       _value("Suspension"),
+        "failed_clawbacks": _value("Failed"),
+    }
+
+
 def _read_customer_ocr(state: SearchState) -> tuple[Optional[str], Optional[float], str]:
     """Read name + balance from the pixels, by measured region.
 
@@ -250,19 +317,10 @@ def _read_customer_ocr(state: SearchState) -> tuple[Optional[str], Optional[floa
         if not name:
             return None, balance, f"ocr name read failed: {nreason}"
 
-        # Compliance banner fields, same crop+upscale, same fail-closed contract.
-        # A blank cell reads as "" (customer genuinely has no exclusion/suspension);
-        # an UNREADABLE cell reads as None and the compliance gate refuses.
-        compliance = {}
-        for field, key in (
-            ("account_status", "account_status_region"),
-            ("can_log_on", "can_log_on_region"),
-            ("excluded_areas", "excluded_areas_region"),
-            ("suspension", "suspension_region"),
-            ("failed_clawbacks", "failed_clawbacks_region"),
-        ):
-            r = rect(key)
-            compliance[field] = read_region_cropped(tuple(r), path)[0] if r else None
+        # Compliance banner fields — read by LABEL ANCHOR (drift-robust), not by
+        # fixed regions (the banner x-position shifts ~100px between sessions).
+        # Blank cell -> "" (no exclusion/suspension); unreadable -> None -> gate refuses.
+        compliance = _read_compliance_labeled(path)
         state["compliance_fields"] = compliance
 
         log.info("search._read_customer_ocr: name=%r conf=%.2f balance=%r compliance=%r",
@@ -469,17 +527,60 @@ def enter_phone(state: SearchState) -> SearchState:
     # Clear the whole form first. IWCS ANDs all populated criteria, so a stale
     # value in ANY field (e.g. a Home phone left from a prior lookup) silently
     # returns "No records found" for a customer who exists. Clicking Clear
-    # resets every field to empty before we set only Mobile phone.
+    # resets every field to empty before we set only our criteria.
     clear = form.get("Clear")
     if clear:
         page.mouse.click(clear[0], clear[1])
         page.wait_for_timeout(_TYPE_SETTLE_MS)
-    log.info("search.enter_phone: located Mobile phone=(%d,%d) Search=(%d,%d) Clear=%s; "
-             "typing %d digit(s)", fx, fy, bx, by, clear, len(state["digits"]))
+
+    # Carlos's engineered procedure (2026-07-22 call): search by PHONE NUMBER
+    # AND FIRST NAME. Phone numbers are mobile numbers. Filling BOTH criteria
+    # ANDs to a UNIQUE customer, so the lookup can't land on the wrong person
+    # when input is lost/mis-read in the Citrix layer (the 2026-07-23 wrong-
+    # customer bug). Fall back to phone-only when the email carried no usable
+    # name ("null null").
+    first_name = ""
+    en = (state.get("expected_name") or "").strip()
+    if en and en.lower().replace(" ", "") not in ("null", "nullnull", "none", ""):
+        first_name = en.split()[0]
+    if first_name and form.get("First name"):
+        nx, ny = form["First name"]
+        page.mouse.click(nx, ny)
+        page.keyboard.press("ctrl+a")
+        page.keyboard.type(first_name, delay=30)
+        page.wait_for_timeout(_TYPE_SETTLE_MS)
+
     page.mouse.click(fx, fy)
     page.keyboard.press("ctrl+a")
     page.keyboard.type(state["digits"], delay=30)
     page.wait_for_timeout(_TYPE_SETTLE_MS)
+
+    # Readback: OCR the form and confirm the Mobile-phone field actually holds
+    # our digits BEFORE submitting — catches the Citrix input-loss that lands us
+    # on the wrong customer. If the readback disagrees, fail closed (never search
+    # a mangled value that could resolve to someone else).
+    try:
+        from .field_locator import _tokens_from_screenshot
+        import tempfile as _tf, subprocess as _sp
+        with _tf.NamedTemporaryFile(suffix=".png", delete=False) as _fh:
+            _rbp = _fh.name
+        _sp.run(["import", "-window", "root", _rbp], capture_output=True,
+                env={**os.environ, "DISPLAY": os.environ.get("WININ_DISPLAY", ":99")}, timeout=20)
+        _toks = _tokens_from_screenshot(_rbp)
+        os.unlink(_rbp)
+        _near = [t.text.strip() for t in _toks
+                 if abs(t.cy - fy) <= 12 and t.cx >= fx - 10 and t.text.strip()]
+        _typed = "".join(ch for ch in " ".join(_near) if ch.isdigit())
+        log.info("search.enter_phone: first_name=%r digits=%s readback_near_field=%r",
+                 first_name, state["digits"], _typed or "(none)")
+        if _typed and state["digits"] not in _typed:
+            state["error"] = (
+                f"search: Mobile-phone readback {_typed!r} != typed {state['digits']!r} "
+                f"(Citrix input lost) — refusing to search a mangled value")
+            return state
+    except Exception as _e:
+        log.warning("search.enter_phone: readback skipped (%s)", _e)
+
     page.mouse.click(bx, by)
     page.wait_for_timeout(_SETTLE_MS)
     state["searched_field"] = "mobile"
