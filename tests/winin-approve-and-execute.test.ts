@@ -103,6 +103,33 @@ describe('mapDocToCandidate', () => {
     expect(c.source).toBe('ATH-Móvil');
   });
 
+  describe('resend-stable transaction_ref (G3 cutover)', () => {
+    const athDoc = (emailId: string): WininDepositDoc => ({
+      ...validDoc,
+      emailId,
+      _id: `winin-${emailId}`,
+      extracted: { ...validDoc.extracted, athTimestamp: '2026-04-22T17:36:34.000Z' },
+    });
+
+    it('uses the payment ref (phone+amount+athTimestamp), NOT the emailId, when the ATH Fecha is present', () => {
+      const c = mapDocToCandidate(athDoc('msg-first'));
+      expect(c.transaction_ref).toBe('ATH-7875034109-5000-2026-04-22T17:36:34.000Z');
+      expect(c.raw_email_id).toBe('msg-first');   // email trace stays the message-id
+    });
+
+    it('is IDENTICAL across resends of one payment (different emailId, same Fecha) — the double-credit fix', () => {
+      const first  = mapDocToCandidate(athDoc('msg-first'));
+      const resend = mapDocToCandidate(athDoc('msg-resend'));
+      expect(first.transaction_ref).toBe(resend.transaction_ref);   // same ref → deduped
+      expect(first.raw_email_id).not.toBe(resend.raw_email_id);     // but distinct email trace
+    });
+
+    it('falls back to the emailId when the Fecha is absent (non-ATH / legacy body)', () => {
+      const c = mapDocToCandidate(validDoc);   // validDoc has no athTimestamp
+      expect(c.transaction_ref).toBe('msg-abc');
+    });
+  });
+
   it('prefers approvedAmount over extracted.amount when set', () => {
     const c = mapDocToCandidate({ ...validDoc, approvedAmount: 75 });
     expect(c.amount_cents).toBe(7500);

@@ -123,6 +123,8 @@ import {
 } from '../src/winin/iwcs-driver.js';
 import { recordExecution } from '../src/winin/store.js';
 import { getCustomerByTransactionId } from '../src/winin/customer-store.js';
+// Real (unmocked) — used to derive the exact keys the dual-lookup will query.
+import { computeIdempotencyKey } from '../src/winin/idempotency.js';
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -418,6 +420,56 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     // Normal flow: recordAuditPending was called, IWCS was hit
     expect(recordDepositAttempt).toHaveBeenCalledTimes(1);
     expect(executeDeposit).toHaveBeenCalledTimes(1);
+  });
+
+  // ── Resend-stable cutover (G3) dual-lookup ──────────────────────────────
+  it('DUAL-LOOKUP: recognizes a pre-cutover deposit recorded under the LEGACY emailId key — no re-post', async () => {
+    // Post-cutover transaction_ref is the payment ref, but a deposit posted
+    // BEFORE the cutover has its event under the legacy per-email key. The
+    // recovery node must find it via the legacy key and recover, never
+    // re-posting an already-credited deposit.
+    const receivedAt = new Date('2026-04-22T17:00:00Z');
+    const candidate = {
+      ...validCandidate,
+      transaction_ref: 'ATH-9395551234-400-2026-04-22T17:36:34.000Z',  // payment ref (new)
+      raw_email_id:    'msg-legacy',                                    // pre-cutover message-id
+      received_at:     receivedAt,
+    } as any;
+    const keyOf = (ref: string) => computeIdempotencyKey({
+      source: 'ATH-Móvil', transaction_ref: ref, amount_cents: 400,
+      customer_phone: '939-555-1234', received_at: receivedAt,
+    });
+    const newKey    = keyOf(candidate.transaction_ref);
+    const legacyKey = keyOf(candidate.raw_email_id);
+    expect(newKey).not.toBe(legacyKey);
+
+    // Prior exists ONLY under the legacy key (the pre-cutover post).
+    (findEventByIdempotencyKey as Mock).mockImplementation(async (key: string) =>
+      key === legacyKey
+        ? priorRow({ status: 'saved', ledgerRef: 'LEGACY-JO-1', balanceBefore: 0, balanceAfter: 4 })
+        : null,
+    );
+
+    const r = await runWininDepositGraph({
+      candidate, operatorMemo: validOperatorMemo, user: validUser, reasonNote: validReasonNote,
+    });
+
+    expect(r.outcome).toBe('saved');
+    expect(r.reasonCode).toBe('saved');
+    expect(r.ledgerRef).toBe('LEGACY-JO-1');       // recovered the legacy prior's ref
+    expect(executeDeposit).not.toHaveBeenCalled(); // CRITICAL — no re-post of a pre-cutover deposit
+  });
+
+  it('DUAL-LOOKUP is a single lookup when transaction_ref == raw_email_id (non-ATH / legacy fallback)', async () => {
+    // No payment ref → transaction_ref falls back to the emailId, so there is
+    // no distinct legacy key and only one lookup governs.
+    const candidate = { ...validCandidate, transaction_ref: 'msg-abc', raw_email_id: 'msg-abc' } as any;
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(null);
+    const r = await runWininDepositGraph({
+      candidate, operatorMemo: validOperatorMemo, user: validUser, reasonNote: validReasonNote,
+    });
+    expect(r.outcome).toBe('saved');
+    expect(findEventByIdempotencyKey).toHaveBeenCalledTimes(1);  // no second (legacy) lookup
   });
 
   // Critical: prior saved → short-circuit. The graph must NOT re-write

@@ -35,6 +35,7 @@
 import { runWininDepositGraph, streamWininDepositGraph } from './deposit-graph.js';
 import type { DepositGraphNodeEvent } from './deposit-graph.js';
 import { routeDepositEmail } from './source-router.js';
+import { athPaymentRef } from './idempotency.js';
 import type {
   WininDepositDoc,
 } from './store.js';
@@ -181,11 +182,22 @@ export function mapDocToCandidate(doc: WininDepositDoc): DepositCandidate {
     customer_email:  doc.extracted.customerEmail ?? doc.emailFrom,
     source:          route.source,
     amount_cents,
-    // (source, transaction_ref) is the audit-row idempotency key in
-    // winin_deposit_events. emailId is naturally unique per email, so
-    // using it here gives the (source, emailId) pair the same
-    // deduplication semantics the audit collection was designed for.
-    transaction_ref: doc.emailId,
+    // transaction_ref feeds computeIdempotencyKey (deposit-graph) AND the
+    // (source, transaction_ref) audit index. RESEND-STABLE CUTOVER (G3): the
+    // Gmail message-id changes on every ATH resend, so keying on it produced a
+    // NEW key per resend — the double-credit the gate exists to stop. Use the
+    // resend-stable payment ref (phone+amount+athTimestamp) when the ATH Fecha
+    // is present; fall back to emailId for non-ATH / legacy bodies. raw_email_id
+    // stays the message-id (email trace + GL txId). Deposits recorded under the
+    // legacy emailId key before this cutover are still recognized via the
+    // recovery node's dual-lookup (see deposit-graph.ts), and the pre-post
+    // look-before-insert amount check is the belt-and-suspenders net.
+    transaction_ref: athPaymentRef({
+                       source:         route.source,
+                       customer_phone: doc.extracted.phone,
+                       amount_cents,
+                       athTimestamp:   doc.extracted.athTimestamp,
+                     }) ?? doc.emailId,
     raw_email_id:    doc.emailId,
     // Propagated into computeIdempotencyKey for the human-readable
     // date prefix. The hash itself is date-independent.

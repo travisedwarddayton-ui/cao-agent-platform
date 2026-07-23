@@ -296,9 +296,36 @@ async function recoverOpenAttempts(s: State): Promise<Partial<State>> {
     received_at:     s.candidate.received_at ?? new Date(),
   });
 
+  // RESEND-STABLE CUTOVER dual-lookup (G3). transaction_ref is now the payment
+  // ref (phone+amount+athTimestamp) rather than the Gmail message-id. A deposit
+  // recorded BEFORE this cutover has its event under the LEGACY per-email key
+  // (computed from raw_email_id). Compute that too so a pre-cutover attempt is
+  // recognized here and NOT re-posted. Post-cutover, both resends of one payment
+  // share the payment key, so the legacy check is a harmless no-op for them.
+  const legacyKey =
+    (s.candidate.raw_email_id && s.candidate.raw_email_id !== s.candidate.transaction_ref)
+      ? computeIdempotencyKey({
+          source:          s.candidate.source,
+          transaction_ref: s.candidate.raw_email_id,
+          amount_cents:    s.candidate.amount_cents,
+          customer_phone:  s.candidate.customer_phone,
+          received_at:     s.candidate.received_at ?? new Date(),
+        })
+      : null;
+
   let prior: Awaited<ReturnType<typeof findEventByIdempotencyKey>>;
+  // The key the prior was found under — used for executor-ledger recovery so a
+  // legacy prior is resolved against its own (legacy) key, not the new one.
+  let priorKey = idempotencyKey;
   try {
     prior = await findEventByIdempotencyKey(idempotencyKey);
+    if (!prior && legacyKey) {
+      const legacyPrior = await findEventByIdempotencyKey(legacyKey);
+      if (legacyPrior) {
+        prior    = legacyPrior;
+        priorKey = legacyKey;
+      }
+    }
   } catch (err: any) {
     // Mongo read failure — fail closed. We'd rather refuse than risk a
     // double-credit by skipping the recovery check.
@@ -351,7 +378,9 @@ async function recoverOpenAttempts(s: State): Promise<Partial<State>> {
     // Prior failure may have left IWCS in an unknown state. Ask the executor
     // ledger first: committed → recover saved; absent → provably-safe retry;
     // otherwise (in-flight / endpoint absent / read error) → fail closed below.
-    const recovered = await resolveViaExecutorLedger(idempotencyKey, prior);
+    // priorKey (== legacyKey for a pre-cutover prior) so the executor lookup
+    // targets the key the prior was actually claimed under.
+    const recovered = await resolveViaExecutorLedger(priorKey, prior);
     if (recovered) return recovered;
     return {
       idempotencyKey,
@@ -368,7 +397,7 @@ async function recoverOpenAttempts(s: State): Promise<Partial<State>> {
   // and completeAudit. Resolve against the executor ledger: committed →
   // recover saved; absent → the deposit never committed, safe to retry;
   // executor also pending / unavailable → fail closed (orphaned claim).
-  const recovered = await resolveViaExecutorLedger(idempotencyKey, prior);
+  const recovered = await resolveViaExecutorLedger(priorKey, prior);
   if (recovered) return recovered;
   return {
     idempotencyKey,
