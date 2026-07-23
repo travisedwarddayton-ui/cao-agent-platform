@@ -59,6 +59,7 @@ vi.mock('../src/winin/iwcs-driver.js', () => ({
 
 vi.mock('../src/winin/audit_store.js', () => ({
   recordDepositAttempt:       vi.fn(),
+  claimDepositAttempt:        vi.fn(),
   completeDepositAttempt:     vi.fn(),
   acquireCustomerLock:        vi.fn(),
   acquireOrConfirmOwnership:  vi.fn(),
@@ -85,6 +86,7 @@ vi.mock('../src/winin/customer-store.js', () => ({
 import { runWininDepositGraph } from '../src/winin/deposit-graph.js';
 import {
   recordDepositAttempt,
+  claimDepositAttempt,
   completeDepositAttempt,
   acquireOrConfirmOwnership,
   releaseCustomerLock,
@@ -161,6 +163,7 @@ beforeEach(() => {
   process.env.WININ_RETRY_IWCS_BACKOFF_MS    = '0';
 
   (recordDepositAttempt as Mock).mockResolvedValue('audit-id-prod-1');
+  (claimDepositAttempt as Mock).mockResolvedValue({ claimed: true, id: 'audit-id-prod-1' });
   (completeDepositAttempt as Mock).mockResolvedValue(undefined);
   (acquireOrConfirmOwnership as Mock).mockResolvedValue('acquired');
   (releaseCustomerLock as Mock).mockResolvedValue(undefined);

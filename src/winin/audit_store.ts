@@ -144,6 +144,72 @@ export async function recordDepositAttempt(input: RecordDepositInput): Promise<s
   return result._id;
 }
 
+/** ATOMIC CLAIM for the pre-write race — the CHECK phase of the deposit flow.
+ *  recordDepositAttempt's unconditional upsert never conflicts, so two runners
+ *  racing the same deposit BOTH "succeed" and BOTH post → a double. claimDeposit-
+ *  Attempt instead claims (source, transaction_ref) ONLY when the row is absent,
+ *  terminal (a safe retry recoverOpenAttempts already vetted), or a STALE pending
+ *  (a crashed prior run). A FRESH 'pending' row means another runner is actively
+ *  driving this deposit RIGHT NOW: the conditional filter then fails to match,
+ *  the upsert attempts an insert, and the unique (source, transaction_ref) index
+ *  rejects it (E11000) → claimed=false → the caller aborts without posting.
+ *  Winner posts; loser exits. This is a check-and-set, not a read-then-write. */
+const CLAIM_STALE_MS = Number(process.env.WININ_CLAIM_STALE_MS ?? 10 * 60_000);
+
+export async function claimDepositAttempt(
+  input: RecordDepositInput,
+): Promise<{ claimed: boolean; id?: string }> {
+  const col = await wininDepositsCol();
+  const staleBefore = new Date(Date.now() - CLAIM_STALE_MS);
+  try {
+    const result = await col.findOneAndUpdate(
+      {
+        source:          input.source,
+        transaction_ref: input.transaction_ref,
+        // Claimable when NOT an actively-in-flight attempt: not pending, or a
+        // pending old enough that the prior runner must have crashed.
+        $or: [{ status: { $ne: 'pending' } }, { startedAt: { $lt: staleBefore } }],
+      },
+      {
+        $setOnInsert: {
+          _id:            randomUUID(),
+          raw_email_id:   input.raw_email_id,
+          customer_phone: input.customer_phone,
+          amount_cents:   input.amount_cents,
+        },
+        $set: {
+          startedAt:            new Date(),
+          completedAt:          null,
+          idempotencyKey:       input.idempotencyKey,
+          customer_name_email:  input.customer_name_email,
+          customer_name_iwcs:   undefined,
+          approvedBy:           input.approvedBy,
+          approvedByName:       input.approvedByName,
+          approvedByEmail:      input.approvedByEmail,
+          operatorMemo:         input.operatorMemo,
+          status:               'pending',
+          reasonCode:           null,
+          errorMessage:         null,
+          ledgerRef:            null,
+          balanceBefore:        null,
+          balanceAfter:         null,
+          screenshotUri:        null,
+        },
+        $inc: { attemptNumber: 1 },
+      },
+      { upsert: true, returnDocument: 'after' },
+    );
+    return { claimed: true, id: result?._id ?? undefined };
+  } catch (err: any) {
+    // Duplicate key on the unique (source, transaction_ref) index → a fresh
+    // 'pending' row already exists → another runner holds the claim.
+    if (err?.code === 11000 || /E11000/.test(String(err?.message ?? ''))) {
+      return { claimed: false };
+    }
+    throw err;
+  }
+}
+
 /** Look up a single ledger row by its idempotency key. Used by the
  *  recovery node (deposit-graph.ts) to detect "is there already a
  *  pending attempt for this candidate, and if so what's its state?".

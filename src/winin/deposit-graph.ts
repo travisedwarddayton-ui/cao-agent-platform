@@ -32,6 +32,7 @@ import { Annotation, StateGraph, START, END } from '@langchain/langgraph';
 import { randomUUID } from 'crypto';
 import {
   recordDepositAttempt,
+  claimDepositAttempt,
   completeDepositAttempt,
   acquireCustomerLock,
   acquireOrConfirmOwnership,
@@ -435,8 +436,14 @@ async function recordAuditPending(s: State): Promise<Partial<State>> {
     });
 
   try {
-    const id = await retryWithBackoff(
-      () => recordDepositAttempt({
+    // CHECK phase — ATOMIC CLAIM (not a peek). recoverOpenAttempts read the
+    // ledger a moment ago; between that read and this write another runner could
+    // have claimed the same deposit. claimDepositAttempt closes that race: it
+    // succeeds only if no other runner holds a FRESH 'pending' claim. Loser of
+    // the race gets claimed=false and aborts here — BEFORE any IWCS write — so
+    // the deposit posts at most once.
+    const claim = await retryWithBackoff(
+      () => claimDepositAttempt({
         transaction_ref:      s.candidate.transaction_ref,
         source:               s.candidate.source,
         raw_email_id:         s.candidate.raw_email_id,
@@ -449,8 +456,19 @@ async function recordAuditPending(s: State): Promise<Partial<State>> {
         operatorMemo:         s.operatorMemo,
         idempotencyKey,
       }),
-      { ...retryMongo(), label: `record_audit_pending ${s.candidate.transaction_ref}` },
+      { ...retryMongo(), label: `claim_deposit ${s.candidate.transaction_ref}` },
     );
+    if (!claim.claimed) {
+      return {
+        idempotencyKey,
+        outcome:    'failed',
+        reasonCode: 'deposit_in_flight',
+        reason:     `another run holds an active claim on (${s.candidate.source}, ${s.candidate.transaction_ref}) — ` +
+                    `a concurrent attempt is driving this exact deposit right now. Refusing to post to avoid a double-credit; ` +
+                    `the holder completes it (or it is recovered if that run crashed).`,
+      };
+    }
+    const id = claim.id!;
 
     // Mirror the idempotencyKey onto the embedded transaction so the
     // inbox-preview UI can join Gmail messages → proposal → winin_deposit_events

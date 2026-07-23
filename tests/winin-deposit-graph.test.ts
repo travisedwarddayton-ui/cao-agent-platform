@@ -27,6 +27,7 @@ import type { Mock } from 'vitest';
 
 vi.mock('../src/winin/audit_store.js', () => ({
   recordDepositAttempt:       vi.fn(),
+  claimDepositAttempt:        vi.fn(),
   completeDepositAttempt:     vi.fn(),
   acquireCustomerLock:        vi.fn(),
   acquireOrConfirmOwnership:  vi.fn(),
@@ -108,6 +109,7 @@ import type {
 } from '../src/winin/types.js';
 import {
   recordDepositAttempt,
+  claimDepositAttempt,
   completeDepositAttempt,
   acquireOrConfirmOwnership,
   releaseCustomerLock,
@@ -182,6 +184,7 @@ beforeEach(() => {
   process.env.WININ_RETRY_IWCS_BACKOFF_MS    = '0';
 
   (recordDepositAttempt as Mock).mockResolvedValue('audit-id-1');
+  (claimDepositAttempt as Mock).mockResolvedValue({ claimed: true, id: 'audit-id-1' });
   (completeDepositAttempt as Mock).mockResolvedValue(undefined);
   (acquireOrConfirmOwnership as Mock).mockResolvedValue('acquired');
   (releaseCustomerLock as Mock).mockResolvedValue(undefined);
@@ -342,7 +345,7 @@ describe('Node 1 — runGate (pre-action refusal)', () => {
     });
     expect(result.outcome).toBe('failed');
     expect(result.reasonCode).toBe<WininDepositReason>('operator_memo_unset');
-    expect(recordDepositAttempt).not.toHaveBeenCalled();
+    expect(claimDepositAttempt).not.toHaveBeenCalled();
     expect(healthz).not.toHaveBeenCalled();
   });
 
@@ -362,7 +365,7 @@ describe('Node 1 — runGate (pre-action refusal)', () => {
     const result = await runHappyPath();
     expect(result.outcome).toBe('failed');
     expect(result.reasonCode).toBe<WininDepositReason>('amount_over_cap');
-    expect(recordDepositAttempt).not.toHaveBeenCalled();
+    expect(claimDepositAttempt).not.toHaveBeenCalled();
     expect(healthz).not.toHaveBeenCalled();
   });
 
@@ -418,7 +421,7 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     const result = await runHappyPath();
     expect(result.outcome).toBe('saved');
     // Normal flow: recordAuditPending was called, IWCS was hit
-    expect(recordDepositAttempt).toHaveBeenCalledTimes(1);
+    expect(claimDepositAttempt).toHaveBeenCalledTimes(1);
     expect(executeDeposit).toHaveBeenCalledTimes(1);
   });
 
@@ -472,6 +475,22 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     expect(findEventByIdempotencyKey).toHaveBeenCalledTimes(1);  // no second (legacy) lookup
   });
 
+  // ── CHECK phase — atomic claim (the double-post race guard) ─────────────
+  it('CLAIM LOST: a concurrent run holds the claim → deposit_in_flight, NO IWCS write', async () => {
+    // recoverOpenAttempts saw no prior (default null); but between that read and
+    // the pending write, another runner claimed the same deposit. claimDeposit-
+    // Attempt returns claimed:false → this run must abort BEFORE executeDeposit.
+    (findEventByIdempotencyKey as Mock).mockResolvedValue(null);
+    (claimDepositAttempt as Mock).mockResolvedValueOnce({ claimed: false });
+
+    const r = await runHappyPath();
+
+    expect(r.outcome).toBe('failed');
+    expect(r.reasonCode).toBe('deposit_in_flight');
+    expect(r.reason).toMatch(/concurrent attempt/i);
+    expect(executeDeposit).not.toHaveBeenCalled();   // CRITICAL — loser never posts
+  });
+
   // Critical: prior saved → short-circuit. The graph must NOT re-write
   // to IWCS. This is the operator-panic-clicks-Approve-again protection.
   it('short-circuits to saved when prior attempt for the same idempotencyKey was already saved', async () => {
@@ -493,7 +512,7 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     expect(verifyCustomer).not.toHaveBeenCalled();
     expect(executeDeposit).not.toHaveBeenCalled();
     // No new pending row was written
-    expect(recordDepositAttempt).not.toHaveBeenCalled();
+    expect(claimDepositAttempt).not.toHaveBeenCalled();
     // No mongo update on the prior row (its completedAt + state stay intact)
     expect(completeDepositAttempt).not.toHaveBeenCalled();
   });
@@ -508,7 +527,7 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     const result = await runHappyPath();
     expect(result.outcome).toBe('saved');
     // Normal flow ran: new pending row, IWCS hit
-    expect(recordDepositAttempt).toHaveBeenCalledTimes(1);
+    expect(claimDepositAttempt).toHaveBeenCalledTimes(1);
     expect(executeDeposit).toHaveBeenCalledTimes(1);
   });
 
@@ -603,7 +622,7 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     expect(r.duplicateOfLedgerRef).toBe('LEDGER-RECOVERED-1');
     expect(r.reason).toMatch(/executor ledger confirms/i);
     expect(executeDeposit).not.toHaveBeenCalled();           // NO IWCS re-write
-    expect(recordDepositAttempt).not.toHaveBeenCalled();      // no new pending row
+    expect(claimDepositAttempt).not.toHaveBeenCalled();      // no new pending row
     // Corrects the ambiguous prior row to saved (targets prior._id).
     expect(completeDepositAttempt).toHaveBeenCalledWith(
       'prior-audit-id', 'saved', 'saved', null,
@@ -623,7 +642,7 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
     const r = await runHappyPath();
 
     expect(r.outcome).toBe('saved');
-    expect(recordDepositAttempt).toHaveBeenCalledTimes(1);    // fresh attempt
+    expect(claimDepositAttempt).toHaveBeenCalledTimes(1);    // fresh attempt
     expect(executeDeposit).toHaveBeenCalledTimes(1);
   });
 
@@ -710,7 +729,7 @@ describe('Node 1.5 — recoverOpenAttempts (Phase B durability gate)', () => {
 describe('Node 2 — recordAuditPending', () => {
   it('writes the pending row with every immutable field from the candidate', async () => {
     await runHappyPath();
-    expect(recordDepositAttempt).toHaveBeenCalledWith(expect.objectContaining({
+    expect(claimDepositAttempt).toHaveBeenCalledWith(expect.objectContaining({
       transaction_ref:     'ATH-TX-ABC123',
       source:              'ATH-Móvil',
       raw_email_id:        'msg-abc',
@@ -723,20 +742,20 @@ describe('Node 2 — recordAuditPending', () => {
   });
 
   it('retries up to 3 times then fails with audit_pending_failed', async () => {
-    (recordDepositAttempt as Mock).mockRejectedValue(new Error('mongo blip'));
+    (claimDepositAttempt as Mock).mockRejectedValue(new Error('mongo blip'));
     const result = await runHappyPath();
     expect(result.outcome).toBe('failed');
     expect(result.reasonCode).toBe<WininDepositReason>('audit_pending_failed');
-    expect(recordDepositAttempt).toHaveBeenCalledTimes(3);
+    expect(claimDepositAttempt).toHaveBeenCalledTimes(3);
   });
 
   it('recovers on the second attempt (Pattern A)', async () => {
-    (recordDepositAttempt as Mock)
+    (claimDepositAttempt as Mock)
       .mockRejectedValueOnce(new Error('transient blip'))
-      .mockResolvedValueOnce('audit-id-2');
+      .mockResolvedValueOnce({ claimed: true, id: 'audit-id-2' });
     const result = await runHappyPath();
     expect(result.outcome).toBe('saved');
-    expect(recordDepositAttempt).toHaveBeenCalledTimes(2);
+    expect(claimDepositAttempt).toHaveBeenCalledTimes(2);
   });
 
   it('mirrors the idempotencyKey onto the embedded transaction (WAL ↔ proposal link)', async () => {
@@ -769,7 +788,7 @@ describe('Node 2 — recordAuditPending', () => {
 
     const result = await runHappyPath();
     expect(result.outcome).toBe('saved');
-    expect(recordDepositAttempt).toHaveBeenCalled();
+    expect(claimDepositAttempt).toHaveBeenCalled();
     expect(executeDeposit).toHaveBeenCalled();
 
     updateFn.mockResolvedValue(null);  // restore for subsequent tests
