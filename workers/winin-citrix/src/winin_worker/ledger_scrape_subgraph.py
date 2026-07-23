@@ -42,6 +42,8 @@ def _page_click_xy(page_num: int) -> tuple[int, int]:
 
 
 class LedgerScrapeState(TypedDict, total=False):
+    _run_id: Optional[str]   # process-ledger run correlation (traced wrapper)
+    _seq: Optional[int]
     phone: str
     account: Optional[str]
     page: Any                 # XvfbPage
@@ -308,6 +310,8 @@ def _now() -> float:
 def build_ledger_scrape_graph():
     from langgraph.graph import END, StateGraph
     b = StateGraph(LedgerScrapeState)
+    from .process_ledger import instrument_builder
+    instrument_builder(b, "ledger_scrape")   # per-node process ledger (WININ_PROCESS_LEDGER)
     for name, fn in [
         ("normalize_layout", normalize_layout),
         ("open_balance_history", open_balance_history),

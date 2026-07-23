@@ -55,6 +55,8 @@ log = logging.getLogger(__name__)
 
 
 class SearchState(TypedDict, total=False):
+    _run_id:          Optional[str]   # process-ledger run correlation (traced wrapper)
+    _seq:             Optional[int]
     # ── Inputs ──
     phone:            str
     expected_name:    Optional[str]   # the email's customer name — the match gate
@@ -142,7 +144,10 @@ _SETTLE_MS = int(os.environ.get("WININ_SEARCH_SETTLE_MS", "2500"))
 # "No records found" for a customer who is plainly there.
 _TYPE_SETTLE_MS = int(os.environ.get("WININ_TYPE_SETTLE_MS", "800"))
 
-_READ_BACKEND = os.environ.get("WININ_READ_BACKEND", "rpa_clipboard").strip().lower()
+# OCR-ONLY default: IWCS blocks server→client clipboard, so clipboard reads can't
+# work here — OCR is the only viable reader (proven live 2026-07-23). See
+# winin_clipboard_server_blocked.
+_READ_BACKEND = os.environ.get("WININ_READ_BACKEND", "ocr").strip().lower()
 
 
 class SearchError(RuntimeError):
@@ -654,6 +659,11 @@ def _read_result_count(state: SearchState) -> tuple[Optional[int], str]:
     ``read_result_count(page) -> Optional[int]``; a reader without it (or an
     unavailable rpa_clipboard) yields None → fail closed."""
     reader = state.get("reader")
+    if reader is None and _READ_BACKEND in ("ocr", "ocr_region"):
+        # OCR-only: the OCR reader now has read_result_count (OCR-17). IWCS blocks
+        # clipboard reads, so OCR is the only viable backend here.
+        from .ocr_read import get_reader as _ocr_get_reader
+        reader = _ocr_get_reader()
     if reader is None:
         if _READ_BACKEND not in ("rpa_clipboard", "rpa", "rpa+vision"):
             return None, f"unsupported WININ_READ_BACKEND={_READ_BACKEND!r}"
@@ -801,6 +811,8 @@ def build_search_graph():
     from langgraph.graph import END, StateGraph
 
     b = StateGraph(SearchState)
+    from .process_ledger import instrument_builder
+    instrument_builder(b, "search_subgraph")   # per-node process ledger (WININ_PROCESS_LEDGER)
     order = [
         ("normalize_layout",     normalize_layout),
         ("init_search",          init_search),

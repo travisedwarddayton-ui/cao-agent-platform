@@ -787,6 +787,55 @@ class OCRReader:
         return OCRRead(fields, ok, self.min_conf, self._engine.name,
                        "" if ok else f"balance_after conf {conf:.2f} < {self.min_conf:.2f}")
 
+    # ── list reads (OCR-17: parity with the clipboard reader) ────────────────
+
+    def read_result_count(self, page: Any) -> Optional[int]:
+        """Number of rows in the Customer-search RESULTS list, via OCR (the server
+        blocks clipboard reads — see winin_clipboard_server_blocked). Reconstructs
+        line-structured text from the OCR tokens and hands it to count_result_rows
+        (drops the header, counts identifier lines). Only called when the search
+        landed on a results LIST — single matches land on Customer details and skip
+        the gate. Returns None on any failure so the result-set gate fails closed."""
+        try:
+            toks = self._tokens(page)
+            by_line: dict[int, list[Token]] = {}
+            for t in toks:
+                by_line.setdefault(round(t.cy / 12), []).append(t)
+            lines = [" ".join(tk.text for tk in sorted(by_line[k], key=lambda x: x.cx))
+                     for k in sorted(by_line)]
+            return count_result_rows("\n".join(lines))
+        except Exception as err:  # pragma: no cover - defensive
+            log.warning("ocr read_result_count failed: %s", err)
+            return None
+
+    def read_transaction_rows(self, page: Any) -> Optional[list]:
+        """Balance-history rows via OCR — reuses parse_ledger_table (the fixed-box,
+        drift-invariant table parser, WININ-006) and maps to reconcile row dicts
+        {amount, value_date, type, ledger_ref, balance_after}. Interface parity with
+        the clipboard reader; the live validate path (check_deposit_posted) already
+        OCRs the table directly, so this has no hot-path caller today. None → fail
+        closed."""
+        try:
+            import io
+            from PIL import Image
+            from .ledger_parse import parse_ledger_table, _money_to_cents
+            png = page.screenshot(full_page=False)
+            raws = parse_ledger_table(Image.open(io.BytesIO(png)))
+            rows = []
+            for r in raws:
+                cr = _money_to_cents(r.credit_amount)
+                db = _money_to_cents(r.debit_amount)
+                amt = (cr / 100.0) if cr else ((db / 100.0) if db else None)
+                vd = (r.value_date or "").strip() or None
+                if amt is None or not vd:
+                    continue           # missing a match key → drop (same contract as parse_transaction_rows)
+                rows.append({"amount": amt, "value_date": vd, "type": r.tx_type,
+                             "ledger_ref": r.reference, "balance_after": r.current_balance})
+            return rows or None
+        except Exception as err:  # pragma: no cover - defensive
+            log.warning("ocr read_transaction_rows failed: %s", err)
+            return None
+
 
 _READER: Optional[OCRReader] = None
 

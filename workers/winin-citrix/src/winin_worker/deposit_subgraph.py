@@ -84,6 +84,8 @@ class DepositReadError(RuntimeError):
 class DepositState(TypedDict, total=False):
     """State threaded through the deposit subgraph."""
 
+    _run_id:         Optional[str]   # process-ledger run correlation (traced wrapper)
+    _seq:            Optional[int]
     # ── Inputs (set by the /deposit handler) ──
     phone:           str
     amount:          float
@@ -408,7 +410,11 @@ def _read_with_vision(page: XvfbPage, goal: str, schema: dict, max_steps: int) -
 
 import os as _os
 
-_READ_BACKEND = _os.environ.get("WININ_READ_BACKEND", "rpa_clipboard").strip().lower()
+# OCR-ONLY (2026-07-23): the IWCS Citrix session BLOCKS server→client clipboard
+# (proven directionally — copy-out never crosses; see winin_clipboard_server_blocked),
+# so clipboard READS are permanently non-viable here. OCR (pixels the server can't
+# strip) is the only working reader. Default flipped rpa_clipboard → ocr.
+_READ_BACKEND = _os.environ.get("WININ_READ_BACKEND", "ocr").strip().lower()
 
 
 def _rpa_try(page: XvfbPage, kind: str) -> tuple[Optional[dict], str]:
@@ -460,12 +466,125 @@ def _ocr_try(page: XvfbPage, kind: str) -> tuple[Optional[dict], str]:
     return (r.fields, "") if r.ok else (None, r.reason or "low confidence")
 
 
+# ── OCR consensus (cross-check) — OCR_Work_Tasks OCR-01/02/03/04/05 ──────────
+#
+# Clipboard DECIDES the value; OCR AGREES. For money reads we run BOTH readers on
+# the same screen and require they match before trusting the value. The two fail
+# in different ways — clipboard fails silently (stale copy / nothing selected /
+# HDX didn't sync); OCR fails on blur — so agreement is a strong, CPU-only trust
+# signal and disagreement catches the clipboard's own blind spots. OCR never
+# decides alone: unreadable = "no confirmation", never a value.
+
+def _money_eq(x, y, eps: float = 0.005) -> bool:
+    """Money equality to the cent. Both None → True; exactly one None → False."""
+    if x is None or y is None:
+        return x is None and y is None
+    try:
+        return abs(float(x) - float(y)) <= eps
+    except (TypeError, ValueError):
+        return False
+
+
+def _norm_ref(s) -> str:
+    """Alphanumeric-only, upper — for comparing journal/ledger refs across readers."""
+    return "".join(ch for ch in str(s or "") if ch.isalnum()).upper()
+
+
+def _reads_agree(kind: str, a: dict, b: dict) -> tuple[bool, str]:
+    """Do the clipboard read (a) and the OCR read (b) agree on the trust-critical
+    fields for this kind? Returns (agree, reason-if-not). Both dicts are present
+    (each reader already returned ok); individual values may still be None."""
+    if kind == "balance":
+        if _money_eq(a.get("balance"), b.get("balance")):
+            return True, ""
+        return False, f"balance mismatch rpa={a.get('balance')} ocr={b.get('balance')}"
+    if kind == "confirmation":
+        ae, be = bool(a.get("error_text")), bool(b.get("error_text"))
+        if ae != be:
+            return False, f"error-banner mismatch rpa_err={ae} ocr_err={be}"
+        if ae and be:
+            return True, ""   # both saw an error banner → no money moved, agree
+        if not _money_eq(a.get("balance_after"), b.get("balance_after")):
+            # The reliable cross-check: a stale clipboard balance won't match the
+            # fresh OCR pixels. balance_after is the money signal — it must agree.
+            return False, (f"balance_after mismatch rpa={a.get('balance_after')} "
+                           f"ocr={b.get('balance_after')}")
+        # ledger_ref is NOT a veto: OCR misreads journal ids (O/0) too often to
+        # block a money-correct post on it. Clipboard's ref is authoritative; a
+        # divergence is logged for the reconcile cron, not failed here.
+        ra, rb = _norm_ref(a.get("ledger_ref")), _norm_ref(b.get("ledger_ref"))
+        if ra and rb and ra != rb:
+            log.info("consensus[confirmation]: ledger_ref differs (rpa=%s ocr=%s) — "
+                     "balance agrees; not vetoing", a.get("ledger_ref"), b.get("ledger_ref"))
+        return True, ""
+    if kind == "form":
+        if a.get("page_title") == b.get("page_title") and \
+           bool(a.get("form_visible")) == bool(b.get("form_visible")):
+            return True, ""
+        return False, (f"form mismatch rpa=({a.get('page_title')},{a.get('form_visible')}) "
+                       f"ocr=({b.get('page_title')},{b.get('form_visible')})")
+    return (a == b), ("" if a == b else "field mismatch")
+
+
+def _consensus_kinds() -> set[str]:
+    """Read kinds that MUST have clipboard/OCR agreement (money reads by default)."""
+    raw = _os.environ.get("WININ_READ_CONSENSUS_KINDS", "balance,confirmation")
+    return {k.strip() for k in raw.split(",") if k.strip()}
+
+
+def _ocr_unavailable_fail_closed() -> bool:
+    """When OCR can't read a consensus kind: fail closed (default) or trust clipboard."""
+    return _os.environ.get("WININ_READ_OCR_UNAVAILABLE", "fail_closed").strip().lower() \
+        != "trust_clipboard"
+
+
+def _read_consensus(page: XvfbPage, kind: str) -> dict:
+    """rpa+ocr consensus read. OCR runs FIRST (non-invasive screenshot) then the
+    clipboard select+copy, so the selection highlight can't corrupt the OCR pixels.
+    Clipboard is the source of truth; OCR only confirms."""
+    ocr_fields, ocr_reason = _ocr_try(page, kind)     # 1) OCR — screenshot, no side effects
+    rpa_fields, rpa_reason = _rpa_try(page, kind)      # 2) clipboard — select+copy
+
+    if rpa_fields is None:
+        # Clipboard is authoritative; if it can't read, OCR must not decide alone.
+        raise DepositReadError(
+            f"consensus {kind!r}: clipboard read failed ({rpa_reason}) — failing closed.")
+
+    required = kind in _consensus_kinds()
+
+    if ocr_fields is None:
+        if required and _ocr_unavailable_fail_closed():
+            raise DepositReadError(
+                f"consensus {kind!r}: clipboard read ok but OCR could not confirm "
+                f"({ocr_reason}); WININ_READ_OCR_UNAVAILABLE=fail_closed — failing closed.")
+        log.warning("consensus[%s]: OCR unavailable (%s) — trusting clipboard UNCONFIRMED",
+                    kind, ocr_reason)
+        return rpa_fields
+
+    agree, why = _reads_agree(kind, rpa_fields, ocr_fields)
+    if agree:
+        log.info("consensus[%s]: clipboard+OCR agree", kind)
+        return rpa_fields
+    if required:
+        raise DepositReadError(
+            f"consensus {kind!r}: clipboard and OCR DISAGREE ({why}) — failing closed. "
+            f"rpa={rpa_fields} ocr={ocr_fields}")
+    log.warning("consensus[%s]: disagreement on non-money kind (%s) — trusting clipboard", kind, why)
+    return rpa_fields
+
+
 def _read(page: XvfbPage, kind: str, *, goal: str, schema: dict, max_steps: int) -> dict:
     """Backend-agnostic screen read. Honors WININ_READ_BACKEND.
 
     Production default ``rpa_clipboard`` is deterministic and fails closed: if
     the deterministic read can't produce a trusted value it raises rather than
-    silently reaching for an external API or guessing a number."""
+    silently reaching for an external API or guessing a number.
+
+    ``rpa+ocr`` adds an OCR cross-check: both readers run and must agree on money
+    reads (OCR_Work_Tasks Phase B)."""
+    # CONSENSUS: clipboard decides, OCR confirms (money reads require agreement).
+    if _READ_BACKEND == "rpa+ocr":
+        return _read_consensus(page, kind)
     # PRODUCTION: deterministic RPA clipboard read.
     if _READ_BACKEND in ("rpa_clipboard", "rpa", "rpa+vision"):
         fields, reason = _rpa_try(page, kind)
@@ -1382,6 +1501,10 @@ def build_deposit_graph():
     """Compile the deposit subgraph. Pure function — call once at module
     load, reuse across requests."""
     builder = StateGraph(DepositState)
+    # Process ledger: when WININ_PROCESS_LEDGER is on, every node below auto-logs
+    # its inputs/outputs/status/timing + a screenshot to CAO.winin_process_ledger.
+    from .process_ledger import instrument_builder
+    instrument_builder(builder, "deposit_subgraph")
 
     builder.add_node("verify_parse_layer",    verify_parse_layer)     # entry money gate
     builder.add_node("pre_post_sync",         pre_post_sync)          # P3.1 live mirror refresh (staged)

@@ -74,6 +74,8 @@ class VoucherError(RuntimeError):
 
 
 class VoucherState(TypedDict, total=False):
+    _run_id:          Optional[str]   # process-ledger run correlation (traced wrapper)
+    _seq:             Optional[int]
     # ── Inputs (set by the orchestrator, AFTER a posted deposit) ──
     phone:            str
     customer_name:    str
@@ -179,7 +181,9 @@ def _type(text: str) -> None:
 
 # ─── Read boundary (WININ_READ_BACKEND — deterministic in prod, fail-closed) ──
 
-_READ_BACKEND = os.environ.get("WININ_READ_BACKEND", "rpa_clipboard").strip().lower()
+# OCR-ONLY default (IWCS blocks server→client clipboard; OCR is the only reader
+# that works — see winin_clipboard_server_blocked).
+_READ_BACKEND = os.environ.get("WININ_READ_BACKEND", "ocr").strip().lower()
 
 
 def _read_with_vision(page: Any, goal: str, schema: dict, max_steps: int) -> dict:
@@ -586,6 +590,8 @@ def build_voucher_graph():
     from langgraph.graph import END, StateGraph
 
     b = StateGraph(VoucherState)
+    from .process_ledger import instrument_builder
+    instrument_builder(b, "voucher_subgraph")   # per-node process ledger (WININ_PROCESS_LEDGER)
     for name, fn in [
         ("verify_voucher_reads", verify_voucher_reads),   # entry money gate
         ("gate_first_deposit",  gate_first_deposit),
