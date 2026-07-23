@@ -144,20 +144,28 @@ _SCALE = 2
 # Column x-bands calibrated from the DATA row positions on the normalized page
 # (numeric columns right-align while headers left-align, so header-derived bands
 # misplace Transaction ID / amounts). (field, x_lo, x_hi) in original-image px.
+# RECALIBRATED 2026-07-23 from live-measured token positions (juan_final.png,
+# 1920x1080, same geometry as page.screenshot()). The prior bands were shifted
+# ~150-290px left of the real columns (created_by_user data at 1070-1132 sat in
+# the 780-960 band; credits at ~1458 fell into the current_balance band 1420-1600
+# -> every deposit's credit landed in current_balance, credit_cents=0, so the
+# running-balance check quarantined every row). Boundaries sit in the gaps
+# between adjacent columns; numeric columns right-align, so the left edge is set
+# generously to admit wider amounts without underflowing into the prior column.
 BODY_COLUMN_BANDS = [
-    ("transaction_id",     100, 195),
-    ("value_date",         195, 290),
-    ("tx_type",            290, 380),
-    ("reference",          380, 490),
-    ("ext_reference",      490, 620),
-    ("description",        620, 780),
-    ("created_by_user",    780, 960),
-    ("ccy",                960, 1090),
-    ("debit_amount",      1090, 1250),
-    ("credit_amount",     1250, 1420),
-    ("current_balance",   1420, 1600),
-    ("withdrawal_balance",1600, 1800),
-    ("trading_balance",   1800, 1918),
+    ("transaction_id",      60,  150),
+    ("value_date",         150,  228),
+    ("tx_type",            228,  335),
+    ("reference",          335,  425),
+    ("ext_reference",      425,  560),
+    ("description",        560, 1050),
+    ("created_by_user",   1050, 1180),
+    ("ccy",               1180, 1262),
+    ("debit_amount",      1262, 1382),
+    ("credit_amount",     1382, 1512),
+    ("current_balance",   1512, 1652),
+    ("withdrawal_balance",1652, 1802),
+    ("trading_balance",   1802, 1918),
 ]
 
 
