@@ -454,14 +454,41 @@ class AuthFailureLatch:
 
 # ─── endpoints ───────────────────────────────────────────────────────────────
 
+def _iwcs_window_present() -> bool:
+    """Authoritative session check: is the live 'Integrated Wallet' IWCS window
+    actually rendered on the Xvfb display? Reflects REALITY (the warm Citrix/IWCS
+    session on :99) rather than inferring from whether THIS worker process has
+    lazily built its in-memory CitrixClient — a fresh worker attached to an
+    already-warm display (e.g. one warmed by ops/warm_session.py in a separate
+    process) must report warm, not cold. Cheap, read-only, timeout-guarded; any
+    failure → False (report cold rather than a false warm). Mirrors the
+    `"Integrated Wallet" in titles` check the money endpoints already gate on."""
+    import subprocess
+    display = os.environ.get("WININ_DISPLAY", ":99")
+    try:
+        out = subprocess.run(
+            ["xdotool", "search", "--name", "Integrated Wallet"],
+            capture_output=True, text=True, timeout=4,
+            env={**os.environ, "DISPLAY": display},
+        )
+        return out.returncode == 0 and bool(out.stdout.strip())
+    except Exception:
+        return False
+
+
 @app.get("/healthz", response_model=HealthResponse)
 def healthz() -> HealthResponse:
     """Unauthenticated liveness probe. Reveals only structural state —
     no customer data, no credentials. Safe for k8s/uptime monitors."""
     cfg = _get_config()
+    # Session state reflects the LIVE IWCS window (reality), falling back to the
+    # in-memory client only as a secondary signal. Previously this reported the
+    # in-memory client alone, so a worker attached to an already-warm session
+    # falsely showed 'cold'.
+    session_warm = _iwcs_window_present() or (_client is not None)
     return HealthResponse(
         ok=True,
-        session_state="warm" if _client is not None else "cold",
+        session_state="warm" if session_warm else "cold",
         uptime_seconds=(time.time() - _client_started_at) if _client_started_at else 0.0,
         execute_enabled=cfg.execute_enabled,
         store_path=cfg.storefront_store_path,
