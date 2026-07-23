@@ -37,20 +37,20 @@ function receipt(customer: string | null, over: Partial<WalletReceipt> = {}): Wa
   };
 }
 
-/** Build deps around a fixed stuck list + a verify/redispose stub. */
+/** Build deps around a fixed stuck list + a verify/hold stub. */
 function deps(over: Partial<ReverifyDeps> & { stuck?: WininDepositDoc[] } = {}): ReverifyDeps & {
   recorded: Array<{ id: string; note: string }>;
-  disposed: Array<{ id: string; customer: string | null }>;
+  held:     Array<{ id: string; customer: string | null }>;
 } {
   const recorded: Array<{ id: string; note: string }> = [];
-  const disposed: Array<{ id: string; customer: string | null }> = [];
+  const held: Array<{ id: string; customer: string | null }> = [];
   return {
-    recorded, disposed,
+    recorded, held,
     isLive:     over.isLive     ?? (() => true),
     listStuck:  over.listStuck  ?? (async () => over.stuck ?? []),
     attemptsOf: over.attemptsOf ?? reverifyAttemptCount,
     verify:     over.verify     ?? (async () => receipt('Julio Rodriguez')),
-    redispose:  over.redispose  ?? (async (d, r) => { disposed.push({ id: d._id, customer: r.customer }); return 'approved'; }),
+    holdResolved: over.holdResolved ?? (async (d, r) => { held.push({ id: d._id, customer: r.customer }); }),
     recordAttempt: over.recordAttempt ?? (async (d, note) => { recorded.push({ id: d._id, note }); }),
   };
 }
@@ -64,23 +64,21 @@ describe('runReverifySweepOnce', () => {
     expect(verify).not.toHaveBeenCalled();
   });
 
-  it('re-verifies a now-reachable customer and re-disposes to approved', async () => {
+  it('re-verifies a now-reachable customer and HOLDS it (never auto-approves/posts)', async () => {
     const d = deps({ stuck: [stuckDoc('winin-a', '9392438366')] });
     const r = await runReverifySweepOnce(d);
     expect(r.scanned).toBe(1);
-    expect(r.reverified).toBe(1);
-    expect(r.approved).toBe(1);
-    expect(d.disposed).toEqual([{ id: 'winin-a', customer: 'Julio Rodriguez' }]);
+    expect(r.resolvedHeld).toBe(1);
+    // held for manual approval — the customer was resolved, but nothing posted.
+    expect(d.held).toEqual([{ id: 'winin-a', customer: 'Julio Rodriguez' }]);
   });
 
-  it('re-disposes a name/phone mismatch to rejected', async () => {
-    const d = deps({
-      stuck: [stuckDoc('winin-b', '9392438366')],
-      redispose: async () => 'rejected',
-    });
+  it('HOLDS a name/phone mismatch too — never auto-rejects, a human decides', async () => {
+    // Even when the resolved wallet mismatches, the row is held (not auto-acted).
+    const d = deps({ stuck: [stuckDoc('winin-b', '9392438366')] });
     const r = await runReverifySweepOnce(d);
-    expect(r.rejected).toBe(1);
-    expect(r.approved).toBe(0);
+    expect(r.resolvedHeld).toBe(1);
+    expect(d.held).toHaveLength(1);
   });
 
   it('records a bounded attempt and stays pending when verify still cannot resolve', async () => {
@@ -89,10 +87,10 @@ describe('runReverifySweepOnce', () => {
       verify: async () => receipt(null),   // still not found / ambiguous
     });
     const r = await runReverifySweepOnce(d);
-    expect(r.reverified).toBe(0);
+    expect(r.resolvedHeld).toBe(0);
     expect(r.stillPending).toBe(1);
     expect(d.recorded).toHaveLength(1);
-    expect(d.disposed).toHaveLength(0);
+    expect(d.held).toHaveLength(0);
   });
 
   it('records an attempt (not a crash) when verify throws', async () => {
@@ -122,8 +120,8 @@ describe('runReverifySweepOnce', () => {
     });
     const r = await runReverifySweepOnce(d);
     expect(r.scanned).toBe(2);
-    expect(r.approved).toBe(1);      // the good row still processed
-    expect(r.stillPending).toBe(1);  // the throwing row recorded an attempt
+    expect(r.resolvedHeld).toBe(1); // the good row resolved + held
+    expect(r.stillPending).toBe(1); // the throwing row recorded an attempt
     expect(r.errorMessage).toBeNull();
   });
 });

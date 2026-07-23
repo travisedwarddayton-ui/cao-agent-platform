@@ -26,13 +26,23 @@
 //     unit-testable via injected deps — no Mongo/sidecar needed in tests.
 //   • Only touches status='pending' AND wallet.customer==null. It never
 //     re-decides an already-approved/rejected/executed row.
+//
+// RE-VERIFY + HOLD (2026-07-23, user directive "dont do 'recovery'"): these rows
+// are days-old; the customers DO exist in IWCS (verified live — the "phone not
+// found" was a false negative from a verify that never completed), but an
+// employee has very likely already posted them manually. So the sweep RESOLVES
+// the lookup (records the real wallet + recomputed match so the row stops showing
+// "phone not in IWCS") and HOLDS at status='pending' for a human to approve. It
+// does NOT auto-approve/auto-post — auto-recovering a stale backlog would
+// recreate the exact WININ-001 double-credit. Auto-disposition is only ever for
+// fresh, same-day ingest, never this backlog.
 
 import type { WalletReceipt } from './iwcs-driver.js';
 import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall } from './iwcs-driver.js';
 import { retryWithBackoff } from './retry.js';
-import { listProposals, submitProposal } from './store.js';
-import type { WininDepositDoc, WininDepositStatus } from './store.js';
-import { appendTransactionAudit } from './customer-store.js';
+import { listProposals, computeMatch } from './store.js';
+import type { WininDepositDoc, WininWalletLookup } from './store.js';
+import { updateTransactionFields, appendTransactionAudit } from './customer-store.js';
 
 const INTERVAL_MS   = Number(process.env.WININ_REVERIFY_INTERVAL_MS) || 300_000; // 5 min
 const BATCH_LIMIT   = Number(process.env.WININ_REVERIFY_BATCH_LIMIT) || 25;
@@ -47,9 +57,7 @@ export interface ReverifySweepResult {
   startedAt:     string;
   finishedAt:    string;
   scanned:       number;   // stuck rows examined this tick
-  reverified:    number;   // verify returned a usable (customer!=null) receipt
-  approved:      number;   // re-disposed to approved (match)
-  rejected:      number;   // re-disposed to rejected (mismatch)
+  resolvedHeld:  number;   // customer resolved → wallet/match recorded, HELD at pending
   stillPending:  number;   // verify failed / not found / still unverified
   cappedSkipped: number;   // over the attempt cap — left alone
   skipped:       null | 'not_live' | 'previous_in_flight';
@@ -63,7 +71,9 @@ export interface ReverifyDeps {
   listStuck(limit: number):          Promise<WininDepositDoc[]>;
   attemptsOf(doc: WininDepositDoc):  number;
   verify(phone: string):             Promise<WalletReceipt | null>;
-  redispose(doc: WininDepositDoc, receipt: WalletReceipt): Promise<WininDepositStatus>;
+  /** Record the resolved wallet + recomputed match on the row and HOLD it at
+   *  status='pending' for manual approval. Never approves/posts. */
+  holdResolved(doc: WininDepositDoc, receipt: WalletReceipt): Promise<void>;
   recordAttempt(doc: WininDepositDoc, note: string): Promise<void>;
 }
 
@@ -95,28 +105,35 @@ export function defaultReverifyDeps(): ReverifyDeps {
         label: `reverify_sweep ${phone}`, shouldRetry: shouldRetryIwcsCall,
       }),
 
-    // Re-dispose through the canonical autonomous path: submitProposal recomputes
-    // computeMatch and auto-approves on match / auto-rejects on mismatch. It is an
-    // idempotent upsert keyed on the transaction _id, so re-submitting a stuck row
-    // with a now-real wallet simply advances it.
-    redispose: async (doc, receipt) => {
-      const out = await submitProposal({
-        emailId:      doc.emailId,
-        emailFrom:    doc.emailFrom,
-        emailSubject: doc.emailSubject,
-        receivedAt:   doc.receivedAt,
-        extracted:    doc.extracted,
-        wallet: {
-          phone:    doc.extracted.phone,
-          customer: receipt.customer,
-          balance:  receipt.balance,
-          // Mirror the ingest graph: a customer that was READ but is only
-          // compliance-blocked stays conclusive; customer==null is filtered
-          // out before we get here, so this is a genuine read.
-          verified: !(receipt.customer === null && receipt.complianceBlock != null),
+    // RE-VERIFY + HOLD: record the now-resolved wallet + recomputed match on the
+    // row, but leave status='pending' for a human to approve. We deliberately do
+    // NOT call submitProposal (which would auto-approve on a match → the executor
+    // would post → a double on a deposit an employee likely already handled). The
+    // requireStatus:'pending' guard makes this a no-op if the row already moved.
+    holdResolved: async (doc, receipt) => {
+      const wallet: WininWalletLookup = {
+        phone:      doc.extracted.phone,
+        customer:   receipt.customer,
+        balance:    receipt.balance,
+        // A customer that was READ but is only compliance-blocked stays
+        // conclusive; customer==null is filtered out before we get here.
+        verified:   !(receipt.customer === null && receipt.complianceBlock != null),
+        lookedUpAt: new Date(),
+      };
+      const match = computeMatch(doc.extracted, wallet);
+      await updateTransactionFields(doc._id, { wallet, match }, {
+        requireStatus: 'pending',
+        audit: {
+          at:         new Date(),
+          by:         'system',
+          fromStatus: 'pending',
+          toStatus:   'pending',
+          reasonCode: 'reverify_resolved_held',
+          note:       `re-verified: customer='${receipt.customer}' EXISTS in IWCS, ` +
+                      `match=${match.overall} — HELD at pending for manual approval ` +
+                      `(no auto-post: this deposit may already be posted manually).`,
         },
       });
-      return out.status;
     },
 
     recordAttempt: async (doc, note) => {
@@ -140,7 +157,7 @@ export async function runReverifySweepOnce(
   const startedAt = new Date().toISOString();
   const done = (patch: Partial<ReverifySweepResult>): ReverifySweepResult => ({
     startedAt, finishedAt: new Date().toISOString(),
-    scanned: 0, reverified: 0, approved: 0, rejected: 0,
+    scanned: 0, resolvedHeld: 0,
     stillPending: 0, cappedSkipped: 0, skipped: null, errorMessage: null,
     ...patch,
   });
@@ -150,7 +167,7 @@ export async function runReverifySweepOnce(
     if (!deps.isLive()) return done({ skipped: 'not_live' });
 
     const stuck = await deps.listStuck(BATCH_LIMIT);
-    let scanned = 0, reverified = 0, approved = 0, rejected = 0, stillPending = 0, cappedSkipped = 0;
+    let scanned = 0, resolvedHeld = 0, stillPending = 0, cappedSkipped = 0;
 
     for (const doc of stuck) {
       scanned++;
@@ -174,15 +191,13 @@ export async function runReverifySweepOnce(
         continue;
       }
 
-      // Conclusive read — re-dispose through the canonical match path.
-      reverified++;
-      const status = await deps.redispose(doc, receipt);
-      if (status === 'approved')      approved++;
-      else if (status === 'rejected') rejected++;
-      else                            stillPending++;   // unverified/other → still pending
+      // Conclusive read — record the resolved wallet/match and HOLD at pending.
+      // Never auto-approve/post (see the RE-VERIFY + HOLD header).
+      await deps.holdResolved(doc, receipt);
+      resolvedHeld++;
     }
 
-    return done({ scanned, reverified, approved, rejected, stillPending, cappedSkipped });
+    return done({ scanned, resolvedHeld, stillPending, cappedSkipped });
   } catch (err: any) {
     return done({ errorMessage: err?.message ?? String(err) });
   }
@@ -193,7 +208,7 @@ async function safeSweep(): Promise<ReverifySweepResult> {
   if (_inFlight) {
     return {
       startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
-      scanned: 0, reverified: 0, approved: 0, rejected: 0, stillPending: 0,
+      scanned: 0, resolvedHeld: 0, stillPending: 0,
       cappedSkipped: 0, skipped: 'previous_in_flight', errorMessage: null,
     };
   }
@@ -206,9 +221,8 @@ async function safeSweep(): Promise<ReverifySweepResult> {
       console.error(`[winin-reverify] sweep error: ${r.errorMessage}`);
     } else if (r.scanned) {
       console.log(
-        `[winin-reverify] sweep ok scanned=${r.scanned} reverified=${r.reverified} ` +
-        `approved=${r.approved} rejected=${r.rejected} stillPending=${r.stillPending} ` +
-        `capped=${r.cappedSkipped}`,
+        `[winin-reverify] sweep ok scanned=${r.scanned} resolvedHeld=${r.resolvedHeld} ` +
+        `stillPending=${r.stillPending} capped=${r.cappedSkipped}`,
       );
     }
     return r;
