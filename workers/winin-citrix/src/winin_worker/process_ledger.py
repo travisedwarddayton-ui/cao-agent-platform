@@ -171,23 +171,26 @@ def instrument_builder(builder: Any, graph: str) -> Any:
     orig = builder.add_node
 
     def add_node(node, action=None, *a, **k):
-        # langgraph forms: add_node(name, fn) and add_node(fn). traced() preserves
-        # __name__ (functools.wraps), so the node's registered name is unchanged.
+        # langgraph forms: add_node(name, fn) and add_node(fn). Log the REGISTERED
+        # node name (2-arg form), not fn.__name__ — else a function reused under two
+        # node names (e.g. classify_after_retry ← classify_landing) is mislabeled.
         if action is None and callable(node):
-            return orig(traced(graph)(node), *a, **k)
+            return orig(traced(graph)(node), *a, **k)          # name = fn.__name__
         if callable(action):
-            return orig(node, traced(graph)(action), *a, **k)
+            return orig(node, traced(graph, node_name=node)(action), *a, **k)
         return orig(node, action, *a, **k)
 
     builder.add_node = add_node
     return builder
 
 
-def traced(graph: str, *, screenshots: bool = True):
+def traced(graph: str, *, screenshots: bool = True, node_name: Optional[str] = None):
     """Decorator to log a single LangGraph node (for wiring into a build_*_graph).
-    run_id/seq are threaded through the state under _run_id/_seq."""
+    run_id/seq are threaded through the state under _run_id/_seq. ``node_name``
+    overrides fn.__name__ so a function reused under multiple node names logs under
+    its registered node name."""
     def deco(fn):
-        node = fn.__name__
+        node = node_name or fn.__name__
 
         @functools.wraps(fn)
         def wrapper(state):
