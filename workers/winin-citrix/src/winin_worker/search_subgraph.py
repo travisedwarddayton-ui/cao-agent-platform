@@ -543,17 +543,25 @@ def enter_phone(state: SearchState) -> SearchState:
     en = (state.get("expected_name") or "").strip()
     if en and en.lower().replace(" ", "") not in ("null", "nullnull", "none", ""):
         first_name = en.split()[0]
-    if first_name and form.get("First name"):
-        nx, ny = form["First name"]
-        page.mouse.click(nx, ny)
+
+    def _fill(cx: int, cy: int, value: str) -> None:
+        # Robust field entry against the Citrix/Chrome layer: click, dismiss any
+        # Chrome AUTOFILL dropdown (it pops over the field and swallows the click/
+        # keys — the 2026-07-23 stale-value bug where the form kept a prior
+        # customer's name+number), select-all + Delete to guarantee an empty
+        # field (the Clear button can miss), type, then Escape again to clear the
+        # autofill that reappears while typing.
+        page.mouse.click(cx, cy)
+        page.keyboard.press("Escape")
         page.keyboard.press("ctrl+a")
-        page.keyboard.type(first_name, delay=30)
+        page.keyboard.press("Delete")
+        page.keyboard.type(value, delay=30)
+        page.keyboard.press("Escape")
         page.wait_for_timeout(_TYPE_SETTLE_MS)
 
-    page.mouse.click(fx, fy)
-    page.keyboard.press("ctrl+a")
-    page.keyboard.type(state["digits"], delay=30)
-    page.wait_for_timeout(_TYPE_SETTLE_MS)
+    if first_name and form.get("First name"):
+        _fill(form["First name"][0], form["First name"][1], first_name)
+    _fill(fx, fy, state["digits"])
 
     # Readback: OCR the form and confirm the Mobile-phone field actually holds
     # our digits BEFORE submitting — catches the Citrix input-loss that lands us
