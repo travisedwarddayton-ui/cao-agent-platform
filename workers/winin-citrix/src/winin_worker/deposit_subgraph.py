@@ -1113,6 +1113,82 @@ def strict_zero_check(state: DepositState) -> DepositState:
     return state
 
 
+def _validate_verdict(mine_count: int, journal_ref) -> dict:
+    """VALIDATE phase — pure verdict from how many ledger rows carry OUR marker.
+
+    This is the authoritative post-check: it reads back the marker WE wrote rather
+    than inferring from the unreliable balance OCR.
+      1  → posted exactly once → confirmed.
+      >=2 → WE double-posted → double_detected, extras must be reversed.
+      0  → our marker not seen. IWCS's own 'Journal posted ID=<n>' (journal_ref)
+           is authoritative that it LANDED, so a confirmed post is not fail-blocked
+           on a flaky read-back (the live IWCS ext-ref filter is unreliable — see
+           check_deposit_posted); it defers to the count reconciliation. Only when
+           there is ALSO no journal id do we treat 0 as 'never landed'.
+    """
+    if mine_count == 1:
+        return {"effect_verified": True,
+                "note": "validate: exactly 1 credit carries our marker — confirmed posted once"}
+    if mine_count >= 2:
+        return {"double_detected": True,
+                "error": f"validate: {mine_count} credits carry our marker — DOUBLE POST; extras must be reversed"}
+    # mine_count == 0
+    if journal_ref:
+        return {"effect_verified": True,
+                "note": f"validate: journal {journal_ref} confirmed the post; our marker not read back "
+                        f"(flaky read / IWCS filter) — deferred to count reconciliation"}
+    return {"error": "validate: 0 credits carry our marker and no journal id — the post did not land; reconcile"}
+
+
+def _read_back_our_rows(state: DepositState) -> tuple:
+    """Best-effort read-back of ledger rows carrying OUR marker. Returns
+    (count, ok): ok=False when the read couldn't run (so the verdict falls back
+    to the journal id). Uses the deterministic filtered read; counts rows whose
+    ext_reference OR description carries our external ref / idempotency key."""
+    ext = (state.get("external_ref") or "").strip()
+    idem = (state.get("idempotency_key") or "").strip()
+    marker = ext or idem
+    if not marker:
+        return 0, False
+    try:
+        from .ledger_scrape_subgraph import check_deposit_posted
+        res = check_deposit_posted(state["page"], ext_reference=marker)
+        if not res.get("ok"):
+            return 0, False
+        return len(res.get("rows") or []), True
+    except Exception as err:
+        log.warning("validate_posted_once: read-back failed (%s)", err)
+        return 0, False
+
+
+def validate_posted_once(state: DepositState) -> DepositState:
+    """VALIDATE node — read OUR marker back from IWCS and confirm it appears
+    exactly once. Runs after read_confirmation, before strict_zero_check, and is
+    the deterministic double-post gate (reads our own key, not the balance OCR).
+    Skipped on observe/dry runs and when nothing was submitted."""
+    if state.get("error") or state.get("observe_only") or not state.get("submitted"):
+        return state
+    count, ok = _read_back_our_rows(state)
+    if not ok:
+        # Couldn't read back. Defer to the journal id + reconcile; do NOT fail a
+        # journal-confirmed post on a flaky read.
+        if state.get("ledger_ref"):
+            state["validate_note"] = "validate: read-back inconclusive; journal id present — deferred to reconcile"
+        else:
+            state["error"] = "validate: read-back inconclusive and no journal id — reconcile required"
+        return state
+    verdict = _validate_verdict(count, state.get("ledger_ref"))
+    if verdict.get("error"):
+        state["error"] = verdict["error"]
+    if verdict.get("double_detected"):
+        state["double_detected"] = True
+    if verdict.get("effect_verified"):
+        state["effect_verified"] = True
+    if verdict.get("note"):
+        state["validate_note"] = verdict["note"]
+    return state
+
+
 # ─── Graph builder ──────────────────────────────────────────────────────────
 
 
@@ -1137,6 +1213,7 @@ def build_deposit_graph():
     builder.add_node("assert_ready_to_post",  assert_ready_to_post)   # pre-commit money gate
     builder.add_node("click_adjust_account",  click_adjust_account)
     builder.add_node("read_confirmation",     read_confirmation)
+    builder.add_node("validate_posted_once", validate_posted_once)  # VALIDATE: read our marker back
     builder.add_node("strict_zero_check",     strict_zero_check)
 
     builder.set_entry_point("verify_parse_layer")
@@ -1173,7 +1250,8 @@ def build_deposit_graph():
     )
     builder.add_edge("mark_observed",         END)
     builder.add_edge("click_adjust_account",  "read_confirmation")
-    builder.add_edge("read_confirmation",     "strict_zero_check")
+    builder.add_edge("read_confirmation",     "validate_posted_once")
+    builder.add_edge("validate_posted_once",  "strict_zero_check")
     builder.add_edge("strict_zero_check",     END)
 
     return builder.compile()
