@@ -90,6 +90,7 @@ export interface IwcsCustomerRecord {
  *  See docs/winin-deposit-graph.md §4 for the full taxonomy. */
 export type WininDepositReason =
   | 'saved'                          // happy path
+  | 'over_credited_needs_reversal'   // our post landed but net > email total (a duplicate also posted) — operator must reverse, do NOT retry
 
   // Pre-action refusals (no IWCS state touched)
   | 'operator_memo_unset'
@@ -173,6 +174,11 @@ export interface DepositGraphResult {
    *  prior IWCS journal ref. Lets the operator console show "already posted —
    *  not re-charged" distinctly from a fresh save. */
   duplicateOfLedgerRef?: string;
+  /** Set (cents) when the post-commit net-reconciliation gate found the customer
+   *  over-credited — our post landed but a duplicate (typically a manual employee
+   *  credit) also did. reasonCode is 'over_credited_needs_reversal'; the operator
+   *  reverses the extra, and this deposit is NOT retried. */
+  overCredited?: number;
 }
 
 // ─── Audit log row ─────────────────────────────────────────────────────────

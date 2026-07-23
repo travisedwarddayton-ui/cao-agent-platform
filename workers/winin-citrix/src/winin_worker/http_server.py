@@ -257,6 +257,12 @@ class DepositRequest(BaseModel):
     # key). Accepting the field here keeps the contract explicit and
     # prevents extra=forbid from 422-ing the /deposit call.
     idempotency_key: Optional[str] = None
+    # Post-commit CONFIRM gate input: the customer's EXPECTED net ATH-deposit
+    # total (cents) for THIS deposit's day, computed TS-side from the deposit
+    # emails. The gate compares it to the customer's net IWCS deposits and HOLDS
+    # on an over-credit (a duplicate/manual employee post). Omit → gate is a
+    # no-op (it only runs when TS supplies the expected total).
+    expected_net_cents: Optional[int] = Field(None, ge=0)
     # TEST MODE (no money). When true the graph logs in, navigates, fills the
     # form, and runs the pre-commit money gate (assert_ready_to_post) against
     # REAL IWCS, then routes to END *before* click_adjust_account — which is
@@ -278,6 +284,11 @@ class DepositResponse(BaseModel):
     # same idempotency_key (already-committed replay, or an in-flight/collision refusal)
     # rather than a fresh IWCS write. TS can ack-and-echo without re-driving.
     duplicate:       bool = False
+    # Set (in cents) by the post-commit CONFIRM gate when the customer's net IWCS
+    # deposits exceed their ATH-email total — OUR post landed but a duplicate
+    # (typically a manual employee credit) also did. TS routes this to an operator
+    # REVERSAL, not a retry. None = net reconciled (or gate not run).
+    over_credited:   Optional[int] = None
 
 
 class FindDepositRequest(BaseModel):
@@ -991,6 +1002,7 @@ def deposit(
         "submitted":       False,
         "error":           None,
         "observe_only":    bool(req.observe_only),
+        "expected_net_cents": req.expected_net_cents,
     }
 
     try:
@@ -1053,6 +1065,7 @@ def deposit(
         ledger_ref=ledger_ref,
         evidence_path=None,
         error=error,    # null on clean success
+        over_credited=final_state.get("over_credited"),   # set → operator reversal, not retry
     )
 
 

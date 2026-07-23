@@ -1193,6 +1193,8 @@ describe('Node 6 — executeDeposit', () => {
       externalRef:    'msg-abc',
       idempotencyKey: expect.stringMatching(/^WININ-\d{8}-[0-9a-f]{12}$/),
       screenshot:     'exec_msg-abc.png',
+      // Net-confirm gate input: null unless WININ_NET_CONFIRM is on (staged).
+      expectedNetCents: null,
     });
   });
 
@@ -1205,6 +1207,21 @@ describe('Node 6 — executeDeposit', () => {
     expect(result.outcome).toBe('failed');
     expect(result.reasonCode).toBe<WininDepositReason>('iwcs_execute_failed');
     expect(result.reason).toContain('did not submit');
+  });
+
+  it('routes an over-credit to reversal, not a retry (net-reconciliation gate)', async () => {
+    (executeDeposit as Mock).mockResolvedValue({
+      ...cleanDepositReceipt,
+      error:        'confirm_net_reconciled: customer OVER-CREDITED by $20.00 — HOLD for operator reversal',
+      overCredited: 2000,
+    });
+    const result = await runHappyPath();
+    expect(result.outcome).toBe('failed');                      // not a clean 'saved'
+    expect(result.reasonCode).toBe<WininDepositReason>('over_credited_needs_reversal');
+    expect(result.overCredited).toBe(2000);
+    expect(result.reason).toMatch(/REVERSE/);
+    expect(result.reason).toMatch(/do NOT retry/i);
+    expect(result.ledgerRef).toBe(cleanDepositReceipt.ledgerRef); // our post IS recorded
   });
 
   it('refuses with iwcs_execute_failed when the sidecar throws — does NOT retry', async () => {

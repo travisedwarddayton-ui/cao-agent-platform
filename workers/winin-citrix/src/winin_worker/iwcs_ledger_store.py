@@ -29,6 +29,7 @@ refreshes/adds rows and advances ``last_seen``.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, asdict
@@ -42,6 +43,59 @@ SCRAPES_TABLE = "iwcs_ledger_scrapes"
 RECON_CLEAN = "clean"
 RECON_QUARANTINE_MATH = "quarantined_math"
 RECON_UNVERIFIABLE = "unverifiable"
+
+# ── ATH-time proximity (WININ-001 cross-actor duplicate discrimination) ──────
+#
+# The ATH-Móvil payment time is the one identifier intrinsic to a deposit that
+# survives across whoever posts it: the bot writes it into the IWCS Reason/note
+# ("ATH Movil 7/22/2026 9:25 AM Devo") and an employee posting the SAME deposit
+# notes the same time from the same ATH notification ("Jul/09/2026, 11:49:59 AM",
+# "ath movil 7/11/26 11:19am"). So a same-amount candidate whose note carries a
+# CONFIDENTLY DIFFERENT time is a different deposit — not our duplicate. This
+# turns the loose (phone+amount+window) gate into a per-deposit discriminator.
+_TIME_RE = re.compile(r"(\d{1,2}):(\d{2})(?::\d{2})?")
+
+
+def parse_clock_positions(text: str) -> set[int]:
+    """Extract every H:MM time token from a free-text note and return each as a
+    position on a 12-HOUR clock (0..719 minutes).
+
+    Folding to a 12-hour clock is deliberate: AM/PM is the least reliable part of
+    these hand-typed, OCR'd notes and is often absent ("7/20/26 4:38"), whereas
+    the H:MM is what both actors copy from the same ATH notification. Seconds are
+    dropped. Date/reference numbers have no colon and don't match; junk tokens
+    (hour>23 / min>59) are ignored."""
+    out: set[int] = set()
+    for h, m in _TIME_RE.findall(text or ""):
+        hi, mi = int(h), int(m)
+        if hi > 23 or mi > 59:
+            continue
+        out.add((hi % 12) * 60 + mi)
+    return out
+
+
+def clock_distance(a: int, b: int) -> int:
+    """Circular distance in minutes on a 12-hour (720-minute) clock."""
+    d = abs(a - b) % 720
+    return min(d, 720 - d)
+
+
+def filter_by_time_proximity(rows: list[dict], ath_clock: Optional[int],
+                             tolerance_min: int) -> list[dict]:
+    """Drop same-amount candidates whose note time is CONFIDENTLY different from
+    this deposit's ATH time. Conservative by construction: a candidate with no
+    readable time is KEPT (still a possible duplicate) — a candidate is dropped
+    ONLY when it has a parseable time and none of its parsed positions land within
+    ``tolerance_min`` of ``ath_clock``. ``ath_clock=None`` → no filtering."""
+    if ath_clock is None:
+        return rows
+    kept: list[dict] = []
+    for r in rows:
+        note_times = parse_clock_positions(str(r.get("description") or ""))
+        if not note_times or any(clock_distance(t, ath_clock) <= tolerance_min
+                                 for t in note_times):
+            kept.append(r)
+    return kept
 
 
 @dataclass
@@ -159,7 +213,9 @@ class IwcsLedgerStore:
 
     def find_matching_deposit(self, *, phone: str, amount_cents: int,
                               since_days: int = 3,
-                              not_before: Optional[str] = None) -> list[dict]:
+                              not_before: Optional[str] = None,
+                              ath_clock: Optional[int] = None,
+                              time_tolerance_min: Optional[int] = None) -> list[dict]:
         """Mirror-based double-post detection for a deposit we're about to post.
 
         The live IWCS Balance-history FILTER fields do NOT match the displayed
@@ -204,6 +260,13 @@ class IwcsLedgerStore:
                     if d >= floor:
                         kept.append(r)      # credited on/after the deposit → real candidate
                 rows = kept
+
+        # ATH-time proximity: among same-amount in-window candidates, drop any
+        # whose note carries a confidently-different time (a different deposit).
+        # Conservative — see filter_by_time_proximity. No-op when ath_clock=None.
+        tol = int(time_tolerance_min if time_tolerance_min is not None
+                  else os.environ.get("WININ_DUP_TIME_TOLERANCE_MIN", "15"))
+        rows = filter_by_time_proximity(rows, ath_clock, tol)
         return rows
 
     def summary(self) -> dict:

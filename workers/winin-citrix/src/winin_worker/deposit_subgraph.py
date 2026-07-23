@@ -100,6 +100,11 @@ class DepositState(TypedDict, total=False):
     window_normalized: Optional[bool]
     observed:        Optional[bool]   # set when an observe-mode run completed the fill
     _dup_store:      Any             # test injection for the double-post gate
+    _sync_fn:        Any             # test injection for the P3.1 live pre-post sync
+    _net_store:      Any             # test injection for the net-reconciliation gate
+    expected_net_cents: Optional[int] # same-day expected ATH-deposit net (from TS)
+    over_credited:   Optional[int]    # set by CONFIRM when net exceeds expected
+    needs_review:    Optional[bool]
 
     # ── Coordinates (populated from DEFAULT_COORDS at start, optionally
     #     overridden by discover_coords on retry/fallback). All values are
@@ -567,6 +572,85 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
     return state
 
 
+def _prepost_sync_enabled() -> bool:
+    """Staged-activation flag for the P3.1 live pre-post sync (default OFF)."""
+    return os.environ.get("WININ_PREPOST_SYNC", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _live_customer_ledger_sync(phone: str, page: Any) -> None:
+    """Refresh THIS customer's mirror rows from LIVE IWCS, in-process on the warm
+    deposit page. Drives the same read-only search + ledger-scrape subgraphs as
+    POST /ledger/sync (http_server.ledger_sync). Money never moves here. Raises
+    on any failure so the caller can fail closed.
+
+    Sequenced BEFORE the Adjust-Balance navigation (pre_post_sync sits right after
+    the entry parse gate) so the scrape's balance-history navigation doesn't
+    disrupt the deposit form flow."""
+    from .search_subgraph import build_search_graph
+    from .ledger_scrape_subgraph import build_ledger_scrape_graph
+    s = build_search_graph().invoke(
+        {"phone": phone, "expected_name": None, "page": page})
+    if not s.get("found"):
+        raise RuntimeError(
+            f"customer {phone} not found for pre-post sync ({s.get('error')})")
+    out = build_ledger_scrape_graph().invoke({
+        "phone": phone, "account": phone, "page": page,
+        "date_from": os.environ.get("WININ_LEDGER_FROM", ""),
+        "max_pages": int(os.environ.get("WININ_LEDGER_MAX_PAGES", "80")),
+    })
+    if out.get("error"):
+        raise RuntimeError(f"ledger scrape failed: {out['error']}")
+
+
+def pre_post_sync(state: DepositState) -> DepositState:
+    """P3.1 LIVE PRE-POST SYNC (money gate, living node) — refresh the per-customer
+    ledger mirror from LIVE IWCS immediately before check_no_duplicate, so the
+    double-post gate reasons over CURRENT state, not a <=5-min-stale cron mirror.
+
+    This is the durable fix for the 2026-07-22 double-deposits Carlos found live
+    (Hector/Manuel/Luis): an employee's manual credit posted minutes earlier was
+    invisible to check_no_duplicate because the cron mirror had not re-scraped the
+    customer yet, so the bot posted a second credit on top (gap G5 / WININ-001).
+
+    Staged-activation: OFF unless WININ_PREPOST_SYNC is truthy. The live
+    per-customer balance-history scrape navigates the Citrix console and must be
+    validated in the 8PM-6AM PR test window before it guards real posts. When OFF
+    this is a pass-through: check_no_duplicate still runs against the cron mirror,
+    exactly as today. When ON and the sync fails, FAIL CLOSED — we cannot prove
+    non-duplicate against stale data before moving money.
+
+    Injectable for tests via state['_sync_fn'](phone, page); a raise signals sync
+    failure. observe_only dry-runs and pre-existing errors pass straight through
+    (no live navigation)."""
+    if state.get("error"):
+        return state
+    if state.get("observe_only"):
+        return state   # dry run never posts — no live navigation
+    if not _prepost_sync_enabled():
+        return state   # staged-activation: OFF by default → pass through
+
+    phone = "".join(ch for ch in str(state.get("phone", "")) if ch.isdigit())
+    if not phone:
+        state["error"] = "pre_post_sync (money gate): no phone to sync — refusing (fail closed)"
+        return state
+
+    sync_fn = state.get("_sync_fn")   # test injection
+    try:
+        if sync_fn is not None:
+            sync_fn(phone, state.get("page"))
+        else:
+            _live_customer_ledger_sync(phone, state.get("page"))
+        log.info("pre_post_sync: refreshed live mirror for %s before dup gate", phone)
+    except Exception as err:
+        state["error"] = (
+            f"pre_post_sync (money gate): live per-customer ledger sync failed "
+            f"({err}) — refusing to post against a stale duplicate-check mirror "
+            f"(fail closed)")
+        log.error("DEPOSIT ABORTED at pre-post sync: %s", state["error"])
+    return state
+
+
 def check_no_duplicate(state: DepositState) -> DepositState:
     """MONEY GATE — refuse if this deposit already exists in the IWCS ledger.
 
@@ -613,9 +697,25 @@ def check_no_duplicate(state: DepositState) -> DepositState:
                 f"duplicate-check: a ledger row already carries our reference "
                 f"{ext!r} — this deposit was already posted. Refusing.")
             return state
+        # Parse THIS deposit's ATH payment time from the bot's own note (the
+        # clean side, e.g. "ATH Movil 7/22/2026 9:25 AM Devo") so the mirror gate
+        # can drop same-amount candidates whose note references a different ATH
+        # time. Only pass it when the note yields exactly ONE unambiguous time —
+        # otherwise fall back to the time-agnostic behavior (never risk excluding
+        # a real duplicate on a shaky parse). WININ-001.
+        # Off-switch for live-window rollback: this filter can, under severe OCR
+        # corruption of an employee note, drop a genuine duplicate — so keep a
+        # one-env-var kill switch. Default ON.
+        ath_clock = None
+        if os.environ.get("WININ_DUP_TIME_MATCH", "on").strip().lower() != "off":
+            from .iwcs_ledger_store import parse_clock_positions
+            _note_clocks = parse_clock_positions(state.get("note") or "")
+            ath_clock = next(iter(_note_clocks)) if len(_note_clocks) == 1 else None
+
         matches = store.find_matching_deposit(phone=phone, amount_cents=amount_cents,
                                               since_days=int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3")),
-                                              not_before=not_before)
+                                              not_before=not_before,
+                                              ath_clock=ath_clock)
         if matches:
             tids = ", ".join(str(m.get("transaction_id")) for m in matches[:3])
             state["error"] = (
@@ -1189,6 +1289,92 @@ def validate_posted_once(state: DepositState) -> DepositState:
     return state
 
 
+def _net_confirm_enabled() -> bool:
+    return os.environ.get("WININ_NET_CONFIRM", "on").strip().lower() != "off"
+
+
+def confirm_net_reconciled(state: DepositState) -> DepositState:
+    """CONFIRM — post-commit money gate, the actor-agnostic double-catch (WININ-001
+    durable backstop / plan Phase 1).
+
+    validate_posted_once and strict_zero_check prove OUR post is individually
+    correct (our marker appears exactly once; our balance delta == our amount).
+    Neither can see that an EMPLOYEE also credited this same deposit under a
+    DIFFERENT journal ref — leaving the customer over-credited. This gate closes
+    that gap by reconciling the customer's NET IWCS deposits (all actors) for the
+    deposit's day against what their ATH emails requested (reconcile.py):
+
+        net IWCS top-up credits (− reversals)  ==  expected same-day email total
+
+    net > expected ⇒ a duplicate credit landed. Because this runs POST-commit
+    (money already moved), it HOLDS — sets over_credited + needs_review + error so
+    the run is never reported as a clean success and an operator reverses the
+    extra. It does NOT auto-reverse: driving an IWCS reversal is a new irreversible
+    action that earns its own validated rollout.
+
+    Staged/injectable: runs only when TS supplies expected_net_cents AND
+    WININ_NET_CONFIRM!=off. Ledger-read failure defers to the cron reconcile
+    rather than crashing a good post. Skips on observe/dry runs and prior errors."""
+    if state.get("error") or state.get("observe_only") or not state.get("submitted"):
+        return state
+    expected = state.get("expected_net_cents")
+    if expected is None or not _net_confirm_enabled():
+        return state
+
+    phone = "".join(ch for ch in str(state.get("phone", "")) if ch.isdigit())
+
+    # Window the customer's ledger to THIS deposit's day so a same-day expected
+    # total compares like-for-like (reconcile.py windowing rationale). Derive the
+    # day from the idempotency key (WININ-YYYYMMDD-…); skip if undeterminable
+    # rather than compare mismatched periods and false-flag.
+    import re as _re
+    from datetime import date as _date
+    m = _re.search(r"(\d{4})(\d{2})(\d{2})", state.get("idempotency_key") or "")
+    if not m:
+        state["confirm_note"] = "net-confirm: no deposit date on the key — deferred to cron reconcile"
+        return state
+    try:
+        day = _date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        state["confirm_note"] = "net-confirm: bad key date — deferred to cron reconcile"
+        return state
+
+    try:
+        store = state.get("_net_store")
+        if store is None:
+            from .iwcs_ledger_store import get_store
+            store = get_store()
+        rows = store.ledger_for(phone=phone)
+    except Exception as err:
+        state["confirm_note"] = f"net-confirm: ledger unreadable ({err}) — deferred to cron reconcile"
+        return state
+
+    from .reconcile import reconcile_customer, dedupe_ledger_rows, rows_in_window
+    windowed = rows_in_window(dedupe_ledger_rows(rows), day, day)
+    verdict = reconcile_customer(email_requests_cents=[int(expected)],
+                                 iwcs_rows=windowed, customer=phone)
+    disc = verdict["discrepancy_cents"]
+    tol = int(os.environ.get("WININ_NET_CONFIRM_TOL_CENTS", "0"))
+
+    if disc > tol:
+        state["over_credited"] = disc
+        state["needs_review"] = True
+        state["error"] = (
+            f"confirm_net_reconciled (money gate): customer {phone} is OVER-CREDITED "
+            f"by ${disc/100:.2f} on {day.isoformat()} (IWCS net "
+            f"${verdict['iwcs_net_deposit_cents']/100:.2f} vs emails "
+            f"${verdict['email_total_cents']/100:.2f}) — a duplicate credit (likely a "
+            f"manual employee post) landed. Our post succeeded; HOLD for operator reversal.")
+        log.error("POST-COMMIT OVER-CREDIT: %s", state["error"])
+    elif disc < 0:
+        state["confirm_note"] = (
+            f"net-confirm: under-credited by ${-disc/100:.2f} on {day.isoformat()} "
+            f"(a prior post may be missing) — cron reconcile will follow")
+    else:
+        state["net_confirmed"] = True
+    return state
+
+
 # ─── Graph builder ──────────────────────────────────────────────────────────
 
 
@@ -1198,6 +1384,7 @@ def build_deposit_graph():
     builder = StateGraph(DepositState)
 
     builder.add_node("verify_parse_layer",    verify_parse_layer)     # entry money gate
+    builder.add_node("pre_post_sync",         pre_post_sync)          # P3.1 live mirror refresh (staged)
     builder.add_node("check_no_duplicate",    check_no_duplicate)     # double-post gate
     builder.add_node("normalize_layout",      normalize_layout)       # census-match window
     builder.add_node("init_coords",           init_coords)
@@ -1215,9 +1402,14 @@ def build_deposit_graph():
     builder.add_node("read_confirmation",     read_confirmation)
     builder.add_node("validate_posted_once", validate_posted_once)  # VALIDATE: read our marker back
     builder.add_node("strict_zero_check",     strict_zero_check)
+    builder.add_node("confirm_net_reconciled", confirm_net_reconciled)  # CONFIRM: net vs email (actor-agnostic)
 
     builder.set_entry_point("verify_parse_layer")
-    builder.add_edge("verify_parse_layer",    "check_no_duplicate")
+    # P3.1: refresh the live per-customer mirror BEFORE the double-post gate reads
+    # it, so an employee's just-posted manual credit is visible (staged; the node
+    # is a pass-through until WININ_PREPOST_SYNC is enabled).
+    builder.add_edge("verify_parse_layer",    "pre_post_sync")
+    builder.add_edge("pre_post_sync",         "check_no_duplicate")
     builder.add_edge("check_no_duplicate",    "normalize_layout")
     builder.add_edge("normalize_layout",      "init_coords")
     builder.add_edge("init_coords",           "read_balance_before")
@@ -1252,7 +1444,8 @@ def build_deposit_graph():
     builder.add_edge("click_adjust_account",  "read_confirmation")
     builder.add_edge("read_confirmation",     "validate_posted_once")
     builder.add_edge("validate_posted_once",  "strict_zero_check")
-    builder.add_edge("strict_zero_check",     END)
+    builder.add_edge("strict_zero_check",     "confirm_net_reconciled")
+    builder.add_edge("confirm_net_reconciled", END)
 
     return builder.compile()
 

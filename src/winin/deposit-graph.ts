@@ -50,6 +50,7 @@ import {
   isStorefrontAuthFailedSignature,
 } from './iwcs-driver.js';
 import { recordExecution } from './store.js';
+import { sameDayExpectedNetCents, keyYyyymmdd, utcYyyymmdd } from './net-confirm.js';
 import { getCustomerByTransactionId, pluckTransaction } from './customer-store.js';
 import { retryWithBackoff } from './retry.js';
 import { identityConfirmed, hasUsableName } from './name-match.js';
@@ -126,6 +127,12 @@ const DepositState = Annotation.Root({
    *  row + operator console ("idempotent replay — not re-posted"). Null on
    *  a fresh write. See docs/winin-sidecar-idempotency-consume.md. */
   duplicateOfLedgerRef: Annotation<string | null>(),
+
+  /** Set (in cents) by the post-commit net-reconciliation gate: OUR post landed
+   *  but the customer's net IWCS deposits exceed their same-day email total — a
+   *  duplicate (typically a manual employee credit) also posted. Routes to an
+   *  operator REVERSAL, never a retry. Null = net reconciled or gate not run. */
+  overCredited: Annotation<number | null>(),
 
   // Terminal
   outcome:    Annotation<'saved' | 'failed' | 'quarantined' | null>(),
@@ -902,6 +909,19 @@ async function executeDepositNode(s: State): Promise<Partial<State>> {
   // Pattern B — single attempt, NO retry wrapper here. The transport-level
   // timeout is the only "give up after N ms" signal; any HTTP error means
   // we surface the ambiguity in the audit trail.
+  // Post-commit net-reconciliation gate input (WININ-001 backstop). Staged:
+  // only computed+sent when WININ_NET_CONFIRM is explicitly on, so the gate is
+  // off by default until validated in the live window. The customer's expected
+  // same-day ATH-deposit net is compared by the sidecar to their net IWCS
+  // deposits; net > expected ⇒ a duplicate (manual employee post) landed.
+  let expectedNetCents: number | null = null;
+  if (/^(1|true|yes|on)$/i.test(process.env.WININ_NET_CONFIRM ?? '')) {
+    try {
+      const day = keyYyyymmdd(s.idempotencyKey) ?? utcYyyymmdd(s.candidate.received_at);
+      if (day) expectedNetCents = await sameDayExpectedNetCents(s.candidate.customer_phone, day);
+    } catch { /* best-effort: a compute failure just leaves the gate a no-op */ }
+  }
+
   let receipt: DepositReceipt;
   try {
     receipt = await executeDeposit({
@@ -911,6 +931,7 @@ async function executeDepositNode(s: State): Promise<Partial<State>> {
       externalRef:    s.candidate.raw_email_id,
       idempotencyKey: s.idempotencyKey ?? undefined,
       screenshot:     `exec_${s.candidate.raw_email_id}.png`,
+      expectedNetCents,
     });
   } catch (err: any) {
     return {
@@ -978,6 +999,24 @@ async function executeDepositNode(s: State): Promise<Partial<State>> {
     screenshotUri: receipt.evidencePath,
     iwcsNoteTyped: noteToType,
   };
+
+  // Over-credit takes precedence over the generic error branch: the sidecar's
+  // CONFIRM gate sets BOTH error and over_credited when our post landed but the
+  // customer's net exceeds their email total (a duplicate — typically a manual
+  // employee credit — also posted). This is NOT a failed write to retry; our
+  // money moved. Route it to an operator REVERSAL and never retry.
+  if (receipt.overCredited != null && receipt.overCredited > 0) {
+    return {
+      ...captured,
+      outcome:      'failed',   // not a clean 'saved' — must not report executed
+      reasonCode:   'over_credited_needs_reversal',
+      overCredited: receipt.overCredited,
+      reason:       `Post landed (ledger ${receipt.ledgerRef ?? '?'}) BUT customer is ` +
+                    `OVER-CREDITED by $${(receipt.overCredited / 100).toFixed(2)} — a duplicate ` +
+                    `(likely a manual employee credit) also posted. Operator must REVERSE the ` +
+                    `extra; do NOT retry this deposit.`,
+    };
+  }
 
   if (receipt.error) {
     return {
@@ -1312,6 +1351,7 @@ function initialState(input: DepositGraphInput): State {
     screenshotUri:  null,
     duplicateCheckSkippedReason: null,
     duplicateOfLedgerRef:        null,
+    overCredited:   null,
     outcome:        null,
     reasonCode:     null,
     reason:         null,
@@ -1363,6 +1403,7 @@ export async function runWininDepositGraph(input: DepositGraphInput): Promise<De
     balanceAfter:   final.balanceAfter  ?? undefined,
     screenshotUri:  final.screenshotUri ?? undefined,
     duplicateOfLedgerRef: final.duplicateOfLedgerRef ?? undefined,
+    overCredited:   final.overCredited ?? undefined,
   };
 }
 

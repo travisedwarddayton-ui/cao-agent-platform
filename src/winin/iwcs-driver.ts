@@ -84,6 +84,12 @@ export interface DepositReceipt {
    *  crashed mid-execute) — money may have moved, do NOT retry. Absent/false on a fresh
    *  write or a sidecar that predates the guard. */
   duplicate?:      boolean;
+  /** Set (in cents) by the sidecar's post-commit CONFIRM gate when the customer's
+   *  net IWCS deposits exceed their ATH-email total — OUR post landed but a
+   *  duplicate (typically a manual employee credit) also did. The graph routes
+   *  this to an operator REVERSAL, not a retry. Null/absent = net reconciled or
+   *  gate not run. */
+  overCredited?:   number | null;
 }
 
 /** Result of the read-only sidecar `/find-deposit` lookup — the executor ledger's answer
@@ -312,6 +318,12 @@ export interface ExecuteDepositArgs {
   /** Optional screenshot filename hint (written under the sidecar's
    *  WININ_SCREENSHOTS_DIR if set). */
   screenshot?:  string;
+  /** Post-commit net-reconciliation gate input (WININ-001 backstop): the
+   *  customer's EXPECTED net ATH-deposit total (cents) for THIS deposit's day.
+   *  The sidecar's confirm_net_reconciled node compares it to the customer's net
+   *  IWCS deposits and flags an over-credit (a duplicate/manual employee post).
+   *  Omit → the gate is a no-op (it only runs when this is supplied). */
+  expectedNetCents?: number | null;
 }
 
 export interface IssueVoucherArgs {

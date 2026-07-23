@@ -537,3 +537,112 @@ def test_normalize_layout_skips_for_mock_page():
     out = deposit_subgraph.normalize_layout({"page": MagicMock()})
     assert not out.get("error")
     assert "window_normalized" not in out
+
+
+# ─── P3.1 live pre-post sync (WININ-001 double-deposit fix) ──────────────────
+
+
+class _RecordingSync:
+    """Injectable _sync_fn that records calls and can seed a dup store / raise."""
+    def __init__(self, raises=False, on_call=None):
+        self.calls = []
+        self.raises = raises
+        self.on_call = on_call
+
+    def __call__(self, phone, page):
+        self.calls.append(phone)
+        if self.on_call:
+            self.on_call(phone, page)
+        if self.raises:
+            raise RuntimeError("live scrape blew up")
+
+
+class _FakeDupStore:
+    """Minimal store matching check_no_duplicate's interface."""
+    def __init__(self):
+        self.rows = []
+
+    def add_credit(self, phone, amount_cents):
+        self.rows.append({"phone": phone, "amount_cents": amount_cents,
+                          "transaction_id": 999})
+
+    def find_by_ext_reference(self, ext):
+        return []
+
+    def find_matching_deposit(self, *, phone, amount_cents, since_days=3,
+                              not_before=None, ath_clock=None, time_tolerance_min=None):
+        return [r for r in self.rows
+                if r["phone"] == phone and r["amount_cents"] == amount_cents]
+
+
+def _base_state(**over):
+    st = {"phone": "939-243-8366", "amount": 10.0,
+          "idempotency_key": "WININ-20260722-dba1ac", "page": MagicMock()}
+    st.update(over)
+    return st
+
+
+def test_pre_post_sync_off_by_default_passes_through(monkeypatch):
+    monkeypatch.delenv("WININ_PREPOST_SYNC", raising=False)
+    sync = _RecordingSync()
+    out = deposit_subgraph.pre_post_sync(_base_state(_sync_fn=sync))
+    assert not out.get("error")
+    assert sync.calls == []          # OFF → never touches live IWCS
+
+
+def test_pre_post_sync_runs_when_enabled(monkeypatch):
+    monkeypatch.setenv("WININ_PREPOST_SYNC", "true")
+    sync = _RecordingSync()
+    out = deposit_subgraph.pre_post_sync(_base_state(_sync_fn=sync))
+    assert not out.get("error")
+    assert sync.calls == ["9392438366"]   # digits-only phone synced
+
+
+def test_pre_post_sync_fails_closed_on_sync_error(monkeypatch):
+    monkeypatch.setenv("WININ_PREPOST_SYNC", "on")
+    sync = _RecordingSync(raises=True)
+    out = deposit_subgraph.pre_post_sync(_base_state(_sync_fn=sync))
+    assert out.get("error")
+    assert "fail closed" in out["error"]
+
+
+def test_pre_post_sync_skips_on_observe_only(monkeypatch):
+    monkeypatch.setenv("WININ_PREPOST_SYNC", "1")
+    sync = _RecordingSync()
+    out = deposit_subgraph.pre_post_sync(_base_state(observe_only=True, _sync_fn=sync))
+    assert not out.get("error")
+    assert sync.calls == []          # dry run → no live navigation
+
+
+def test_pre_post_sync_passthrough_on_existing_error(monkeypatch):
+    monkeypatch.setenv("WININ_PREPOST_SYNC", "1")
+    sync = _RecordingSync()
+    out = deposit_subgraph.pre_post_sync(_base_state(error="upstream gate failed", _sync_fn=sync))
+    assert out["error"] == "upstream gate failed"
+    assert sync.calls == []
+
+
+def test_pre_post_sync_then_dup_gate_catches_employee_credit(monkeypatch):
+    """The point of P3.1: a live sync surfaces an employee's just-posted manual
+    credit so the very next check_no_duplicate refuses — the Hector/Manuel case."""
+    monkeypatch.setenv("WININ_PREPOST_SYNC", "true")
+    store = _FakeDupStore()
+    # The live sync "discovers" the employee's manual $10 credit for this phone.
+    sync = _RecordingSync(on_call=lambda phone, page: store.add_credit(phone, 1000))
+    st = _base_state(_sync_fn=sync, _dup_store=store)
+
+    st = deposit_subgraph.pre_post_sync(st)
+    assert not st.get("error")               # sync itself succeeded
+    st = deposit_subgraph.check_no_duplicate(st)
+    assert st.get("error")                   # ...but now the dup gate sees it
+    assert "duplicate" in st["error"].lower()
+
+
+def test_pre_post_sync_sits_between_parse_gate_and_dup_gate():
+    g = DEPOSIT_GRAPH.get_graph()
+    dup_preds = {e.source for e in g.edges if e.target == "check_no_duplicate"}
+    assert dup_preds == {"pre_post_sync"}, \
+        f"check_no_duplicate must be fed only by pre_post_sync; got {dup_preds}"
+    sync_preds = {e.source for e in g.edges if e.target == "pre_post_sync"}
+    assert sync_preds == {"verify_parse_layer"}, \
+        f"pre_post_sync must be fed only by verify_parse_layer; got {sync_preds}"

@@ -264,6 +264,8 @@ export class CitrixSidecarDriver implements IwcsDriver {
         idempotency_key:  args.idempotencyKey,
         maxAmount:        args.maxAmount,
         screenshot:       args.screenshot,
+        // Post-commit net-reconciliation gate input (→ expected_net_cents).
+        expectedNetCents: args.expectedNetCents,
       });
       const resp = await this.fetchImpl(url, {
         method:  'POST',
