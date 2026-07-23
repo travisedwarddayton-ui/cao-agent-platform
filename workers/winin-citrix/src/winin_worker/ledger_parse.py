@@ -14,6 +14,7 @@ lives in verify_running_balance so the store only trusts arithmetic-clean rows.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -55,6 +56,39 @@ class RawLedgerRow:
     trading_balance: Optional[str]
 
 
+def _min_ocr_conf() -> float:
+    try:
+        return max(0.0, float(os.environ.get("WININ_OCR_MIN_CONF", "0") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# Letter→digit confusions tesseract makes on this table's numeric columns. Only
+# applied to tokens sitting in a MONEY position that don't already parse as money
+# and BECOME valid money after substitution — so a genuine word is never mangled,
+# and the running-balance check still gates whether the rescue was correct.
+_DIGIT_FIX = str.maketrans({
+    "O": "0", "o": "0", "D": "0", "Q": "0",
+    "l": "1", "I": "1", "i": "1", "|": "1",
+    "S": "5", "s": "5", "B": "8", "Z": "2", "z": "2",
+    "g": "9", "q": "9", "T": "7", "b": "6",
+})
+
+
+def _normalize_money(text: str) -> Optional[str]:
+    """Return a valid ``N.NN`` money string, rescuing common OCR letter-for-digit
+    confusions ("S.00"→"5.00", "1O.00"→"10.00", "l5.00"→"15.00"). Conservative:
+    returns None unless the token is money or becomes money after substitution, so
+    it never invents an amount from a real word. The running-balance arithmetic is
+    the backstop — a wrong rescue fails reconciliation and stays quarantined."""
+    if not text:
+        return None
+    if _RE_MONEY.match(text):
+        return text
+    cand = text.translate(_DIGIT_FIX)
+    return cand if _RE_MONEY.match(cand) else None
+
+
 def _money_to_cents(s: Optional[str]) -> Optional[int]:
     if not s:
         return None
@@ -90,6 +124,12 @@ def _tokens(image) -> list[dict]:
         except (TypeError, ValueError):
             conf = 0.0
         if conf < 0:
+            continue
+        # P4.1 optional per-token confidence floor. Default 0.0 == keep everything
+        # (current behavior); ops can raise WININ_OCR_MIN_CONF to drop sub-floor
+        # noise on bad captures. Money digit-confusions are handled separately by
+        # _normalize_money (rescue, don't drop), so this floor is a coarse knob.
+        if conf < _min_ocr_conf():
             continue
         out.append({
             "text": t, "conf": conf,
@@ -182,18 +222,124 @@ def _ocr_box(image, box):
     return toks
 
 
+# ── Content-anchored column assignment (drift/scale-invariant) ───────────────
+#
+# Fixed x-bands assume the captured table's horizontal origin AND column spacing
+# match the calibration screenshot. They don't: proven 2026-07-23 on the real
+# balhist_results.png, EVERY token fell a column off its band (transaction_id in
+# value_date, USD in description, the money block ~200px left of its bands) and
+# the parser returned 0 rows — while a different capture (juan_final.png) the
+# bands WERE calibrated for parsed fine. The drift is non-uniform, so no single
+# offset-shift fixes it. So assign by CONTENT + ORDER, which needs no absolute
+# pixels and survives horizontal drift, zoom, and empty columns collapsing left.
+_RE_TXID  = re.compile(r"^\d{6,9}$")
+_RE_DATE  = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")
+_RE_MONEY = re.compile(r"^-?\d[\d,]*\.\d{2}$")
+_RE_CCY   = re.compile(r"^[A-Za-z]{3}$")
+_RE_REF   = re.compile(r"^[A-Za-z0-9]{1,4}[-/][A-Za-z0-9/\-]+$")
+# Money columns in TABLE order (left→right). We right-anchor the parsed N.NN
+# tokens onto the tail of this list, because the balance columns are the
+# rightmost and always present; a missing leading debit/credit then can't shove
+# a balance into the wrong field.
+_MONEY_FIELDS = ["debit_amount", "credit_amount", "current_balance",
+                 "withdrawal_balance", "trading_balance"]
+_TXTYPE_WORDS = {"stake", "return", "account", "deposit", "top", "up", "bonus",
+                 "refund", "payment", "withdrawal", "free", "bet", "cash", "out",
+                 "void", "adjustment", "manual", "movil", "ach"}
+
+
+def assign_row_columns(tokens: list[dict]) -> dict:
+    """Assign one table row's OCR tokens to columns by CONTENT + ORDER, with no
+    dependence on absolute pixel bands. ``tokens`` = dicts with at least ``text``
+    and ``x``. Returns a field→string dict (missing cells are None).
+
+    Anchors (robust): transaction_id = leftmost 6-9 digit int; value_date = first
+    M/D/Y date; money columns = the N.NN tokens right-anchored onto
+    [debit, credit, current_balance, withdrawal_balance, trading_balance]; ccy =
+    the 3-letter currency. Middle text columns (tx_type/reference/ext/description/
+    user) are filled best-effort from the tokens between the date and the money
+    block. The reconciliation-critical fields (money + value_date + txid) are the
+    ones anchored hardest."""
+    toks = sorted(tokens, key=lambda t: t.get("x", 0))
+    out: dict = {f: None for f, _, _ in BODY_COLUMN_BANDS}
+
+    # transaction_id — leftmost long integer.
+    for t in toks:
+        if _RE_TXID.match(t["text"]):
+            out["transaction_id"] = t["text"]
+            break
+
+    # value_date — first date token.
+    date_i = None
+    for i, t in enumerate(toks):
+        if _RE_DATE.match(t["text"]):
+            out["value_date"] = t["text"]
+            date_i = i
+            break
+
+    # money columns — right-anchor the N.NN tokens onto the money-field tail.
+    # _normalize_money rescues OCR letter-for-digit confusions ("S.00"→"5.00").
+    money = []
+    for t in toks:
+        mv = _normalize_money(t["text"])
+        if mv is not None:
+            money.append(dict(t, text=mv))
+    money.sort(key=lambda t: t["x"])
+    take = money[-len(_MONEY_FIELDS):] if len(money) > len(_MONEY_FIELDS) else money
+    for field, t in zip(reversed(_MONEY_FIELDS), reversed(take)):
+        out[field] = t["text"]
+    money_left_x = take[0]["x"] if take else None
+
+    # ccy — the 3-letter currency just left of the money block.
+    for t in toks:
+        if _RE_CCY.match(t["text"]) and t["text"].upper() in ("USD", "EUR") \
+                and (money_left_x is None or t["x"] <= money_left_x):
+            out["ccy"] = t["text"]
+            break
+
+    # reference — first TR-/JO-/10- shaped token (not a date).
+    ref_i = None
+    for i, t in enumerate(toks):
+        if _RE_REF.match(t["text"]) and not _RE_DATE.match(t["text"]):
+            out["reference"] = t["text"]
+            ref_i = i
+            break
+
+    # Middle text/short-num columns, from tokens between the date and the money
+    # block (best-effort; these don't gate reconciliation).
+    mid = [t for t in toks
+           if (date_i is None or t["x"] > toks[date_i]["x"])
+           and (money_left_x is None or t["x"] < money_left_x)
+           and _normalize_money(t["text"]) is None and not _RE_CCY.match(t["text"])
+           and t["text"] != out.get("reference")]
+    tx_words, desc_words, ext_val = [], [], None
+    for t in mid:
+        txt = t["text"]
+        low = txt.lower()
+        if _RE_REF.match(txt):
+            continue
+        if ext_val is None and re.fullmatch(r"\d{1,4}(?:/\d{1,4})?", txt) and (
+                ref_i is not None and t["x"] > toks[ref_i]["x"]):
+            ext_val = txt                      # short number/ratio just after reference
+        elif low in _TXTYPE_WORDS:
+            tx_words.append(txt)
+        else:
+            desc_words.append(txt)
+    out["tx_type"] = " ".join(tx_words) or None
+    out["ext_reference"] = ext_val
+    out["description"] = " ".join(desc_words) or None
+    return out
+
+
 def parse_ledger_table(image, *, row_tolerance: int = 6,
                        header_box=HEADER_BOX, body_box=BODY_BOX) -> list[RawLedgerRow]:
     """Parse a Balance-history results screenshot (full normalized page) into
-    structured rows. Two-pass: header strip → column bands; body strip → rows,
-    binned into columns by x. Empty cells stay empty."""
-    # Confirm we're on the ledger table (header present), then bin the DATA by
-    # the calibrated data-column bands (robust to header/data alignment offset).
+    structured rows. Two-pass: header strip (presence check) → body strip → rows
+    grouped by y → per-row content-anchored column assignment (drift-invariant)."""
     header_line = _ocr_box(image, header_box)
     joined = " ".join(t["text"].lower() for t in header_line)
     if "transaction" not in joined:
         return []
-    bands = BODY_COLUMN_BANDS
 
     body = _ocr_box(image, body_box)
     if not body:
@@ -208,20 +354,13 @@ def parse_ledger_table(image, *, row_tolerance: int = 6,
 
     out = []
     for row in rows:
-        cells = {field: [] for field, _, _ in bands}
-        for t in row:
-            cx = t["x"] + t["w"] // 2
-            for field, lo, hi in bands:
-                if lo <= cx < hi:
-                    cells[field].append(t["text"])
-                    break
-        vals = {f: (" ".join(v).strip() or None) for f, v in cells.items()}
-        # A real row starts with a numeric Transaction ID.
-        tid = vals.get("transaction_id")
-        if not tid or not re.match(r"^\d{4,}$", tid.replace(" ", "")):
+        vals = assign_row_columns(row)
+        # A real row is anchored by a numeric Transaction ID.
+        tid = (vals.get("transaction_id") or "").replace(" ", "")
+        if not re.match(r"^\d{4,}$", tid):
             continue
         out.append(RawLedgerRow(
-            transaction_id=tid.replace(" ", ""),
+            transaction_id=tid,
             value_date=vals.get("value_date"),
             tx_type=vals.get("tx_type"),
             reference=vals.get("reference"),
