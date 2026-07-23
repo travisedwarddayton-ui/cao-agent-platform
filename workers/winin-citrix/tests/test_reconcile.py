@@ -5,10 +5,51 @@ one was a DOUBLE (employee+bot, or bot+bot for Juan) that an operator already
 reversed, so each still BALANCES to its single email amount. The over/under tests
 pin the failure modes: an UNcorrected double (over) and a missing post (under).
 """
+from datetime import date
+
 from winin_worker.reconcile import (
     reconcile_customer, net_iwcs_deposits_cents,
     parse_ath_email_subject, dedupe_ledger_rows,
+    rows_in_window, emails_in_window,
 )
+
+
+# ─── date windowing (compare the same period on both sides) ─────────────────
+
+def test_rows_in_window_filters_by_value_date():
+    rows = [
+        {"value_date": "07/22/2026", "credit_cents": 1000, "tx_type": "Account top-up"},
+        {"value_date": "07/15/2026", "credit_cents": 5000, "tx_type": "Account top-up"},
+        {"value_date": "07/22/2026 top-up", "credit_cents": 2000, "tx_type": "top-up"},  # trailing text
+        {"value_date": "", "credit_cents": 9999, "tx_type": "top-up"},                    # unparseable -> dropped
+    ]
+    kept = rows_in_window(rows, date(2026, 7, 22), date(2026, 7, 22))
+    assert len(kept) == 2
+    assert net_iwcs_deposits_cents(kept) == 3000
+
+
+def test_windowed_reconciliation_balances_for_one_day():
+    # Hector on 07/22: employee +10, bot +10, reversal -10 -> net +10; one $10 email that day.
+    iwcs = [
+        {"value_date": "07/22/2026", "tx_type": "Account top-up", "credit_cents": 1000},
+        {"value_date": "07/22/2026", "tx_type": "Account top-up", "credit_cents": 1000},
+        {"value_date": "07/22/2026", "tx_type": "Account down", "description": "Duplicate deposit", "debit_cents": 1000},
+        {"value_date": "07/15/2026", "tx_type": "Account top-up", "credit_cents": 5000},  # older, excluded
+    ]
+    emails = [{"amount_cents": 1000, "received_date": date(2026, 7, 22)},
+              {"amount_cents": 5000, "received_date": date(2026, 7, 15)}]
+    w0, w1 = date(2026, 7, 22), date(2026, 7, 22)
+    day_emails = emails_in_window(emails, w0, w1)
+    day_rows = rows_in_window(iwcs, w0, w1)
+    r = reconcile_customer(email_requests_cents=[e["amount_cents"] for e in day_emails],
+                           iwcs_rows=day_rows, customer="Hector")
+    assert r["balanced"] is True and r["iwcs_net_deposit_cents"] == 1000
+
+
+def test_emails_in_window_accepts_string_or_date():
+    emails = [{"amount_cents": 100, "received_date": "07/22/2026"},
+              {"amount_cents": 200, "received_date": date(2026, 7, 21)}]
+    assert len(emails_in_window(emails, date(2026, 7, 22), date(2026, 7, 22))) == 1
 
 
 # ─── email-request parsing (the request side) ───────────────────────────────

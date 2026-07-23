@@ -18,7 +18,52 @@ Pure functions, no I/O — unit-tested directly.
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Iterable, Optional
+
+
+# ─── date windowing: compare email requests and IWCS rows over the SAME period ─
+# The emails collection and a customer's IWCS ledger span different ranges, so an
+# all-time email total can't balance an all-time IWCS net. Restrict BOTH sides to
+# the same [start, end] window before reconciling.
+
+def _parse_mdy(s: Optional[str]) -> Optional[date]:
+    """Parse a leading 'MM/DD/YYYY' (IWCS value_date may carry trailing text like
+    '07/22/2026 top-up'). Returns None when no date is present."""
+    m = re.match(r"\s*(\d{2})/(\d{2})/(\d{4})", str(s or ""))
+    if not m:
+        return None
+    try:
+        return date(int(m.group(3)), int(m.group(1)), int(m.group(2)))
+    except ValueError:
+        return None
+
+
+def rows_in_window(rows: Iterable[dict], start: date, end: date,
+                   date_field: str = "value_date") -> list[dict]:
+    """IWCS rows whose date falls in [start, end] inclusive. Rows with an
+    unparseable date are DROPPED (conservative — an ambiguous date must not be
+    counted into the net)."""
+    out = []
+    for r in rows:
+        d = _parse_mdy(r.get(date_field))
+        if d is not None and start <= d <= end:
+            out.append(r)
+    return out
+
+
+def emails_in_window(emails: Iterable[dict], start: date, end: date,
+                     date_field: str = "received_date") -> list[dict]:
+    """Deposit-email requests whose date falls in [start, end] inclusive. Each
+    email dict carries amount_cents and a date (a date object or an 'MM/DD/YYYY'
+    string). Unparseable dates are DROPPED."""
+    out = []
+    for e in emails:
+        v = e.get(date_field)
+        d = v if isinstance(v, date) else _parse_mdy(v)
+        if d is not None and start <= d <= end:
+            out.append(e)
+    return out
 
 
 # ─── email side: parse the ATH deposit request from the notification subject ──
