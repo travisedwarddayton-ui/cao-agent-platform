@@ -5,7 +5,51 @@ one was a DOUBLE (employee+bot, or bot+bot for Juan) that an operator already
 reversed, so each still BALANCES to its single email amount. The over/under tests
 pin the failure modes: an UNcorrected double (over) and a missing post (under).
 """
-from winin_worker.reconcile import reconcile_customer, net_iwcs_deposits_cents
+from winin_worker.reconcile import (
+    reconcile_customer, net_iwcs_deposits_cents,
+    parse_ath_email_subject, dedupe_ledger_rows,
+)
+
+
+# ─── email-request parsing (the request side) ───────────────────────────────
+
+def test_parse_ath_subject_spanish():
+    r = parse_ath_email_subject("Efrain Santiago Diaz-(787) 217-3655 te pagó $60.00")
+    assert r == {"customer_name": "Efrain Santiago Diaz", "phone": "7872173655", "amount_cents": 6000}
+
+
+def test_parse_ath_subject_english_and_commas():
+    r = parse_ath_email_subject("Enrique Gutierrez-(787) 453-8237 paid you $1,200.00")
+    assert r["phone"] == "7874538237" and r["amount_cents"] == 120000
+
+
+def test_parse_non_ath_subject_returns_none():
+    assert parse_ath_email_subject("Join today: Atlanta founder community") is None
+    assert parse_ath_email_subject("") is None
+
+
+# ─── journal-ref dedup (mirror-write row vs scraped row) ─────────────────────
+
+def test_dedupe_collapses_mirror_write_and_scraped_same_journal():
+    rows = [
+        {"reference": "97255", "reconciled": "unverifiable", "credit_cents": 5000, "tx_type": "top-up"},   # our mirror-write
+        {"reference": "JO-97255", "reconciled": "clean", "credit_cents": 5000, "tx_type": "Account top-up"},  # scraped
+        {"reference": "TR-361578", "reconciled": "clean", "debit_cents": 500, "tx_type": "Stake"},           # unrelated stake
+    ]
+    out = dedupe_ledger_rows(rows)
+    journals = [r for r in out if r.get("reference", "").upper().startswith("JO") or r.get("reference") == "97255"]
+    assert len(journals) == 1                       # the two 97255 rows collapsed to one
+    assert journals[0]["reconciled"] == "clean"     # kept the balance-verified row
+    assert len(out) == 2                            # + the stake passed through
+
+
+def test_dedupe_net_not_double_counted():
+    # A bot post that our mirror ALSO recorded must count once toward net deposits.
+    rows = [
+        {"reference": "97261", "reconciled": "unverifiable", "credit_cents": 1000, "debit_cents": 0, "tx_type": "top-up"},
+        {"reference": "JO-97261", "reconciled": "clean", "credit_cents": 1000, "debit_cents": 0, "tx_type": "Account top-up"},
+    ]
+    assert net_iwcs_deposits_cents(dedupe_ledger_rows(rows)) == 1000   # not 2000
 
 
 def _topup(cents):

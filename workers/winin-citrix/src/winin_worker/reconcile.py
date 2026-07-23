@@ -17,7 +17,63 @@ Pure functions, no I/O — unit-tested directly.
 """
 from __future__ import annotations
 
+import re
 from typing import Iterable, Optional
+
+
+# ─── email side: parse the ATH deposit request from the notification subject ──
+# Subject shape: "<name>-(AAA) BBB-CCCC te pagó $<amount>"  (Spanish) or
+#                "<name>-(AAA) BBB-CCCC paid you $<amount>" (English).
+_ATH_SUBJECT = re.compile(
+    r"-\((?P<a>\d{3})\)\s*(?P<b>\d{3})[-\s]?(?P<c>\d{4}).*?\$(?P<amt>[\d,]+(?:\.\d{2})?)",
+    re.IGNORECASE,
+)
+
+
+def parse_ath_email_subject(subject: str) -> Optional[dict]:
+    """Parse an ATH deposit-notification subject into a request
+    {customer_name, phone (10 digits), amount_cents}. Returns None if the subject
+    is not an ATH payment notification."""
+    if not subject:
+        return None
+    m = _ATH_SUBJECT.search(subject)
+    if not m:
+        return None
+    phone = m.group("a") + m.group("b") + m.group("c")
+    amount_cents = int(round(float(m.group("amt").replace(",", "")) * 100))
+    name = subject[: m.start()].rstrip(" -").strip()
+    return {"customer_name": name, "phone": phone, "amount_cents": amount_cents}
+
+
+# ─── dedup: our mirror-write row and the scraped row are the SAME journal ──────
+
+def _norm_journal_ref(ref: Optional[str]) -> str:
+    """Normalize an IWCS journal reference to its numeric id so the mirror-write
+    row ('97255') and the scraped row ('JO-97255', OCR 'J0-97255'/'3J0-97255')
+    collapse to one. Returns '' when no digits are present (e.g. stake slips use
+    'TR-...', which we don't dedupe against journals)."""
+    digits = re.findall(r"\d+", ref or "")
+    return digits[-1] if digits else ""
+
+
+def dedupe_ledger_rows(rows: Iterable[dict]) -> list[dict]:
+    """Collapse rows that refer to the same IWCS journal (our is_ours mirror-write
+    row + the deterministically-scraped row), keeping the one whose running
+    balance verified ('clean') so amounts are trustworthy. Rows without a numeric
+    journal ref (stakes/returns) pass through untouched."""
+    by_ref: dict[str, dict] = {}
+    passthrough: list[dict] = []
+    for r in rows:
+        key = _norm_journal_ref(r.get("reference"))
+        if not key:
+            passthrough.append(r)
+            continue
+        prev = by_ref.get(key)
+        if prev is None:
+            by_ref[key] = r
+        elif r.get("reconciled") == "clean" and prev.get("reconciled") != "clean":
+            by_ref[key] = r   # prefer the balance-verified row
+    return list(by_ref.values()) + passthrough
 
 
 def _is_deposit_credit(row: dict) -> bool:
