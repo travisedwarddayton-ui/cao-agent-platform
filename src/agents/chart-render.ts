@@ -66,7 +66,7 @@ function niceCeil(v: number): number {
 }
 
 /** Axis ticks never show cents — "$0.00" on a gridline is noise. */
-function formatAxis(v: number, format: 'currency' | 'count'): string {
+export function formatAxis(v: number, format: 'currency' | 'count'): string {
   if (format !== 'currency') return Math.round(v).toLocaleString('en-US');
   return `$${Math.round(v).toLocaleString('en-US')}`;
 }
@@ -204,6 +204,124 @@ export async function renderChartPng(spec: ChartSpec): Promise<Buffer | null> {
     return png;
   } catch (err: any) {
     console.warn(`[chart] render failed (sending text only): ${err.message}`);
+    return null;
+  }
+}
+
+// ─── projection chart ─────────────────────────────────────────────────────────
+//
+// Actuals and a forecast on one axis. Two visual jobs to keep separate: what
+// happened, and what we think will happen. They are the SAME entity, so they
+// keep the same hue (colour follows the entity, never its status) and are
+// distinguished by structure instead — solid versus dashed, plus a shaded band
+// for the range and a divider at "now". Two series means a legend is present.
+
+export interface ProjectionChartSpec {
+  title: string;
+  subtitle: string;
+  actualLabels: string[];
+  actualValues: number[];
+  projLabels: string[];
+  projLow: number[];
+  projMid: number[];
+  projHigh: number[];
+  valueFormat: 'currency' | 'count';
+  /** Shown in the footer so the method is never separated from the picture. */
+  method: string;
+  confidence: string;
+}
+
+/** Keep the plot readable: thin long actual histories, never the projection. */
+export function thinActuals(labels: string[], values: number[], max = 45): { labels: string[]; values: number[] } {
+  if (values.length <= max) return { labels, values };
+  const start = values.length - max;
+  return { labels: labels.slice(start), values: values.slice(start) };
+}
+
+export function projectionSvg(spec: ProjectionChartSpec): string {
+  const { labels: aL, values: aV } = thinActuals(spec.actualLabels, spec.actualValues);
+  const pMid = spec.projMid, pLow = spec.projLow, pHigh = spec.projHigh;
+  const nA = aV.length, nP = pMid.length, n = nA + nP;
+  if (n < 2) return chartSvg({
+    type: 'bar', title: spec.title, subtitle: spec.subtitle, labels: aL, values: aV,
+    valueFormat: spec.valueFormat, sourceTool: spec.method, folded: 0, rowCount: nA,
+  });
+
+  const top = 250, bottom = H - 250, left = 130, right = W - 70;
+  const max = niceCeil(Math.max(...aV, ...pHigh, 0));
+  const stepX = (right - left) / (n - 1);
+  const x = (i: number) => left + i * stepX;
+  const y = (v: number) => bottom - (max > 0 ? (v / max) * (bottom - top) : 0);
+
+  const ticks = [0, 0.5, 1].map(f => {
+    const val = max * f, yy = y(val);
+    return `
+    <line x1="${left}" y1="${yy}" x2="${right}" y2="${yy}" stroke="${GRID}" stroke-width="2"/>
+    <text x="${left - 16}" y="${yy + 10}" text-anchor="end" font-family="${FONT}" font-size="26" fill="${INK_MUTED}">${esc(formatAxis(val, spec.valueFormat))}</text>`;
+  }).join('');
+
+  const actualPath = aV.map((v, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+
+  // The projection starts at the last actual so the eye reads one continuous
+  // story rather than two disconnected lines.
+  const joinX = x(nA - 1), joinY = y(aV[nA - 1]);
+  const projPath = [`M${joinX.toFixed(1)},${joinY.toFixed(1)}`]
+    .concat(pMid.map((v, i) => `L${x(nA + i).toFixed(1)},${y(v).toFixed(1)}`)).join(' ');
+
+  // Band polygon: highs left-to-right, then lows right-to-left.
+  const bandPts = [
+    `${joinX.toFixed(1)},${joinY.toFixed(1)}`,
+    ...pHigh.map((v, i) => `${x(nA + i).toFixed(1)},${y(v).toFixed(1)}`),
+    ...pLow.map((v, i) => `${x(n - 1 - i).toFixed(1)},${y(pLow[nP - 1 - i]).toFixed(1)}`),
+  ].join(' ');
+
+  const dividerX = joinX;
+  const lastMid = pMid[nP - 1];
+  const labelAbove = y(lastMid) > top + 80;
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+  <rect width="${W}" height="${H}" fill="${SURFACE}"/>
+  <text x="64" y="96" font-family="${FONT}" font-size="52" font-weight="700" fill="${INK}">${esc(spec.title)}</text>
+  <text x="64" y="146" font-family="${FONT}" font-size="30" fill="${INK_MUTED}">${esc(spec.subtitle)}</text>
+
+  <g font-family="${FONT}" font-size="27" fill="${INK_MUTED}">
+    <line x1="64" y1="188" x2="124" y2="188" stroke="${SERIES_1}" stroke-width="4"/>
+    <text x="136" y="197">actual</text>
+    <line x1="250" y1="188" x2="310" y2="188" stroke="${SERIES_1}" stroke-width="4" stroke-dasharray="10 8"/>
+    <text x="322" y="197">projected (range shaded)</text>
+  </g>
+
+  ${ticks}
+  <polygon points="${bandPts}" fill="${SERIES_1}" fill-opacity="0.13"/>
+  <line x1="${dividerX.toFixed(1)}" y1="${top}" x2="${dividerX.toFixed(1)}" y2="${bottom}" stroke="${INK_MUTED}" stroke-width="2" stroke-dasharray="6 6"/>
+  <text x="${(dividerX + 12).toFixed(1)}" y="${top - 12}" font-family="${FONT}" font-size="26" fill="${INK_MUTED}">now</text>
+
+  <path d="${actualPath}" fill="none" stroke="${SERIES_1}" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="${projPath}" fill="none" stroke="${SERIES_1}" stroke-width="4" stroke-dasharray="12 9" stroke-linejoin="round" stroke-linecap="round"/>
+
+  <circle cx="${joinX.toFixed(1)}" cy="${joinY.toFixed(1)}" r="9" fill="${SERIES_1}" stroke="${SURFACE}" stroke-width="2"/>
+  <circle cx="${x(n - 1).toFixed(1)}" cy="${y(lastMid).toFixed(1)}" r="9" fill="${SERIES_1}" stroke="${SURFACE}" stroke-width="2"/>
+  <text x="${x(n - 1).toFixed(1)}" y="${(y(lastMid) + (labelAbove ? -28 : 46)).toFixed(1)}" text-anchor="end" font-family="${FONT}" font-size="30" font-weight="700" fill="${INK}">${esc(formatValue(lastMid, spec.valueFormat))}</text>
+
+  <text x="${left}" y="${bottom + 52}" font-family="${FONT}" font-size="27" fill="${INK_MUTED}">${esc(aL[0] ?? '')}</text>
+  <text x="${dividerX.toFixed(1)}" y="${bottom + 52}" text-anchor="middle" font-family="${FONT}" font-size="27" fill="${INK_MUTED}">${esc(aL[nA - 1] ?? '')}</text>
+  <text x="${right}" y="${bottom + 52}" text-anchor="end" font-family="${FONT}" font-size="27" fill="${INK_MUTED}">${esc(spec.projLabels[nP - 1] ?? '')}</text>
+
+  <line x1="64" y1="${H - 92}" x2="${W - 64}" y2="${H - 92}" stroke="${GRID}" stroke-width="2"/>
+  <text x="64" y="${H - 50}" font-family="${FONT}" font-size="26" fill="${INK_MUTED}">CAO · ${esc(spec.method)} · ${esc(spec.confidence)} confidence · projection, not measured</text>
+</svg>`;
+}
+
+/** Rasterise a projection chart. Null on any failure — never blocks an answer. */
+export async function renderProjectionPng(spec: ProjectionChartSpec): Promise<Buffer | null> {
+  try {
+    const sharp = (await import('sharp')).default;
+    const t0 = Date.now();
+    const png = await sharp(Buffer.from(projectionSvg(spec)), { density: 144 }).png({ compressionLevel: 9 }).toBuffer();
+    console.log(`[chart] projection "${spec.title}" ${spec.actualValues.length}+${spec.projMid.length} pts -> ${png.length}B in ${Date.now() - t0}ms`);
+    return png;
+  } catch (err: any) {
+    console.warn(`[chart] projection render failed (sending text only): ${err.message}`);
     return null;
   }
 }

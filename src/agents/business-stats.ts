@@ -202,7 +202,11 @@ export const MIN_SEASONAL_OBSERVATIONS = 14;
  * reaching for the most sophisticated one.
  */
 export function chooseMethod(values: number[], dates: unknown[]): ProjectionMethod {
-  if (values.length >= MIN_SEASONAL_OBSERVATIONS && dates.some(d => parseBusinessDate(d))) {
+  // Seasonality needs a parseable LAST date to advance the calendar from. Without
+  // it every projected day would reuse one weekday index and the forecast would
+  // silently go flat, so the trend is the honest fallback.
+  const lastParseable = parseBusinessDate(dates[Math.min(values.length, dates.length) - 1]);
+  if (values.length >= MIN_SEASONAL_OBSERVATIONS && lastParseable) {
     return 'weekday_seasonal';
   }
   const { r2 } = leastSquares(values);
@@ -238,9 +242,21 @@ export function project(
     const profile = weekdaySeasonality(dates, v);
     const byWeekday = new Map(profile.map(p => [p.weekday, p.index]));
     const base = (i: number) => trend.intercept + trend.slope * i;
+    const lastDate = parseBusinessDate(dates[n - 1]);
+    // Future indices must ADVANCE the calendar. Clamping them to the last
+    // historical date made every projected day reuse one weekday's index, which
+    // collapsed a seasonal forecast into a flat line — visible instantly on a
+    // chart where the actuals have a strong weekly sawtooth.
     fit = (i) => {
-      const d = parseBusinessDate(dates[Math.min(i, dates.length - 1)]);
-      const idx = d ? byWeekday.get(WEEKDAYS[d.getUTCDay()]) ?? 1 : 1;
+      let idx = 1;
+      if (i < n) {
+        const d = parseBusinessDate(dates[i]);
+        if (d) idx = byWeekday.get(WEEKDAYS[d.getUTCDay()]) ?? 1;
+      } else if (lastDate) {
+        const future = new Date(lastDate.getTime());
+        future.setUTCDate(future.getUTCDate() + (i - (n - 1)));
+        idx = byWeekday.get(WEEKDAYS[future.getUTCDay()]) ?? 1;
+      }
       return base(i) * idx;
     };
     assumptions.push(
@@ -259,14 +275,32 @@ export function project(
   for (let i = 0; i < n; i++) ssRes += (v[i] - fit(i)) ** 2;
   const residSd = Math.sqrt(ssRes / Math.max(1, n - 1));
 
+  const lastObserved = parseBusinessDate(dates[n - 1]);
+  const futureLabel = (h: number): string => {
+    if (!lastObserved) return `+${h}`;
+    const d = new Date(lastObserved.getTime());
+    d.setUTCDate(d.getUTCDate() + h);
+    const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    return `${months[d.getUTCMonth()]} ${d.getUTCDate()}`;
+  };
+
   const points: ProjectionPoint[] = [];
   for (let h = 1; h <= horizon; h++) {
     const i = n - 1 + h;
     const mid = fit(i);
-    // Widen with sqrt(h): uncertainty compounds, but not linearly.
-    const band = residSd * 1.96 * Math.sqrt(h);
+    // The band on a SINGLE future period is the residual spread, mildly inflated
+    // for extrapolating beyond the fitted range — sqrt(1 + h/n), the textbook
+    // prediction-interval term, which reaches only sqrt(2) at h = n.
+    //
+    // It is NOT sqrt(h). Growing each individual day's interval with sqrt(h)
+    // says day 30's one-day estimate is five times less certain than day 1's,
+    // which is false for a model with stationary residuals — and on live data it
+    // drew a band spanning nearly the whole chart. sqrt(h) growth belongs to the
+    // CUMULATIVE total, and that is exactly where the quadrature sum below puts
+    // it: summing n constant variances gives a total band proportional to sqrt(n).
+    const band = residSd * 1.96 * Math.sqrt(1 + h / n);
     points.push({
-      label: `+${h}`,
+      label: futureLabel(h),
       low: Math.max(0, mid - band),
       mid: Math.max(0, mid),
       high: Math.max(0, mid + band),

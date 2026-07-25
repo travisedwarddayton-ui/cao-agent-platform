@@ -53,6 +53,9 @@ import { randomUUID } from 'crypto';
 import QRCode from 'qrcode';
 import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
 import { runAgentGraphWithChart } from '../agents/agent-graph.js';
+import { runBusinessGraph } from '../agents/business-graph.js';
+import { renderProjectionPng } from '../agents/chart-render.js';
+import { formatDateLabel } from '../agents/chart-spec.js';
 import { ALL_AGENTS } from '../agents/index.js';
 import { AGENT_TOOLS } from '../agents/tools.js';
 import { LOCAL_MODEL } from '../agents/local-llm.js';
@@ -500,6 +503,42 @@ async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLi
   await run;
 }
 
+/**
+ * Draw the forecast rather than describing it: actuals solid, projection dashed,
+ * range shaded. Returns null when there is nothing to draw (projection refused,
+ * or too little measured history) — the prose still carries the answer.
+ */
+/** Compact money/count for a chart subtitle: 1680332 -> "$1.68M". */
+function fmtCompact(v: number, format: 'currency' | 'count'): string {
+  const sign = format === 'currency' ? '$' : '';
+  const a = Math.abs(v);
+  if (a >= 1_000_000) return `${sign}${(v / 1_000_000).toFixed(2)}M`;
+  if (a >= 1_000) return `${sign}${Math.round(v / 1_000)}k`;
+  return `${sign}${Math.round(v)}`;
+}
+
+async function projectionChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>): Promise<Buffer | null> {
+  const p = biz.projection;
+  const s = biz.series;
+  if (!p?.ok || !s || s.values.length < 2) return null;
+  const money = biz.hypothesis?.metric === 'orders' ? 'count' : 'currency';
+  return renderProjectionPng({
+    title: `${biz.hypothesis?.metric ?? 'revenue'} — next ${p.horizon} days`,
+    // The total, not the final day: the question was about the period, and the
+    // last projected day can easily be a seasonal trough.
+    subtitle: `${s.values.length}d measured · ${p.horizon}d total ${fmtCompact(p.totalMid, money)} ±${(100 * ((p.totalHigh - p.totalLow) / 2) / (p.totalMid || 1)).toFixed(1)}% · ${p.confidence} confidence`,
+    actualLabels: s.labels.map(formatDateLabel),   // 20260628 -> Jun 28
+    actualValues: s.values,
+    projLabels: p.points.map(pt => pt.label),
+    projLow: p.points.map(pt => pt.low),
+    projMid: p.points.map(pt => pt.mid),
+    projHigh: p.points.map(pt => pt.high),
+    valueFormat: money as 'currency' | 'count',
+    method: p.method.replace(/_/g, ' '),
+    confidence: p.confidence,
+  });
+}
+
 async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): Promise<void> {
   try { await link.sock?.readMessages([msg.key]); } catch { /* cosmetic */ }
 
@@ -529,6 +568,22 @@ async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): 
   let answer: string;
   let chart: { png: Buffer; title: string } | null = null;
   try {
+    // Prescriptive questions ("will we hit", "what should I do") take the
+    // business graph: Build/Measure/Learn/Project. Classification is a keyword
+    // decision costing ~15ms with no tool or model call, so trying it first is
+    // free for the descriptive questions that make up most traffic.
+    const biz = await runBusinessGraph(
+      { ...agentConfig, model: CHANNEL_MODEL }, text, link.owner.userId, link.owner.name,
+    );
+    if (biz.intent === 'prescriptive' && biz.answer) {
+      const png = await projectionChart(biz);
+      remember(link, 'user', text);
+      remember(link, 'assistant', biz.answer);
+      if (png) await sayWithChart(link, jid, biz.answer, { png, title: 'projection' });
+      else await say(link, jid, biz.answer);
+      try { await link.sock?.sendPresenceUpdate('paused', jid); } catch { /* cosmetic */ }
+      return;
+    }
     // Runs as the real CAO user: the per-user tools (email, inbox, conversation
     // memory) resolve to this person's own accounts. The model override is what
     // sends this channel to the local endpoint — the agent keeps its own tools,

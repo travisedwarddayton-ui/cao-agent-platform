@@ -103,15 +103,14 @@ describe('parseBusinessDate', () => {
 
 describe('weekdaySeasonality', () => {
   it('indexes each weekday against the overall mean', () => {
-    // 20260713 is a Monday. Four weeks, Saturdays deliberately double.
+    // Built from a real Date so the series never rolls past a month end.
     const dates: number[] = [];
     const values: number[] = [];
-    for (let w = 0; w < 4; w++) {
-      for (let d = 0; d < 7; d++) {
-        const day = 13 + w * 7 + d;
-        dates.push(20260700 + day);
-        values.push(d === 5 ? 2000 : 1000);   // index 5 from Monday = Saturday
-      }
+    const cursor = new Date(Date.UTC(2026, 6, 6));   // Monday
+    for (let i = 0; i < 28; i++) {
+      dates.push(Number(cursor.toISOString().slice(0, 10).replace(/-/g, '')));
+      values.push(cursor.getUTCDay() === 6 ? 2000 : 1000);
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
     const profile = weekdaySeasonality(dates, values);
     expect(profile[0].weekday).toBe('Sat');
@@ -196,13 +195,26 @@ describe('project — output contract', () => {
     expect(p.totalMid).toBeCloseTo(midSum, 6);
   });
 
-  it('widens the band as the horizon extends', () => {
+  it('widens each period GENTLY, not with sqrt(h)', () => {
+    // A single future period's interval is the residual spread, inflated only by
+    // sqrt(1 + h/n). Growing it with sqrt(h) claimed day 30 was 5x less certain
+    // than day 1 and drew a band spanning the whole chart on live data.
     const { labels, values, dates } = mk(20, i => 1000 + i * 5 + (i % 4) * 60);
     const p = project(labels, values, dates, 10);
     if (!p.ok) throw new Error('expected a projection');
     const first = p.points[0].high - p.points[0].low;
     const last = p.points[9].high - p.points[9].low;
-    expect(last).toBeGreaterThan(first);
+    expect(last).toBeGreaterThan(first);              // still widens
+    expect(last).toBeLessThan(first * 1.5);           // but gently — sqrt(h) would be ~3.2x
+  });
+
+  it('keeps a far-horizon single-period band within reach of the near one', () => {
+    const { labels, values, dates } = mk(28, i => 57000 + (i % 7) * 9000);
+    const p = project(labels, values, dates, 30);
+    if (!p.ok) throw new Error('expected a projection');
+    const near = p.points[0].high - p.points[0].low;
+    const far = p.points[29].high - p.points[29].low;
+    expect(far / near).toBeLessThan(1.6);             // sqrt(1+30/28) ~ 1.44
   });
 
   it('never projects a negative value for a non-negative metric', () => {
@@ -210,6 +222,33 @@ describe('project — output contract', () => {
     const p = project(labels, values, dates, 20);
     if (!p.ok) throw new Error('expected a projection');
     expect(p.points.every(pt => pt.low >= 0 && pt.mid >= 0)).toBe(true);
+  });
+
+  it('a weekday-seasonal projection VARIES by weekday instead of going flat', () => {
+    // Four weeks from Monday 2026-07-06, Saturdays at double. Dates are built
+    // from a real Date so the series cannot roll past the end of a month —
+    // 20260733 is not a date, and parseBusinessDate rightly rejects it.
+    const dates: number[] = [], values: number[] = [], labels: string[] = [];
+    const cursor = new Date(Date.UTC(2026, 6, 6));
+    for (let i = 0; i < 28; i++) {
+      const ymd = Number(cursor.toISOString().slice(0, 10).replace(/-/g, ''));
+      dates.push(ymd); labels.push(String(ymd));
+      values.push(cursor.getUTCDay() === 6 ? 20000 : 10000);   // Saturday
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    const p = project(labels, values, dates, 14);
+    if (!p.ok) throw new Error('expected a projection');
+    expect(p.method).toBe('weekday_seasonal');
+    const mids = p.points.map(pt => pt.mid);
+    const spread = Math.max(...mids) / Math.min(...mids);
+    expect(spread).toBeGreaterThan(1.3);   // the weekly shape survives into the forecast
+  });
+
+  it('labels projected periods with real dates, not +1/+2', () => {
+    const { labels, values, dates } = mk(20, i => 1000 + i);
+    const p = project(labels, values, dates, 3);
+    if (!p.ok) throw new Error('expected a projection');
+    expect(p.points[0].label).toMatch(/^[A-Z][a-z]{2} \d{1,2}$/);
   });
 
   it('always states its assumptions', () => {
