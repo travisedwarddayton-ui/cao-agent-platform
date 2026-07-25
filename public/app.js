@@ -4233,10 +4233,33 @@ function renderWininRow(d) {
 
     const nameCell =
         !wallet.customer
-            ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
+            ? (() => {
+                // Identity is REPOINTED to the lakehouse (single source of truth):
+                // d.iwcsKnown comes from iwcs_ledger / reconciled deposits / deposit
+                // history. Only render the alarming "not in IWCS" for a customer the
+                // lakehouse ALSO doesn't know — never for a merely-deferred verify.
+                const k = d.iwcsKnown || {};
+                const deferred = matchOverall === 'unverified';
+                const idLine = `<div style="font-size:0.7rem;color:var(--text-muted);font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>`;
+                if (k.known_in_iwcs) {
+                    const tag = k.confidence === 'confirmed'
+                        ? `✓ in IWCS · ${k.ledger_rows} ledger txns`
+                        : `✓ in IWCS · ${k.total_deposits} prior deposits`;
+                    return `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
+               <div style="font-size:0.7rem;color:#00b894;margin-top:2px" title="lakehouse: ${k.source}">${tag} <span style="opacity:0.55">(lakehouse)</span></div>
+               ${deferred ? '<div style="font-size:0.66rem;color:#f0a500;margin-top:1px">⏳ live verify pending</div>' : ''}
+               ${idLine}${balLineFor}`;
+                }
+                if (k.confidence === 'new' || deferred) {
+                    const label = k.confidence === 'new' ? 'new customer — awaiting verify' : 'awaiting IWCS verify';
+                    return `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
+               <div style="font-size:0.7rem;color:#f0a500;margin-top:2px">⏳ ${label}</div>
+               ${idLine}${balLineFor}`;
+                }
+                return `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#ff6b6b;margin-top:2px">⚠ phone not in IWCS</div>
-               <div style="font-size:0.7rem;color:var(--text-muted);font-family:ui-monospace,monospace;margin-top:2px">${escapeHtml(email.phone)}</div>
-               ${balLineFor}`
+               ${idLine}${balLineFor}`;
+              })()
         : matchOverall === 'match'
             ? `<div style="font-weight:600">${escapeHtml(email.customerName)}</div>
                <div style="font-size:0.7rem;color:#00b894;margin-top:2px">✓ matches IWCS${

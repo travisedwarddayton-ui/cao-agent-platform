@@ -182,6 +182,45 @@ def ledger_view(limit: int = 500) -> dict:
                         "customers": customers, "last_scrape_at": last}, "rows": rows}
 
 
+def known_index() -> dict:
+    """Lakehouse-grounded 'is this phone a known IWCS customer' index — the SINGLE
+    source of truth the deposit flow should consult instead of the (down) Citrix
+    worker + the stale 71-row Mongo mirror. Keyed by digits-only phone.
+
+    confidence: confirmed (in iwcs_ledger OR has a reconciled deposit — proven in
+    IWCS) | likely (repeat depositor, >=2 prior deposits) | new (first deposit) |
+    unknown (no history). known_in_iwcs = confirmed or likely.
+    """
+    db = lancedb.connect(LAKE)
+    E = db.open_table("sportsbook_emails").to_pandas()
+    L = db.open_table("iwcs_ledger").to_pandas()
+    lph = L.customer_phone.astype(str).str.replace(r"\D", "", regex=True)
+    ledger_ct = lph.value_counts().to_dict()
+    ok = E[E.parse_ok == True].copy()
+    ok["ph"] = ok.phone.astype(str).str.replace(r"\D", "", regex=True)
+    ok = ok[ok.ph.str.len() >= 10]
+    g = ok.groupby("ph").agg(name=("customer_name", "first"),
+                             total=("message_id", "count"),
+                             reconciled=("reconciled", "sum"))
+    idx = {}
+    for ph, r in g.iterrows():
+        lr = int(ledger_ct.get(ph, 0))
+        rec = int(r["reconciled"] or 0)
+        total = int(r["total"])
+        if lr > 0 or rec > 0:
+            conf, known, src = "confirmed", True, ("iwcs_ledger" if lr > 0 else "reconciled_deposit")
+        elif total >= 2:
+            conf, known, src = "likely", True, "repeat_depositor"
+        elif total == 1:
+            conf, known, src = "new", False, "first_deposit"
+        else:
+            conf, known, src = "unknown", False, "none"
+        idx[ph] = {"phone": ph, "known_in_iwcs": known, "confidence": conf, "source": src,
+                   "name": (None if not isinstance(r["name"], str) else r["name"]),
+                   "ledger_rows": lr, "reconciled_deposits": rec, "total_deposits": total}
+    return idx
+
+
 def player_detail(phone: str) -> dict:
     """Per-player CEO drill-down: every deposit (Gmail) + every wallet transaction
     (IWCS), plus a P&L summary. Powers the click-to-expand on the biggest-losers

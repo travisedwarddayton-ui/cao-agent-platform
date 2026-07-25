@@ -29,6 +29,17 @@ SNAPSHOT_S = int(os.environ.get("SPORTSBOOK_SNAPSHOT_S", "1800"))
 _lock = threading.Lock()
 _cache = {"at": 0.0, "payload": None}
 _last_snapshot = {"at": 0.0}
+_known = {"at": 0.0, "idx": None}
+
+
+def _known_index():
+    import re
+    with _lock:
+        now = time.time()
+        if _known["idx"] is None or (now - _known["at"]) >= CACHE_S:
+            _known["idx"] = analytics.known_index()
+            _known["at"] = now
+        return _known["idx"]
 
 
 def _get_metrics() -> dict:
@@ -92,6 +103,20 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 sys.stderr.write(traceback.format_exc())
                 self._json(500, {"error": str(e), "rows": [], "summary": None})
+            return
+        if path == "/known":
+            if not self._authed():
+                return
+            import re as _re
+            ph = _re.sub(r"\D", "", (qs.get("phone", [""])[0]))
+            try:
+                idx = _known_index()
+                self._json(200, idx.get(ph, {"phone": ph, "known_in_iwcs": False,
+                    "confidence": "unknown", "source": "none", "name": None,
+                    "ledger_rows": 0, "reconciled_deposits": 0, "total_deposits": 0}))
+            except Exception as e:
+                sys.stderr.write(traceback.format_exc())
+                self._json(500, {"error": str(e)})
             return
         if path == "/player":
             if not self._authed():

@@ -1895,7 +1895,22 @@ app.get('/api/winin/deposits', async (req, res) => {
       status: statuses && statuses.length > 0 ? statuses : undefined,
       limit, phone, minAmount, sinceDate, untilDate,
     });
-    res.json({ deposits: rows, count: rows.length });
+    // Repoint identity to the LAKEHOUSE (single source of truth). Enrich each
+    // proposal with whether the customer is a known IWCS customer per the
+    // lakehouse (iwcs_ledger / reconciled deposit / deposit history), so the UI
+    // reflects lakehouse truth instead of the down-Citrix-worker "phone not in
+    // IWCS" false negative. Best-effort — never fails the list.
+    const enriched = await Promise.all(rows.map(async (r: any) => {
+      const ph = String(r?.extracted?.phone ?? '').replace(/\D/g, '');
+      if (ph) {
+        try {
+          const kr = await sportsbookAnalyticsFetch(`/known?phone=${encodeURIComponent(ph)}`);
+          if (kr.ok) r.iwcsKnown = await kr.json();
+        } catch { /* enrichment is best-effort */ }
+      }
+      return r;
+    }));
+    res.json({ deposits: enriched, count: enriched.length });
   } catch (err: any) {
     console.error('[/api/winin/deposits GET] Error:', err.message);
     res.status(500).json({ error: err.message });
