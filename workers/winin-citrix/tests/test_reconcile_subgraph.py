@@ -122,6 +122,22 @@ def test_fail_closed_on_reader_error():
     assert "session dead" in out["error"]
 
 
+def test_compiled_langgraph_runs_end_to_end():
+    """Task 8: the actual compiled LangGraph (not the node chain) reconciles a
+    deposit end-to-end. Skips if langgraph isn't installed in this env."""
+    import pytest
+    pytest.importorskip("langgraph")
+    from winin_worker.reconcile_subgraph import build_reconcile_graph
+    g = build_reconcile_graph()
+    r = FakeReader([{"row_key": "A:1", "credit_cents": 2000, "description": "ath 5:26pm"}])
+    st, es = FakeStore(), FakeEmail()
+    out = g.invoke({"message_id": "m1", "phone": "7871111111", "amount_cents": 2000,
+                    "ath_clock": None, "reader": r, "store": st, "email_store": es})
+    assert out["outcome"] == "reconciled"
+    assert es.flipped == [("m1", "A:1")]
+    assert (("A:1",), "finished") in st.calls
+
+
 def test_email_flip_failure_is_surfaced_not_swallowed():
     # ledger row finished but the email flip fails -> must NOT claim a clean reconcile
     class BoomEmail(FakeEmail):
