@@ -1,6 +1,10 @@
 services:
   neo4j:
     image: neo4j:5
+    # Survive host reboots — Docker restart policies are honored on boot,
+    # independent of compose depends_on ordering. Without this the DB stays
+    # down after a reboot while `agents` comes up, wedging the app.
+    restart: unless-stopped
     ports:
       - "7475:7474"
       - "7688:7687"
@@ -23,6 +27,9 @@ services:
 
   mongodb:
     image: mongo:7.0
+    # Survive host reboots (see neo4j above). getDb() reconnects once Mongo is
+    # back, so ordering vs `agents` doesn't matter — but Mongo MUST come back.
+    restart: unless-stopped
     ports:
       - "27018:27017"
     volumes:

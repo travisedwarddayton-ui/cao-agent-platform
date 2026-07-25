@@ -1,0 +1,8 @@
+[Unit]
+Description=Heal Cloudflare tunnels stuck in zombie-connection state after boot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cf-tunnel-watchdog.sh

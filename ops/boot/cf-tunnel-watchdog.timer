@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic Cloudflare tunnel health check + heal
+
+[Timer]
+# First check ~90s after boot (catches the boot-race zombie state), then every 2 min.
+OnBootSec=90s
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=cf-tunnel-watchdog.service
+
+[Install]
+WantedBy=timers.target
