@@ -383,3 +383,42 @@ describe('Neo4j integers never reach the prompt as {low, high}', () => {
     });
   });
 });
+
+describe('Spanish questions route like English ones', () => {
+  // Voice notes made this necessary. A Spanish note asking "¿cuál sucursal está
+  // por debajo de la mediana?" matched no bottom-word, so the chart folded away
+  // the smallest locations and the answer named the wrong one. This group is
+  // Miami-based; an English-only vocabulary silently degrades every Spanish
+  // question to a top-N chart.
+  it('recognises Spanish ways of asking for the bottom', () => {
+    for (const q of [
+      '¿cuál sucursal está por debajo de la mediana?',
+      'cual tienda es la peor',
+      'cuales son las tiendas con menor venta',
+      'que sucursal esta mas baja',
+      'tiendas rezagadas',
+    ]) {
+      expect(wantsBottom(q), q).toBe(true);
+    }
+  });
+
+  it('does not fire on a Spanish TOP question', () => {
+    expect(wantsBottom('cuales son las mejores tiendas')).toBe(false);
+    expect(wantsBottom('ventas de ayer por tienda')).toBe(false);
+  });
+
+  it('reads Spanish metric names', () => {
+    expect(measureHint('cual es el ticket promedio')).toBe('avgCheck');
+    expect(measureHint('cuantos clientes tuvimos')).toBe('guestCount');
+    expect(measureHint('cuanto pagamos de nomina')).toBe('laborPct');
+  });
+
+  it('actually flips the chart for a Spanish worst-question', () => {
+    const s = buildChartSpec(
+      [{ name: 'get_location_ranking', result: ranking(17) }],
+      '¿cuál sucursal está por debajo de la mediana?')!;
+    expect(s.foldedEnd).toBe('top');
+    expect(chartExtremes(s)!.lowestIsReliable).toBe(true);
+    expect(s.labels[0]).toBe('Loc17');
+  });
+});

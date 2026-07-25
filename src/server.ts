@@ -21,6 +21,7 @@ import {
   connect as waConnect,
   unlink as waUnlink,
   getStatus as waGetStatus,
+  voiceHealth as waVoiceHealth,
 } from './channels/whatsapp-device.js';
 import { AGENT_TOOLS } from './agents/tools.js';
 import { handleEmailQuery } from './email/agent.js';
@@ -4592,8 +4593,12 @@ app.delete('/api/me/extension-token', requireSessionUser, async (req, res) => {
 // pair, or destroy their own WhatsApp session. The session user is the identity;
 // there is no userId parameter to tamper with.
 
-app.get('/api/whatsapp/status', (req, res) => {
-  res.json(waGetStatus(req.session.user!.userId));
+app.get('/api/whatsapp/status', async (req, res) => {
+  const status = waGetStatus(req.session.user!.userId);
+  // Voice depends on a host sidecar that can be down independently of the
+  // WhatsApp link, so the UI should be able to say "linked, but voice notes are
+  // not available right now" rather than discovering it when a note fails.
+  res.json({ ...status, voice: await waVoiceHealth() });
 });
 
 /** Open the socket and start emitting a pairing QR (or resume an existing link). */

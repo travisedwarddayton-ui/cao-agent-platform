@@ -1,0 +1,54 @@
+[Unit]
+Description=CAO voice-note transcriber (faster-whisper, CPU only)
+Documentation=file:///mnt/projects/dev/cao-agent-platform/workers/whisper-transcribe/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=deathstar
+Group=deathstar
+WorkingDirectory=/mnt/projects/dev/cao-agent-platform/workers/whisper-transcribe
+
+# Models live on the project drive, not in the home directory.
+Environment=HF_HOME=/mnt/projects/cache/huggingface
+# Multilingual, NOT small.en: this group operates in Miami and its voice notes
+# are as likely to be Spanish as English. The English-only model mistranscribes
+# Spanish silently rather than failing, which is the worse outcome.
+Environment=WHISPER_MODEL=small
+Environment=WHISPER_CPU_THREADS=8
+Environment=WHISPER_SIDECAR_HOST=0.0.0.0
+Environment=WHISPER_SIDECAR_PORT=8102
+# Shared secret with the agents container. Kept in a root-readable drop-in
+# rather than here, so this unit is safe to commit:
+#   /etc/systemd/system/whisper-transcribe.service.d/token.conf
+#     [Service]
+#     Environment=WHISPER_SIDECAR_TOKEN=<value matching .env>
+
+ExecStart=/mnt/projects/dev/whisper-env/bin/python server.py
+
+Restart=always
+RestartSec=5
+
+# The GPU is deliberately out of reach. Qwen is resident on the 4090 and this
+# service must never contend for it, so CUDA is hidden from the process
+# entirely: even a future code change cannot accidentally move inference onto
+# the card.
+Environment=CUDA_VISIBLE_DEVICES=""
+
+# Hardening. It reads model files and listens on loopback; it needs nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/mnt/projects/cache/huggingface
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target

@@ -49,8 +49,22 @@ const PERCENT_KEYS = new Set(['laborPct']);
  */
 const RATIO_KEYS = new Set(['avgCheck', 'laborPct']);
 
-/** Questions that ask for the BOTTOM of a ranking rather than the top. */
-const BOTTOM_WORDS = /\bworst\b|\bbottom\b|\bweakest\b|\blowest\b|\bleast\b|underperform|struggling|\bslowest\b|falling behind|\blagging\b/i;
+/**
+ * Questions that ask for the BOTTOM of a ranking rather than the top.
+ *
+ * Spanish is here because voice notes made it necessary. Asked "¿cuál sucursal
+ * está por debajo de la mediana?" this matched nothing, so the chart folded away
+ * the smallest locations and the answer named the wrong one. The operator group
+ * is Miami-based and speaks Spanish; an English-only vocabulary silently
+ * degrades every Spanish question to a top-N chart.
+ */
+const BOTTOM_WORDS = new RegExp([
+  '\\bworst\\b', '\\bbottom\\b', '\\bweakest\\b', '\\blowest\\b', '\\bleast\\b',
+  'underperform', 'struggling', '\\bslowest\\b', 'falling behind', '\\blagging\\b',
+  // Spanish
+  '\\bpeor(es)?\\b', 'por debajo', '\\bmenor(es)?\\b', 'más baj[ao]', 'mas baj[ao]',
+  '\\bmenos\\b', 'rezagad', 'flojo',
+].join('|'), 'i');
 
 /**
  * Which END of the ranking the question is about.
@@ -86,11 +100,11 @@ const MEASURE_LABELS: Record<string, string> = {
  */
 export function measureHint(question: string): string | null {
   const q = question.toLowerCase();
-  if (/average check|avg check|average ticket|avg ticket|ticket size|per guest|per head|per customer|spend per/.test(q)) return 'avgCheck';
-  if (/labou?r ?%|labou?r percent|labou?r cost/.test(q)) return 'laborPct';
-  if (/\bguests?\b|\bcustomers?\b|\bcovers\b|\btraffic\b|footfall|how many people/.test(q)) return 'guestCount';
-  if (/\btips?\b|gratuit/.test(q)) return 'totalTips';
-  if (/\bunits?\b|\bquantity\b|\bqty\b/.test(q)) return 'totalQty';
+  if (/average check|avg check|average ticket|avg ticket|ticket size|per guest|per head|per customer|spend per|ticket promedio|cuenta promedio|gasto por/.test(q)) return 'avgCheck';
+  if (/labou?r ?%|labou?r percent|labou?r cost|costo de mano de obra|n[oó]mina/.test(q)) return 'laborPct';
+  if (/\bguests?\b|\bcustomers?\b|\bcovers\b|\btraffic\b|footfall|how many people|\bclientes?\b|\bcomensales\b/.test(q)) return 'guestCount';
+  if (/\btips?\b|gratuit|\bpropinas?\b/.test(q)) return 'totalTips';
+  if (/\bunits?\b|\bquantity\b|\bqty\b|\bunidades\b|\bcantidad\b/.test(q)) return 'totalQty';
   return null;
 }
 

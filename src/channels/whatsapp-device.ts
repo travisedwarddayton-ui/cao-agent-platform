@@ -59,6 +59,13 @@ import { formatDateLabel } from '../agents/chart-spec.js';
 import { ALL_AGENTS } from '../agents/index.js';
 import { AGENT_TOOLS } from '../agents/tools.js';
 import { LOCAL_MODEL } from '../agents/local-llm.js';
+import {
+  extractAudio, withinCaps, transcribeAudio, voiceEcho, isUsableTranscript,
+  VOICE_ENABLED, type AudioRef,
+} from './voice.js';
+
+/** Re-exported so the server can report transcriber health beside link status. */
+export { voiceHealth } from './voice.js';
 
 // ─── config ───────────────────────────────────────────────────────────────────
 
@@ -141,6 +148,12 @@ interface Link {
   convId: string;
   /** Whether ensureConversation has run for convId. */
   convPersisted: boolean;
+  /**
+   * "🎙️ …" line waiting to be attached to the next outbound message, set while
+   * a voice note is being answered. Cleared once shown, so it appears exactly
+   * once no matter which branch of dispatch produces the reply.
+   */
+  pendingEcho: string | null;
   queue: Promise<void>;
 }
 
@@ -257,6 +270,8 @@ export function parseCommand(
   switch (cmd.toLowerCase()) {
     case 'help':
       return { reply: [
+        'Send a voice note and I will transcribe it and answer — English or Spanish.',
+        '',
         'Commands:',
         '/agent — show the agent you are talking to',
         '/agent <name> — switch agent',
@@ -311,6 +326,8 @@ export interface Screen {
 
 export function screenMessage(m: {
   remoteJid: string; fromMe: boolean; id?: string | null; ts: number; hasText: boolean;
+  /** A voice note is a question too. Absent is treated as false for old callers. */
+  hasAudio?: boolean;
   ownPhone: string; ownLid?: string;
   seen: (id: string) => boolean; sent: (id: string) => boolean;
   onlineSince: number; now: number;
@@ -321,9 +338,11 @@ export function screenMessage(m: {
   if (!m.id) return { act: false, recordId: false, reason: 'no message id' };
   if (m.sent(m.id)) return { act: false, recordId: false, reason: 'our own reply echoing back' };
   if (m.seen(m.id)) return { act: false, recordId: false, reason: 'already handled' };
-  // Before the id is claimed: a placeholder upsert carries no text and must not
-  // consume the dedupe slot that the real message will arrive under.
-  if (!m.hasText) return { act: false, recordId: false, reason: 'no text payload yet' };
+  // Before the id is claimed: a placeholder upsert carries no payload and must
+  // not consume the dedupe slot that the real message will arrive under. Audio
+  // counts as a payload — a voice note never has text, and gating on text alone
+  // silently dropped every one of them.
+  if (!m.hasText && !m.hasAudio) return { act: false, recordId: false, reason: 'no text or audio payload yet' };
   const verdict = shouldAnswer(m.ts, m.onlineSince, m.now);
   if (!verdict.ok) return { act: false, recordId: true, reason: verdict.reason };
   return { act: true, recordId: true, reason: 'ok' };
@@ -373,6 +392,7 @@ function getOrCreateLink(owner: LinkOwner): Link {
     history: [],
     convId: randomUUID(),
     convPersisted: false,
+    pendingEcho: null,
     queue: Promise.resolve(),
   };
   links.set(owner.userId, link);
@@ -457,8 +477,25 @@ export function shouldAnswer(
  * id tracking would fail, and something has to stop the loop regardless.
  */
 /** Send a rendered chart as a real image in the chat, captioned. */
+/**
+ * Attach the "here is what I heard" line to the first thing we send back, then
+ * clear it so it appears exactly once.
+ *
+ * This lives at the SEND boundary rather than at either exit of dispatch()
+ * because dispatch has several: the business branch, the descriptive branch, the
+ * error path and the slash-command path. Doing it here means a voice note always
+ * shows its transcript, including when it produced an error or ran /help.
+ */
+function takeEcho(link: Link, text: string): string {
+  if (!link.pendingEcho) return text;
+  const echoed = `${link.pendingEcho}\n\n${text}`.trim();
+  link.pendingEcho = null;
+  return echoed;
+}
+
 async function sayWithChart(link: Link, jid: string, text: string, chart: { png: Buffer; title: string }): Promise<void> {
   const CAPTION_MAX = 900;                    // WhatsApp caps captions near 1024
+  text = takeEcho(link, text);
   const caption = text.length <= CAPTION_MAX ? text : `${text.slice(0, CAPTION_MAX).trimEnd()}…`;
   try {
     const sent = await link.sock?.sendMessage(jid, { image: chart.png, caption });
@@ -479,7 +516,7 @@ async function sayWithChart(link: Link, jid: string, text: string, chart: { png:
 }
 
 async function say(link: Link, jid: string, text: string): Promise<void> {
-  for (const chunk of chunkReply(text)) {
+  for (const chunk of chunkReply(takeEcho(link, text))) {
     if (!chunk.trim()) continue;              // WhatsApp rejects an empty body
     if (overReplyBudget(link.replyWindow, Date.now())) {
       console.error(`[whatsapp] reply budget exhausted for ${link.owner.email} — suppressing output (possible loop); channel will settle within a minute`);
@@ -509,6 +546,7 @@ async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLi
   const jid = msg.key.remoteJid || '';
   const id = msg.key.id;
   const text = extractText(msg);
+  const audio = VOICE_ENABLED ? extractAudio(msg) : null;
 
   const screen = screenMessage({
     remoteJid: jid,
@@ -516,6 +554,7 @@ async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLi
     id,
     ts: Number(msg.messageTimestamp || 0),
     hasText: !!text,
+    hasAudio: !!audio,
     ownPhone, ownLid,
     seen: (x) => link.seenIds.has(x),
     sent: (x) => link.sentIds.has(x),
@@ -541,12 +580,70 @@ async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLi
   }
 
   // Serialise per chat so a fast follow-up cannot interleave two agent runs
-  // against the same rolling history.
+  // against the same rolling history. Transcription happens INSIDE the queue for
+  // the same reason: two voice notes arriving together would otherwise both
+  // transcribe and then race each other into the graph.
   const run = link.queue
-    .then(() => dispatch(link, msg, jid, text!))
+    .then(async () => {
+      if (text) return dispatch(link, msg, jid, text);
+      if (audio) return dispatchVoice(link, msg, jid, audio);
+    })
     .catch(err => console.error(`[whatsapp] handler failed for ${link.owner.email}: ${err.message}`));
   link.queue = run;
   await run;
+}
+
+/**
+ * Turn a voice note into a question, then answer it exactly as if it had been
+ * typed. Everything downstream — slash commands, routing, the grounding gate,
+ * charts — is the text path, unchanged.
+ */
+async function dispatchVoice(link: Link, msg: WAMessage, jid: string, ref: AudioRef): Promise<void> {
+  const cap = withinCaps(ref);
+  if (!cap.ok) {
+    await say(link, jid, cap.reason);
+    return;
+  }
+
+  // Read receipt and the typing indicator are the only acknowledgement the user
+  // gets while this runs, so send them before the download rather than after.
+  try { await link.sock?.readMessages([msg.key]); } catch { /* cosmetic */ }
+  try { await link.sock?.sendPresenceUpdate('composing', jid); } catch { /* cosmetic */ }
+
+  let transcript: Awaited<ReturnType<typeof transcribeAudio>>;
+  try {
+    const baileys = await import('@whiskeysockets/baileys');
+    const audio = await baileys.downloadMediaMessage(
+      msg, 'buffer', {},
+      // reuploadRequest lets Baileys ask WhatsApp to re-serve media whose
+      // original upload has expired, which happens on anything not fetched
+      // promptly. Without it an older note fails to download outright.
+      { logger, reuploadRequest: link.sock!.updateMediaMessage },
+    ) as Buffer;
+
+    console.log(`[whatsapp] ${link.owner.email} sent a ${ref.isVoiceNote ? 'voice note' : 'audio file'} (${ref.seconds || '?'}s, ${audio.length} bytes) — transcribing`);
+    transcript = await transcribeAudio(audio, ref.mime);
+  } catch (err: any) {
+    console.error(`[whatsapp] voice failed for ${link.owner.email}: ${err.message}`);
+    await say(link, jid, `I could not transcribe that: ${err.message}. Type the question and I will answer it.`);
+    return;
+  }
+
+  if (!isUsableTranscript(transcript)) {
+    await say(link, jid, 'I could not make out any speech in that note. Try again somewhere quieter, or type the question.');
+    return;
+  }
+
+  console.log(`[whatsapp] transcribed ${transcript.durationSec}s in ${transcript.elapsedSec}s (${transcript.language} ${transcript.languageProbability}): ${transcript.text.slice(0, 120)}`);
+  // The transcript is stashed so dispatch can prepend it to whatever it answers.
+  // Showing what we heard is not optional: a misheard question answered
+  // confidently is the failure mode this feature has to make visible.
+  link.pendingEcho = voiceEcho(transcript);
+  try {
+    await dispatch(link, msg, jid, transcript.text);
+  } finally {
+    link.pendingEcho = null;
+  }
 }
 
 /** Compact money/count for a chart subtitle: 1680332 -> "$1.68M". */
