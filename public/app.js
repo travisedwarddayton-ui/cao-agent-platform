@@ -1776,7 +1776,10 @@ function showReauthPrompt(accounts) {
 
     const names = accounts.map(a => a.label || a.accountId).join(', ');
     const links = accounts.map(a => {
-        const url = a.provider === 'outlook' ? '/auth/microsoft' : '/auth/login';
+        // Gmail must reconnect through the FULL-scope connect flow (/auth/setup →
+        // getAuthUrl with gmail.readonly/modify/send), NOT /auth/login (email+profile
+        // only) — the login token can't call Gmail and would just re-trigger this banner.
+        const url = a.provider === 'outlook' ? '/auth/microsoft' : '/auth/setup';
         const label = a.provider === 'outlook' ? 'Reconnect Outlook' : 'Reconnect Gmail';
         return `<a href="${url}" class="reauth-link">${label} (${a.label || a.accountId})</a>`;
     }).join('');

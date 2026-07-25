@@ -43,6 +43,17 @@ function buildClient() {
   return { clientId, clientSecret, redirectUri };
 }
 
+/**
+ * True only when Microsoft/Outlook OAuth is actually configured (client id +
+ * secret present). Callers that merely OFFER an "Add Outlook" affordance must
+ * gate on this — otherwise getMicrosoftAuthUrl() throws on a Google-only tenant
+ * and 500s the whole page/endpoint (e.g. /auth/setup, /api/email/accounts).
+ * getMicrosoftAuthUrl itself still throws when unconfigured (fail-closed on use).
+ */
+export function microsoftOAuthConfigured(): boolean {
+  return Boolean(process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET);
+}
+
 /** Generate the Microsoft consent URL for adding an account. State encodes userId for the callback. */
 export function getMicrosoftAuthUrl(userId: string): string {
   const { clientId } = buildClient();

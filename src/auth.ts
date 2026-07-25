@@ -1,49 +1,20 @@
-// Google + Microsoft OAuth login flows
-// On login: registers user in MongoDB, creates Neo4j node, saves email token.
+// Google + Microsoft OAuth login flows.
+// Google login is modeled as a LangGraph — see ./auth/login-graph.ts:
+//   exchange_code → fetch_identity → classify_grant → register_identity
+//                → (persist_gmail_token | skip_gmail_persist) → finalize
+// One-step design: login requests the full Gmail scopes and connects the inbox,
+// and the persist/skip branch makes the old "login clobbers the Gmail token" bug
+// structurally impossible. Microsoft login remains inline below (its scopes
+// already include Mail.*), and still persists its token directly.
 
-import { google } from 'googleapis';
-import { OAuth2Client } from 'google-auth-library';
 import { emailToAccountId } from './email/accounts.js';
-import { saveToken } from './email/oauth.js';
-import type { StoredToken } from './email/oauth.js';
-import {
-  getMicrosoftAuthUrl,
-  saveOutlookToken,
-} from './email/outlook-oauth.js';
+import { saveOutlookToken } from './email/outlook-oauth.js';
 import { write } from './graph/driver.js';
 import { EMAIL_QUERIES } from './graph/schemas/email.js';
 import { upsertUser, upsertEmailAccount } from './db/mongo.js';
+import { buildLoginClient, LOGIN_SCOPES, runLoginCallbackGraph, type UserSession } from './auth/login-graph.js';
 
-// LOGIN uses only NON-SENSITIVE scopes (email + profile) so sign-in needs no
-// Google app-verification and never trips the restricted-scope "Something went
-// wrong" screen. Gmail access (restricted: readonly/modify/send) is requested
-// SEPARATELY when a user explicitly connects an inbox — see src/email/oauth.ts.
-const LOGIN_SCOPES = [
-  'https://www.googleapis.com/auth/userinfo.email',
-  'https://www.googleapis.com/auth/userinfo.profile',
-];
-
-export interface UserSession {
-  userId: string;
-  email: string;
-  name: string;
-  picture?: string;
-  authenticatedAt: string;
-}
-
-function buildLoginClient(): OAuth2Client {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  const redirectUri = process.env.GOOGLE_LOGIN_REDIRECT_URI
-    || process.env.GOOGLE_REDIRECT_URI?.replace('/auth/google/callback', '/auth/login/callback')
-    || 'http://localhost:3100/auth/login/callback';
-
-  if (!clientId || !clientSecret) {
-    throw new Error('GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set in .env');
-  }
-
-  return new google.auth.OAuth2(clientId, clientSecret, redirectUri);
-}
+export type { UserSession };
 
 /** Generate the Google consent URL for user login + Gmail access */
 export function getLoginUrl(): string {
@@ -56,76 +27,12 @@ export function getLoginUrl(): string {
   });
 }
 
-/** Exchange the auth code for user info, register in Neo4j, save Gmail token */
-export async function handleLoginCallback(code: string): Promise<UserSession> {
-  const client = buildLoginClient();
-  const { tokens } = await client.getToken(code);
-  client.setCredentials(tokens);
-
-  // Get user identity
-  const oauth2 = google.oauth2({ version: 'v2', auth: client });
-  const { data } = await oauth2.userinfo.get();
-
-  if (!data.email || !data.id) {
-    throw new Error('Could not retrieve email/ID from Google account');
-  }
-
-  const userId = data.id;
-  const userEmail = data.email;
-  const userName = data.name || userEmail.split('@')[0];
-  const accountId = emailToAccountId(userEmail);
-  const businessLine = userEmail;
-
-  // Primary store: MongoDB
-  await upsertUser({ _id: userId, email: userEmail, name: userName, picture: data.picture || '' });
-  await upsertEmailAccount({
-    _id: accountId,
-    userId,
-    address: userEmail,
-    provider: 'gmail',
-    label: userName,
-    businessLine,
-  });
-
-  // Lightweight Neo4j node for graph traversals (User → Account → Email refs)
-  await write(EMAIL_QUERIES.registerUser, {
-    userId,
-    email: userEmail,
-    name: userName,
-    picture: data.picture || '',
-  });
-  await write(EMAIL_QUERIES.registerEmailAccount, {
-    userId,
-    accountId,
-    address: userEmail,
-    label: userName,
-    businessLine,
-  });
-
-  console.log(`[auth] Registered user ${userName} (${userEmail}) → account ${accountId}`);
-
-  // Save OAuth token for immediate Gmail API access
-  if (tokens.refresh_token) {
-    const storedToken: StoredToken = {
-      access_token: tokens.access_token || '',
-      refresh_token: tokens.refresh_token,
-      expiry_date: tokens.expiry_date || 0,
-      token_type: tokens.token_type || 'Bearer',
-      email: userEmail,
-    };
-    await saveToken(userId, accountId, storedToken);
-    console.log(`[auth] Saved Gmail token for ${accountId}`);
-  } else {
-    console.warn(`[auth] No refresh_token received for ${userEmail} — Gmail access may not persist`);
-  }
-
-  return {
-    userId,
-    email: userEmail,
-    name: userName,
-    picture: data.picture || undefined,
-    authenticatedAt: new Date().toISOString(),
-  };
+/** Handle the Google login callback. Delegates to the login LangGraph
+ *  (./auth/login-graph.ts): it exchanges the code, registers the identity, and —
+ *  because login now carries the full Gmail scopes — connects the inbox in the
+ *  same step (persisting the token only when the grant actually includes Gmail). */
+export function handleLoginCallback(code: string): Promise<UserSession> {
+  return runLoginCallbackGraph(code);
 }
 
 // ─── Microsoft / Outlook Login ────────────────────────────────────────────────
