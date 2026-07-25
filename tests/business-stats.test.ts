@@ -1,0 +1,320 @@
+// Deterministic statistics and projection — the whole point of this file is that
+// these values are checkable by hand. No mocks, no model, no network.
+//
+// The properties that matter most are the refusals: a projection that quietly
+// extrapolates a quarter from three days is worse than no projection at all.
+
+import { describe, it, expect } from 'vitest';
+import {
+  summaryStats, leastSquares, growthRate, concentration, weekdaySeasonality,
+  outliers, project, chooseMethod, periodsToTarget, parseBusinessDate,
+  MIN_OBSERVATIONS, MIN_SEASONAL_OBSERVATIONS,
+} from '../src/agents/business-stats.js';
+import { classifyIntent, frameHypothesis } from '../src/agents/business-intent.js';
+
+describe('summaryStats', () => {
+  it('computes hand-checkable values', () => {
+    const s = summaryStats([2, 4, 4, 4, 5, 5, 7, 9]);
+    expect(s.n).toBe(8);
+    expect(s.total).toBe(40);
+    expect(s.mean).toBe(5);
+    expect(s.median).toBe(4.5);
+    expect(s.stdev).toBeCloseTo(2.138, 2);   // sample stdev, n-1
+    expect(s.min).toBe(2);
+    expect(s.max).toBe(9);
+  });
+
+  it('survives empty and single-value input', () => {
+    expect(summaryStats([]).n).toBe(0);
+    const one = summaryStats([42]);
+    expect(one.mean).toBe(42);
+    expect(one.stdev).toBe(0);      // no spread from one observation
+  });
+
+  it('ignores non-finite values rather than producing NaN', () => {
+    expect(summaryStats([1, NaN, 3, Infinity]).n).toBe(2);
+  });
+});
+
+describe('leastSquares', () => {
+  it('recovers an exact line', () => {
+    const t = leastSquares([10, 20, 30, 40, 50]);
+    expect(t.slope).toBeCloseTo(10, 6);
+    expect(t.intercept).toBeCloseTo(10, 6);
+    expect(t.r2).toBeCloseTo(1, 6);
+    expect(t.direction).toBe('rising');
+  });
+
+  it('detects a falling series', () => {
+    expect(leastSquares([50, 40, 30, 20]).direction).toBe('falling');
+  });
+
+  it('calls a materially flat series flat, not "rising by 0.0001"', () => {
+    const t = leastSquares([1000, 1000.1, 1000, 1000.1, 1000]);
+    expect(t.direction).toBe('flat');
+  });
+
+  it('reports low r2 on noise so the caller can distrust the slope', () => {
+    expect(leastSquares([10, 90, 20, 80, 30, 70]).r2).toBeLessThan(0.5);
+  });
+});
+
+describe('growthRate', () => {
+  it('measures first to last as a percentage', () => {
+    expect(growthRate([100, 150])).toBeCloseTo(50, 6);
+    expect(growthRate([200, 100])).toBeCloseTo(-50, 6);
+  });
+  it('returns 0 rather than Infinity when the base is zero', () => {
+    expect(growthRate([0, 100])).toBe(0);
+  });
+});
+
+describe('concentration', () => {
+  it('flags a single dominant entity', () => {
+    const c = concentration([90, 5, 3, 2]);
+    expect(c.topShare).toBeCloseTo(90, 6);
+    expect(c.entitiesToHalf).toBe(1);
+    expect(c.hhi).toBeGreaterThan(0.8);
+  });
+
+  it('reports a flat distribution as unconcentrated', () => {
+    const c = concentration([25, 25, 25, 25]);
+    expect(c.hhi).toBeCloseTo(0.25, 6);
+    expect(c.entitiesToHalf).toBe(2);
+  });
+
+  it('handles empty and all-zero input', () => {
+    expect(concentration([]).hhi).toBe(0);
+    expect(concentration([0, 0]).hhi).toBe(0);
+  });
+});
+
+describe('parseBusinessDate', () => {
+  it('reads the warehouse forms', () => {
+    expect(parseBusinessDate(20260721)?.getUTCDate()).toBe(21);
+    expect(parseBusinessDate('2026-07-21')?.getUTCMonth()).toBe(6);
+  });
+  it('rejects junk instead of inventing a date', () => {
+    expect(parseBusinessDate('not a date')).toBeNull();
+    expect(parseBusinessDate(20261399)).toBeNull();
+    expect(parseBusinessDate(null)).toBeNull();
+  });
+});
+
+describe('weekdaySeasonality', () => {
+  it('indexes each weekday against the overall mean', () => {
+    // 20260713 is a Monday. Four weeks, Saturdays deliberately double.
+    const dates: number[] = [];
+    const values: number[] = [];
+    for (let w = 0; w < 4; w++) {
+      for (let d = 0; d < 7; d++) {
+        const day = 13 + w * 7 + d;
+        dates.push(20260700 + day);
+        values.push(d === 5 ? 2000 : 1000);   // index 5 from Monday = Saturday
+      }
+    }
+    const profile = weekdaySeasonality(dates, values);
+    expect(profile[0].weekday).toBe('Sat');
+    expect(profile[0].index).toBeGreaterThan(1.5);
+    expect(profile.every(p => p.n >= 2)).toBe(true);
+  });
+
+  it('will not report a weekday it has seen only once', () => {
+    const profile = weekdaySeasonality([20260713, 20260714], [100, 5000]);
+    expect(profile).toEqual([]);   // one Monday and one Tuesday prove nothing
+  });
+});
+
+describe('outliers', () => {
+  it('finds the spike and names it', () => {
+    const labels = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'spike'];
+    const values = [100, 102, 98, 101, 99, 100, 103, 400];
+    const o = outliers(labels, values, 2);
+    expect(o[0].label).toBe('spike');
+    expect(o[0].direction).toBe('high');
+  });
+
+  it('reports nothing on a flat series instead of dividing by zero', () => {
+    expect(outliers(['a', 'b'], [5, 5])).toEqual([]);
+  });
+});
+
+describe('project — refusals come first', () => {
+  const dates = (n: number) => Array.from({ length: n }, (_, i) => 20260701 + i);
+
+  it('REFUSES to project from too few observations', () => {
+    const p = project(['a', 'b', 'c'], [10, 20, 30], dates(3), 30);
+    expect(p.ok).toBe(false);
+    if (!p.ok) {
+      expect(p.reason).toContain(`at least ${MIN_OBSERVATIONS}`);
+      expect(p.observations).toBe(3);
+    }
+  });
+
+  it('refuses a nonsensical horizon', () => {
+    const p = project(['a'], [1, 2, 3, 4, 5, 6], dates(6), 0);
+    expect(p.ok).toBe(false);
+  });
+});
+
+describe('project — output contract', () => {
+  const mk = (n: number, f: (i: number) => number) => ({
+    labels: Array.from({ length: n }, (_, i) => `d${i}`),
+    values: Array.from({ length: n }, (_, i) => f(i)),
+    dates: Array.from({ length: n }, (_, i) => 20260701 + i),
+  });
+
+  it('always returns a RANGE, never a bare point estimate', () => {
+    const { labels, values, dates } = mk(20, i => 1000 + i * 10 + (i % 3) * 40);
+    const p = project(labels, values, dates, 7);
+    expect(p.ok).toBe(true);
+    if (!p.ok) return;
+    expect(p.points).toHaveLength(7);
+    for (const pt of p.points) {
+      expect(pt.low).toBeLessThanOrEqual(pt.mid);
+      expect(pt.mid).toBeLessThanOrEqual(pt.high);
+    }
+    expect(p.totalLow).toBeLessThanOrEqual(p.totalMid);
+    expect(p.totalMid).toBeLessThanOrEqual(p.totalHigh);
+  });
+
+  it('widens the band as the horizon extends', () => {
+    const { labels, values, dates } = mk(20, i => 1000 + i * 5 + (i % 4) * 60);
+    const p = project(labels, values, dates, 10);
+    if (!p.ok) throw new Error('expected a projection');
+    const first = p.points[0].high - p.points[0].low;
+    const last = p.points[9].high - p.points[9].low;
+    expect(last).toBeGreaterThan(first);
+  });
+
+  it('never projects a negative value for a non-negative metric', () => {
+    const { labels, values, dates } = mk(12, i => Math.max(0, 500 - i * 60));
+    const p = project(labels, values, dates, 20);
+    if (!p.ok) throw new Error('expected a projection');
+    expect(p.points.every(pt => pt.low >= 0 && pt.mid >= 0)).toBe(true);
+  });
+
+  it('always states its assumptions', () => {
+    const { labels, values, dates } = mk(10, i => 100 + i);
+    const p = project(labels, values, dates, 5);
+    if (!p.ok) throw new Error('expected a projection');
+    expect(p.assumptions.length).toBeGreaterThan(0);
+    expect(p.assumptions.join(' ')).toMatch(/trend|average/);
+  });
+
+  it('drops confidence to low when the horizon outruns the history', () => {
+    const { labels, values, dates } = mk(20, i => 1000 + i);
+    const p = project(labels, values, dates, 60);
+    if (!p.ok) throw new Error('expected a projection');
+    expect(p.confidence).toBe('low');
+    expect(p.confidenceReason).toContain('exceeds the history');
+  });
+
+  it('is confident on a long, calm series', () => {
+    const { labels, values, dates } = mk(30, i => 1000 + i * 2);
+    const p = project(labels, values, dates, 7);
+    if (!p.ok) throw new Error('expected a projection');
+    expect(p.confidence).toBe('high');
+  });
+});
+
+describe('chooseMethod — honest, not always the fanciest', () => {
+  const dates = (n: number) => Array.from({ length: n }, (_, i) => 20260701 + i);
+
+  it('falls back to run-rate when there is no usable trend', () => {
+    const noisy = [500, 100, 480, 90, 510, 95, 495, 105];
+    expect(chooseMethod(noisy, dates(8))).toBe('run_rate');
+  });
+
+  it('uses least squares on a clean short trend', () => {
+    expect(chooseMethod([10, 20, 30, 40, 50, 60], dates(6))).toBe('least_squares');
+  });
+
+  it('uses weekday seasonality once there is enough history', () => {
+    const n = MIN_SEASONAL_OBSERVATIONS + 7;
+    const values = Array.from({ length: n }, (_, i) => 1000 + i);
+    expect(chooseMethod(values, dates(n))).toBe('weekday_seasonal');
+  });
+});
+
+describe('periodsToTarget', () => {
+  it('says how many periods a cumulative target takes', () => {
+    const n = 14;
+    const labels = Array.from({ length: n }, (_, i) => `d${i}`);
+    const values = Array(n).fill(100);
+    const dates = Array.from({ length: n }, (_, i) => 20260701 + i);
+    expect(periodsToTarget(labels, values, dates, 500)).toBe(5);
+  });
+
+  it('returns null rather than guessing when the series is too short', () => {
+    expect(periodsToTarget(['a'], [1, 2], [20260701, 20260702], 1000)).toBeNull();
+  });
+});
+
+describe('classifyIntent — deterministic routing, descriptive by default', () => {
+  it('routes advice and forecast questions to the business graph', () => {
+    for (const q of [
+      'what should I do to increase revenue',
+      'will we hit $50k next month',
+      'what if I close Kendall on Mondays',
+      'how do I improve average check',
+      'are we on track for the quarter',
+      'forecast sales for next week',
+    ]) {
+      expect(classifyIntent(q).intent).toBe('prescriptive');
+    }
+  });
+
+  it('keeps plain lookups on the descriptive path', () => {
+    for (const q of [
+      'what were sales last week',
+      'top selling items',
+      'show me revenue by location',
+      'how much did Bird Road do yesterday',
+      'average sales by location this week',
+    ]) {
+      expect(classifyIntent(q).intent).toBe('descriptive');
+    }
+  });
+
+  it('flags a mixed question as unconfident but still prescriptive', () => {
+    const r = classifyIntent('what were sales last week and will we beat it next week');
+    expect(r.intent).toBe('prescriptive');
+    expect(r.confident).toBe(false);
+  });
+
+  it('never needs a model to reach a verdict', () => {
+    const r = classifyIntent('completely unrelated gibberish');
+    expect(r.intent).toBe('descriptive');
+    expect(r.confident).toBe(true);
+  });
+});
+
+describe('frameHypothesis', () => {
+  it('reads the horizon from the question', () => {
+    expect(frameHypothesis('will we hit target next week').horizonDays).toBe(7);
+    expect(frameHypothesis('what should I do next quarter').horizonDays).toBe(90);
+    expect(frameHypothesis('how do I grow next year').horizonDays).toBe(365);
+  });
+
+  it('never looks back less far than it projects forward', () => {
+    const h = frameHypothesis('will we hit $100k next quarter based on last week');
+    expect(h.lookbackDays).toBeGreaterThanOrEqual(h.horizonDays);
+  });
+
+  it('extracts a money target with k/m suffixes', () => {
+    expect(frameHypothesis('will we hit $50,000 next month').target).toBe(50000);
+    expect(frameHypothesis('can we reach $50k next month').target).toBe(50000);
+    expect(frameHypothesis('is $1.5m possible next year').target).toBe(1_500_000);
+  });
+
+  it('identifies the metric being asked about', () => {
+    expect(frameHypothesis('how do I increase orders').metric).toBe('orders');
+    expect(frameHypothesis('should I cut labor').metric).toBe('labor cost');
+    expect(frameHypothesis('what should I do').metric).toBe('revenue');   // default
+  });
+
+  it('defaults to a month when no period is named', () => {
+    expect(frameHypothesis('what should I do about Kendall').horizonDays).toBe(30);
+  });
+});
