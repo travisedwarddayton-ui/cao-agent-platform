@@ -309,6 +309,38 @@ describe('periodsToTarget', () => {
 });
 
 describe('classifyIntent — deterministic routing, descriptive by default', () => {
+  it('routes the phrasings real users actually type', () => {
+    // Every one of these was either observed in production or is an obvious
+    // variant of it. "How to crease revenue?" was typed by a real user: the typo
+    // destroyed "increase", so "how to" had to carry the classification alone.
+    for (const q of [
+      'How to crease revenue?',
+      'how to increase revenue',
+      'how to grow sales',
+      'what can I do about Kendall',
+      'best way to improve average check',
+      'ways to reduce labor',
+      'strategy for next quarter',
+      'when will we hit $500k',
+      'are we on track',
+      'forecast sales',
+      'what if I close Mondays',
+    ]) {
+      expect(classifyIntent(q).intent, q).toBe('prescriptive');
+    }
+  });
+
+  it('does NOT hijack a lookup that merely contains an intent verb', () => {
+    // A bare verb is a weak signal; a past-tense marker outranks it.
+    for (const q of [
+      'what was our growth last month',
+      'show me the increase by location',
+      'how much did revenue grow last week',
+    ]) {
+      expect(classifyIntent(q).intent, q).toBe('descriptive');
+    }
+  });
+
   it('routes advice and forecast questions to the business graph', () => {
     for (const q of [
       'what should I do to increase revenue',

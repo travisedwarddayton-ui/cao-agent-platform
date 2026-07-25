@@ -9,23 +9,45 @@
 
 export type Intent = 'descriptive' | 'prescriptive';
 
-/** Phrases that mean the user wants advice, a forecast, or a decision. */
-const PRESCRIPTIVE = [
+/**
+ * STRONG signals: the question FORM itself asks for advice, a decision or a
+ * forecast. These route to the business graph regardless of anything else in the
+ * sentence, because the prescriptive half still needs answering.
+ *
+ * Stems, not whole words — "increas" catches increase/increasing/increased, and
+ * a real user wrote "how to crease revenue" whose only usable signal was "how to".
+ */
+const STRONG_PRESCRIPTIVE = [
+  // decision and advice forms
   'what should i', 'what should we', 'should i', 'should we',
-  'what if', 'what would happen', 'how do i', 'how do we', 'how can i', 'how can we',
-  'will we', 'will i', 'are we going to', 'are we on track', 'on track',
-  'forecast', 'project', 'projection', 'predict', 'prediction', 'expect to',
+  'what can i do', 'what can we do', 'what do i do',
+  'how to', 'how do i', 'how do we', 'how can i', 'how can we',
+  'ways to', 'way to', 'best way', 'plan to', 'strategy', 'strategies',
+  'recommend', 'advice', 'advise', 'suggest',
+  // hypotheticals
+  'what if', 'what would happen', 'worth it', 'better off', 'trade off', 'tradeoff',
+  // forecast and target forms
+  'forecast', 'projection', 'project ', 'predict', 'expect to',
+  'will we', 'will i', 'are we going to', 'on track',
+  'by when', 'how long until', 'when will', 'hit our', 'hit \$',
   'next week', 'next month', 'next quarter', 'next year', 'rest of the month',
-  'target', 'goal', 'hit our', 'reach ', 'by when', 'how long until', 'when will',
-  'recommend', 'recommendation', 'advice', 'suggest',
-  'increase', 'improve', 'grow', 'reduce', 'cut costs', 'optimize', 'optimise',
-  'worth it', 'better off', 'trade off', 'tradeoff', 'prioriti',
+  'target', 'goal', 'prioriti',
 ] as const;
 
 /**
- * Phrases that pin a question to the past. Only used to flag ambiguity when a
- * prescriptive marker also appears ("what were sales last week and will we beat
- * it") — never to override, because the prescriptive half still needs answering.
+ * WEAK signals: an intent verb with no question form around it. "increase" alone
+ * appears in "what was our increase last month", which is a lookup. These only
+ * decide when nothing pins the question to the past.
+ */
+const WEAK_PRESCRIPTIVE = [
+  'increas', 'improv', 'grow', 'reduc', 'optimi', 'optimis',
+  'boost', 'raise', 'lift', 'drive more', 'cut cost', 'more revenue', 'reach ',
+] as const;
+
+/**
+ * Phrases that pin a question to the past. These outrank a WEAK intent verb but
+ * never a STRONG question form — "what were sales last week and will we beat it"
+ * still has a prescriptive half that needs answering.
  */
 const DESCRIPTIVE = [
   'what was', 'what were', 'how much did', 'how many did', 'show me', 'list ',
@@ -43,14 +65,25 @@ export interface IntentResult {
 
 export function classifyIntent(question: string): IntentResult {
   const q = ` ${question.toLowerCase().replace(/\s+/g, ' ').trim()} `;
-  const pres = PRESCRIPTIVE.filter(p => q.includes(p));
+  const strong = STRONG_PRESCRIPTIVE.filter(p => q.includes(p));
+  const weak = WEAK_PRESCRIPTIVE.filter(p => q.includes(p));
   const desc = DESCRIPTIVE.filter(p => q.includes(p));
 
-  if (!pres.length) {
-    // Default is the safe path. No model call, no ambiguity.
-    return { intent: 'descriptive', matched: desc, confident: true };
+  // A question form that asks for advice or a forecast always routes to the
+  // business graph, even alongside a backward-looking clause: "what were sales
+  // last week and will we beat it" still needs the second half answered.
+  if (strong.length) {
+    return { intent: 'prescriptive', matched: strong, confident: desc.length === 0 };
   }
-  return { intent: 'prescriptive', matched: pres, confident: desc.length === 0 };
+
+  // A bare intent verb is only prescriptive when nothing pins the question to the
+  // past. "what was our increase last month" is a lookup, not a strategy request.
+  if (weak.length && !desc.length) {
+    return { intent: 'prescriptive', matched: weak, confident: false };
+  }
+
+  // Default is the safe path: no model call, no forecast, no ambiguity.
+  return { intent: 'descriptive', matched: desc, confident: true };
 }
 
 // ─── hypothesis framing (the BUILD stage's target shape) ──────────────────────
