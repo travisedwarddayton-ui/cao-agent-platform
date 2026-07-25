@@ -24,6 +24,8 @@ import {
   voiceHealth as waVoiceHealth,
 } from './channels/whatsapp-device.js';
 import { AGENT_TOOLS } from './agents/tools.js';
+import { mountMcp } from './mcp/mount.js';
+import { ensureMcpOAuthIndexes } from './mcp/oauth-store.js';
 import { handleEmailQuery } from './email/agent.js';
 import { getInbox, getUserAccounts, searchInbox, invalidateCache } from './email/inbox.js';
 import { emailToAccountId } from './email/accounts.js';
@@ -183,6 +185,10 @@ Promise.all([
   }),
   getDb().then(async () => {
     await ensureIndexes();
+    // Unique index on tokenHash and the TTL sweeps for codes/tokens. Cheap and
+    // idempotent; runs whether or not the remote endpoint is enabled, so
+    // turning it on later needs no migration step.
+    await ensureMcpOAuthIndexes().catch(err => console.warn(`[mcp-oauth] index setup skipped: ${err.message}`));
     // Pre-warm in-memory cache from persisted snapshots so the first user
     // after a cold start / Cloud Run restart gets cached responses.
     const snaps = await snapshotWarmAll();
@@ -2056,8 +2062,20 @@ app.get('/api/sportsbook/player', async (req, res) => {
   }
 });
 
-// The Finance tab: the IWCS ledger (source of truth) filtered to TODAY (PR),
-// with is_reconciled (false|in_progress|finished) driving done vs outstanding.
+// The Finance tab: today's (PR) gmail deposit QUEUE LEFT JOINed to the IWCS
+// state. gmail deposits are the base (so ones not yet finalized in IWCS still
+// show); a reconciled row = done, an unreconciled row = outstanding.
+app.get('/api/sportsbook/finance-today', async (_req, res) => {
+  try {
+    const r = await sportsbookAnalyticsFetch('/finance-today');
+    res.status(r.status).json(await r.json());
+  } catch (err: any) {
+    console.error('[/api/sportsbook/finance-today] Error:', err.message);
+    res.status(502).json({ error: err.message, rows: [], summary: null });
+  }
+});
+
+// Legacy IWCS-only view (kept for reference/debug; Finance tab uses finance-today).
 app.get('/api/sportsbook/iwcs-today', async (_req, res) => {
   try {
     const r = await sportsbookAnalyticsFetch('/iwcs-today');
@@ -4621,6 +4639,12 @@ app.post('/api/whatsapp/unlink', async (req, res) => {
     res.status(500).json({ detail: err.message });
   }
 });
+
+// Remote MCP (claude.ai connector): discovery, OAuth 2.1, and /mcp itself.
+// MUST be before the catch-all — `app.get('*')` below would otherwise serve the
+// SPA shell with a 200 for /mcp, which is precisely what it does today.
+// No-op unless MCP_REMOTE_ENABLED=true.
+mountMcp(app);
 
 // Catch-all
 app.get('*', (req, res) => {

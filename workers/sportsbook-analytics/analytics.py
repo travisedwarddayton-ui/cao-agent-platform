@@ -182,6 +182,58 @@ def ledger_view(limit: int = 500) -> dict:
                         "customers": customers, "last_scrape_at": last}, "rows": rows}
 
 
+def finance_today() -> dict:
+    """Finance ledger view = the gmail QUEUE (today's PR deposit requests) LEFT
+    JOINed to the IWCS state. Base = today's gmail deposits (so unfinalized ones
+    are INCLUDED — an IWCS-only view would miss them). done = reconciled to IWCS
+    (a human posted it); outstanding = not yet finalized. The `reconciled` flag
+    (set by the forward-reconcile RPA) is the materialized join.
+
+    Queries only today's rows (not the full email table) — lean on memory."""
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+    pr = ZoneInfo("America/Puerto_Rico")
+    today = datetime.now(pr).date()
+    start = datetime(today.year, today.month, today.day, tzinfo=pr).astimezone(timezone.utc)
+    end = start + timedelta(days=1)
+    since, until = (start.strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    db = lancedb.connect(LAKE)
+    raw = db.open_table("sportsbook_emails").search().where(
+        f"parse_ok = true AND received_at >= '{since}' AND received_at < '{until}'"
+    ).limit(100000).to_list()
+
+    rows = []
+    for r in raw:
+        done = bool(r.get("reconciled"))
+        try:
+            t = datetime.fromisoformat(str(r.get("received_at")).replace("Z", "+00:00")) \
+                .astimezone(pr).strftime("%-I:%M %p")
+        except Exception:
+            t = ""
+        rows.append({
+            "message_id": r.get("message_id"), "customer_name": r.get("customer_name"),
+            "phone": r.get("phone"), "amount_usd": _r2(r.get("amount_usd")),
+            "time_pr": t, "received_at": r.get("received_at"), "source": r.get("source"),
+            "status": "done" if done else "outstanding",
+            "iwcs_ref": (r.get("reconciled_ref") or None) if done else None,
+        })
+    rows.sort(key=lambda x: str(x.get("received_at") or ""), reverse=True)   # newest first
+    rows.sort(key=lambda x: 0 if x["status"] == "outstanding" else 1)         # outstanding on top
+
+    n = len(rows)
+    done = sum(1 for x in rows if x["status"] == "done")
+    done_usd = round(sum(x["amount_usd"] for x in rows if x["status"] == "done"), 2)
+    total_usd = round(sum(x["amount_usd"] for x in rows), 2)
+    return {
+        "date_pr": today.strftime("%m/%d/%Y"),
+        "summary": {"total": n, "done": done, "outstanding": n - done,
+                    "total_usd": total_usd, "done_usd": done_usd,
+                    "outstanding_usd": round(total_usd - done_usd, 2)},
+        "rows": rows,
+    }
+
+
 def iwcs_today() -> dict:
     """Finance tab = the IWCS ledger (source of truth) filtered to TODAY in Puerto
     Rico. is_reconciled (false|in_progress|finished, set by the RPA per row) drives

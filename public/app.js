@@ -3559,22 +3559,23 @@ async function loadWininLedger() {
     pollWininConnection();   // refresh the connection banner on every ledger tick
 
     try {
-        // Ledger DATA now comes from the lakehouse iwcs_ledger (source of truth),
-        // filtered to TODAY (PR), with is_reconciled (false|in_progress|finished)
-        // driving done vs outstanding. No dependency on the (down) winin sidecar.
-        const resp = await fetch('/api/sportsbook/iwcs-today');
+        // Finance ledger view = today's (PR) gmail deposit QUEUE LEFT JOINed to
+        // the IWCS state. gmail deposits are the base (so ones not yet finalized
+        // in IWCS still show); reconciled = done, unreconciled = outstanding.
+        // No dependency on the winin sidecar.
+        const resp = await fetch('/api/sportsbook/finance-today');
         if (resp.status === 401) {
             renderWininError('Session expired. Refresh the page to sign in again.');
             return;
         }
-        if (!resp.ok) throw new Error(`iwcs-today ${resp.status}`);
+        if (!resp.ok) throw new Error(`finance-today ${resp.status}`);
         const d = await resp.json();
         if (d.error) throw new Error(d.error);
 
         _wininLastLoadedAt = new Date();
-        renderIwcsTodaySummaryInto(d);       // #winin-summary tiles
-        renderIwcsTodayTableInto(d.rows);    // #winin-table-inner
-        updateWininFooter(d.count);
+        renderFinanceSummaryInto(d);         // #winin-summary tiles
+        renderFinanceTableInto(d.rows);      // #winin-table-inner
+        updateWininFooter((d.summary && d.summary.total) || 0);
         // Refresh cached HTML so switching away/back shows the latest snapshot
         const ledgerEl = document.getElementById('winin-ledger');
         if (ledgerEl) agentThreads[agentId] = ledgerEl.outerHTML;
@@ -7737,51 +7738,50 @@ async function sbPlayer(phone) {
 // ─── Finance ledger data: IWCS ledger (source of truth) filtered to TODAY (PR) ──
 // These fill the EXISTING Finance shell (#winin-summary tiles + #winin-table-inner
 // table) — same pattern as before, only the data source is the lakehouse. Done vs
-// outstanding is driven by is_reconciled (false|in_progress|finished), set by the RPA.
-function _iwcsReconciledBadge(st) {
-    return st === 'finished'
+// Finance ledger view = today's (PR) gmail deposit queue LEFT JOIN IWCS state.
+// status ('done'|'outstanding') = whether the deposit has been reconciled to IWCS.
+function _financeStatusBadge(st) {
+    return st === 'done'
         ? '<span style="color:#00b894;font-weight:700">✓ done</span>'
-        : st === 'in_progress'
-        ? '<span style="color:#f0a500;font-weight:700">⏳ in progress</span>'
         : '<span style="color:#ff6b6b;font-weight:700">○ outstanding</span>';
 }
-function renderIwcsTodaySummaryInto(d) {
+function renderFinanceSummaryInto(d) {
     const host = document.getElementById('winin-summary');
     if (!host) return;
     const s = d.summary || {};
+    const money = v => '$' + Number(v || 0).toFixed(2);
     const tile = (label, val, color) => `<div style="flex:1;min-width:118px;background:var(--k-25);border:1px solid var(--w-07);border-radius:10px;padding:10px 14px">
         <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:.06em;opacity:0.5;font-weight:700">${label}</div>
         <div style="font-size:1.35rem;font-weight:800;margin-top:2px${color ? `;color:${color}` : ''}">${val}</div></div>`;
     host.innerHTML = `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:stretch">
         ${tile('Date (PR)', d.date_pr || '', '')}
-        ${tile('Transactions', s.total ?? 0, '')}
-        ${tile('Done', s.finished ?? 0, '#00b894')}
-        ${tile('In progress', s.in_progress ?? 0, '#f0a500')}
+        ${tile('Deposits', s.total ?? 0, '')}
+        ${tile('Done', s.done ?? 0, '#00b894')}
         ${tile('Outstanding', s.outstanding ?? 0, '#ff6b6b')}
-        ${tile('% reconciled', (s.reconciled_pct ?? 0) + '%', '')}
+        ${tile('$ Done', money(s.done_usd), '#00b894')}
+        ${tile('$ Outstanding', money(s.outstanding_usd), '#ff6b6b')}
     </div>`;
 }
-function renderIwcsTodayTableInto(rows) {
+function renderFinanceTableInto(rows) {
     const host = document.getElementById('winin-table-inner');
     if (!host) return;
     if (!rows || rows.length === 0) {
         host.innerHTML = `<div style="text-align:center;padding:36px;color:var(--w-45);font-size:0.88rem">
-            No IWCS transactions for today yet.</div>`;
+            No deposit emails for today (PR) yet.</div>`;
         return;
     }
     const money = v => v == null ? '' : '$' + Number(v).toFixed(2);
     const th = (label, extra = '') => `<th style="padding:10px 14px;font-size:0.68rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.5;font-weight:700;${extra}">${label}</th>`;
     const body = rows.map(r => `<tr style="border-top:1px solid var(--w-06)">
-        <td style="padding:8px 14px">${_iwcsReconciledBadge(r.is_reconciled)}</td>
-        <td style="padding:8px 14px;font-family:ui-monospace,monospace">${r.account ?? r.phone ?? ''}</td>
-        <td style="padding:8px 14px">${r.tx_type ?? ''}</td>
-        <td style="padding:8px 14px;font-family:ui-monospace,monospace;opacity:0.8">${r.reference ?? ''}</td>
-        <td style="padding:8px 14px;text-align:right;color:#e0603a;font-variant-numeric:tabular-nums">${r.debit ? money(r.debit) : ''}</td>
-        <td style="padding:8px 14px;text-align:right;color:#2ecc71;font-variant-numeric:tabular-nums">${r.credit ? money(r.credit) : ''}</td>
-        <td style="padding:8px 14px;text-align:right;font-variant-numeric:tabular-nums">${money(r.balance)}</td></tr>`).join('');
+        <td style="padding:8px 14px">${_financeStatusBadge(r.status)}</td>
+        <td style="padding:8px 14px">${r.customer_name ?? ''}</td>
+        <td style="padding:8px 14px;font-family:ui-monospace,monospace">${r.phone ?? ''}</td>
+        <td style="padding:8px 14px;text-align:right;color:#2ecc71;font-variant-numeric:tabular-nums">${money(r.amount_usd)}</td>
+        <td style="padding:8px 14px;white-space:nowrap">${r.time_pr ?? ''}</td>
+        <td style="padding:8px 14px;font-family:ui-monospace,monospace;opacity:0.7">${r.iwcs_ref ?? ''}</td></tr>`).join('');
     host.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:0.82rem">
         <thead><tr style="background:var(--w-04);text-align:left">
-            ${th('Reconciled')}${th('Account')}${th('Type')}${th('Reference')}${th('Debit', 'text-align:right')}${th('Credit', 'text-align:right')}${th('Balance', 'text-align:right')}
+            ${th('Status')}${th('Customer')}${th('Phone')}${th('Amount', 'text-align:right')}${th('When (PR)')}${th('IWCS ref')}
         </tr></thead>
         <tbody>${body}</tbody></table>`;
 }

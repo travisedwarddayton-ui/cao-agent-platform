@@ -104,6 +104,16 @@ class H(BaseHTTPRequestHandler):
                 sys.stderr.write(traceback.format_exc())
                 self._json(500, {"error": str(e), "rows": [], "summary": None})
             return
+        if path == "/finance-today":
+            # Finance ledger view = today's gmail deposit QUEUE LEFT JOIN IWCS state.
+            if not self._authed():
+                return
+            try:
+                self._json(200, analytics.finance_today())
+            except Exception as e:
+                sys.stderr.write(traceback.format_exc())
+                self._json(500, {"error": str(e), "rows": [], "summary": None})
+            return
         if path == "/iwcs-today":
             if not self._authed():
                 return

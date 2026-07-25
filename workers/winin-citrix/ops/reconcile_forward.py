@@ -31,7 +31,7 @@ def main() -> int:
     page = XvfbPage(display=os.environ.get("WININ_DISPLAY", ":99"), viewport=(1920, 1080))
     store = IwcsLedgerStore()
     email_store = SportsbookEmailStore()
-    reader = IwcsDepositReader(page=page, store=store)
+    reader = IwcsDepositReader(page=page)
 
     queue = build_queue(email_store, limit=limit)
     print(f"[reconcile] outstanding queue: {len(queue)} item(s) (limit {limit})", flush=True)
