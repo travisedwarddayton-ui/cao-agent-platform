@@ -246,7 +246,7 @@ export function parseCommand(
   text: string,
   current: string,
   agents: string[] = usableAgents(),
-): { reply: string; setAgent?: string; resetHistory?: boolean } | null {
+): { reply: string; setAgent?: string; resetHistory?: boolean; forceBusiness?: string } | null {
   const t = text.trim();
   if (!t.startsWith('/')) return null;
   const [cmd, ...rest] = t.slice(1).split(/\s+/);
@@ -259,9 +259,17 @@ export function parseCommand(
         '/agent — show the agent you are talking to',
         '/agent <name> — switch agent',
         '/agents — list available agents',
+        '/forecast <question> — force a projection, even if the wording sounds descriptive',
         '/reset — forget this conversation\'s context',
         '/whoami — show the CAO account this chat runs as',
       ].join('\n') };
+    case 'forecast':
+    case 'project':
+      // The keyword classifier is deliberately conservative and defaults to the
+      // descriptive path. This is the manual override for a question whose
+      // wording does not announce that it wants a forecast.
+      if (!arg) return { reply: 'Give me something to project, e.g. /forecast revenue for the next 30 days' };
+      return { reply: '', forceBusiness: arg };
     case 'agents':
       return { reply: `Available agents:\n${agents.join('\n')}` };
     case 'agent':
@@ -540,11 +548,16 @@ async function projectionChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>
 }
 
 async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): Promise<void> {
+  let forcedBusiness = false;
   try { await link.sock?.readMessages([msg.key]); } catch { /* cosmetic */ }
 
-  // Slash commands never reach the model.
+  // Slash commands never reach the model — except /forecast, which rewrites the
+  // question and forces the prescriptive path.
   const cmd = parseCommand(text, link.agent);
-  if (cmd) {
+  if (cmd?.forceBusiness) {
+    text = cmd.forceBusiness;
+    forcedBusiness = true;
+  } else if (cmd) {
     if (cmd.setAgent) { link.agent = cmd.setAgent; link.status.agent = cmd.setAgent; link.history = []; }
     if (cmd.resetHistory) { link.history = []; link.convId = randomUUID(); }
     const reply = text.trim().toLowerCase().startsWith('/whoami')
@@ -574,8 +587,9 @@ async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): 
     // free for the descriptive questions that make up most traffic.
     const biz = await runBusinessGraph(
       { ...agentConfig, model: CHANNEL_MODEL }, text, link.owner.userId, link.owner.name,
+      forcedBusiness,
     );
-    if (biz.intent === 'prescriptive' && biz.answer) {
+    if ((biz.intent === 'prescriptive' || forcedBusiness) && biz.answer) {
       const png = await projectionChart(biz);
       remember(link, 'user', text);
       remember(link, 'assistant', biz.answer);

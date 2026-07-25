@@ -86,6 +86,8 @@ const BusinessState = Annotation.Root({
   userId:       Annotation<string | undefined>(),
   userName:     Annotation<string | undefined>(),
   // produced
+  /** Bypass the keyword classifier — the caller has already decided. */
+  forceIntent:  Annotation<boolean>(),
   intent:       Annotation<Intent>(),
   intentMatched: Annotation<string[]>(),
   hypothesis:   Annotation<Hypothesis | null>(),
@@ -103,6 +105,13 @@ type State = typeof BusinessState.State;
 
 // ─── node: classify — no model call ───────────────────────────────────────────
 function classifyNode(state: State): Partial<State> {
+  // An explicit override (the /forecast command) skips the vocabulary entirely.
+  // Forcing at the caller alone would not work: this node is where the graph
+  // decides whether to run BMLP at all.
+  if (state.forceIntent) {
+    console.log('[business] intent=prescriptive (forced by caller)');
+    return { intent: 'prescriptive', intentMatched: ['forced'] };
+  }
   const r = classifyIntent(state.question);
   console.log(`[business] intent=${r.intent}${r.confident ? '' : ' (mixed)'} matched=[${r.matched.slice(0, 3).join(', ')}]`);
   return { intent: r.intent, intentMatched: r.matched };
@@ -234,6 +243,20 @@ function factSheet(state: State): string {
   }
   lines.push('');
   if (p?.ok) {
+    // "When will we hit X" is a different question from "will we hit X", and the
+    // arithmetic for it already exists — surface it rather than leaving the model
+    // to infer a date from a monthly total.
+    if (h.target) {
+      const s2 = state.series!;
+      const periods = periodsToTarget(s2.labels, s2.values, s2.dates, h.target);
+      if (periods !== null) {
+        const when = new Date();
+        when.setDate(when.getDate() + periods);
+        lines.push(`TIME TO TARGET: on the mid path the cumulative total passes ${money(h.target)} in ${periods} period${periods === 1 ? '' : 's'} (around ${when.toISOString().slice(0, 10)})`);
+      } else {
+        lines.push(`TIME TO TARGET: the mid path does not reach ${money(h.target)} within the projected window`);
+      }
+    }
     lines.push(
       'PROJECTION (NOT measured — these are estimates):',
       `- method: ${p.method.replace(/_/g, ' ')}`,
@@ -328,12 +351,14 @@ export async function runBusinessGraph(
   question: string,
   userId?: string,
   userName?: string,
+  forcePrescriptive = false,
 ): Promise<BusinessResult> {
   const final = await graph().invoke({
     question,
     model: agentConfig.model || 'claude-haiku-4-5',
     systemPrompt: agentConfig.systemPrompt || '',
     userId, userName,
+    forceIntent: forcePrescriptive,
     intent: 'descriptive', intentMatched: [],
     hypothesis: null, series: null, crossSection: null, measureFailures: [],
     learned: null, projection: null, answer: '', facts: {},

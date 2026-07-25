@@ -80,6 +80,24 @@ describe('routing — descriptive questions cost nothing', () => {
   });
 });
 
+describe('forced prescriptive routing', () => {
+  it('runs BMLP on a descriptive-sounding question when the caller forces it', async () => {
+    executeToolSpy.mockClear(); localChatSpy.mockClear();
+    // Without the override this wording leaves at classify. The override has to
+    // reach the classifier — forcing it at the caller alone would do nothing,
+    // because that node decides whether BMLP runs at all.
+    const plain = await runBusinessGraph(AGENT, 'revenue for the next 30 days');
+    expect(plain.intent).toBe('descriptive');
+    expect(executeToolSpy).not.toHaveBeenCalled();
+
+    const forced = await runBusinessGraph(AGENT, 'revenue for the next 30 days', undefined, undefined, true);
+    expect(forced.intent).toBe('prescriptive');
+    expect(forced.answer).toBeTruthy();
+    expect(executeToolSpy).toHaveBeenCalled();
+    expect(forced.projection?.ok).toBe(true);
+  });
+});
+
 describe('the full BMLP path', () => {
   it('measures, learns, projects and recommends for a prescriptive question', async () => {
     executeToolSpy.mockClear(); localChatSpy.mockClear();
@@ -114,6 +132,12 @@ describe('the full BMLP path', () => {
     expect(out.factSheet).toContain('PROJECTION (NOT measured');
     expect(out.factSheet).toContain('assumptions:');
     expect(out.factSheet).toContain('confidence:');
+  });
+
+  it('answers "when" by surfacing periods-to-target, not just the total', async () => {
+    const out = await runBusinessGraph(AGENT, 'when will we hit $500k');
+    expect(out.intent).toBe('prescriptive');
+    expect(out.factSheet).toContain('TIME TO TARGET');
   });
 
   it('refuses to project when the tool returns too little history', async () => {
