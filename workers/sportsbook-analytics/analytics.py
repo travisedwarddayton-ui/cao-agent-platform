@@ -32,6 +32,18 @@ def _cat(t) -> str:
     return "OTHER"
 
 
+def _r2(v):
+    try: return round(float(v), 2)
+    except Exception: return 0.0
+
+
+def _s(v):
+    try:
+        return None if pd.isna(v) else str(v)
+    except Exception:
+        return None if v is None else str(v)
+
+
 def compute() -> dict:
     db = lancedb.connect(LAKE)
     E = db.open_table("sportsbook_emails").to_pandas()
@@ -134,6 +146,99 @@ def materialize(m: dict) -> None:
         db.open_table("sportsbook_lob_metrics").add(df)
     except Exception:
         db.create_table("sportsbook_lob_metrics", data=df)
+
+
+def ledger_view(limit: int = 500) -> dict:
+    """Read CAO.iwcs_ledger into the {summary, rows} shape the dashboard's Ledger
+    tab expects. Always-on lakehouse read — works even when the winin VPN sidecar
+    is down (that sidecar can't read the lakehouse from its container anyway)."""
+    db = lancedb.connect(LAKE)
+    L = db.open_table("iwcs_ledger").to_pandas()
+    n = len(L)
+    def col(name, default=None):
+        return L[name] if name in L.columns else pd.Series([default] * n)
+    rec = col("reconciled")
+    clean = int((rec == "clean").sum())
+    quar = int((rec == "quarantined_math").sum())
+    ours = int((col("is_ours", 0) == 1).sum())
+    customers = int(col("customer_phone").nunique())
+    last = None
+    if "scraped_at" in L.columns and n:
+        try: last = float(pd.to_numeric(L["scraped_at"], errors="coerce").max())
+        except Exception: last = None
+    sort_col = "scraped_at" if "scraped_at" in L.columns else "transaction_id"
+    view = L.sort_values(sort_col, ascending=False).head(int(limit))
+    def s(v):  return None if pd.isna(v) else str(v)
+    def i(v):  return None if pd.isna(v) else int(v)
+    rows = [{
+        "transaction_id": i(r.get("transaction_id")), "value_date": s(r.get("value_date")),
+        "tx_type": s(r.get("tx_type")), "reference": s(r.get("reference")),
+        "ext_reference": s(r.get("ext_reference")),
+        "debit_cents": i(r.get("debit_cents")), "credit_cents": i(r.get("credit_cents")),
+        "current_balance_cents": i(r.get("current_balance_cents")),
+        "reconciled": s(r.get("reconciled")), "is_ours": i(r.get("is_ours")) or 0,
+    } for _, r in view.iterrows()]
+    return {"summary": {"n": n, "clean": clean, "quarantined": quar, "ours": ours,
+                        "customers": customers, "last_scrape_at": last}, "rows": rows}
+
+
+def player_detail(phone: str) -> dict:
+    """Per-player CEO drill-down: every deposit (Gmail) + every wallet transaction
+    (IWCS), plus a P&L summary. Powers the click-to-expand on the biggest-losers
+    leaderboard."""
+    ph = re.sub(r"\D", "", str(phone or ""))
+    db = lancedb.connect(LAKE)
+    E = db.open_table("sportsbook_emails").to_pandas()
+    L = db.open_table("iwcs_ledger").to_pandas()
+
+    E["ph"] = E.phone.astype(str).str.replace(r"\D", "", regex=True)
+    ed = E[(E.parse_ok == True) & (E.ph == ph)].copy().sort_values("received_at", ascending=False)
+    name = None
+    if len(ed) and ed.customer_name.notna().any():
+        name = str(ed.customer_name.dropna().iloc[0])
+    rec_col = ed["reconciled"] if "reconciled" in ed.columns else pd.Series([False] * len(ed), index=ed.index)
+    deposits = [{"date": (_s(r.received_at) or "")[:19].replace("T", " "),
+                 "amount": _r2(r.amount_usd), "source": _s(r.get("source")),
+                 "reconciled": bool(rec_col.get(idx, False))}
+                for idx, r in ed.iterrows()][:300]
+
+    L["ph"] = L.customer_phone.astype(str).str.replace(r"\D", "", regex=True)
+    ld = L[L.ph == ph].copy()
+    ld["cr"] = ld.credit_cents.fillna(0) / 100.0
+    ld["db"] = ld.debit_cents.fillna(0) / 100.0
+    ld["cat"] = ld.tx_type.map(_cat)
+    handle = float(ld[ld.cat == "STAKE"].db.sum())
+    returns = float(ld[ld.cat == "RETURN"].cr.sum())
+    wdr = float(ld[ld.cat == "WITHDRAWAL"].db.sum())
+    ggr = handle - returns
+    bal = None
+    if len(ld):
+        cb = ld.sort_values("transaction_id", ascending=False).current_balance_cents.dropna()
+        if len(cb):
+            bal = round(float(cb.iloc[0]) / 100.0, 2)
+    txns = [{"value_date": _s(r.value_date), "tx_type": _s(r.tx_type),
+             "credit": _r2(r.cr), "debit": _r2(r.db),
+             "balance": (None if pd.isna(r.current_balance_cents) else round(float(r.current_balance_cents) / 100.0, 2)),
+             "reconciled": _s(r.reconciled)}
+            for _, r in ld.sort_values("transaction_id", ascending=False).head(300).iterrows()]
+
+    dep_usd = _r2(ed.amount_usd.sum())
+    return {
+        "phone": ph, "name": name,
+        "summary": {
+            "deposits_usd": dep_usd, "deposit_count": int(len(ed)),
+            "handle_usd": round(handle, 2), "returns_usd": round(returns, 2),
+            "ggr_usd": round(ggr, 2),
+            "hold_pct": round(ggr / handle * 100, 1) if handle > 0 else None,
+            "withdrawals_usd": round(wdr, 2),
+            "current_balance_usd": bal,
+            "net_cash_usd": round(dep_usd - wdr, 2),
+            "reconciled_deposits": int(rec_col.sum()) if len(ed) else 0,
+            "in_ledger": bool(len(ld)),
+        },
+        "deposits": deposits,
+        "txns": txns,
+    }
 
 
 if __name__ == "__main__":

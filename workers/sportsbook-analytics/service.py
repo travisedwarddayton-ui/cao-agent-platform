@@ -16,6 +16,7 @@ docker-bridge only; the TS route is the user-facing auth boundary.
 """
 import json, os, sys, time, threading, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analytics
@@ -59,19 +60,48 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _authed(self) -> bool:
+        if not TOKEN:
+            return True
+        if self.headers.get("Authorization", "") == f"Bearer {TOKEN}":
+            return True
+        self._json(401, {"error": "unauthorized"})
+        return False
+
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        u = urlparse(self.path)
+        path, qs = u.path, parse_qs(u.query)
         if path == "/healthz":
             self._json(200, {"ok": True})
             return
         if path == "/overview":
-            if TOKEN:
-                auth = self.headers.get("Authorization", "")
-                if auth != f"Bearer {TOKEN}":
-                    self._json(401, {"error": "unauthorized"})
-                    return
+            if not self._authed():
+                return
             try:
                 self._json(200, _get_metrics())
+            except Exception as e:
+                sys.stderr.write(traceback.format_exc())
+                self._json(500, {"error": str(e)})
+            return
+        if path == "/ledger":
+            if not self._authed():
+                return
+            try:
+                limit = int((qs.get("limit", ["500"])[0]))
+                self._json(200, analytics.ledger_view(min(max(limit, 1), 5000)))
+            except Exception as e:
+                sys.stderr.write(traceback.format_exc())
+                self._json(500, {"error": str(e), "rows": [], "summary": None})
+            return
+        if path == "/player":
+            if not self._authed():
+                return
+            phone = (qs.get("phone", [""])[0]).strip()
+            if not phone:
+                self._json(400, {"error": "phone required"})
+                return
+            try:
+                self._json(200, analytics.player_detail(phone))
             except Exception as e:
                 sys.stderr.write(traceback.format_exc())
                 self._json(500, {"error": str(e)})

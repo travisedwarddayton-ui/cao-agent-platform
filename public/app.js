@@ -7562,7 +7562,7 @@ async function renderIwcsLedger() {
         + '<p>Loading the IWCS ledger mirror…</p></div></div>';
     let data;
     try {
-        const r = await fetch('/api/winin/ledger?limit=500');
+        const r = await fetch('/api/sportsbook/ledger?limit=500');
         data = await r.json();
     } catch (e) {
         thread.innerHTML = `<div class="msg msg-agent"><div class="msg-body">`
@@ -7646,15 +7646,17 @@ async function renderSportsbookOverview() {
     </div>
     <div style="height:230px;background:rgba(255,255,255,0.02);border-radius:10px;padding:8px;margin-bottom:14px"><canvas id="sb-trend"></canvas></div>`;
     const loserRows = (d.biggest_losers || []).slice(0, 12).map((r, i) =>
-        `<tr style="border-bottom:1px solid rgba(255,255,255,0.06)"><td style="padding:4px 8px">${i + 1}</td><td>${r.name}</td>
+        `<tr onclick="sbPlayer('${r.ph}')" title="Click for full deposit + wallet history" style="border-bottom:1px solid rgba(255,255,255,0.06);cursor:pointer">
+         <td style="padding:4px 8px">${i + 1}</td><td>${r.name} <span style="color:#7d8896">▸</span></td>
          <td style="text-align:right;color:#e0603a;font-weight:600">${usd(r.ggr)}</td>
          <td style="text-align:right">${usd(r.handle)}</td><td style="text-align:right">${usd(r.returns)}</td>
          <td style="text-align:right">${r.hold_pct == null ? '' : Math.round(r.hold_pct) + '%'}</td></tr>`).join('');
-    const losers = `<div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:.05em;color:#7d8896;margin:4px 0 4px">Biggest losers — house revenue (GGR = stakes − returns)</div>
+    const losers = `<div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:.05em;color:#7d8896;margin:4px 0 4px">Biggest losers — house revenue (GGR = stakes − returns) <span style="text-transform:none;color:#5c6672">· click a player to expand</span></div>
         <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.85rem">
         <thead><tr style="text-align:left;border-bottom:2px solid rgba(255,255,255,0.12)"><th style="padding:4px 8px">#</th><th>Player</th>
         <th style="text-align:right">Net loss (GGR)</th><th style="text-align:right">Handle</th><th style="text-align:right">Returns</th><th style="text-align:right">Hold</th></tr></thead>
-        <tbody>${loserRows}</tbody></table></div>`;
+        <tbody>${loserRows}</tbody></table></div>
+        <div id="sb-player-detail"></div>`;
     thread.innerHTML = `<div class="msg msg-agent"><div class="msg-avatar">🏆</div>
         <div class="msg-body" style="width:100%"><span class="msg-sender">Sportsbook LOB Overview · PRGC</span>
         ${covBanner}${kpis}${charts}${losers}</div></div>`;
@@ -7691,4 +7693,62 @@ async function renderSportsbookOverview() {
                 scales: { x: { ticks: { color: 'rgba(255,255,255,0.5)' }, grid: { color: 'rgba(255,255,255,0.06)' } }, y: { ticks: { color: 'rgba(255,255,255,0.5)' }, grid: { color: 'rgba(255,255,255,0.06)' }, beginAtZero: true } } },
         });
     }
+}
+
+// Per-player CEO drill-down — click a biggest-losers row to expand every deposit
+// (Gmail → sportsbook_emails) + wallet transaction (IWCS → iwcs_ledger) + P&L.
+async function sbPlayer(phone) {
+    const box = document.getElementById('sb-player-detail');
+    if (!box) return;
+    box.innerHTML = '<div style="padding:10px;color:#7d8896">Loading player…</div>';
+    let d;
+    try {
+        d = await (await fetch('/api/sportsbook/player?phone=' + encodeURIComponent(phone))).json();
+        if (d.error) throw new Error(d.error);
+    } catch (e) {
+        box.innerHTML = `<div style="padding:10px;color:#f87171">Could not load player: ${e.message}</div>`;
+        return;
+    }
+    const s = d.summary || {};
+    const usd = v => v == null ? '—' : '$' + Math.round(v).toLocaleString();
+    const chip = (l, v) => `<div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px 10px;min-width:104px">
+        <div style="font-size:0.64rem;text-transform:uppercase;letter-spacing:.04em;color:#7d8896">${l}</div>
+        <div style="font-size:1.05rem;font-weight:700">${v}</div></div>`;
+    const chips = `<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+        ${chip('Deposited', usd(s.deposits_usd) + ` <span style="font-size:.68rem;color:#7d8896">(${s.deposit_count})</span>`)}
+        ${chip('Handle', usd(s.handle_usd))}
+        ${chip('Returns', usd(s.returns_usd))}
+        ${chip('GGR (loss)', `<span style="color:#e0603a">${usd(s.ggr_usd)}</span>`)}
+        ${chip('Hold', s.hold_pct == null ? '—' : s.hold_pct + '%')}
+        ${chip('Balance', usd(s.current_balance_usd))}
+        ${chip('Net cash', usd(s.net_cash_usd))}</div>`;
+    const depRows = (d.deposits || []).slice(0, 60).map(x =>
+        `<tr><td style="padding:3px 8px">${x.date || ''}</td><td style="text-align:right">${usd(x.amount)}</td><td>${x.source || ''}</td><td>${x.reconciled ? '✓' : ''}</td></tr>`).join('');
+    const txRows = (d.txns || []).slice(0, 100).map(x =>
+        `<tr><td style="padding:3px 8px">${x.value_date || ''}</td><td>${x.tx_type || ''}</td>
+         <td style="text-align:right;color:#2ecc71">${x.credit ? usd(x.credit) : ''}</td>
+         <td style="text-align:right;color:#e0603a">${x.debit ? usd(x.debit) : ''}</td>
+         <td style="text-align:right">${x.balance == null ? '' : usd(x.balance)}</td></tr>`).join('');
+    box.innerHTML = `<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.12);border-radius:10px;padding:12px;margin-top:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <div style="font-weight:700;font-size:1.05rem">${d.name || '(unknown)'} <span style="color:#7d8896;font-weight:400;font-size:0.85rem">· ${d.phone}</span></div>
+          <div style="cursor:pointer;color:#7d8896;font-size:0.85rem" onclick="document.getElementById('sb-player-detail').innerHTML=''">✕ close</div>
+        </div>
+        ${chips}
+        <div style="display:flex;gap:16px;flex-wrap:wrap">
+          <div style="flex:1;min-width:280px">
+            <div style="font-size:0.72rem;text-transform:uppercase;color:#7d8896;margin:4px 0">Deposits (Gmail) · ${(d.deposits || []).length}</div>
+            <div style="max-height:260px;overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:0.8rem">
+            <thead><tr style="text-align:left;color:#9fc6e8;position:sticky;top:0;background:#161b22"><th style="padding:3px 8px">When</th><th style="text-align:right">Amount</th><th>Source</th><th>Rec</th></tr></thead>
+            <tbody>${depRows || '<tr><td colspan="4" style="padding:8px;color:#7d8896">no deposits</td></tr>'}</tbody></table></div>
+          </div>
+          <div style="flex:1;min-width:280px">
+            <div style="font-size:0.72rem;text-transform:uppercase;color:#7d8896;margin:4px 0">Wallet transactions (IWCS) · ${(d.txns || []).length}</div>
+            <div style="max-height:260px;overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:0.8rem">
+            <thead><tr style="text-align:left;color:#9fc6e8;position:sticky;top:0;background:#161b22"><th style="padding:3px 8px">Date</th><th>Type</th><th style="text-align:right">Credit</th><th style="text-align:right">Debit</th><th style="text-align:right">Balance</th></tr></thead>
+            <tbody>${txRows || '<tr><td colspan="5" style="padding:8px;color:#7d8896">not in ledger yet (scrape pending for this player)</td></tr>'}</tbody></table></div>
+          </div>
+        </div>
+    </div>`;
+    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
