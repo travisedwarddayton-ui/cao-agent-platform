@@ -39,9 +39,10 @@ import { classifyIntent, frameHypothesis, type Hypothesis, type Intent } from '.
 import { rowsOf, toNumber } from './chart-spec.js';
 import {
   summaryStats, leastSquares, growthRate, concentration, weekdaySeasonality,
-  outliers, project, periodsToTarget,
+  outliers, project, periodsToTarget, weekdayOpportunities, laggards,
   type SummaryStats, type Trend, type Concentration, type WeekdayProfile,
   type Outlier, type Projection, type ProjectionRefusal,
+  type WeekdayOpportunity, type LaggardOpportunity,
 } from './business-stats.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
@@ -77,6 +78,9 @@ interface Learned {
   concentration: Concentration | null;
   weekday: WeekdayProfile[];
   outliers: Outlier[];
+  /** Where the headroom is, with the value of closing each gap. */
+  weekdayGaps: WeekdayOpportunity[];
+  locationGaps: { median: number; laggards: LaggardOpportunity[]; totalUplift: number };
 }
 
 const BusinessState = Annotation.Root({
@@ -93,8 +97,13 @@ const BusinessState = Annotation.Root({
   hypothesis:   Annotation<Hypothesis | null>(),
   series:       Annotation<Series | null>(),
   crossSection: Annotation<CrossSection | null>(),
+  items:        Annotation<CrossSection | null>(),
   /** Measurements that timed out or errored — disclosed in the answer. */
   measureFailures: Annotation<string[]>(),
+  /** Entity scoping disclosure, when the question named a location. */
+  entityNote: Annotation<string | null>(),
+  /** Which source the series came from, and over what span. Always disclosed. */
+  sourceNote:   Annotation<string>(),
   learned:      Annotation<Learned | null>(),
   projection:   Annotation<Projection | ProjectionRefusal | null>(),
   answer:       Annotation<string>(),
@@ -103,8 +112,15 @@ const BusinessState = Annotation.Root({
 });
 type State = typeof BusinessState.State;
 
-// ─── node: classify — no model call ───────────────────────────────────────────
-function classifyNode(state: State): Partial<State> {
+// ─── node: classify — keywords first, a model ONLY when they are ambiguous ────
+const ARBITER_SYSTEM = [
+  'Classify a business question as DESCRIPTIVE or PRESCRIPTIVE.',
+  'DESCRIPTIVE = asking what happened, a lookup or a report of past figures.',
+  'PRESCRIPTIVE = asking for advice, a decision, a forecast, or whether a target will be met.',
+  'Answer with exactly one word: DESCRIPTIVE or PRESCRIPTIVE.',
+].join('\n');
+
+async function classifyNode(state: State): Promise<Partial<State>> {
   // An explicit override (the /forecast command) skips the vocabulary entirely.
   // Forcing at the caller alone would not work: this node is where the graph
   // decides whether to run BMLP at all.
@@ -112,9 +128,29 @@ function classifyNode(state: State): Partial<State> {
     console.log('[business] intent=prescriptive (forced by caller)');
     return { intent: 'prescriptive', intentMatched: ['forced'] };
   }
+
   const r = classifyIntent(state.question);
-  console.log(`[business] intent=${r.intent}${r.confident ? '' : ' (mixed)'} matched=[${r.matched.slice(0, 3).join(', ')}]`);
-  return { intent: r.intent, intentMatched: r.matched };
+  if (!r.ambiguous) {
+    console.log(`[business] intent=${r.intent} matched=[${r.matched.slice(0, 3).join(', ')}]`);
+    return { intent: r.intent, intentMatched: r.matched };
+  }
+
+  // Ambiguous: the keywords have no verdict, or two verdicts. This is the only
+  // path that spends a model call, and it is a cheap one — one word out.
+  // Failure falls back to the keyword proposal rather than blocking the answer.
+  try {
+    const t0 = Date.now();
+    const raw = isLocalModel(state.model)
+      ? await localChat({ model: state.model, system: ARBITER_SYSTEM, messages: [{ role: 'user', content: state.question }], maxTokens: 6, temperature: 0 })
+      : (await anthropic.messages.create({ model: state.model, max_tokens: 6, temperature: 0, system: ARBITER_SYSTEM, messages: [{ role: 'user', content: state.question }] }))
+          .content.filter(b => b.type === 'text').map((b: any) => b.text).join('');
+    const verdict: Intent = /prescriptive/i.test(raw) ? 'prescriptive' : 'descriptive';
+    console.log(`[business] intent=${verdict} (arbitrated in ${Date.now() - t0}ms; keywords were ambiguous, proposed ${r.intent}) matched=[${r.matched.slice(0, 3).join(', ')}]`);
+    return { intent: verdict, intentMatched: [...r.matched, 'arbitrated'] };
+  } catch (err: any) {
+    console.warn(`[business] arbitration failed (${err.message}) — falling back to the keyword proposal ${r.intent}`);
+    return { intent: r.intent, intentMatched: r.matched };
+  }
 }
 
 // ─── node: build — frame the hypothesis, no model call ────────────────────────
@@ -127,12 +163,98 @@ function buildNode(state: State): Partial<State> {
 // ─── node: measure — real tools, so grounding is inherited ────────────────────
 function ymd(d: Date): number { return Number(d.toISOString().slice(0, 10).replace(/-/g, '')); }
 
+/** ISO yyyy-mm-dd, which is how R365 stores its dates. */
+function iso(d: Date): string { return d.toISOString().slice(0, 10); }
+
+/**
+ * R365 daily history, aggregated company-wide.
+ *
+ * This is the deep source: 2,276 distinct dates from 2020-05-01, versus 43 days
+ * of Toast orders. Forecasting off the 43-day window was self-reporting LOW
+ * confidence and could not see monthly or annual seasonality at all.
+ *
+ * INCOMPLETE DAYS ARE DROPPED. Ingest lands location by location, so the most
+ * recent date routinely has 2 of 17 locations reporting — a real $56k day looks
+ * like $5.8k. Averaging that in would bias every statistic and drag the
+ * projection down. A day is kept only when at least 80% of the modal location
+ * count reported.
+ */
+async function r365Series(startIso: string, endIso: string, metric: string): Promise<{
+  series: Series; crossSection: CrossSection | null; span: string; droppedDays: number;
+} | null> {
+  const { getR365RowsInRange } = await import('../r365/store.js');
+  const rows = await getR365RowsInRange(startIso, endIso);
+  if (!rows?.length) return null;
+
+  const field = metric === 'labor cost' ? 'laborCost' : metric === 'orders' ? 'guestCount' : 'netSales';
+
+  const byDate = new Map<string, { total: number; locations: Set<string> }>();
+  const byLocation = new Map<string, number>();
+  for (const r of rows as any[]) {
+    const date = String(r.date ?? '').slice(0, 10);
+    const v = Number(r[field]);
+    if (!date || !Number.isFinite(v)) continue;
+    if (!byDate.has(date)) byDate.set(date, { total: 0, locations: new Set() });
+    const d = byDate.get(date)!;
+    d.total += v;
+    if (r.location) d.locations.add(String(r.location));
+    if (r.location) byLocation.set(String(r.location), (byLocation.get(String(r.location)) ?? 0) + v);
+  }
+  if (!byDate.size) return null;
+
+  // Modal location count across the window is the expectation for a complete day.
+  const counts = [...byDate.values()].map(d => d.locations.size).sort((a, b) => a - b);
+  const modal = counts[Math.floor(counts.length / 2)] || 1;
+  const threshold = Math.max(1, Math.floor(modal * 0.8));
+
+  const kept = [...byDate.entries()]
+    .filter(([, d]) => d.locations.size >= threshold)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const droppedDays = byDate.size - kept.length;
+  if (kept.length < 2) return null;
+
+  return {
+    series: {
+      labels: kept.map(([date]) => date),
+      values: kept.map(([, d]) => d.total),
+      dates: kept.map(([date]) => Number(date.replace(/-/g, ''))),
+    },
+    crossSection: byLocation.size
+      ? { labels: [...byLocation.keys()], values: [...byLocation.values()] }
+      : null,
+    span: `${kept[0][0]} .. ${kept[kept.length - 1][0]}`,
+    droppedDays,
+  };
+}
+
 async function measureNode(state: State): Promise<Partial<State>> {
   const h = state.hypothesis!;
   const end = new Date();
   const start = new Date(end);
   start.setDate(start.getDate() - Math.min(MAX_LOOKBACK_DAYS, h.lookbackDays));
   const range = { startDate: ymd(start), endDate: ymd(end) };
+
+  // Prefer the deep source. Toast remains the fallback: 163k orders but only 43
+  // distinct days, which cannot support confidence or seasonality.
+  let sourceNote = '';
+  try {
+    const r365 = await withTimeout(r365Series(iso(start), iso(end), h.metric), MEASURE_TIMEOUT_MS, 'r365 daily series');
+    if (r365) {
+      sourceNote = `R365 daily history, ${r365.series.values.length} complete days (${r365.span})${r365.droppedDays ? `; ${r365.droppedDays} partial-ingest day(s) excluded` : ''}`;
+      console.log(`[business] measured ${r365.series.values.length} days from R365 (${r365.span}), dropped ${r365.droppedDays} incomplete`);
+      return {
+        series: r365.series,
+        crossSection: r365.crossSection,
+        items: null,
+        measureFailures: [],
+        entityNote: null,
+        sourceNote,
+      };
+    }
+    console.warn('[business] R365 returned nothing — falling back to Toast');
+  } catch (err: any) {
+    console.warn(`[business] R365 series unavailable (${err.message}) — falling back to Toast`);
+  }
 
   // A time series for the trend and the projection; a cross-section for
   // concentration. Both come from tools the descriptive graph already uses.
@@ -142,6 +264,8 @@ async function measureNode(state: State): Promise<Partial<State>> {
   const measured = await Promise.allSettled([
     withTimeout(executeTool('get_revenue_trend', range, state.userId, state.userName), MEASURE_TIMEOUT_MS, 'get_revenue_trend'),
     withTimeout(executeTool('get_location_ranking', range, state.userId, state.userName), MEASURE_TIMEOUT_MS, 'get_location_ranking'),
+    // Top items so a recommendation can name a product rather than a category.
+    withTimeout(executeTool('get_top_items', { ...range, limit: 10 }, state.userId, state.userName), MEASURE_TIMEOUT_MS, 'get_top_items'),
   ]);
   const unwrap = (r: PromiseSettledResult<unknown>, label: string): Record<string, unknown>[] => {
     if (r.status === 'fulfilled') return rowsOf(r.value);
@@ -150,8 +274,9 @@ async function measureNode(state: State): Promise<Partial<State>> {
   };
   const trendRows = unwrap(measured[0], 'get_revenue_trend');
   const rankRows  = unwrap(measured[1], 'get_location_ranking');
+  const itemRows  = unwrap(measured[2], 'get_top_items');
   const measureFailures = measured
-    .map((r, i) => r.status === 'rejected' ? ['revenue trend', 'location ranking'][i] : null)
+    .map((r, i) => r.status === 'rejected' ? ['revenue trend', 'location ranking', 'top items'][i] : null)
     .filter(Boolean) as string[];
 
   const rows = trendRows;
@@ -164,6 +289,23 @@ async function measureNode(state: State): Promise<Partial<State>> {
   };
 
   const ranks = rankRows;
+  // An entity-scoped question ("how to grow Kendall") can be MEASURED per
+  // location from the ranking, but there is no per-location daily series tool, so
+  // the projection below is unavoidably company-wide. Disclose that rather than
+  // silently answering a different question than the one asked.
+  let entityNote: string | null = null;
+  if (h.entity) {
+    const row = ranks.find((r: any) => String(r.location ?? r.name ?? '').toLowerCase() === h.entity!.toLowerCase());
+    const companyTotal = ranks.reduce((sum: number, r: any) => sum + (toNumber((r as any).totalRevenue ?? (r as any).revenue) || 0), 0);
+    if (row) {
+      const v = toNumber((row as any).totalRevenue ?? (row as any).revenue);
+      const share = companyTotal > 0 ? (v / companyTotal) * 100 : 0;
+      entityNote = `${h.entity} measured $${Math.round(v).toLocaleString('en-US')} over ${h.lookbackDays} days (${share.toFixed(1)}% of the company). NOTE: no per-location daily series exists, so the trend and projection below are COMPANY-WIDE, not ${h.entity} alone. Say so.`;
+    } else {
+      entityNote = `The question names "${h.entity}" but it is not in the measured locations. Say that you could not scope to it, and answer company-wide.`;
+    }
+    console.log(`[business] entity=${h.entity} ${row ? 'resolved' : 'NOT FOUND'} (series remains company-wide)`);
+  }
   const crossSection: CrossSection | null = ranks.length
     ? {
         labels: ranks.map((r: any) => String(r.location ?? r.name ?? '')),
@@ -172,7 +314,14 @@ async function measureNode(state: State): Promise<Partial<State>> {
     : null;
 
   console.log(`[business] measured ${series.values.length} periods, ${crossSection?.values.length ?? 0} entities over ${h.lookbackDays}d${measureFailures.length ? ` (unavailable: ${measureFailures.join(', ')})` : ''}`);
-  return { series, crossSection, measureFailures };
+  const items: CrossSection | null = itemRows.length
+    ? {
+        labels: itemRows.map((r: any) => String(r.item ?? r.name ?? '')),
+        values: itemRows.map((r: any) => toNumber(r.totalRevenue ?? r.revenue ?? r.totalQty ?? r.qty)).filter(Number.isFinite),
+      }
+    : null;
+
+  return { series, crossSection, items, measureFailures, entityNote, sourceNote: `Toast orders, ${series.values.length} days (fallback source)` };
 }
 
 // ─── node: learn — arithmetic only, no model call ─────────────────────────────
@@ -185,7 +334,13 @@ function learnNode(state: State): Partial<State> {
     concentration: state.crossSection ? concentration(state.crossSection.values) : null,
     weekday: weekdaySeasonality(s.dates, s.values),
     outliers: outliers(s.labels, s.values, 2).slice(0, 3),
+    weekdayGaps: [],
+    locationGaps: { median: 0, laggards: [], totalUplift: 0 },
   };
+  learned.weekdayGaps = weekdayOpportunities(learned.weekday, learned.stats.mean, state.hypothesis!.horizonDays);
+  learned.locationGaps = state.crossSection
+    ? laggards(state.crossSection.labels, state.crossSection.values, 3)
+    : { median: 0, laggards: [], totalUplift: 0 };
   console.log(`[business] learned trend=${learned.trend.direction} (r2=${learned.trend.r2.toFixed(2)}) cv=${learned.stats.cv.toFixed(2)} outliers=${learned.outliers.length}`);
   return { learned };
 }
@@ -210,7 +365,9 @@ const RECOMMEND_RULES = [
   '2. A projection is not an actual. When you cite a projected figure, say it is a projection, give its range, and name the method in plain words.',
   '3. If the projection was refused, say plainly that there is not enough history to project, and answer only from the measured statistics.',
   '4. Lead with the recommendation, then the two or three numbers that justify it. No preamble.',
-  '5. State the biggest assumption or risk in one sentence at the end.',
+  '5. Name a SPECIFIC lever from the OPPORTUNITIES block and quote what closing that gap is worth. Do not tell the operator to focus on a segment that is already above average unless the material shows headroom there — the weakest weekday and the below-median locations are where the money is.',
+  '6. Be concrete: name the weekday, the location or the item. "Focus on weekends" is not advice; "Monday runs 20% below an average day, worth $X over the month" is.',
+  '7. State the biggest assumption or risk in one sentence at the end.',
   'Be concise and direct. Write for someone reading on a phone.',
 ].join('\n');
 
@@ -223,8 +380,10 @@ function factSheet(state: State): string {
     `QUESTION: ${state.question}`,
     `METRIC: ${h.metric} · history ${h.lookbackDays} days · asked about the next ${h.horizonDays} days`,
     h.target ? `TARGET NAMED BY THE USER: ${money(h.target)}` : 'TARGET: none named',
+    ...(state.entityNote ? [`ENTITY SCOPE: ${state.entityNote}`] : []),
     '',
     ...(state.measureFailures?.length ? [`WARNING: these measurements were UNAVAILABLE and are missing from the analysis: ${state.measureFailures.join(', ')}. Say so.`, ''] : []),
+    `SOURCE: ${state.sourceNote || 'unknown'}`,
     'MEASURED (actuals):',
     `- periods observed: ${l.stats.n}`,
     `- total: ${money(l.stats.total)} · mean per period: ${money(l.stats.mean)} · median: ${money(l.stats.median)}`,
@@ -241,6 +400,21 @@ function factSheet(state: State): string {
   if (l.outliers.length) {
     lines.push(`- outliers: ${l.outliers.map(o => `${o.label} ${money(o.value)} (${o.z > 0 ? '+' : ''}${o.z.toFixed(1)} sd)`).join(', ')}`);
   }
+  if (l.weekdayGaps.length || l.locationGaps.laggards.length || state.items?.labels.length) {
+    lines.push('', 'OPPORTUNITIES (computed gaps, not opinions):');
+    for (const w of l.weekdayGaps.slice(0, 3)) {
+      lines.push(`- ${w.weekday} runs at ${w.index.toFixed(2)}x the average day (${money(w.gapPerDay)} below it). Lifting ${w.weekday} to the average day is worth ${money(w.valueOverHorizon)} over the next ${h.horizonDays} days.`);
+    }
+    if (l.locationGaps.laggards.length) {
+      lines.push(`- median location did ${money(l.locationGaps.median)}. Below it: ${l.locationGaps.laggards.map(x => `${x.label} ${money(x.value)} (+${money(x.upliftToMedian)} to reach median)`).join('; ')}`);
+      lines.push(`- lifting every below-median location to the median is worth ${money(l.locationGaps.totalUplift)} over the measured period.`);
+    }
+    if (state.items?.labels.length) {
+      const top = state.items.labels.slice(0, 5).map((n, i) => `${n} ${money(state.items!.values[i] ?? 0)}`);
+      lines.push(`- top items: ${top.join(', ')}`);
+    }
+  }
+
   lines.push('');
   if (p?.ok) {
     // "When will we hit X" is a different question from "will we hit X", and the
@@ -360,7 +534,7 @@ export async function runBusinessGraph(
     userId, userName,
     forceIntent: forcePrescriptive,
     intent: 'descriptive', intentMatched: [],
-    hypothesis: null, series: null, crossSection: null, measureFailures: [],
+    hypothesis: null, series: null, crossSection: null, items: null, measureFailures: [], entityNote: null, sourceNote: '',
     learned: null, projection: null, answer: '', facts: {},
   });
 

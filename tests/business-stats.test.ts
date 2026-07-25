@@ -8,9 +8,10 @@ import { describe, it, expect } from 'vitest';
 import {
   summaryStats, leastSquares, growthRate, concentration, weekdaySeasonality,
   outliers, project, chooseMethod, periodsToTarget, parseBusinessDate,
+  weekdayOpportunities, laggards,
   MIN_OBSERVATIONS, MIN_SEASONAL_OBSERVATIONS,
 } from '../src/agents/business-stats.js';
-import { classifyIntent, frameHypothesis } from '../src/agents/business-intent.js';
+import { classifyIntent, frameHypothesis, extractEntity } from '../src/agents/business-intent.js';
 
 describe('summaryStats', () => {
   it('computes hand-checkable values', () => {
@@ -135,6 +136,54 @@ describe('outliers', () => {
 
   it('reports nothing on a flat series instead of dividing by zero', () => {
     expect(outliers(['a', 'b'], [5, 5])).toEqual([]);
+  });
+});
+
+describe('weekdayOpportunities — where the headroom is, not where the strength is', () => {
+  // The live system recommended "focus on Saturday and Sunday" — the two days
+  // already running at 1.24x and 1.14x. Nothing in the material said where the
+  // GAP was, so this computes it. Days above the mean are excluded on purpose.
+  const profile = [
+    { weekday: 'Sat', n: 6, mean: 71000, index: 1.24 },
+    { weekday: 'Sun', n: 6, mean: 65000, index: 1.14 },
+    { weekday: 'Wed', n: 6, mean: 51000, index: 0.89 },
+    { weekday: 'Mon', n: 6, mean: 46000, index: 0.80 },
+  ];
+
+  it('excludes the days that are already above average', () => {
+    const ops = weekdayOpportunities(profile, 57500, 30);
+    expect(ops.map(o => o.weekday)).not.toContain('Sat');
+    expect(ops.map(o => o.weekday)).not.toContain('Sun');
+  });
+
+  it('ranks the weakest day first and prices the gap over the horizon', () => {
+    const ops = weekdayOpportunities(profile, 57500, 28);   // 4 occurrences each
+    expect(ops[0].weekday).toBe('Mon');
+    expect(ops[0].gapPerDay).toBeCloseTo(11500, 6);
+    expect(ops[0].valueOverHorizon).toBeCloseTo(11500 * 4, 6);
+  });
+
+  it('returns nothing on empty or degenerate input', () => {
+    expect(weekdayOpportunities([], 100, 30)).toEqual([]);
+    expect(weekdayOpportunities(profile, 0, 30)).toEqual([]);
+  });
+});
+
+describe('laggards — measured against the MEDIAN, not the mean', () => {
+  it('prices lifting each below-median entity to the median', () => {
+    // One dominant site drags the mean up and makes healthy sites look failing,
+    // which is why the median is the benchmark here.
+    const labels = ['Bird Road', 'Islamorada', 'Kendall', 'Doral', 'Sweetwater'];
+    const values = [151000, 98000, 40000, 22000, 4000];
+    const r = laggards(labels, values, 3);
+    expect(r.median).toBe(40000);
+    expect(r.laggards[0].label).toBe('Sweetwater');
+    expect(r.laggards[0].upliftToMedian).toBe(36000);
+    expect(r.totalUplift).toBe(36000 + 18000);          // Sweetwater + Doral
+  });
+
+  it('declines to judge fewer than three entities', () => {
+    expect(laggards(['a', 'b'], [10, 20]).laggards).toEqual([]);
   });
 });
 
@@ -372,10 +421,67 @@ describe('classifyIntent — deterministic routing, descriptive by default', () 
     expect(r.confident).toBe(false);
   });
 
-  it('never needs a model to reach a verdict', () => {
+  it('proposes descriptive but ASKS for arbitration when nothing matches', () => {
+    // This assertion used to demand confident=true. That was the bug: an
+    // unmatched question has no evidence either way, and calling it a confident
+    // lookup is how a forecast request got answered with a lookup. Per the spec,
+    // ambiguity — and only ambiguity — earns a model call.
     const r = classifyIntent('completely unrelated gibberish');
-    expect(r.intent).toBe('descriptive');
-    expect(r.confident).toBe(true);
+    expect(r.intent).toBe('descriptive');    // the safe proposal
+    expect(r.ambiguous).toBe(true);          // but not settled
+    expect(r.confident).toBe(false);
+  });
+
+  it('settles the common cases with NO model call at all', () => {
+    for (const q of ['what were sales last week', 'top selling items', 'how to increase revenue', 'will we hit $200k next month']) {
+      expect(classifyIntent(q).ambiguous, q).toBe(false);
+    }
+  });
+});
+
+describe('ambiguity — the only thing that earns a model call', () => {
+  it('is NOT ambiguous when a question form or a past marker settles it', () => {
+    expect(classifyIntent('how to increase revenue').ambiguous).toBe(false);
+    expect(classifyIntent('what were sales last week').ambiguous).toBe(false);
+  });
+
+  it('IS ambiguous when nothing matches at all', () => {
+    // No evidence in either direction. Treating this as confidently descriptive
+    // is how a real forecast request got answered with a lookup.
+    const r = classifyIntent('revenue for the next 30 days');
+    expect(r.ambiguous).toBe(true);
+  });
+
+  it('IS ambiguous when a question form and a past marker both fire', () => {
+    const r = classifyIntent('what were sales last week and will we beat it');
+    expect(r.intent).toBe('prescriptive');   // the proposal
+    expect(r.ambiguous).toBe(true);          // but arbitrate it
+  });
+
+  it('IS ambiguous on a bare intent verb with no question form', () => {
+    expect(classifyIntent('revenue growth').ambiguous).toBe(true);
+  });
+});
+
+describe('extractEntity', () => {
+  it('finds a location named anywhere in the question', () => {
+    expect(extractEntity('how do I grow Kendall')).toBe('Kendall');
+    expect(extractEntity('what should I do about bird road')).toBe('Bird Road');
+  });
+
+  it('prefers the LONGEST match so a substring cannot win', () => {
+    // "Miami Beach" is a substring of "N Miami Beach" — the specific one must win.
+    expect(extractEntity('forecast for N Miami Beach')).toBe('N Miami Beach');
+  });
+
+  it('returns null when no known entity is named', () => {
+    expect(extractEntity('how to increase revenue')).toBeNull();
+    expect(extractEntity('what about Barcelona')).toBeNull();
+  });
+
+  it('is wired into the hypothesis', () => {
+    expect(frameHypothesis('how do I grow Islamorada next month').entity).toBe('Islamorada');
+    expect(frameHypothesis('how do I grow revenue next month').entity).toBeNull();
   });
 });
 
@@ -391,6 +497,14 @@ describe('frameHypothesis', () => {
     expect(h.lookbackDays).toBeGreaterThanOrEqual(h.horizonDays);
   });
 
+  it('asks for ALL available history when no period is named', () => {
+    // Measured on the live warehouse: a 30-day request returned 28 rows and
+    // self-reported LOW confidence; a 365-day request returned every row it had
+    // (43) in the same time and reported HIGH confidence with a tighter band.
+    expect(frameHypothesis('how to increase revenue').lookbackDays).toBe(365);
+    expect(frameHypothesis('will we hit $200k next month').lookbackDays).toBe(365);
+  });
+
   it('extracts a money target with k/m suffixes', () => {
     expect(frameHypothesis('will we hit $50,000 next month').target).toBe(50000);
     expect(frameHypothesis('can we reach $50k next month').target).toBe(50000);
@@ -401,6 +515,14 @@ describe('frameHypothesis', () => {
     expect(frameHypothesis('how do I increase orders').metric).toBe('orders');
     expect(frameHypothesis('should I cut labor').metric).toBe('labor cost');
     expect(frameHypothesis('what should I do').metric).toBe('revenue');   // default
+  });
+
+  it('reads a one-year lookback from the question', () => {
+    const h = frameHypothesis('how to increase revenue based on the last year');
+    expect(h.lookbackDays).toBe(365);
+    const h2 = frameHypothesis('will we hit $200k next month based on the past year');
+    expect(h2.lookbackDays).toBe(365);
+    expect(h2.horizonDays).toBe(30);
   });
 
   it('defaults to a month when no period is named', () => {

@@ -2008,6 +2008,38 @@ app.get('/api/sportsbook/overview', async (_req, res) => {
   }
 });
 
+// Ledger + per-player drill-down, served from the always-on analytics sidecar
+// (reads CAO.iwcs_ledger from the lakehouse — works even when the winin VPN
+// sidecar is down). Both behind requireAuth (player PII).
+async function sportsbookAnalyticsFetch(path: string): Promise<Response> {
+  const base = sportsbookAnalyticsBase();
+  if (!base) throw new Error('SPORTSBOOK_ANALYTICS_URL not set');
+  const headers: Record<string, string> = {};
+  if (process.env.SPORTSBOOK_ANALYTICS_TOKEN) headers.Authorization = `Bearer ${process.env.SPORTSBOOK_ANALYTICS_TOKEN}`;
+  return fetch(`${base}${path}`, { headers });
+}
+app.get('/api/sportsbook/ledger', async (req, res) => {
+  try {
+    const limit = typeof req.query.limit === 'string' ? req.query.limit : '500';
+    const r = await sportsbookAnalyticsFetch(`/ledger?limit=${encodeURIComponent(limit)}`);
+    res.status(r.status).json(await r.json());
+  } catch (err: any) {
+    console.error('[/api/sportsbook/ledger] Error:', err.message);
+    res.status(502).json({ error: err.message, rows: [], summary: null });
+  }
+});
+app.get('/api/sportsbook/player', async (req, res) => {
+  try {
+    const phone = typeof req.query.phone === 'string' ? req.query.phone : '';
+    if (!phone) { res.status(400).json({ error: 'phone required' }); return; }
+    const r = await sportsbookAnalyticsFetch(`/player?phone=${encodeURIComponent(phone)}`);
+    res.status(r.status).json(await r.json());
+  } catch (err: any) {
+    console.error('[/api/sportsbook/player] Error:', err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
 // POST /api/winin/ledger/sync-all — the ON-LOGIN initial sync + manual refresh.
 // Kicks a BACKGROUND, serialized scrape of our deposit customers (the Citrix
 // session is single-user, so one at a time). Returns immediately; the ledger

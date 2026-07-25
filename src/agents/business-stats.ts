@@ -357,3 +357,74 @@ export function periodsToTarget(labels: string[], values: number[], dates: unkno
   }
   return null;
 }
+
+// ─── opportunities ────────────────────────────────────────────────────────────
+//
+// The difference between "focus on weekends" and advice worth acting on is a
+// computed number attached to a specific lever. Aggregates alone produced the
+// former — and worse, pointed at the days that were ALREADY strongest, because
+// nothing in the material said where the headroom was.
+//
+// Every figure below is arithmetic over measured rows: the value of closing a
+// gap, not an opinion about whether to close it.
+
+export interface WeekdayOpportunity {
+  weekday: string;
+  index: number;
+  /** Mean shortfall per occurrence against the overall mean. */
+  gapPerDay: number;
+  /** Annualised-to-the-horizon value of closing the gap to the overall mean. */
+  valueOverHorizon: number;
+}
+
+/**
+ * Weekdays running BELOW the overall mean, worst first, with what closing each
+ * gap is worth over the horizon. Days already above the mean are excluded — they
+ * are not where the headroom is.
+ */
+export function weekdayOpportunities(
+  profile: WeekdayProfile[], overallMean: number, horizonDays: number,
+): WeekdayOpportunity[] {
+  if (!profile.length || overallMean <= 0) return [];
+  const occurrencesInHorizon = horizonDays / 7;
+  return profile
+    .filter(p => p.index < 1)
+    .map(p => ({
+      weekday: p.weekday,
+      index: p.index,
+      gapPerDay: overallMean - p.mean,
+      valueOverHorizon: (overallMean - p.mean) * occurrencesInHorizon,
+    }))
+    .sort((a, b) => b.valueOverHorizon - a.valueOverHorizon);
+}
+
+export interface LaggardOpportunity {
+  label: string;
+  value: number;
+  /** What this entity would add if it performed at the median. */
+  upliftToMedian: number;
+}
+
+/**
+ * Entities below the median, with the value of lifting each TO the median. The
+ * median rather than the mean deliberately: a single dominant location drags the
+ * mean up and makes every other site look like a failure.
+ */
+export function laggards(
+  labels: string[], values: number[], take = 3,
+): { median: number; laggards: LaggardOpportunity[]; totalUplift: number } {
+  const pairs = labels
+    .map((label, i) => ({ label, value: values[i] }))
+    .filter(p => p.label && Number.isFinite(p.value));
+  if (pairs.length < 3) return { median: 0, laggards: [], totalUplift: 0 };
+  const { median } = summaryStats(pairs.map(p => p.value));
+  const below = pairs
+    .filter(p => p.value < median)
+    .map(p => ({ label: p.label, value: p.value, upliftToMedian: median - p.value }))
+    .sort((a, b) => b.upliftToMedian - a.upliftToMedian);
+  return {
+    median,
+    laggards: below.slice(0, take),
+    totalUplift: below.reduce((s, p) => s + p.upliftToMedian, 0),
+  };
+}

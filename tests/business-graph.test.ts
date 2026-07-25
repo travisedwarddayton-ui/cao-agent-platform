@@ -8,7 +8,7 @@
 // descriptive question must leave at the classify node, making ZERO tool calls
 // and ZERO model calls.
 
-import { describe, it, expect, vi, beforeAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 
 beforeAll(() => { process.env.ANTHROPIC_API_KEY ||= 'test-key-not-used'; });
 
@@ -41,6 +41,32 @@ const executeToolSpy = vi.fn(async (name: string) => {
 
 const localChatSpy = vi.fn(async () => 'Recommendation: hold staffing flat.');
 
+// R365 is the DEEP source: 2,276 distinct dates from 2020 versus 43 days of Toast
+// orders. MEASURE must prefer it, and must drop partial-ingest days — real data
+// had one date with 2 of 17 locations reporting, which reads as a $5.8k day
+// against a true $56k and would bias every statistic downstream.
+const LOCATIONS = ['Bird Road', 'Kendall', 'Coral Way', 'Islamorada', 'Sunset'];
+const r365Spy = vi.fn(async () => {
+  const rows: Array<{ date: string; location: string; netSales: number; laborCost: number; guestCount: number }> = [];
+  const cursor = new Date(Date.UTC(2026, 5, 1));
+  for (let d = 0; d < 40; d++) {
+    const date = cursor.toISOString().slice(0, 10);
+    // Saturdays run hot, so weekday seasonality has something real to find.
+    const dayFactor = cursor.getUTCDay() === 6 ? 1.4 : cursor.getUTCDay() === 1 ? 0.7 : 1;
+    for (const location of LOCATIONS) {
+      rows.push({ date, location, netSales: 11_000 * dayFactor, laborCost: 3_000, guestCount: 400 });
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  // One deliberately incomplete day: a single location reporting.
+  rows.push({ date: '2026-07-11', location: 'Bird Road', netSales: 11_000, laborCost: 3_000, guestCount: 400 });
+  return rows;
+});
+vi.mock('../src/r365/store.js', () => ({
+  getR365RowsInRange: (...a: unknown[]) => r365Spy(),
+  getRecentR365Rows: vi.fn(async () => []),
+}));
+
 vi.mock('../src/agents/tools.js', () => ({
   AGENT_TOOLS: {},
   executeTool: (name: string, input: unknown, u?: string, n?: string) => executeToolSpy(name),
@@ -54,6 +80,8 @@ vi.mock('../src/agents/local-llm.js', () => ({
 const { buildBusinessGraph, runBusinessGraph } = await import('../src/agents/business-graph.js');
 
 const AGENT = { name: 'executive', model: 'qwen3-30b', systemPrompt: 'You are the executive agent.' } as any;
+
+beforeEach(() => { executeToolSpy.mockClear(); localChatSpy.mockClear(); r365Spy.mockClear(); });
 
 describe('business graph structure', () => {
   it('compiles — no node/channel collision, no dangling edges', () => {
@@ -71,11 +99,12 @@ describe('business graph structure', () => {
 
 describe('routing — descriptive questions cost nothing', () => {
   it('leaves at classify without touching a tool or a model', async () => {
-    executeToolSpy.mockClear(); localChatSpy.mockClear();
+    executeToolSpy.mockClear(); localChatSpy.mockClear(); r365Spy.mockClear();
     const out = await runBusinessGraph(AGENT, 'what were sales last week');
     expect(out.intent).toBe('descriptive');
     expect(out.answer).toBeNull();
     expect(executeToolSpy).not.toHaveBeenCalled();
+    expect(r365Spy).not.toHaveBeenCalled();
     expect(localChatSpy).not.toHaveBeenCalled();
   });
 });
@@ -88,23 +117,48 @@ describe('forced prescriptive routing', () => {
     // because that node decides whether BMLP runs at all.
     const plain = await runBusinessGraph(AGENT, 'revenue for the next 30 days');
     expect(plain.intent).toBe('descriptive');
-    expect(executeToolSpy).not.toHaveBeenCalled();
+    expect(r365Spy).not.toHaveBeenCalled();
 
     const forced = await runBusinessGraph(AGENT, 'revenue for the next 30 days', undefined, undefined, true);
     expect(forced.intent).toBe('prescriptive');
     expect(forced.answer).toBeTruthy();
-    expect(executeToolSpy).toHaveBeenCalled();
+    expect(r365Spy).toHaveBeenCalled();
     expect(forced.projection?.ok).toBe(true);
+  });
+});
+
+describe('MEASURE source preference', () => {
+  it('prefers the DEEP R365 series and does not touch the shallow Toast tools', async () => {
+    executeToolSpy.mockClear(); r365Spy.mockClear();
+    const out = await runBusinessGraph(AGENT, 'will we hit $200k next month');
+    expect(r365Spy).toHaveBeenCalled();
+    expect(executeToolSpy).not.toHaveBeenCalled();
+    expect(out.factSheet).toContain('R365 daily history');
+  });
+
+  it('DROPS partial-ingest days rather than averaging them in', async () => {
+    const out = await runBusinessGraph(AGENT, 'will we hit $200k next month');
+    // 40 complete days were generated plus one single-location day.
+    expect(out.learned?.stats.n).toBe(40);
+    expect(out.factSheet).toContain('partial-ingest day(s) excluded');
+  });
+
+  it('falls back to the Toast tools when R365 has nothing', async () => {
+    executeToolSpy.mockClear();
+    r365Spy.mockImplementationOnce(async () => []);
+    const out = await runBusinessGraph(AGENT, 'will we hit $200k next month');
+    expect(executeToolSpy).toHaveBeenCalled();
+    expect(out.factSheet).toContain('fallback source');
   });
 });
 
 describe('the full BMLP path', () => {
   it('measures, learns, projects and recommends for a prescriptive question', async () => {
-    executeToolSpy.mockClear(); localChatSpy.mockClear();
+    executeToolSpy.mockClear(); localChatSpy.mockClear(); r365Spy.mockClear();
     const out = await runBusinessGraph(AGENT, 'will we hit $200k next month');
 
     expect(out.intent).toBe('prescriptive');
-    expect(executeToolSpy).toHaveBeenCalled();              // MEASURE ran
+    expect(r365Spy).toHaveBeenCalled();                      // MEASURE ran
     expect(localChatSpy).toHaveBeenCalledTimes(1);           // exactly ONE model call
     expect(out.answer).toContain('Recommendation');
 
@@ -113,9 +167,11 @@ describe('the full BMLP path', () => {
     expect(out.hypothesis?.target).toBe(200000);
 
     // LEARN computed statistics from the measured rows.
-    expect(out.learned?.stats.n).toBe(21);
-    expect(out.learned?.trend.direction).toBe('rising');
-    expect(out.learned?.concentration?.topShare).toBeGreaterThan(50);
+    expect(out.learned?.stats.n).toBe(40);
+    expect(out.learned?.weekday.length).toBeGreaterThan(0);
+    // Monday was generated at 0.7x, so it must surface as the biggest gap.
+    expect(out.learned?.weekdayGaps[0]?.weekday).toBe('Mon');
+    expect(out.learned?.weekdayGaps[0]?.valueOverHorizon).toBeGreaterThan(0);
 
     // PROJECT produced a labelled range, not a point estimate.
     expect(out.projection?.ok).toBe(true);
@@ -140,10 +196,11 @@ describe('the full BMLP path', () => {
     expect(out.factSheet).toContain('TIME TO TARGET');
   });
 
-  it('refuses to project when the tool returns too little history', async () => {
-    executeToolSpy.mockImplementationOnce(async () => ({
-      trend: [{ date: 20260701, revenue: 100 }, { date: 20260702, revenue: 120 }],
-    }));
+  it('refuses to project when the source returns too little history', async () => {
+    r365Spy.mockImplementationOnce(async () => ([
+      { date: '2026-07-01', location: 'Bird Road', netSales: 100, laborCost: 1, guestCount: 1 },
+      { date: '2026-07-02', location: 'Bird Road', netSales: 120, laborCost: 1, guestCount: 1 },
+    ]));
     const out = await runBusinessGraph(AGENT, 'will we hit $50k next month');
     expect(out.projection?.ok).toBe(false);
     if (out.projection && !out.projection.ok) {

@@ -56,10 +56,18 @@ const DESCRIPTIVE = [
 ] as const;
 
 export interface IntentResult {
+  /** The keyword verdict. When ambiguous this is a PROPOSAL, not a decision. */
   intent: Intent;
   /** The phrases that decided it — shown in logs so a misroute is diagnosable. */
   matched: string[];
-  /** False when both vocabularies fired: the caller may want a model tiebreak. */
+  /**
+   * True when the keywords cannot settle it, which is the ONLY case that earns a
+   * model call. Three ways to get here: nothing matched at all (no evidence in
+   * either direction — the exact hole that sent "How to crease revenue?" down the
+   * descriptive path before 'how to' was in the vocabulary), a question form and a
+   * past-tense marker both fired, or only a bare intent verb fired.
+   */
+  ambiguous: boolean;
   confident: boolean;
 }
 
@@ -71,19 +79,46 @@ export function classifyIntent(question: string): IntentResult {
 
   // A question form that asks for advice or a forecast always routes to the
   // business graph, even alongside a backward-looking clause: "what were sales
-  // last week and will we beat it" still needs the second half answered.
+  // last week and will we beat it" still needs the second half answered. When a
+  // past marker also fired the verdict stands but is flagged for arbitration.
   if (strong.length) {
-    return { intent: 'prescriptive', matched: strong, confident: desc.length === 0 };
+    const ambiguous = desc.length > 0;
+    return { intent: 'prescriptive', matched: strong, ambiguous, confident: !ambiguous };
   }
 
-  // A bare intent verb is only prescriptive when nothing pins the question to the
-  // past. "what was our increase last month" is a lookup, not a strategy request.
+  // A bare intent verb with nothing pinning the question to the past: propose
+  // prescriptive, but let a model settle it.
   if (weak.length && !desc.length) {
-    return { intent: 'prescriptive', matched: weak, confident: false };
+    return { intent: 'prescriptive', matched: weak, ambiguous: true, confident: false };
   }
 
-  // Default is the safe path: no model call, no forecast, no ambiguity.
-  return { intent: 'descriptive', matched: desc, confident: true };
+  // A past marker present (with or without a weak verb) is a confident lookup.
+  if (desc.length) {
+    return { intent: 'descriptive', matched: desc, ambiguous: false, confident: true };
+  }
+
+  // NOTHING matched. There is no evidence either way, so this is the ambiguous
+  // case rather than a confident lookup — treating it as confidently descriptive
+  // is precisely how a real forecast request got answered with a lookup.
+  return { intent: 'descriptive', matched: [], ambiguous: true, confident: false };
+}
+
+/** Locations the warehouse knows about, for entity extraction in BUILD. */
+export const KNOWN_ENTITIES = [
+  'Bird Road', 'Coral Way', 'Kendall', 'Quail Roost', 'Pinecrest', 'Sunset',
+  'Flagler', 'Miami Beach', 'N Miami Beach', 'Miramar', 'Hollywood',
+  'Hallandale', 'Ft Lauderdale', 'Islamorada', 'Tampa',
+] as const;
+
+/**
+ * Longest match wins, so "N Miami Beach" is not mistaken for "Miami Beach".
+ * Exported and pure so the entity list can be swapped without touching BUILD.
+ */
+export function extractEntity(question: string, entities: readonly string[] = KNOWN_ENTITIES): string | null {
+  const q = question.toLowerCase();
+  const hits = entities.filter(e => q.includes(e.toLowerCase()));
+  if (!hits.length) return null;
+  return hits.reduce((longest, e) => (e.length > longest.length ? e : longest));
 }
 
 // ─── hypothesis framing (the BUILD stage's target shape) ──────────────────────
@@ -102,6 +137,9 @@ export interface Hypothesis {
   /** Verbatim question, kept so RECOMMEND can answer what was actually asked. */
   question: string;
 }
+
+/** Ask for everything; the tool returns whatever the warehouse actually holds. */
+export const MAX_LOOKBACK = 365;
 
 const PERIOD_DAYS: Array<[RegExp, number]> = [
   [/\bnext year\b|\bnext 12 months\b/, 365],
@@ -133,9 +171,13 @@ export function frameHypothesis(question: string): Hypothesis {
   let horizonDays = 30;                        // "what should I do" implies a month
   for (const [re, days] of PERIOD_DAYS) if (re.test(q)) { horizonDays = days; break; }
 
-  // Look back at least as far as we intend to project, so the projection is
-  // never reaching further than the evidence supporting it by default.
-  let lookbackDays = Math.max(30, horizonDays);
+  // Default to ALL available history rather than a round number. Measured on the
+  // live warehouse: a 30-day request returned 28 periods and self-reported LOW
+  // confidence, while a 365-day request returned every row it had (43) in the
+  // same 217ms and reported HIGH confidence with a tighter band. Asking for less
+  // than everything costs accuracy and buys nothing.
+  let lookbackDays = MAX_LOOKBACK;
+  // An explicit period in the question narrows it, but never below the horizon.
   for (const [re, days] of LOOKBACK_DAYS) if (re.test(q)) { lookbackDays = Math.max(days, horizonDays); break; }
 
   // A target like "$50,000" or "50k" or "500 units".
@@ -161,5 +203,5 @@ export function frameHypothesis(question: string): Hypothesis {
   let metric = 'revenue';
   for (const [re, name] of METRICS) if (re.test(q)) { metric = name; break; }
 
-  return { metric, entity: null, lookbackDays, horizonDays, target, question };
+  return { metric, entity: extractEntity(question), lookbackDays, horizonDays, target, question };
 }
