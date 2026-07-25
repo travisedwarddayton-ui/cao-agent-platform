@@ -3466,11 +3466,11 @@ function renderWininLedger() {
             <div class="msg-body">
                 <span class="msg-sender">Sportsbook Finance Agent</span>
                 <div style="margin-top:12px">
-                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">IWCS Ledger &middot; Today (PR)</div>
+                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">Deposit Ledger &middot; Today (PR)</div>
                     <p style="font-size:0.9rem;opacity:0.7;margin-bottom:16px">
-                        The IWCS ledger is the source of truth; today's transactions are shown below.
-                        <b>Done</b> = reconciled to a deposit email; <b>outstanding</b> = not yet. The RPA
-                        works through them and flips each row's reconciliation state.
+                        Today's deposit requests (from email) are the queue, left-joined to the IWCS
+                        wallet. <b>Done</b> = finalized in IWCS; <b>outstanding</b> = not yet posted. The
+                        RPA works the queue and flips each deposit's reconciliation state.
                     </p>
                     <div id="winin-conn-banner" style="margin-bottom:14px"></div>
                     <div id="winin-summary" style="margin-bottom:14px"></div>
@@ -7735,7 +7735,7 @@ async function sbPlayer(phone) {
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-// ─── Finance ledger data: IWCS ledger (source of truth) filtered to TODAY (PR) ──
+// ─── Finance ledger data: today's (PR) gmail deposit queue LEFT JOIN IWCS state ──
 // These fill the EXISTING Finance shell (#winin-summary tiles + #winin-table-inner
 // table) — same pattern as before, only the data source is the lakehouse. Done vs
 // Finance ledger view = today's (PR) gmail deposit queue LEFT JOIN IWCS state.
