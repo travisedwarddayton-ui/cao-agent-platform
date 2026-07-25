@@ -117,6 +117,10 @@ class LedgerRow:
     reconciled:       str
     is_ours:          int
     scraped_at:       float
+    # RPA reconciliation-queue state (separate from the arithmetic `reconciled`
+    # verdict above): false → in_progress → finished. New scraped rows default to
+    # 'false' (outstanding); the RPA flips them as it drains the outstanding queue.
+    is_reconciled:    str = "false"
 
 
 def _row_key(account: str, tid: int) -> str:
@@ -160,17 +164,40 @@ class IwcsLedgerStore:
             try:
                 in_list = ",".join(f"'{_san(k)}'" for k in keys)
                 for e in tbl.search().where(f"row_key IN ({in_list})").limit(len(keys)).to_list():
-                    existing[e["row_key"]] = e.get("first_seen", now)
+                    existing[e["row_key"]] = (e.get("first_seen", now),
+                                              e.get("is_reconciled", "false"))
             except Exception:
                 pass
+            # A re-scrape re-reads the whole ledger, so preserve first_seen AND the
+            # RPA reconciliation state — a re-scrape must NEVER reset a row that is
+            # already in_progress/finished back to 'false'.
             for rec in records:
                 if rec["row_key"] in existing:
-                    rec["first_seen"] = existing[rec["row_key"]]
+                    rec["first_seen"], rec["is_reconciled"] = existing[rec["row_key"]]
             (tbl.merge_insert("row_key")
                 .when_matched_update_all()
                 .when_not_matched_insert_all()
                 .execute(records))
         return len(records)
+
+    _RECON_STATES = ("false", "in_progress", "finished")
+
+    def set_reconciled(self, row_keys: list[str], state: str) -> int:
+        """Set the RPA reconciliation-queue state (false|in_progress|finished) on
+        the given iwcs_ledger rows. This is how the RPA drains the outstanding
+        queue: mark 'in_progress' when it picks a row up, 'finished' once the
+        deposit is reconciled against the email queue. Idempotent; unknown state
+        or empty keys is a no-op."""
+        if not row_keys or state not in self._RECON_STATES:
+            return 0
+        with self._lock:
+            tbl = self._table(LEDGER_TABLE)
+            if tbl is None:
+                return 0
+            in_list = ",".join(f"'{_san(k)}'" for k in row_keys)
+            tbl.update(where=f"row_key IN ({in_list})",
+                       values={"is_reconciled": state})
+        return len(row_keys)
 
     def record_scrape(self, *, customer_account, customer_phone, at, rows_seen,
                       rows_clean, rows_quarantined, pages, ok, note="") -> None:
