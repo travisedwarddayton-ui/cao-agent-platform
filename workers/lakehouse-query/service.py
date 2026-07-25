@@ -40,7 +40,7 @@ import re
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 ROOT = os.environ.get("LAKEHOUSE_ROOT", "/mnt/projects/Deathstar-Lakehouse")
 DB = os.environ.get("LAKEHOUSE_DB", "CAO")
@@ -52,6 +52,11 @@ TOKEN = os.environ.get("LAKEHOUSE_QUERY_TOKEN", "")
 # the caller knows about beats a multi-million-row one it silently mishandles.
 MAX_ROWS = int(os.environ.get("LAKEHOUSE_MAX_ROWS", "1000"))
 QUERY_TIMEOUT_S = int(os.environ.get("LAKEHOUSE_QUERY_TIMEOUT_S", "30"))
+
+# Hide tables that carry no tenant_id. Off, because lance/CAO is a single
+# customer's database — see the comment in connect(). Turn it on the day a
+# second tenant shares this database rather than getting their own.
+STRICT_TENANT = os.environ.get("LAKEHOUSE_STRICT_TENANT", "false").lower() == "true"
 
 _lock = threading.Lock()
 
@@ -148,27 +153,37 @@ def connect(tenant: str):
                 [f"_raw_{t}"],
             ).fetchall()
         }
-        # FAIL CLOSED. cao_build.py documents tenant_id as non-nullable on every
-        # table, but that holds only for the tables IT created. The populated
-        # ones — iwcs_ledger, sportsbook_emails, winin_process_ledger and the
-        # rest of the winin zone — were written by other paths and carry no
-        # tenant column at all.
+
+        # THE DATABASE IS THE TENANT BOUNDARY TODAY.
         #
-        # A table with no tenant column cannot be proven to belong to this
-        # tenant, so it is not exposed. Serving it unfiltered from an endpoint
-        # that calls itself tenant-scoped would make the guarantee a lie, and
-        # that lie would be invisible until a second tenant existed.
-        if "tenant_id" not in cols:
+        # lance/CAO belongs to exactly one customer — tenants holds a single row,
+        # 'cao' / CAO Holdings. Some tables carry tenant_id because cao_build.py
+        # created them that way; the rest (iwcs_ledger, sportsbook_emails,
+        # winin_process_ledger and the other winin tables) were written by other
+        # paths before that convention and carry no tenant column.
+        #
+        # An earlier version excluded those, which was the wrong trade: it
+        # withheld ~32,300 of the ~32,300 populated rows to defend against a
+        # second tenant that does not exist, leaving a query tool over an empty
+        # database. They are all CAO's rows, in CAO's database.
+        #
+        # So: filter where the column exists (free, and already correct when a
+        # second tenant lands), expose as-is where it does not. STRICT_TENANT=true
+        # restores the exclusion, which is what a second customer in this same
+        # database would require.
+        if "tenant_id" in cols:
+            # check_tenant() has already constrained the value to [A-Za-z0-9_-].
+            con.execute(
+                f"CREATE VIEW \"{t}\" AS SELECT * FROM _raw_{t} WHERE tenant_id = '{tenant}'"
+            )
+            exposed.append(t)
+        elif STRICT_TENANT:
             con.unregister(f"_raw_{t}")
             untenanted.append(t)
-            continue
-
-        # The tenant filter lives HERE, in the only object the caller can name.
-        # check_tenant() has already constrained the value to [A-Za-z0-9_-].
-        con.execute(
-            f"CREATE VIEW \"{t}\" AS SELECT * FROM _raw_{t} WHERE tenant_id = '{tenant}'"
-        )
-        exposed.append(t)
+        else:
+            con.execute(f'CREATE VIEW "{t}" AS SELECT * FROM _raw_{t}')
+            exposed.append(t)
+            untenanted.append(t)
     return con, exposed, untenanted
 
 
@@ -189,10 +204,10 @@ def list_tables(tenant: str) -> dict:
                 # naming the type is enough for a model to know to avoid them.
                 "columns": [{"name": c, "type": d} for c, d in cols],
             })
-        # Excluded tables are REPORTED, not silently dropped. A caller that
-        # cannot find sportsbook_emails should be told why, and the gap should
-        # be visible to whoever eventually backfills tenant_id.
-        return {"tables": out, "excludedNoTenantColumn": sorted(untenanted)}
+        # Which tables carry no tenant filter is REPORTED, so the distinction
+        # stays visible to whoever eventually backfills tenant_id — and so a
+        # caller can tell a genuinely empty table from a withheld one.
+        return {"tables": out, "unfilteredNoTenantColumn": sorted(untenanted), "strictTenant": STRICT_TENANT}
     finally:
         con.close()
 
@@ -310,7 +325,17 @@ class H(BaseHTTPRequestHandler):
 def main() -> int:
     if not TOKEN:
         log("WARNING: LAKEHOUSE_QUERY_TOKEN unset — running without auth")
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    # SINGLE-THREADED ON PURPOSE.
+    #
+    # Every query already runs under _lock, so threading bought no concurrency —
+    # only the chance to create a DuckDB connection and its registered Lance
+    # datasets on one thread and tear them down on another. That combination
+    # segfaulted the process (status=11/SEGV) after the first query, and systemd
+    # dutifully restarted it, which made it look like one-request-per-process.
+    #
+    # A serial server matches what the lock already enforced, and removes the
+    # whole class of cross-thread native teardown.
+    srv = HTTPServer(("0.0.0.0", PORT), H)
     log(f"listening on :{PORT} db={DB} root={ROOT} maxRows={MAX_ROWS} (read-only, tenant-scoped)")
     try:
         srv.serve_forever()

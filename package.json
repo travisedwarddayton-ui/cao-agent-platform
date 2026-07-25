@@ -10,7 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:uber-flow": "tsx scripts/test-uber-flow.ts",
-    "mcp": "node dist/mcp/server.js"
+    "mcp": "node dist/mcp/server.js",
+    "mcp:register": "node dist/mcp/register-client.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.88.0",

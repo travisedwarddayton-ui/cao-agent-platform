@@ -94,9 +94,15 @@ async function authenticate(req: express.Request, res: express.Response): Promis
 function serverForUser(user: Authed): Server {
   const server = new Server({ name: 'cao', version: '1.0.0' }, { capabilities: { tools: {} } });
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: exposedTools().map(toMcpTool),
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const tools = exposedTools();
+    // Logged because "the connector does not have that data" is indistinguishable,
+    // from the outside, between a stale client-side tool list and a connector the
+    // client never attached. This line settles it: if it does not appear, the
+    // client never asked us.
+    console.log(`[mcp-remote] ${user.userEmail} tools/list -> ${tools.length} tools (${tools.map(t => t.name).filter(n => n.includes('cao')).join(', ') || 'no warehouse tools'})`);
+    return { tools: tools.map(toMcpTool) };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const name = req.params.name;

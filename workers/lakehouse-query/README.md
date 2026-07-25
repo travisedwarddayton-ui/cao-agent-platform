@@ -40,6 +40,19 @@ gap is visible rather than looking like missing data.
 **Two things must land before this is a useful analysis surface:** an ETL that
 populates the analytical zone, and a `tenant_id` backfill on the winin tables.
 
+## Single-threaded, on purpose
+
+Every query runs under a lock, so threading bought no concurrency. What it did
+buy was creating a DuckDB connection and its registered Lance datasets on one
+thread and tearing them down on another, which **segfaulted the process after
+each query** (`status=11/SEGV`). systemd restarted it five seconds later, so the
+symptom was that the first query succeeded and the next hit a dead socket.
+
+A serial `HTTPServer` matches what the lock already enforced and removes the
+whole class of cross-thread native teardown. Do not reintroduce
+`ThreadingHTTPServer` without also removing the lock and proving the teardown is
+safe.
+
 ## Read-only by construction
 
 The DuckDB connection is `:memory:` with Lance datasets registered into it. The
@@ -54,12 +67,25 @@ a blast-radius guard, not the security border — the views are.
 ## Run it
 
 ```bash
-./start.sh                 # reads .token, listens on :8141
-crontab -l | grep lakehouse-query   # @reboot entry
+sudo cp lakehouse-query.service /etc/systemd/system/
+sudo mkdir -p /etc/systemd/system/lakehouse-query.service.d
+printf '[Service]\nEnvironment=LAKEHOUSE_QUERY_TOKEN=%s\n' "$(cat .token)" \
+  | sudo tee /etc/systemd/system/lakehouse-query.service.d/token.conf >/dev/null
+sudo chmod 600 /etc/systemd/system/lakehouse-query.service.d/token.conf
+sudo systemctl daemon-reload && sudo systemctl enable --now lakehouse-query
 ```
 
-Not a systemd unit, deliberately: `systemctl daemon-reload` on this box revokes
-`--gpus` from running containers. Same reasoning as `workers/sportsbook-analytics`.
+`start.sh` still works for a foreground run, but the unit is what keeps it up.
+
+A systemd unit rather than the `@reboot` crontab used by
+`workers/sportsbook-analytics`, and that is a deliberate reversal. The crontab
+convention exists because `systemctl daemon-reload` revokes `--gpus` from
+running containers on this box. But a backgrounded shell process **swallows a
+native crash silently** — this service segfaulted after every query for an
+evening and looked like an unrelated environment problem, because nothing was
+watching it. systemd logged `status=11/SEGV` on the first restart and the cause
+was obvious within minutes. Supervision that reports failure was worth more here
+than the reload risk, which only matters when a container is using the GPU.
 
 ## API
 

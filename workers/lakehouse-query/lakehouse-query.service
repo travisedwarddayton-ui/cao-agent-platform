@@ -1,0 +1,39 @@
+[Unit]
+Description=CAO lakehouse query sidecar (read-only, tenant-scoped SQL over lance/CAO)
+Documentation=file:///mnt/projects/dev/cao-agent-platform/workers/lakehouse-query/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=deathstar
+Group=deathstar
+WorkingDirectory=/mnt/projects/dev/cao-agent-platform/workers/lakehouse-query
+
+Environment=LAKEHOUSE_ROOT=/mnt/projects/Deathstar-Lakehouse
+Environment=LAKEHOUSE_DB=CAO
+Environment=LAKEHOUSE_QUERY_PORT=8141
+Environment=LAKEHOUSE_MAX_ROWS=1000
+# Token lives in a root-only drop-in so this unit is safe to commit:
+#   /etc/systemd/system/lakehouse-query.service.d/token.conf
+
+ExecStart=/mnt/projects/Deathstar-Lakehouse/.venv/bin/python -u service.py
+Restart=always
+RestartSec=5
+
+# Reads Lance files and listens on a socket; needs nothing else. The lakehouse
+# path is read-only to this service — writes go through the ETL, never here.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/mnt/projects/Deathstar-Lakehouse
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target

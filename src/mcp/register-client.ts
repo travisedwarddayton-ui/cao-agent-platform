@@ -6,12 +6,12 @@
 // requires shell access to the box, which is a stronger boundary than anything
 // the endpoint could check.
 //
-//   npm run build && node dist/scripts/register-mcp-client.js
+//   npm run build && node dist/mcp/register-client.js
 //
 // The secret prints ONCE. Paste it into claude.ai's connector Advanced settings
 // alongside the client id; only its hash is stored here.
 
-import { upsertClient } from '../src/mcp/oauth-store.js';
+import { upsertClient } from './oauth-store.js';
 
 const CLIENT_ID = process.env.MCP_CLIENT_ID || 'claude-ai';
 const NAME = process.env.MCP_CLIENT_NAME || 'Claude.ai';
