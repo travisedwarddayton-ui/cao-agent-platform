@@ -38,7 +38,7 @@ vi.mock('../src/agents/tools.js', () => ({
 
 const {
   phoneOfJid, authDirFor, isOperatorSelfChat, extractText,
-  stripCharts, chunkReply, parseCommand, usableAgents, overReplyBudget, shouldAnswer,
+  stripCharts, chunkReply, parseCommand, usableAgents, overReplyBudget, shouldAnswer, screenMessage,
 } = await import('../src/channels/whatsapp-device.js');
 
 const OWN = '34600111222';
@@ -158,6 +158,69 @@ describe('parseCommand', () => {
 
   it('answers an unknown command instead of sending it to the model', () => {
     expect(parseCommand('/frobnicate', 'executive')?.reply).toContain('Unknown command');
+  });
+});
+
+describe('screenMessage — the whole admission chain', () => {
+  // This chain has produced two production bugs, so it is tested as a unit.
+  const base = {
+    remoteJid: OWN_JID, fromMe: true, id: 'MSG1', ts: 1_700_000_010,
+    hasText: true, ownPhone: OWN, ownLid: undefined as string | undefined,
+    seen: () => false, sent: () => false,
+    onlineSince: 1_700_000_000_000, now: 1_700_000_015_000,
+  };
+
+  it('admits a fresh self-chat message with text', () => {
+    const r = screenMessage(base);
+    expect(r.act).toBe(true);
+    expect(r.recordId).toBe(true);
+  });
+
+  it('does NOT burn the dedupe slot on a payload-less placeholder', () => {
+    // WhatsApp sends an empty upsert, then the SAME id again carrying the text.
+    // Recording the id on the placeholder dropped the real message as a
+    // duplicate — messages silently went unanswered in production.
+    const placeholder = screenMessage({ ...base, hasText: false });
+    expect(placeholder.act).toBe(false);
+    expect(placeholder.recordId).toBe(false);          // the id stays available
+
+    // The real message then arrives under the same id and must be admitted.
+    const real = screenMessage({ ...base, hasText: true, seen: () => false });
+    expect(real.act).toBe(true);
+  });
+
+  it('still rejects a genuine duplicate of an already-handled message', () => {
+    const r = screenMessage({ ...base, seen: () => true });
+    expect(r.act).toBe(false);
+    expect(r.reason).toContain('already handled');
+  });
+
+  it('rejects our own reply before anything else can admit it', () => {
+    const r = screenMessage({ ...base, sent: () => true });
+    expect(r.act).toBe(false);
+    expect(r.reason).toContain('echoing back');
+  });
+
+  it('rejects a message from any chat but the operator self-chat', () => {
+    expect(screenMessage({ ...base, remoteJid: CUSTOMER_JID }).act).toBe(false);
+    expect(screenMessage({ ...base, fromMe: false }).act).toBe(false);
+  });
+
+  it('accepts a LID-addressed self-chat', () => {
+    const r = screenMessage({ ...base, remoteJid: '57252484501716@lid', ownLid: '57252484501716:18@lid' });
+    expect(r.act).toBe(true);
+  });
+
+  it('records the id when it declines on age, so a replay is not reconsidered', () => {
+    const r = screenMessage({ ...base, ts: 1_600_000_000 });
+    expect(r.act).toBe(false);
+    expect(r.recordId).toBe(true);
+  });
+
+  it('rejects a message with no id at all', () => {
+    const r = screenMessage({ ...base, id: null });
+    expect(r.act).toBe(false);
+    expect(r.recordId).toBe(false);
   });
 });
 

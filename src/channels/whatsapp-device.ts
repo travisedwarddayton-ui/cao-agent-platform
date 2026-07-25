@@ -285,6 +285,48 @@ export function parseCommand(
   }
 }
 
+/**
+ * The complete admission decision for one inbound message, as a pure function.
+ *
+ * This chain has now produced two ordering bugs in production, so it lives here
+ * where it can be tested rather than inline where it cannot:
+ *
+ *   1. accepting `append` was needed at all (a notify-only filter dropped every
+ *      message typed on the phone), and
+ *   2. WhatsApp delivers an empty placeholder upsert and then the SAME message id
+ *      again carrying the text. Recording the id on first sight burned the dedupe
+ *      slot on the placeholder and the real message was dropped as a duplicate.
+ *
+ * Hence `recordId`: an id is only remembered once we know the message was
+ * actionable. A payload-less upsert must cost nothing.
+ */
+export interface Screen {
+  act: boolean;
+  /** Record this id in seenIds. Only ever true when act is true. */
+  recordId: boolean;
+  reason: string;
+}
+
+export function screenMessage(m: {
+  remoteJid: string; fromMe: boolean; id?: string | null; ts: number; hasText: boolean;
+  ownPhone: string; ownLid?: string;
+  seen: (id: string) => boolean; sent: (id: string) => boolean;
+  onlineSince: number; now: number;
+}): Screen {
+  if (!isOperatorSelfChat(m.remoteJid, m.fromMe, m.ownPhone, m.ownLid)) {
+    return { act: false, recordId: false, reason: 'not the operator self-chat' };
+  }
+  if (!m.id) return { act: false, recordId: false, reason: 'no message id' };
+  if (m.sent(m.id)) return { act: false, recordId: false, reason: 'our own reply echoing back' };
+  if (m.seen(m.id)) return { act: false, recordId: false, reason: 'already handled' };
+  // Before the id is claimed: a placeholder upsert carries no text and must not
+  // consume the dedupe slot that the real message will arrive under.
+  if (!m.hasText) return { act: false, recordId: false, reason: 'no text payload yet' };
+  const verdict = shouldAnswer(m.ts, m.onlineSince, m.now);
+  if (!verdict.ok) return { act: false, recordId: true, reason: verdict.reason };
+  return { act: true, recordId: true, reason: 'ok' };
+}
+
 // ─── per-link plumbing ────────────────────────────────────────────────────────
 
 // Baileys wants a pino-shaped logger. Hand-rolling one avoids a direct
@@ -462,38 +504,31 @@ async function say(link: Link, jid: string, text: string): Promise<void> {
 
 async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLid?: string): Promise<void> {
   const jid = msg.key.remoteJid || '';
-  if (!isOperatorSelfChat(jid, !!msg.key.fromMe, ownPhone, ownLid)) {   // rule 1
-    if (DEBUG) console.log(`[whatsapp][debug] drop: not the operator self-chat (jid=${jid} fromMe=${msg.key.fromMe} ownPhone=${ownPhone} ownLid=${ownLid ?? '-'})`);
-    return;
-  }
-
   const id = msg.key.id;
-  if (!id || link.seenIds.has(id)) {
-    if (DEBUG) console.log(`[whatsapp][debug] drop: ${id ? 'already seen' : 'no message id'} (${id ?? '-'})`);
-    return;
-  }
-
-  // Our own reply, echoed back into the same self-chat. Identical to an operator
-  // command except for this id — dropping it here is what breaks the loop.
-  if (link.sentIds.has(id)) {
-    if (DEBUG) console.log(`[whatsapp][debug] drop: our own reply echoing back (${id})`);
-    return;
-  }
-  link.seenIds.add(id);
-  if (link.seenIds.size > 500) link.seenIds.delete(link.seenIds.values().next().value as string);
-
-  // Rule 2: never answer a backlog. Anything sent before this socket came online
-  // is gap-fill that WhatsApp replayed on reconnect, not a live question.
-  const ts = Number(msg.messageTimestamp || 0);
-  const verdict = shouldAnswer(ts, link.onlineSince, Date.now());
-  if (!verdict.ok) {
-    console.log(`[whatsapp] not answering a message for ${link.owner.email}: ${verdict.reason}`);
-    return;
-  }
-
   const text = extractText(msg);
-  if (!text) {                             // media/reactions/system — not commands
-    if (DEBUG) console.log(`[whatsapp][debug] drop: no text payload (keys=${Object.keys(msg.message || {}).join(',') || 'none'})`);
+
+  const screen = screenMessage({
+    remoteJid: jid,
+    fromMe: !!msg.key.fromMe,
+    id,
+    ts: Number(msg.messageTimestamp || 0),
+    hasText: !!text,
+    ownPhone, ownLid,
+    seen: (x) => link.seenIds.has(x),
+    sent: (x) => link.sentIds.has(x),
+    onlineSince: link.onlineSince,
+    now: Date.now(),
+  });
+
+  if (screen.recordId && id) {
+    link.seenIds.add(id);
+    if (link.seenIds.size > 500) link.seenIds.delete(link.seenIds.values().next().value as string);
+  }
+
+  if (!screen.act) {
+    if (DEBUG || screen.reason.includes('online') || screen.reason.includes('freshness')) {
+      console.log(`[whatsapp] not answering (${screen.reason}) for ${link.owner.email}`);
+    }
     return;
   }
 
@@ -502,20 +537,15 @@ async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLi
     return;
   }
 
-  // Serialise per link so a fast follow-up cannot interleave two agent runs
+  // Serialise per chat so a fast follow-up cannot interleave two agent runs
   // against the same rolling history.
   const run = link.queue
-    .then(() => dispatch(link, msg, jid, text))
+    .then(() => dispatch(link, msg, jid, text!))
     .catch(err => console.error(`[whatsapp] handler failed for ${link.owner.email}: ${err.message}`));
   link.queue = run;
   await run;
 }
 
-/**
- * Draw the forecast rather than describing it: actuals solid, projection dashed,
- * range shaded. Returns null when there is nothing to draw (projection refused,
- * or too little measured history) — the prose still carries the answer.
- */
 /** Compact money/count for a chart subtitle: 1680332 -> "$1.68M". */
 function fmtCompact(v: number, format: 'currency' | 'count'): string {
   const sign = format === 'currency' ? '$' : '';
@@ -525,6 +555,11 @@ function fmtCompact(v: number, format: 'currency' | 'count'): string {
   return `${sign}${Math.round(v)}`;
 }
 
+/**
+ * Draw the forecast rather than describing it: actuals solid, projection dashed,
+ * range shaded. Returns null when there is nothing to draw (projection refused,
+ * or too little measured history) — the prose still carries the answer.
+ */
 async function projectionChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>): Promise<Buffer | null> {
   const p = biz.projection;
   const s = biz.series;
@@ -534,7 +569,7 @@ async function projectionChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>
     title: `${biz.hypothesis?.metric ?? 'revenue'} — next ${p.horizon} days`,
     // The total, not the final day: the question was about the period, and the
     // last projected day can easily be a seasonal trough.
-    subtitle: `${s.values.length}d measured · ${p.horizon}d total ${fmtCompact(p.totalMid, money)} ±${(100 * ((p.totalHigh - p.totalLow) / 2) / (p.totalMid || 1)).toFixed(1)}% · ${p.confidence} confidence`,
+    subtitle: `${s.values.length}d measured · ${p.horizon}d total ${fmtCompact(p.totalMid, money as 'currency' | 'count')} ±${(100 * ((p.totalHigh - p.totalLow) / 2) / (p.totalMid || 1)).toFixed(1)}% · ${p.confidence} confidence`,
     actualLabels: s.labels.map(formatDateLabel),   // 20260628 -> Jun 28
     actualValues: s.values,
     projLabels: p.points.map(pt => pt.label),
