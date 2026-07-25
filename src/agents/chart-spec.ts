@@ -184,6 +184,44 @@ export function specFromResult(toolName: string, result: unknown): ChartSpec | n
   };
 }
 
+/** Remove ```chart fences. Shared so the graph and the channel agree exactly. */
+export function stripChartFences(text: string): string {
+  return text.replace(/```chart\s*[\s\S]*?```/g, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * A single row is a headline number, not a chart (see the form heuristic). Render
+ * it as one grounded sentence so a one-day question still gets an answer.
+ *
+ * This exists because "How many sales today?" retrieved $59,508.70 correctly and
+ * then returned NOTHING: the model replied with only a chart block, stripping it
+ * left an empty string, and one row produces no chart spec — so there was no
+ * statistics caption to fall back on either.
+ */
+export function headlineStat(
+  results: Array<{ name: string; result?: unknown; error?: string }>,
+): string | null {
+  for (const r of results) {
+    if (r.error) continue;
+    const rows = rowsOf(r.result).filter(x => x && typeof x === 'object');
+    if (rows.length !== 1) continue;
+    const row = rows[0];
+    const labelKey = LABEL_KEYS.find(k => k in row);
+    const measureKey = MEASURE_KEYS.find(k => k in row && Number.isFinite(toNumber(row[k])));
+    if (!measureKey) continue;
+    const value = toNumber(row[measureKey]);
+    const format: 'currency' | 'count' = CURRENCY_KEYS.has(measureKey) ? 'currency' : 'count';
+    const measure = MEASURE_LABELS[measureKey] ?? measureKey;
+    const label = labelKey
+      ? (labelKey === 'date' ? formatDateLabel(row[labelKey]) : String(row[labelKey] ?? ''))
+      : '';
+    return label
+      ? `${measure} on ${label}: ${formatValue(value, format)}`
+      : `${measure}: ${formatValue(value, format)}`;
+  }
+  return null;
+}
+
 /**
  * Pick the chart for an answer from everything the graph gathered. First
  * chartable result wins, which follows the planner's own ordering — it puts the

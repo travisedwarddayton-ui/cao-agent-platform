@@ -290,6 +290,32 @@ describe('overReplyBudget — the self-reply loop backstop', () => {
   });
 });
 
+describe('headlineStat — a one-row answer must not vanish', () => {
+  // "How many sales today?" retrieved $59,508.70 correctly, then returned
+  // nothing: the model replied with ONLY a chart block, stripping it left an
+  // empty string, and one row produces no chart spec, so there was no statistics
+  // caption either. One row is a headline, not a chart.
+  it('renders a single row as one grounded sentence', async () => {
+    const { headlineStat } = await import('../src/agents/chart-spec.js');
+    const out = headlineStat([{ name: 'get_revenue_trend', result: { trend: [{ date: 20260725, revenue: 59508.7 }] } }]);
+    expect(out).toContain('59,509');
+    expect(out).toContain('Jul 25');
+  });
+
+  it('handles Neo4j integer counts', async () => {
+    const { headlineStat } = await import('../src/agents/chart-spec.js');
+    const out = headlineStat([{ name: 'x', result: [{ date: 20260725, orders: { low: 3812, high: 0 } }] }]);
+    expect(out).toContain('3,812');
+  });
+
+  it('declines when there is more than one row, or no measure', async () => {
+    const { headlineStat } = await import('../src/agents/chart-spec.js');
+    expect(headlineStat([{ name: 'x', result: [{ date: 1, revenue: 1 }, { date: 2, revenue: 2 }] }])).toBeNull();
+    expect(headlineStat([{ name: 'x', result: [{ location: 'Kendall' }] }])).toBeNull();
+    expect(headlineStat([{ name: 'x', error: 'boom' }])).toBeNull();
+  });
+});
+
 describe('stripCharts', () => {
   it('removes the chart fence and adds NO link — the real graph is sent as an image', () => {
     const out = stripCharts('Top seller was croquetas.\n\n```chart\n{"type":"bar","labels":["a"]}\n```');

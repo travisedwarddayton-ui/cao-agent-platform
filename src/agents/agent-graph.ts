@@ -24,7 +24,7 @@ import { appendTurn, type ToolCallRecord } from '../conversations/store.js';
 import { verifyAnswer } from './grounding.js';
 import type { StreamEvent } from './loop.js';
 import { isLocalModel, localChat, renderToolData } from './local-llm.js';
-import { buildChartSpec, statsCaption } from './chart-spec.js';
+import { buildChartSpec, statsCaption, headlineStat, stripChartFences } from './chart-spec.js';
 import { renderChartPng } from './chart-render.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
@@ -242,9 +242,16 @@ async function synthesizeNode(state: State): Promise<Partial<State>> {
   // the tokens are better spent on the data inside a 24k window.
   if (isLocalModel(model)) {
     const data = state.plan.length > 0 ? renderToolData(state.results) : '';
+    // The agent's own systemPrompt says "Always include charts. Use the chart
+    // format: ```chart". That is written for the browser, which renders those
+    // blocks. Here the chart is rendered server-side and sent as an image, and a
+    // model that replies with ONLY a chart block leaves nothing to say — which is
+    // exactly what happened to "How many sales today?": the figure was retrieved
+    // and then discarded.
+    const NO_MARKUP = 'Answer in plain sentences. Do NOT output a chart block, JSON, or any code fence — a chart is rendered separately from the data. State the figures in the prose itself.';
     const system = state.plan.length > 0
-      ? `${GROUNDING}${missingNoteFor()}\n\n${state.systemPrompt}`
-      : state.systemPrompt;
+      ? `${GROUNDING}${missingNoteFor()}\n\n${NO_MARKUP}\n\n${state.systemPrompt}`
+      : `${NO_MARKUP}\n\n${state.systemPrompt}`;
     const userContent = data
       ? `${state.question}\n\nDATA (the ONLY permitted source of truth):\n${data}`
       : state.question;
@@ -378,23 +385,31 @@ async function declineNode(state: State): Promise<Partial<State>> {
 // means the text answer goes out alone.
 async function chartNode(state: State): Promise<Partial<State>> {
   try {
+    // Whatever the model wrote, chart markup never reaches a user from here.
+    const prose = stripChartFences(state.answer);
     const spec = buildChartSpec(state.results);
+
     if (!spec) {
-      // Nothing chartable AND the gate rejected the prose: say so plainly
-      // rather than shipping figures the data does not support.
+      // One row is a headline, not a chart. Answer it rather than dropping it.
+      const headline = headlineStat(state.results);
       if (state.gateFailed) {
-        const msg = 'I could not give you a grounded answer for that from the data I retrieved. Try naming a metric and a period, for example "revenue by location this week".';
+        const msg = headline
+          ?? 'I could not give you a grounded answer for that from the data I retrieved. Try naming a metric and a period, for example "revenue by location this week".';
         state.onEvent({ type: 'text_delta', delta: msg });
         return { chart: null, answer: msg };
       }
-      return { chart: null };
+      if (!prose && headline) {
+        state.onEvent({ type: 'text_delta', delta: headline });
+        return { chart: null, answer: headline };
+      }
+      return { chart: null, answer: prose || state.answer };
     }
     const png = await renderChartPng(spec);
     const stats = statsCaption(spec);
     // Statistics computed from the rows always lead. When the model's prose
     // survived the gate it is kept underneath for context; when it did not, the
     // computed statistics stand alone.
-    const answer = state.gateFailed ? stats : `${stats}\n\n${state.answer}`.trim();
+    const answer = state.gateFailed ? stats : `${stats}\n\n${prose}`.trim();
     state.onEvent({ type: 'text_delta', delta: '' });
     return { chart: png ? { png, title: spec.title } : null, answer };
   } catch (err: any) {
