@@ -228,12 +228,18 @@ describe('overReplyBudget — the self-reply loop backstop', () => {
 });
 
 describe('stripCharts', () => {
-  it('removes the chart fence and points at the dashboard', () => {
+  it('removes the chart fence and adds NO link — the real graph is sent as an image', () => {
     const out = stripCharts('Top seller was croquetas.\n\n```chart\n{"type":"bar","labels":["a"]}\n```');
     expect(out).not.toContain('```');
     expect(out).not.toContain('"type":"bar"');
-    expect(out).toContain('Top seller was croquetas.');
-    expect(out).toContain('cao.realtimedata.ai');
+    expect(out).toBe('Top seller was croquetas.');
+    expect(out).not.toContain('http');
+  });
+
+  it('can return empty when the model answered with nothing but a chart block', () => {
+    // The caller must treat this as "no prose": sending an empty WhatsApp body
+    // is rejected by the API, so an empty result needs a fallback caption.
+    expect(stripCharts('```chart\n{"type":"bar"}\n```')).toBe('');
   });
 
   it('leaves a plain answer untouched and adds no dashboard note', () => {

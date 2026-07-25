@@ -52,7 +52,7 @@ import { join } from 'path';
 import { randomUUID } from 'crypto';
 import QRCode from 'qrcode';
 import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
-import { runAgentGraph } from '../agents/agent-graph.js';
+import { runAgentGraphWithChart } from '../agents/agent-graph.js';
 import { ALL_AGENTS } from '../agents/index.js';
 import { AGENT_TOOLS } from '../agents/tools.js';
 import { LOCAL_MODEL } from '../agents/local-llm.js';
@@ -210,14 +210,13 @@ export function extractText(msg: WAMessage): string | null {
 }
 
 /**
- * Strip the ```chart fenced blocks the synthesize node injects. They render as a
- * wall of JSON on a phone. If any were removed, point at the dashboard where
- * the same answer draws the chart properly.
+ * Strip any ```chart fenced block. On a phone that JSON is a wall of noise, and
+ * the analytic answer now arrives as a real rendered PNG in the chat — so there
+ * is deliberately NO link back to the dashboard. The user asked for the graph,
+ * not a URL to the graph.
  */
 export function stripCharts(answer: string): string {
-  const stripped = answer.replace(/```chart\s*[\s\S]*?```/g, '').replace(/\n{3,}/g, '\n\n').trim();
-  if (stripped === answer.trim()) return stripped;
-  return `${stripped}\n\n(chart in the dashboard: https://cao.realtimedata.ai)`;
+  return answer.replace(/```chart\s*[\s\S]*?```/g, '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /** Split a reply into WhatsApp-sized chunks, preferring paragraph boundaries. */
@@ -401,8 +400,31 @@ export function shouldAnswer(
  * The reply budget is the backstop for the case where sendMessage returns no id:
  * id tracking would fail, and something has to stop the loop regardless.
  */
+/** Send a rendered chart as a real image in the chat, captioned. */
+async function sayWithChart(link: Link, jid: string, text: string, chart: { png: Buffer; title: string }): Promise<void> {
+  const CAPTION_MAX = 900;                    // WhatsApp caps captions near 1024
+  const caption = text.length <= CAPTION_MAX ? text : `${text.slice(0, CAPTION_MAX).trimEnd()}…`;
+  try {
+    const sent = await link.sock?.sendMessage(jid, { image: chart.png, caption });
+    const id = sent?.key?.id;
+    if (id) {
+      link.sentIds.add(id);
+      if (link.sentIds.size > 500) link.sentIds.delete(link.sentIds.values().next().value as string);
+    }
+    link.replyWindow.push(Date.now());
+    console.log(`[whatsapp] sent chart "${chart.title}" (${chart.png.length}B) to ${link.owner.email}`);
+  } catch (err: any) {
+    // Image send failed: fall back to the text so the answer still lands.
+    console.warn(`[whatsapp] image send failed (${err.message}) — sending text only`);
+    await say(link, jid, text);
+    return;
+  }
+  if (text.length > CAPTION_MAX) await say(link, jid, text.slice(CAPTION_MAX).trim());
+}
+
 async function say(link: Link, jid: string, text: string): Promise<void> {
   for (const chunk of chunkReply(text)) {
+    if (!chunk.trim()) continue;              // WhatsApp rejects an empty body
     if (overReplyBudget(link.replyWindow, Date.now())) {
       console.error(`[whatsapp] reply budget exhausted for ${link.owner.email} — suppressing output (possible loop); channel will settle within a minute`);
       return;
@@ -505,15 +527,18 @@ async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): 
   try { await link.sock?.sendPresenceUpdate('composing', jid); } catch { /* cosmetic */ }
 
   let answer: string;
+  let chart: { png: Buffer; title: string } | null = null;
   try {
     // Runs as the real CAO user: the per-user tools (email, inbox, conversation
     // memory) resolve to this person's own accounts. The model override is what
     // sends this channel to the local endpoint — the agent keeps its own tools,
     // prompt and grounding rules, only the inference host changes.
-    answer = await runAgentGraph(
+    const out = await runAgentGraphWithChart(
       { ...agentConfig, model: CHANNEL_MODEL }, text, link.history,
       link.owner.userId, link.owner.name, link.convId,
     );
+    answer = out.answer;
+    chart = out.chart;
   } catch (err: any) {
     console.error(`[whatsapp] agent error for ${link.owner.email}: ${err.message}`);
     answer = `I hit an error answering that: ${err.message}`;
@@ -522,7 +547,10 @@ async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): 
   remember(link, 'user', text);
   remember(link, 'assistant', answer);
 
-  await say(link, jid, stripCharts(answer));
+  const prose = stripCharts(answer)
+    || (chart ? chart.title : 'I could not compose an answer for that — try rephrasing it.');
+  if (chart) await sayWithChart(link, jid, prose, chart);
+  else await say(link, jid, prose);
   try { await link.sock?.sendPresenceUpdate('paused', jid); } catch { /* cosmetic */ }
 }
 

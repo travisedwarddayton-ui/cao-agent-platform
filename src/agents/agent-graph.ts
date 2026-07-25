@@ -24,6 +24,8 @@ import { appendTurn, type ToolCallRecord } from '../conversations/store.js';
 import { verifyAnswer } from './grounding.js';
 import type { StreamEvent } from './loop.js';
 import { isLocalModel, localChat, renderToolData } from './local-llm.js';
+import { buildChartSpec, statsCaption } from './chart-spec.js';
+import { renderChartPng } from './chart-render.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const DEFAULT_TEMPERATURE = 0.2;
@@ -99,6 +101,12 @@ const AgentState = Annotation.Root({
   answer:       Annotation<string>(),
   synthSystem:  Annotation<string>(),     // stashed so verify can regenerate
   synthMessages: Annotation<Anthropic.MessageParam[]>(),
+  // Chart rendering is opt-in per caller. The web UI renders its own charts in
+  // the browser, so only image-capable channels (WhatsApp) ask for a PNG.
+  wantsChart:   Annotation<boolean>(),
+  chart:        Annotation<{ png: Buffer; title: string } | null>(),
+  /** Set when the numeric gate rejected the model's prose. */
+  gateFailed:   Annotation<boolean>(),
 });
 type State = typeof AgentState.State;
 
@@ -166,6 +174,7 @@ async function planNode(state: State): Promise<Partial<State>> {
   const raw: any[] = Array.isArray(parsed?.tools) ? parsed.tools : [];
   const plan: PlannedCall[] = raw
     .filter(c => c && typeof c.name === 'string' && valid.has(c.name))
+    .filter((c, i, arr) => arr.findIndex(o => o.name === c.name && JSON.stringify(o.input) === JSON.stringify(c.input)) === i)
     .slice(0, 6) // hard cap — never gather more than 6 tools
     .map((c, i) => ({ id: `plan_${i}`, name: c.name, input: normalizeArgs(c.name, c.input || {}, dc) }));
 
@@ -324,11 +333,13 @@ async function verifyNode(state: State): Promise<Partial<State>> {
   // No Anthropic-shaped history to regenerate from on the local path: report the
   // ungrounded draft rather than silently shipping it.
   if (isLocalModel(state.model)) {
-    console.warn(`[agent-graph] ${state.agentName} local answer failed the numeric gate: ${v.unsupported.slice(0, 6).join(' | ')}`);
-    state.onEvent({ type: 'correction', reason: 'numbers in that answer are not supported by the data' });
-    const msg = `I had to discard that answer: it contained figures the data does not support (${v.unsupported.slice(0, 3).join('; ')}). Ask me again and I will stick to the retrieved numbers.`;
-    state.onEvent({ type: 'text_delta', delta: msg });
-    return { answer: msg };
+    // A computed statistic (an average, a share, a total) is never literally in
+    // the rows, so the gate rejects it by construction. Refusing was the wrong
+    // response: fall through to the chart node, which writes the statistics
+    // itself from the same rows. Only if there is nothing chartable does the
+    // user hear that we could not answer.
+    console.warn(`[agent-graph] ${state.agentName} prose failed the numeric gate (${v.unsupported.slice(0, 4).join(' | ')}) — substituting computed statistics`);
+    return { gateFailed: true };
   }
 
   console.warn(`[agent-graph] ${state.agentName} verify FAILED — ungrounded: ${v.unsupported.slice(0, 6).join(' | ')}`);
@@ -358,6 +369,40 @@ async function declineNode(state: State): Promise<Partial<State>> {
   return { answer: msg };
 }
 
+// ─── node: chart — derive a mobile PNG from the TOOL ROWS, not from the model ──
+//
+// Entered only when the caller asked for an image and the answer was actually
+// built from data. The spec is derived from the gathered rows, so the plotted
+// numbers cannot drift from what the warehouse returned — the model wrote the
+// prose, it has no say in the geometry. Failure is always soft: a null chart
+// means the text answer goes out alone.
+async function chartNode(state: State): Promise<Partial<State>> {
+  try {
+    const spec = buildChartSpec(state.results);
+    if (!spec) {
+      // Nothing chartable AND the gate rejected the prose: say so plainly
+      // rather than shipping figures the data does not support.
+      if (state.gateFailed) {
+        const msg = 'I could not give you a grounded answer for that from the data I retrieved. Try naming a metric and a period, for example "revenue by location this week".';
+        state.onEvent({ type: 'text_delta', delta: msg });
+        return { chart: null, answer: msg };
+      }
+      return { chart: null };
+    }
+    const png = await renderChartPng(spec);
+    const stats = statsCaption(spec);
+    // Statistics computed from the rows always lead. When the model's prose
+    // survived the gate it is kept underneath for context; when it did not, the
+    // computed statistics stand alone.
+    const answer = state.gateFailed ? stats : `${stats}\n\n${state.answer}`.trim();
+    state.onEvent({ type: 'text_delta', delta: '' });
+    return { chart: png ? { png, title: spec.title } : null, answer };
+  } catch (err: any) {
+    console.warn(`[agent-graph] chart node failed (answer unaffected): ${err.message}`);
+    return { chart: null };
+  }
+}
+
 // ─── graph wiring ─────────────────────────────────────────────────────────────
 function afterPlan(s: State): 'gather' | 'synthesize' | 'decline' {
   // Data question with NO covering tool → honest decline (never fabricate).
@@ -367,19 +412,27 @@ function afterPlan(s: State): 'gather' | 'synthesize' | 'decline' {
   return 'gather';
 }
 
+/** Only chart when the caller can display an image AND data was retrieved. */
+function afterVerify(s: State): 'render_chart' | typeof END {
+  return s.wantsChart && s.plan.length > 0 ? 'render_chart' : END;
+}
+
 let _compiled: ReturnType<ReturnType<typeof buildGraph>['compile']> | null = null;
-function buildGraph() {
+/** Exported for tests: compiling this is what catches node/channel collisions. */
+export function buildGraph() {
   return new StateGraph(AgentState)
     .addNode('planning', planNode)
     .addNode('gather', gatherNode)
     .addNode('synthesize', synthesizeNode)
     .addNode('verify', verifyNode)
     .addNode('decline', declineNode)
+    .addNode('render_chart', chartNode)
     .addEdge(START, 'planning')
     .addConditionalEdges('planning', afterPlan, ['gather', 'synthesize', 'decline'])
     .addEdge('gather', 'synthesize')
     .addEdge('synthesize', 'verify')
-    .addEdge('verify', END)
+    .addConditionalEdges('verify', afterVerify, ['render_chart', END])
+    .addEdge('render_chart', END)
     .addEdge('decline', END);
 }
 function graph() {
@@ -388,6 +441,10 @@ function graph() {
 }
 
 // ─── public entry points (same signatures as loop.ts) ─────────────────────────
+
+/** Chart produced by the most recent invoke. Read immediately via
+ *  runAgentGraphWithChart, which serialises around it. */
+let lastChart: { png: Buffer; title: string } | null = null;
 export async function runAgentGraphStream(
   agentConfig: AgentConfig,
   userMessage: string,
@@ -396,6 +453,7 @@ export async function runAgentGraphStream(
   onEvent: (event: StreamEvent) => void,
   userName?: string,
   conversationId?: string,
+  wantsChart = false,
 ): Promise<string> {
   const tools = AGENT_TOOLS[agentConfig.name] || [];
 
@@ -411,8 +469,12 @@ export async function runAgentGraphStream(
     userName,
     dateCtx:      buildDateCtx(),
     onEvent,
+    wantsChart,
     plan: [], missing: [], results: [], answer: '', synthSystem: '', synthMessages: [],
+    chart: null, gateFailed: false,
   });
+
+  lastChart = (final as any).chart ?? null;
 
   const answer = final.answer || 'I could not compose an answer — please rephrase.';
 
@@ -428,6 +490,34 @@ export async function runAgentGraphStream(
     }).catch(err => console.warn(`[agent-graph] persist turn failed: ${err.message}`));
   }
   return answer;
+}
+
+/**
+ * Same graph, but also returns a rendered chart when the question turned out to
+ * be analytic. For image-capable channels only — the web UI draws its own charts
+ * client-side and leaves wantsChart false, so its behaviour is unchanged.
+ *
+ * Serialised on a module-level promise chain: the compiled graph is shared, so
+ * two concurrent invokes would otherwise race on the chart stash.
+ */
+let chartGate: Promise<unknown> = Promise.resolve();
+export async function runAgentGraphWithChart(
+  agentConfig: AgentConfig,
+  userMessage: string,
+  history: Array<{ role: string; content: string }> = [],
+  userId?: string,
+  userName?: string,
+  conversationId?: string,
+): Promise<{ answer: string; chart: { png: Buffer; title: string } | null }> {
+  const run = chartGate.then(async () => {
+    lastChart = null;
+    const answer = await runAgentGraphStream(
+      agentConfig, userMessage, history, userId, () => {}, userName, conversationId, true,
+    );
+    return { answer, chart: lastChart };
+  });
+  chartGate = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 // Non-streaming variant — same graph, events swallowed.
