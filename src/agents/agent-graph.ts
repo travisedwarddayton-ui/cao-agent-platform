@@ -24,8 +24,9 @@ import { appendTurn, type ToolCallRecord } from '../conversations/store.js';
 import { verifyAnswer } from './grounding.js';
 import type { StreamEvent } from './loop.js';
 import { isLocalModel, localChat, renderToolData } from './local-llm.js';
-import { buildChartSpec, statsCaption, headlineStat, stripChartFences } from './chart-spec.js';
+import { buildChartSpec, statsCaption, headlineStat, stripChartFences, computedFactsBlock, rowsOf, type ChartSpec } from './chart-spec.js';
 import { renderChartPng } from './chart-render.js';
+import { dataLimitsBlock, dataLimits } from './data-limits.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const DEFAULT_TEMPERATURE = 0.2;
@@ -107,6 +108,24 @@ const AgentState = Annotation.Root({
   chart:        Annotation<{ png: Buffer; title: string } | null>(),
   /** Set when the numeric gate rejected the model's prose. */
   gateFailed:   Annotation<boolean>(),
+  // ── derived BEFORE synthesis, so the model cannot contradict them ──────────
+  /** Chart definition derived from the rows. Rendered later, read earlier. */
+  spec:         Annotation<ChartSpec | null>(),
+  /** Reader-facing statistics caption, computed from the same rows. */
+  stats:        Annotation<string>(),
+  /** One grounded sentence when the result is a single row, not a comparison. */
+  headline:     Annotation<string | null>(),
+  /** Model-facing authoritative facts (extremes, totals) — injected into synthesis. */
+  computed:     Annotation<string>(),
+  /** Warehouse limits relevant to this question. Deterministic, from the question. */
+  limits:       Annotation<string>(),
+  /**
+   * The same limits written for the operator. Kept separate because the gate can
+   * discard the model's prose, and when it does the REASON must still reach the
+   * user — otherwise "labour stopped on 2022-02-13" is computed, injected, and
+   * then thrown away with the sentence that carried it.
+   */
+  limitNote:    Annotation<string>(),
 });
 type State = typeof AgentState.State;
 
@@ -123,6 +142,8 @@ Rules:
 - "How many / how much of a SPECIFIC named item" (e.g. "how many croquetas", "empanada sales") → use get_item_sales with {item, startDate, endDate}. It returns the EXACT total with NO limit — never use get_top_items to count one item (a top-N limit can drop it).
 - "Top / best sellers" RANKING questions → use get_top_items. Only set limit if the user asked for a specific count ("top 5"); otherwise omit limit.
 - Other rankings / totals / revenue / labor% → the AGGREGATE tools (get_location_ranking, get_revenue_trend, get_r365_window). These return exact numbers.
+- UNIT ECONOMICS — "average check", "average ticket", "spend per guest/head", "guest count", "how many customers", "labor %", "over/short" → get_r365_window. It returns avgCheck, guestCount and laborPct per location PLUS a chain-wide totals object. NEVER answer an average-check question from get_revenue_trend: revenue alone cannot produce it.
+- BUT plain SALES/REVENUE questions ("how many sales today", "revenue this week", "what did we take") → get_revenue_trend or get_location_ranking, which read Toast. get_r365_window reads R365 finance, which lands a DAY BEHIND — using it for "today" returns zeros for a day that actually traded.
 - Fuzzy / descriptive ("busy Saturday mornings", "orders like…", "anything about maintenance") → use the SEMANTIC search_* tools.
 - Only add get_data_quality_report / get_proven_cash_overshort / get_cash_rule when the question is specifically about cash, over/short, deposits, or labor-% reliability.
 - Only add get_data_freshness if the user is asking how current/stale the data is, or challenges a prior number.
@@ -180,10 +201,18 @@ async function planNode(state: State): Promise<Partial<State>> {
 
   const missing: string[] = Array.isArray(parsed?.missing) ? parsed.missing.map(String).filter(Boolean) : [];
 
+  // Warehouse limits are a property of the QUESTION, not of the results, so they
+  // are resolved here and reach every downstream node — including the ones that
+  // run when no tool was planned at all.
+  const applicable = dataLimits(state.question);
+  const limits = dataLimitsBlock(state.question);
+  const limitNote = applicable.map(l => l.userText).join(' ');
+  if (limits) console.log(`[agent-graph] ${state.agentName} data limits apply: ${applicable.map(l => l.id).join(', ')}`);
+
   console.log(`[agent-graph] ${state.agentName} plan → [${plan.map(p => p.name).join(', ') || '(none)'}]${missing.length ? ` missing=[${missing.join('; ')}]` : ''}`);
   // Let the UI paint pills immediately.
   plan.forEach((p, i) => state.onEvent({ type: 'tool_planning', name: p.name, index: i }));
-  return { plan, missing };
+  return { plan, missing, limits, limitNote };
 }
 
 // ─── node: gather — execute the planned tools in ONE parallel pass ────────────
@@ -213,6 +242,51 @@ async function gatherNode(state: State): Promise<Partial<State>> {
   return { results };
 }
 
+// ─── node: derive — arithmetic over the rows, BEFORE the model writes ─────────
+//
+// This node exists because of a specific failure. Asked "which location is doing
+// worst?", one message contained BOTH "Lowest shown: Tampa $123,955" (computed)
+// and "the worst-performing location is Bird Road, $84,492.22" (written) — two
+// different answers, because the statistics were computed AFTER the model wrote
+// and then stacked on top of its prose. Two independent producers of the same
+// claim will eventually disagree.
+//
+// So the arithmetic now runs first and its conclusions are handed to the model as
+// authoritative. The model writes prose around fixed numbers instead of racing
+// them. Nothing here calls a model, and failure is soft: no spec simply means the
+// answer goes out as text, exactly as before.
+function deriveNode(state: State): Partial<State> {
+  try {
+    const spec = buildChartSpec(state.results, state.question);
+    if (spec) {
+      return { spec, stats: statsCaption(spec), computed: computedFactsBlock(spec), headline: null };
+    }
+    // No comparison in the rows. A single row is still an answer — a headline.
+    const headline = headlineStat(state.results);
+    if (headline) {
+      return {
+        spec: null, stats: '', headline,
+        computed: `COMPUTED FACTS (AUTHORITATIVE — state this figure exactly):\n- ${headline}`,
+      };
+    }
+    // Nothing chartable and no headline. The rows either came back empty or came
+    // back all-zero, and the difference between those and a real zero matters:
+    // "Today's net sales are $0" was reported for a day that had taken $60,001,
+    // because the R365 feed lands a day behind Toast. An empty source is a
+    // statement about the SOURCE, never about the business.
+    const empty = state.results.some(r => !r.error && rowsOf(r.result).length > 0);
+    return {
+      spec: null, stats: '', headline: null,
+      computed: empty
+        ? 'COMPUTED FACTS: the retrieved rows contain no non-zero figure for this period. Do NOT state a zero as a result — say the source has not reported for that period yet and name a period you can cover.'
+        : 'COMPUTED FACTS: the tools returned no rows for this period. Do NOT state a zero or any figure — say plainly that nothing has been reported for that period.',
+    };
+  } catch (err: any) {
+    console.warn(`[agent-graph] derive failed (answer unaffected): ${err.message}`);
+    return { spec: null, stats: '', headline: null, computed: '' };
+  }
+}
+
 // ─── node: synthesize — always runs, tool-free, streams the answer ────────────
 const GROUNDING = `You are answering from retrieved data. State ONLY numbers that appear in the tool results provided below. If the results don't contain a figure the user asked for, say you don't have it — never invent, estimate, or recall a number from training. Disclose data freshness if a freshness result is present. Be concise and direct.`;
 
@@ -225,6 +299,11 @@ const CHART_INSTRUCTIONS = [
   '```',
   'Use "line" for time trends, "bar" for rankings/comparisons, "doughnut" for share/mix. Always include a chart for "top", "ranking", "best", "by location", "trend", or "over time" questions. Put prose around the chart.',
 ].join('\n');
+
+/** Join the prompt sections that are actually present. */
+function assemble(...parts: Array<string | undefined>): string {
+  return parts.map(p => (p || '').trim()).filter(Boolean).join('\n\n');
+}
 
 async function synthesizeNode(state: State): Promise<Partial<State>> {
   const model = state.model;
@@ -249,9 +328,13 @@ async function synthesizeNode(state: State): Promise<Partial<State>> {
     // exactly what happened to "How many sales today?": the figure was retrieved
     // and then discarded.
     const NO_MARKUP = 'Answer in plain sentences. Do NOT output a chart block, JSON, or any code fence — a chart is rendered separately from the data. State the figures in the prose itself.';
-    const system = state.plan.length > 0
-      ? `${GROUNDING}${missingNoteFor()}\n\n${NO_MARKUP}\n\n${state.systemPrompt}`
-      : `${NO_MARKUP}\n\n${state.systemPrompt}`;
+    const system = assemble(
+      state.plan.length > 0 ? `${GROUNDING}${missingNoteFor()}` : '',
+      state.limits,
+      state.computed,
+      NO_MARKUP,
+      state.systemPrompt,
+    );
     const userContent = data
       ? `${state.question}\n\nDATA (the ONLY permitted source of truth):\n${data}`
       : state.question;
@@ -304,8 +387,8 @@ async function synthesizeNode(state: State): Promise<Partial<State>> {
     ? `\n\nThe available tools do NOT provide: ${state.missing.join('; ')}. Do NOT state any figure or fact for those — explicitly say you don't have that data.`
     : '';
   const system = state.plan.length > 0
-    ? `${GROUNDING}${missingNote}\n\n${CHART_INSTRUCTIONS}\n\n${state.systemPrompt}`
-    : state.systemPrompt;
+    ? assemble(`${GROUNDING}${missingNote}`, state.limits, state.computed, CHART_INSTRUCTIONS, state.systemPrompt)
+    : assemble(state.limits, state.systemPrompt);
 
   let answer = '';
   const stream = anthropic.messages.stream({
@@ -369,8 +452,14 @@ async function verifyNode(state: State): Promise<Partial<State>> {
 // ─── node: decline — honest terminal when no tool covers a data question ──────
 async function declineNode(state: State): Promise<Partial<State>> {
   state.onEvent({ type: 'turn_start', turn: 0, model: state.model });
-  const msg = `I don't have a tool that can answer that: ${state.missing.join('; ')}. ` +
-    `I won't guess a number. Here's what I *can* pull if useful: sales totals, item counts, item co-purchase/pairing rates, location rankings, revenue trends, R365 finance, and reconciliation.`;
+  // When a warehouse limit explains the refusal, LEAD with it. "History starts
+  // 2020-05-01" is an answer the operator can act on; "I couldn't find it" is
+  // not, and a 2019 question previously got the second one.
+  const limits = dataLimits(state.question).map(l => l.userText);
+  const why = limits.length
+    ? limits.join(' ')
+    : `I don't have a tool that can answer that: ${state.missing.join('; ')}. I won't guess a number.`;
+  const msg = `${why} Here's what I *can* pull if useful: sales totals, item counts, item co-purchase/pairing rates, location rankings, revenue trends, R365 finance, and reconciliation.`;
   // stream it so the UI renders identically to a normal answer
   for (const chunk of msg.match(/\S+\s*/g) || [msg]) state.onEvent({ type: 'text_delta', delta: chunk });
   return { answer: msg };
@@ -387,29 +476,42 @@ async function chartNode(state: State): Promise<Partial<State>> {
   try {
     // Whatever the model wrote, chart markup never reaches a user from here.
     const prose = stripChartFences(state.answer);
-    const spec = buildChartSpec(state.results);
+    // Derived in the derive node, BEFORE synthesis — the same object the model's
+    // authoritative facts were written from, so the caption and the prose are
+    // guaranteed to be describing one set of numbers.
+    const spec = state.spec;
+
+    // A warehouse limit is the REASON behind the answer, so it survives the gate.
+    // Without this, "labour stopped on 2022-02-13" was computed, injected into
+    // the prompt, and then discarded along with the prose the gate rejected —
+    // leaving the operator with a chart of zeroes and no explanation.
+    const withNote = (body: string) => (state.limitNote ? `${state.limitNote}\n\n${body}`.trim() : body);
 
     if (!spec) {
       // One row is a headline, not a chart. Answer it rather than dropping it.
-      const headline = headlineStat(state.results);
+      const headline = state.headline;
       if (state.gateFailed) {
-        const msg = headline
-          ?? 'I could not give you a grounded answer for that from the data I retrieved. Try naming a metric and a period, for example "revenue by location this week".';
+        // A limit note already explains WHY there is no answer, so appending the
+        // generic "I could not give you a grounded answer" undercuts it — "History
+        // starts 2020-05-01" followed by a shrug reads as two different replies.
+        const msg = headline ? withNote(headline)
+          : state.limitNote ? state.limitNote
+          : 'I could not give you a grounded answer for that from the data I retrieved. Try naming a metric and a period, for example "revenue by location this week".';
         state.onEvent({ type: 'text_delta', delta: msg });
         return { chart: null, answer: msg };
       }
       if (!prose && headline) {
-        state.onEvent({ type: 'text_delta', delta: headline });
-        return { chart: null, answer: headline };
+        state.onEvent({ type: 'text_delta', delta: withNote(headline) });
+        return { chart: null, answer: withNote(headline) };
       }
-      return { chart: null, answer: prose || state.answer };
+      return { chart: null, answer: prose || withNote(state.answer) };
     }
     const png = await renderChartPng(spec);
-    const stats = statsCaption(spec);
+    const stats = state.stats || statsCaption(spec);
     // Statistics computed from the rows always lead. When the model's prose
     // survived the gate it is kept underneath for context; when it did not, the
     // computed statistics stand alone.
-    const answer = state.gateFailed ? stats : `${stats}\n\n${prose}`.trim();
+    const answer = state.gateFailed ? withNote(stats) : `${stats}\n\n${prose}`.trim();
     state.onEvent({ type: 'text_delta', delta: '' });
     return { chart: png ? { png, title: spec.title } : null, answer };
   } catch (err: any) {
@@ -438,13 +540,15 @@ export function buildGraph() {
   return new StateGraph(AgentState)
     .addNode('planning', planNode)
     .addNode('gather', gatherNode)
+    .addNode('derive', deriveNode)
     .addNode('synthesize', synthesizeNode)
     .addNode('verify', verifyNode)
     .addNode('decline', declineNode)
     .addNode('render_chart', chartNode)
     .addEdge(START, 'planning')
     .addConditionalEdges('planning', afterPlan, ['gather', 'synthesize', 'decline'])
-    .addEdge('gather', 'synthesize')
+    .addEdge('gather', 'derive')
+    .addEdge('derive', 'synthesize')
     .addEdge('synthesize', 'verify')
     .addConditionalEdges('verify', afterVerify, ['render_chart', END])
     .addEdge('render_chart', END)
@@ -487,6 +591,7 @@ export async function runAgentGraphStream(
     wantsChart,
     plan: [], missing: [], results: [], answer: '', synthSystem: '', synthMessages: [],
     chart: null, gateFailed: false,
+    spec: null, stats: '', headline: null, computed: '', limits: '', limitNote: '',
   });
 
   lastChart = (final as any).chart ?? null;

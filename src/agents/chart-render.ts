@@ -19,7 +19,7 @@
 //   identity never rests on hue alone. Text uses ink tokens, never a series
 //   color. One series means no legend — the title names the measure.
 
-import type { ChartSpec } from './chart-spec.js';
+import type { ChartSpec, ValueFormat } from './chart-spec.js';
 import { formatValue } from './chart-spec.js';
 
 const W = 1080;
@@ -66,7 +66,8 @@ function niceCeil(v: number): number {
 }
 
 /** Axis ticks never show cents — "$0.00" on a gridline is noise. */
-export function formatAxis(v: number, format: 'currency' | 'count'): string {
+export function formatAxis(v: number, format: ValueFormat): string {
+  if (format === 'percent') return `${Math.round(v)}%`;
   if (format !== 'currency') return Math.round(v).toLocaleString('en-US');
   return `$${Math.round(v).toLocaleString('en-US')}`;
 }
@@ -78,9 +79,12 @@ function header(spec: ChartSpec): string {
 }
 
 function footer(spec: ChartSpec): string {
-  const note = spec.folded
-    ? `${spec.sourceTool} · ${spec.folded} smaller grouped as Other`
-    : spec.sourceTool;
+  const end = spec.foldedEnd === 'top' ? 'larger' : 'smaller';
+  const note = !spec.folded ? spec.sourceTool
+    // A ratio is truncated rather than summed into an Other bar, so the footer
+    // must not claim a grouping that is not on the chart.
+    : spec.foldedIndex === null ? `${spec.sourceTool} · ${spec.folded} ${end} not shown`
+    : `${spec.sourceTool} · ${spec.folded} ${end} grouped as Other`;
   return `
   <line x1="64" y1="${H - 92}" x2="${W - 64}" y2="${H - 92}" stroke="${GRID}" stroke-width="2"/>
   <text x="64" y="${H - 50}" font-family="${FONT}" font-size="26" fill="${INK_MUTED}">CAO · ${esc(note)}</text>`;
@@ -228,7 +232,7 @@ export interface ProjectionChartSpec {
   projLow: number[];
   projMid: number[];
   projHigh: number[];
-  valueFormat: 'currency' | 'count';
+  valueFormat: ValueFormat;
   /** Shown in the footer so the method is never separated from the picture. */
   method: string;
   confidence: string;
@@ -247,7 +251,7 @@ export function projectionSvg(spec: ProjectionChartSpec): string {
   const nA = aV.length, nP = pMid.length, n = nA + nP;
   if (n < 2) return chartSvg({
     type: 'bar', title: spec.title, subtitle: spec.subtitle, labels: aL, values: aV,
-    valueFormat: spec.valueFormat, sourceTool: spec.method, folded: 0, rowCount: nA,
+    valueFormat: spec.valueFormat, sourceTool: spec.method, folded: 0, foldedIndex: null, foldedEnd: null, isRatio: false, chainTotal: null, rowCount: nA,
   });
 
   const top = 250, bottom = H - 250, left = 130, right = W - 70;

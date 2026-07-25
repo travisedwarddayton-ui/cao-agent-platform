@@ -40,6 +40,7 @@ import { getInfo }                          from '../bakery/info_store.js';
 import { getR365ForLocation }               from '../bakery/r365_store.js';
 import { RESTAURANTS }                      from '../toast/client.js';
 import { getDataFreshness }                 from './freshness.js';
+import { LABOR_CUTOFF_ISO }                 from './data-limits.js';
 import { cacheGet, cacheSet, TTL }          from '../cache.js';
 
 /** Cache wrapper for deterministic, poll-fed read tools. Underlying compute
@@ -904,12 +905,42 @@ export async function executeTool(
         laborHours:          d.laborHours,
         laborPct:            d.netSales > 0 ? Math.round((d.laborCost / d.netSales) * 10000) / 100 : null,
         guestCount:          d.guestCount,
+        // Average check has to be RETURNED, not left for the model to divide.
+        // The grounding gate rejects any figure that is not literally in the
+        // rows, so a computed ratio can never survive it — which is why "what is
+        // our average check?" came back as a revenue-by-day summary that never
+        // mentioned average check at all. Every ratio a user asks for by name
+        // belongs in the tool result.
+        avgCheck:            d.guestCount > 0 ? Math.round((d.netSales / d.guestCount) * 100) / 100 : null,
         paidoutTotal:        d.paidoutTotal,
         overShort:           d.overShort,
         expectedDeposit:     Math.round((d.netSales - d.paidoutTotal) * 100) / 100,
         days:                d.days,
       })).sort((a, b) => b.netSales - a.netSales);
-      return { summary, dateRange: { from: startDate, to: endDate } };
+
+      // Chain-wide roll-up. Without it a company-level question ("what is OUR
+      // average check") forces the model to aggregate 17 rows itself, and a
+      // model-computed total is exactly what the gate is built to reject.
+      const t = summary.reduce((a, r) => ({
+        netSales: a.netSales + r.netSales,
+        laborCost: a.laborCost + r.laborCost,
+        guestCount: a.guestCount + r.guestCount,
+        overShort: a.overShort + r.overShort,
+      }), { netSales: 0, laborCost: 0, guestCount: 0, overShort: 0 });
+      const totals = {
+        locations:   summary.length,
+        netSales:    Math.round(t.netSales * 100) / 100,
+        guestCount:  t.guestCount,
+        avgCheck:    t.guestCount > 0 ? Math.round((t.netSales / t.guestCount) * 100) / 100 : null,
+        overShort:   Math.round(t.overShort * 100) / 100,
+        // Null rather than 0 when the labour feed is dark, so an absent figure
+        // cannot be read as a zero-cost month.
+        laborCost:   t.laborCost > 0 ? Math.round(t.laborCost * 100) / 100 : null,
+        laborPct:    t.laborCost > 0 && t.netSales > 0 ? Math.round((t.laborCost / t.netSales) * 10000) / 100 : null,
+        laborDataAvailable: t.laborCost > 0,
+        ...(t.laborCost > 0 ? {} : { laborNote: `No labour data in this window — R365 stopped carrying labour on ${LABOR_CUTOFF_ISO}. Labour %, margin and profit cannot be computed.` }),
+      };
+      return { summary, totals, dateRange: { from: startDate, to: endDate } };
     });
 
     case 'search_emails': {

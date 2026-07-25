@@ -81,6 +81,26 @@ export function stripReasoning(text: string): string {
  * Truncation is explicit in the output — a silently cut JSON blob invites the
  * model to invent the rest, and a visible marker tells it the data is partial.
  */
+/**
+ * JSON.stringify replacer that flattens Neo4j's 64-bit integer wire shape.
+ *
+ * The driver returns integers as {low, high}. Serialised raw into the prompt, a
+ * count of 3,417 arrives as {"low":3417,"high":0} and the model reports "between
+ * 3,417 and 3,417 (low end of the range, no high end provided)" — it read the
+ * field names as a range. The rest of the stack already coerces this via
+ * toNumber(); the model-facing rendering was the one place that did not.
+ */
+function neo4jInts(_key: string, value: unknown): unknown {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const v = value as Record<string, unknown>;
+    const keys = Object.keys(v);
+    if (keys.length === 2 && typeof v.low === 'number' && typeof v.high === 'number') {
+      return v.high === 0 || v.high === -1 ? v.low : v.low + v.high * 4294967296;
+    }
+  }
+  return value;
+}
+
 export function renderToolData(
   results: Array<{ name: string; input?: unknown; result?: unknown; error?: string }>,
   perResultCap = LOCAL_MAX_RESULT_CHARS,
@@ -89,7 +109,7 @@ export function renderToolData(
   const parts: string[] = [];
   let used = 0;
   for (const r of results) {
-    const payload = r.error ? `ERROR: ${r.error}` : JSON.stringify(r.result ?? null);
+    const payload = r.error ? `ERROR: ${r.error}` : JSON.stringify(r.result ?? null, neo4jInts);
     let body = payload.length > perResultCap
       ? `${payload.slice(0, perResultCap)}… [truncated, ${payload.length} chars total]`
       : payload;

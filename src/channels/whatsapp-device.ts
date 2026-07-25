@@ -571,6 +571,29 @@ async function businessChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>):
   const money = biz.hypothesis?.metric === 'orders' ? 'count' : 'currency';
   const fmt = money as 'currency' | 'count';
 
+  // A counterfactual asks what a day is WORTH, so the chart shows what each day
+  // actually takes, with the day under evaluation named in the title. Plotting
+  // the gaps chart here would show the value of LIFTING every day — a picture
+  // that argues the opposite of the question being asked.
+  if (biz.chartKind === 'scenario' && biz.scenario) {
+    const days = biz.learned?.weekday ?? [];
+    const target = biz.scenario.scenario.target.value;
+    if (days.length >= 2) {
+      return renderChartPng({
+        type: 'bar',
+        title: `What each day takes`,
+        subtitle: `${target} averages ${money === 'currency' ? '$' : ''}${Math.round(days.find(d => d.weekday === target)?.mean ?? 0).toLocaleString('en-US')} · scenario: ${biz.scenario.scenario.action.replace('_', ' ')} ${target}`,
+        labels: days.map(d => (d.weekday === target ? `${d.weekday} ←` : d.weekday)),
+        values: days.map(d => d.mean),
+        valueFormat: fmt,
+        sourceTool: 'measured mean per weekday',
+        folded: 0,
+        foldedIndex: null, foldedEnd: null, isRatio: false, chainTotal: null,
+        rowCount: days.length,
+      });
+    }
+  }
+
   if (biz.chartKind === 'weekday_gaps') {
     const gaps = biz.learned?.weekdayGaps ?? [];
     if (gaps.length < 2) return projectionChart(biz);
@@ -585,6 +608,7 @@ async function businessChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>):
       valueFormat: fmt,
       sourceTool: 'weekday gaps vs the average day',
       folded: 0,
+      foldedIndex: null, foldedEnd: null, isRatio: false, chainTotal: null,
       rowCount: gaps.length,
     });
   }
@@ -601,6 +625,7 @@ async function businessChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>):
       valueFormat: fmt,
       sourceTool: 'gap to median location',
       folded: 0,
+      foldedIndex: null, foldedEnd: null, isRatio: false, chainTotal: null,
       rowCount: lg.laggards.length,
     });
   }

@@ -33,9 +33,32 @@ describe('agent graph', () => {
     const compiled: any = buildGraph().compile();
     const nodes = Object.keys(compiled.nodes ?? {});
     // 'render_chart' must NOT be named 'chart': that is the state channel.
-    for (const expected of ['planning', 'gather', 'synthesize', 'verify', 'decline', 'render_chart']) {
+    for (const expected of ['planning', 'gather', 'derive', 'synthesize', 'verify', 'decline', 'render_chart']) {
       expect(nodes).toContain(expected);
     }
     expect(nodes).not.toContain('chart');
+    // Same trap, new channels: 'spec', 'stats', 'computed' and 'limits' are all
+    // state now, so none of them may ever be used as a node name.
+    for (const channel of ['spec', 'stats', 'headline', 'computed', 'limits']) {
+      expect(nodes).not.toContain(channel);
+    }
+  });
+
+  it('derives the facts BEFORE synthesis, not after', async () => {
+    // Ordering is the entire fix for the contradiction bug: statistics computed
+    // after the model wrote were stacked on top of prose produced independently,
+    // so one message could name Tampa as the lowest and Bird Road as the worst.
+    // gather → derive → synthesize is what makes the model write around numbers
+    // it has already been given.
+    const { buildGraph } = await import('../src/agents/agent-graph.js');
+    const compiled: any = buildGraph().compile();
+    const edges: Array<[string, string]> = [...(compiled.builder?.allEdges ?? compiled.allEdges ?? [])];
+    const has = (a: string, b: string) => edges.some(([x, y]) => x === a && y === b);
+    // Guard the guard: an empty edge list would make every negative assertion
+    // below pass for the wrong reason.
+    expect(edges.length).toBeGreaterThan(3);
+    expect(has('gather', 'derive')).toBe(true);
+    expect(has('derive', 'synthesize')).toBe(true);
+    expect(has('gather', 'synthesize')).toBe(false);
   });
 });

@@ -92,9 +92,13 @@ describe('business graph structure', () => {
   it('has every BMLP stage as its own node', () => {
     const compiled: any = buildBusinessGraph().compile();
     const nodes = Object.keys(compiled.nodes ?? {});
-    for (const n of ['classify', 'build', 'measure', 'learn', 'project', 'recommend']) {
+    for (const n of ['classify', 'build', 'measure', 'learn', 'evaluate_scenario', 'project', 'recommend']) {
       expect(nodes).toContain(n);
     }
+    // 'scenario' and 'scenarioPrice' are state channels — a node may never share
+    // a channel's name, and that collision only surfaces at compile time.
+    expect(nodes).not.toContain('scenario');
+    expect(nodes).not.toContain('scenarioPrice');
   });
 });
 
@@ -285,5 +289,76 @@ describe('the full BMLP path', () => {
     localChatSpy.mockRejectedValueOnce(new Error('vllm unavailable'));
     const out = await runBusinessGraph(AGENT, 'what should I do to grow next month');
     expect(out.answer).toContain('MEASURED (actuals)');   // the statistics still land
+  });
+});
+
+// ─── counterfactuals ──────────────────────────────────────────────────────────
+//
+// Asked "What if I close on Mondays?" this graph answered "Close on Mondays." and
+// then priced the closure as a $53,256 loss in the next sentence. It had no
+// representation of a proposed ACTION, so a question about REMOVING a day was
+// answered against an opportunities block that only describes ADDING one.
+//
+// These tests assert the sign survives every stage, and that the proposal reaches
+// the model BEFORE any upside figure does.
+
+describe('what-if scenarios', () => {
+  it('prices closing Mondays as a LOSS, end to end', async () => {
+    const out = await runBusinessGraph(AGENT, 'What if I close on Mondays?');
+    expect(out.intent).toBe('prescriptive');
+    expect(out.scenario).not.toBeNull();
+    expect(out.scenario!.scenario.action).toBe('close');
+    // The fixture generates Mondays at 0.7x, so closing must come out negative.
+    expect(out.scenario!.price.unpriceable).toBe(false);
+    expect(out.scenario!.price.deltaOverHorizon).toBeLessThan(0);
+  });
+
+  it('puts the proposal and its sign AHEAD of the opportunities block', async () => {
+    // Position is the fix. An opportunity worth $53,256 read before the proposal
+    // is what the model turned into "Close on Mondays."
+    const out = await runBusinessGraph(AGENT, 'What if I close on Mondays?');
+    const fs = out.factSheet!;
+    const scenarioAt = fs.indexOf('SCENARIO UNDER EVALUATION');
+    const oppsAt = fs.indexOf('OPPORTUNITIES');
+    expect(scenarioAt).toBeGreaterThan(-1);
+    expect(oppsAt).toBeGreaterThan(-1);
+    expect(scenarioAt).toBeLessThan(oppsAt);
+    expect(fs).toMatch(/effect on revenue: REMOVES/);
+    expect(fs).toMatch(/Do NOT open by recommending the proposed action/);
+  });
+
+  it('tells the model a gap is a reason to FIX a day, never to close it', async () => {
+    await runBusinessGraph(AGENT, 'What if I close on Mondays?');
+    const system = localChatSpy.mock.calls.at(-1)?.[0]?.system ?? '';
+    expect(system).toMatch(/SCENARIO UNDER EVALUATION/);
+    expect(system).toMatch(/a gap worth money is a reason to FIX that segment, never a reason to close it/);
+  });
+
+  it('charts what each day TAKES, not the value of lifting each day', async () => {
+    // The gaps chart plots the upside of raising every weekday — a picture that
+    // argues the opposite of the question being asked.
+    const out = await runBusinessGraph(AGENT, 'What if I close on Mondays?');
+    expect(out.chartKind).toBe('scenario');
+  });
+
+  it('leaves an ordinary advice question untouched', async () => {
+    const out = await runBusinessGraph(AGENT, 'how to increase revenue');
+    expect(out.scenario).toBeNull();
+    expect(out.chartKind).toBe('weekday_gaps');
+    expect(out.factSheet).not.toContain('SCENARIO UNDER EVALUATION');
+  });
+
+  it('states that the cost side is missing, so revenue does not settle a closure', async () => {
+    const out = await runBusinessGraph(AGENT, 'What if I close on Mondays?');
+    expect(out.factSheet).toMatch(/No labour data exists for this window/);
+    expect(out.factSheet).toMatch(/net effect is unknown/);
+  });
+});
+
+describe('shared data limits reach the business path too', () => {
+  it('gives the labour cutoff DATE as the reason, not a data-quality story', async () => {
+    const out = await runBusinessGraph(AGENT, 'how can we improve our labor cost percentage');
+    expect(out.factSheet).toContain('2022-02-13');
+    expect(out.factSheet).toMatch(/Do NOT attribute the gap to data-quality test failures/);
   });
 });

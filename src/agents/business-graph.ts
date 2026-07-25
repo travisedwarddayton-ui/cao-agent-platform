@@ -31,7 +31,9 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { AgentConfig } from '@jackchen_me/open-multi-agent';
 import { executeTool } from './tools.js';
 import { isLocalModel, localChat } from './local-llm.js';
-import { classifyIntent, frameHypothesis, type Hypothesis, type Intent } from './business-intent.js';
+import { classifyIntent, frameHypothesis, KNOWN_ENTITIES, type Hypothesis, type Intent } from './business-intent.js';
+import { parseScenario, priceScenario, scenarioBlock, type Scenario, type ScenarioPrice } from './scenario.js';
+import { dataLimits } from './data-limits.js';
 // The tool layer returns WRAPPED results ({trend:[...]}, {ranking:[...]}), never
 // bare arrays. rowsOf already knows every wrapper the warehouse tools use, so it
 // is reused here rather than reimplemented — assuming a bare array is what made
@@ -113,6 +115,10 @@ const BusinessState = Annotation.Root({
   /** False for any recent window: R365 stopped carrying labour on 2022-02-13. */
   laborAvailable: Annotation<boolean>(),
   learned:      Annotation<Learned | null>(),
+  /** A counterfactual the user proposed, when they proposed one. */
+  scenario:     Annotation<Scenario | null>(),
+  /** That counterfactual priced, WITH ITS SIGN. */
+  scenarioPrice: Annotation<ScenarioPrice | null>(),
   projection:   Annotation<Projection | ProjectionRefusal | null>(),
   answer:       Annotation<string>(),
   /** Everything the answer rests on, for logging and for the caller to render. */
@@ -375,6 +381,35 @@ function learnNode(state: State): Partial<State> {
   return { learned };
 }
 
+// ─── node: evaluate_scenario — price the counterfactual, no model call ────────
+//
+// Runs between LEARN and PROJECT because it needs the weekday profile and the
+// summary statistics, and PROJECT does not depend on it.
+//
+// Most questions carry no scenario and this node is a no-op. When one IS present
+// it is the most important thing in the fact sheet, because without it a proposal
+// to REMOVE something gets read against an opportunities block that only knows
+// how to describe ADDING something — which is how "what if I close on Mondays?"
+// came back as "Close on Mondays."
+function scenarioNode(state: State): Partial<State> {
+  const s = parseScenario(state.question, KNOWN_ENTITIES);
+  if (!s) return { scenario: null, scenarioPrice: null };
+
+  const l = state.learned!;
+  const price = priceScenario(s, {
+    weekday: l.weekday,
+    stats: l.stats,
+    horizonDays: state.hypothesis!.horizonDays,
+    locations: state.crossSection ?? undefined,
+    median: l.locationGaps.median || undefined,
+    laggards: l.locationGaps.laggards,
+    avgCheck: state.avgCheck,
+    totalGuests: (state.guests || []).reduce((a, b) => a + b, 0),
+  });
+  console.log(`[business] scenario ${s.action} on ${s.target.kind}=${s.target.value} → ${price.unpriceable ? 'UNPRICEABLE' : `${price.deltaOverHorizon >= 0 ? '+' : ''}${Math.round(price.deltaOverHorizon)}`}`);
+  return { scenario: s, scenarioPrice: price };
+}
+
 // ─── node: project — arithmetic only, refuses when unsupported ────────────────
 function projectNode(state: State): Partial<State> {
   const s = state.series!;
@@ -403,11 +438,12 @@ const RECOMMEND_RULES = [
   '2. A projection is not an actual. When you cite a projected figure, say it is a projection, give its range, and name the method in plain words.',
   '3. If the projection was refused, say plainly that there is not enough history to project, and answer only from the measured statistics.',
   '4. Never state or imply a margin, profit, contribution or labour figure unless labour data is present in the material. It is usually absent, and revenue is not profit. If asked about profitability, say which data is missing.',
-  '5. Lead with the recommendation. Then the two or three numbers that force it. No preamble, no restating the question.',
+  '5. Lead with the ANSWER TO THE QUESTION ASKED. For an advice question that is your recommendation. For a WHAT-IF it is your verdict on the proposed action — what it costs or earns, and whether it is worth doing. Then the two or three numbers that force it. No preamble, no restating the question.',
   '6. Name a SPECIFIC lever from the OPPORTUNITIES block and quote what closing that gap is worth. Never point at a segment that is already above average — the weakest weekday and the below-median locations are where the money is.',
   '7. Be concrete: name the weekday, the location or the item, and attach its number. "Focus on weekends" is not advice. "Monday runs 22% below an average day on traffic, not ticket, worth $53,256 over the month" is.',
   '8. Close with the one assumption or data limitation that would most change your answer if it were wrong.',
   '9. Plain sentences only. Never emit a code block, JSON, markdown table or chart markup — the chart is rendered and sent separately as an image.',
+  '10. WHEN A "SCENARIO UNDER EVALUATION" BLOCK IS PRESENT the user has proposed a specific action and is asking what it would do. Judge THAT action. The OPPORTUNITIES block prices the value of LIFTING a weak segment, which is the exact opposite of removing it — a gap worth money is a reason to FIX that segment, never a reason to close it. Do not open by stating the proposed action as if it were your advice; say what it would cost, then what you would do instead.',
   '',
   'Be concise and direct. Six sentences at most. Write for someone reading on a phone between meetings.',
 ].join('\n');
@@ -428,6 +464,12 @@ function factSheet(state: State): string {
     h.target ? `TARGET NAMED BY THE USER: ${money(h.target)}` : 'TARGET: none named',
     ...(state.entityNote ? [`ENTITY SCOPE: ${state.entityNote}`] : []),
     '',
+    // Position is deliberate: the proposal and its SIGN are read before any
+    // block that describes upside, so an opportunity figure can never be
+    // mistaken for support for removing something.
+    ...(state.scenario && state.scenarioPrice
+      ? [scenarioBlock(state.scenario, state.scenarioPrice), '']
+      : []),
     ...(state.measureFailures?.length ? [`WARNING: these measurements were UNAVAILABLE and are missing from the analysis: ${state.measureFailures.join(', ')}. Say so.`, ''] : []),
     `SOURCE: ${state.sourceNote || 'unknown'}`,
     'MEASURED (actuals):',
@@ -465,6 +507,10 @@ function factSheet(state: State): string {
   lines.push(state.laborAvailable
     ? '- labour data present for this window'
     : '- NO labour cost or labour % for this window (R365 stopped carrying it on 2022-02-13). Margin, profit and contribution CANNOT be computed. Revenue is not profit.');
+  // Limits that the QUESTION triggers, from the same shared source the
+  // descriptive graph reads — so both paths give the same reason for the same
+  // gap instead of one of them inventing one.
+  for (const l of dataLimits(state.question)) lines.push(`- ${l.text}`);
 
   if (l.weekdayGaps.length || l.locationGaps.laggards.length || state.items?.labels.length) {
     lines.push('', 'OPPORTUNITIES (computed gaps, not opinions):');
@@ -560,13 +606,15 @@ export function buildBusinessGraph() {
     .addNode('build', buildNode)
     .addNode('measure', measureNode)
     .addNode('learn', learnNode)
+    .addNode('evaluate_scenario', scenarioNode)
     .addNode('project', projectNode)
     .addNode('recommend', recommendNode)
     .addEdge(START, 'classify')
     .addConditionalEdges('classify', afterClassify, ['build', END])
     .addEdge('build', 'measure')
     .addEdge('measure', 'learn')
-    .addEdge('learn', 'project')
+    .addEdge('learn', 'evaluate_scenario')
+    .addEdge('evaluate_scenario', 'project')
     .addEdge('project', 'recommend')
     .addEdge('recommend', END);
 }
@@ -585,7 +633,7 @@ function graph() {
  * gaps. The choice is made from the shape of the question and what LEARN found —
  * deterministically, with no model call, exactly like the routing decision.
  */
-export type BusinessChartKind = 'projection' | 'weekday_gaps' | 'laggards' | 'none';
+export type BusinessChartKind = 'projection' | 'weekday_gaps' | 'laggards' | 'scenario' | 'none';
 
 const FORECAST_SHAPED = /when will|will we|will i|on track|forecast|projection|predict|hit \$|by when|how long until|target|goal/i;
 
@@ -594,8 +642,16 @@ export function chooseBusinessChart(
   weekdayGapCount: number,
   laggardCount: number,
   projectionOk: boolean,
+  scenario?: { scenario: Scenario; price: ScenarioPrice } | null,
 ): BusinessChartKind {
   if (!h) return projectionOk ? 'projection' : 'none';
+
+  // A priced counterfactual outranks everything: the question is about what a
+  // specific day or site is WORTH, and the gaps chart — which plots the value of
+  // LIFTING each day — argues the opposite case to the one being asked about.
+  if (scenario && !scenario.price.unpriceable && scenario.scenario.target.kind === 'weekday') {
+    return 'scenario';
+  }
 
   // A question about whether or when a number will be reached is answered BY the
   // forecast, so the forecast is the chart.
@@ -620,6 +676,8 @@ export interface BusinessResult {
   factSheet: string | null;
   /** Which chart answers this question. Decided without a model call. */
   chartKind: BusinessChartKind;
+  /** The counterfactual the user proposed, priced — null when they proposed none. */
+  scenario: { scenario: Scenario; price: ScenarioPrice } | null;
 }
 
 /**
@@ -641,19 +699,24 @@ export async function runBusinessGraph(
     forceIntent: forcePrescriptive,
     intent: 'descriptive', intentMatched: [],
     hypothesis: null, series: null, crossSection: null, items: null, measureFailures: [], entityNote: null, sourceNote: '', guests: [], avgCheck: 0, overShortTotal: 0, laborAvailable: false,
-    learned: null, projection: null, answer: '', facts: {},
+    learned: null, scenario: null, scenarioPrice: null, projection: null, answer: '', facts: {},
   });
 
+  const scenario = final.scenario && final.scenarioPrice
+    ? { scenario: final.scenario, price: final.scenarioPrice }
+    : null;
   const chartKind = chooseBusinessChart(
     final.hypothesis ?? null,
     final.learned?.weekdayGaps.length ?? 0,
     final.learned?.locationGaps.laggards.length ?? 0,
     final.projection?.ok === true,
+    scenario,
   );
 
   return {
     intent: final.intent,
     chartKind,
+    scenario,
     answer: final.intent === 'prescriptive' ? (final.answer || null) : null,
     projection: final.projection ?? null,
     learned: final.learned ?? null,
