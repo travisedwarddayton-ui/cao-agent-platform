@@ -468,6 +468,9 @@ app.use('/api/chat', requireAuth);
 app.use('/api/email', requireAuth);
 app.use('/api/ops', requireAuth);
 app.use('/api/team', requireAuth);
+// Sportsbook LOB overview carries player PII (names, phones, deposits, losses),
+// so it is session-only — never a static/public asset.
+app.use('/api/sportsbook', requireAuth);
 // The pairing QR and the linked phone number are both sensitive; session only,
 // no worker-token path.
 app.use('/api/whatsapp', requireAuth);
@@ -1979,6 +1982,29 @@ app.get('/api/winin/ledger', async (req, res) => {
   } catch (err: any) {
     console.error('[/api/winin/ledger] Error:', err.message);
     res.status(502).json({ error: err.message, rows: [], summary: null });
+  }
+});
+
+// ── Sportsbook LOB overview (PRGC) — analyst metrics from the CAO lakehouse ──
+// Served by the always-on sportsbook-analytics sidecar (host), which reads
+// CAO.sportsbook_emails + CAO.iwcs_ledger. Decoupled from the winin VPN sidecar
+// so the overview is available whenever the platform is up. Node can't read
+// LanceDB natively, hence the Python sidecar. Guarded by requireAuth (PII).
+function sportsbookAnalyticsBase(): string | null {
+  const u = process.env.SPORTSBOOK_ANALYTICS_URL;
+  return u ? u.replace(/\/+$/, '') : null;
+}
+app.get('/api/sportsbook/overview', async (_req, res) => {
+  try {
+    const base = sportsbookAnalyticsBase();
+    if (!base) { res.status(503).json({ error: 'SPORTSBOOK_ANALYTICS_URL not set' }); return; }
+    const headers: Record<string, string> = {};
+    if (process.env.SPORTSBOOK_ANALYTICS_TOKEN) headers.Authorization = `Bearer ${process.env.SPORTSBOOK_ANALYTICS_TOKEN}`;
+    const r = await fetch(`${base}/overview`, { headers });
+    res.status(r.status).json(await r.json());
+  } catch (err: any) {
+    console.error('[/api/sportsbook/overview] Error:', err.message);
+    res.status(502).json({ error: err.message });
   }
 });
 

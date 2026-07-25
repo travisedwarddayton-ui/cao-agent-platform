@@ -476,7 +476,7 @@ function switchAgent(btn) {
 
     // Agents with a live data view always re-render on entry so the user
     // sees fresh state, not a cached snapshot from the previous visit.
-    const liveAgents = new Set(['sportsbook-finance', 'sportsbook-ledger', 'sportsbook-compliance', 'bakery-sales', 'bakery-finance', 'bakery', 'bakery-menu', 'bakery-labor', 'bakery-reconciliation', 'bakery-uber']);
+    const liveAgents = new Set(['sportsbook', 'sportsbook-finance', 'sportsbook-ledger', 'sportsbook-compliance', 'bakery-sales', 'bakery-finance', 'bakery', 'bakery-menu', 'bakery-labor', 'bakery-reconciliation', 'bakery-uber']);
     const hasSaved = !liveAgents.has(agentId)
                    && agentThreads[agentId] && agentThreads[agentId].trim();
     if (hasSaved) {
@@ -516,6 +516,12 @@ function switchAgent(btn) {
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderReconciliationDashboard();
+    } else if (agentId === 'sportsbook') {
+        // The LOB master (trophy, "LOB overview · PRGC") IS the financial-data
+        // analyst: render the KPI + graphs overview; the analyst chat stays live below.
+        thread.innerHTML = '';
+        agentBriefed[agentId] = true;
+        renderSportsbookOverview();
     } else if (agentId === 'sportsbook-finance') {
         // Always re-render the ledger on switch so returning to the tab shows
         // live data, not the cached snapshot from the previous visit.
@@ -7596,4 +7602,93 @@ async function renderIwcsLedger() {
     thread.innerHTML = `<div class="msg msg-agent"><div class="msg-avatar">📒</div>
         <div class="msg-body" style="width:100%"><span class="msg-sender">IWCS Ledger</span>
         ${head}${body}</div></div>`;
+}
+
+// ─── Sportsbook LOB Overview (PRGC) — financial-data-analyst dashboard ────────
+// KPI cards + graphs (top depositors, biggest losers by GGR, deposit trend) from
+// the CAO lakehouse via /api/sportsbook/overview (the always-on analytics sidecar
+// reading sportsbook_emails + iwcs_ledger). The analyst chat persona sits below.
+async function renderSportsbookOverview() {
+    const thread = document.getElementById('chat-thread');
+    if (!thread) return;
+    thread.innerHTML = '<div class="msg msg-agent"><div class="msg-avatar">🏆</div>'
+        + '<div class="msg-body"><span class="msg-sender">Sportsbook · PRGC</span>'
+        + '<p>Loading LOB analytics from the lakehouse…</p></div></div>';
+    let d;
+    try {
+        const r = await fetch('/api/sportsbook/overview');
+        d = await r.json();
+        if (d.error) throw new Error(d.error);
+    } catch (e) {
+        thread.innerHTML = `<div class="msg msg-agent"><div class="msg-body">`
+            + `<p>Could not load the Sportsbook overview: ${e.message}</p></div></div>`;
+        return;
+    }
+    const k = d.kpis || {}, cov = d.coverage || {};
+    const usd = v => '$' + Math.round(v || 0).toLocaleString();
+    const card = (label, val, sub) => `<div style="flex:1;min-width:150px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 14px">
+        <div style="font-size:0.7rem;text-transform:uppercase;letter-spacing:.05em;color:#7d8896">${label}</div>
+        <div style="font-size:1.45rem;font-weight:700;margin-top:2px">${val}</div>
+        ${sub ? `<div style="font-size:0.74rem;color:#7d8896;margin-top:2px">${sub}</div>` : ''}</div>`;
+    const kpis = `<div style="display:flex;gap:10px;flex-wrap:wrap;margin:0 0 12px">
+        ${card('Deposits 2026', usd(k.deposits_usd), (k.deposit_count || 0).toLocaleString() + ' deposits · ' + (k.active_players || 0) + ' players')}
+        ${card('House GGR', usd(k.ggr_usd), 'hold ' + (k.hold_pct ?? 0) + '%')}
+        ${card('Handle wagered', usd(k.handle_usd), 'returns ' + usd(k.returns_usd))}
+        ${card('Avg deposit', usd(k.avg_deposit_usd), (k.bettors_in_ledger || 0) + ' bettors scraped')}
+    </div>`;
+    const covBanner = `<div style="background:rgba(79,143,247,0.08);border:1px solid rgba(79,143,247,0.25);border-radius:8px;padding:8px 12px;font-size:0.78rem;color:#9fc6e8;margin-bottom:12px">
+        Deposits are <b>complete</b> for 2026 (Gmail → <code>sportsbook_emails</code>). Handle / Returns / GGR come from
+        <b>${cov.ledger_customers_scraped || 0}/${cov.total_players || 0}</b> players scraped so far
+        (<b>${cov.ledger_coverage_pct ?? 0}%</b> of the book, IWCS → <code>iwcs_ledger</code>) — the betting leaderboards sharpen as the scrape fills in.</div>`;
+    const charts = `<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:12px">
+        <div style="flex:1;min-width:320px;height:300px;background:rgba(255,255,255,0.02);border-radius:10px;padding:8px"><canvas id="sb-depositors"></canvas></div>
+        <div style="flex:1;min-width:320px;height:300px;background:rgba(255,255,255,0.02);border-radius:10px;padding:8px"><canvas id="sb-losers"></canvas></div>
+    </div>
+    <div style="height:230px;background:rgba(255,255,255,0.02);border-radius:10px;padding:8px;margin-bottom:14px"><canvas id="sb-trend"></canvas></div>`;
+    const loserRows = (d.biggest_losers || []).slice(0, 12).map((r, i) =>
+        `<tr style="border-bottom:1px solid rgba(255,255,255,0.06)"><td style="padding:4px 8px">${i + 1}</td><td>${r.name}</td>
+         <td style="text-align:right;color:#e0603a;font-weight:600">${usd(r.ggr)}</td>
+         <td style="text-align:right">${usd(r.handle)}</td><td style="text-align:right">${usd(r.returns)}</td>
+         <td style="text-align:right">${r.hold_pct == null ? '' : Math.round(r.hold_pct) + '%'}</td></tr>`).join('');
+    const losers = `<div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:.05em;color:#7d8896;margin:4px 0 4px">Biggest losers — house revenue (GGR = stakes − returns)</div>
+        <div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.85rem">
+        <thead><tr style="text-align:left;border-bottom:2px solid rgba(255,255,255,0.12)"><th style="padding:4px 8px">#</th><th>Player</th>
+        <th style="text-align:right">Net loss (GGR)</th><th style="text-align:right">Handle</th><th style="text-align:right">Returns</th><th style="text-align:right">Hold</th></tr></thead>
+        <tbody>${loserRows}</tbody></table></div>`;
+    thread.innerHTML = `<div class="msg msg-agent"><div class="msg-avatar">🏆</div>
+        <div class="msg-body" style="width:100%"><span class="msg-sender">Sportsbook LOB Overview · PRGC</span>
+        ${covBanner}${kpis}${charts}${losers}</div></div>`;
+
+    if (typeof Chart === 'undefined') return;
+    const axes = (money) => ({
+        x: { ticks: { color: 'rgba(255,255,255,0.5)', font: { family: 'Nunito' } }, grid: { color: 'rgba(255,255,255,0.06)' }, beginAtZero: true },
+        y: { ticks: { color: 'rgba(255,255,255,0.6)', font: { family: 'Nunito', size: 11 } }, grid: { display: false } },
+    });
+    const bar = (id, labels, data, title, color) => {
+        const c = document.getElementById(id); if (!c) return;
+        const ex = Chart.getChart(c); if (ex) ex.destroy();
+        new Chart(c.getContext('2d'), {
+            type: 'bar',
+            data: { labels, datasets: [{ label: title, data, backgroundColor: color, borderRadius: 3 }] },
+            options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false,
+                plugins: { title: { display: true, text: title, color: 'rgba(255,255,255,0.8)', font: { size: 13, family: 'Nunito', weight: '600' } }, legend: { display: false } },
+                scales: axes() },
+        });
+    };
+    const dep = (d.top_depositors || []).slice(0, 10);
+    bar('sb-depositors', dep.map(r => r.name), dep.map(r => Math.round(r.deposits)), 'Top depositors ($)', '#4f8ff7');
+    const los = (d.biggest_losers || []).slice(0, 10);
+    bar('sb-losers', los.map(r => r.name), los.map(r => Math.round(r.ggr)), 'Biggest losers — GGR ($)', '#e0603a');
+    const tc = document.getElementById('sb-trend');
+    if (tc) {
+        const ex = Chart.getChart(tc); if (ex) ex.destroy();
+        const m = d.deposit_monthly || [];
+        new Chart(tc.getContext('2d'), {
+            type: 'line',
+            data: { labels: m.map(x => x.month), datasets: [{ label: 'Deposits/mo ($)', data: m.map(x => Math.round(x.usd)), borderColor: '#4f8ff7', backgroundColor: 'rgba(79,143,247,0.15)', fill: true, tension: 0.3, pointRadius: 3 }] },
+            options: { responsive: true, maintainAspectRatio: false,
+                plugins: { title: { display: true, text: 'Deposit volume by month ($)', color: 'rgba(255,255,255,0.8)', font: { size: 13, family: 'Nunito', weight: '600' } }, legend: { display: false } },
+                scales: { x: { ticks: { color: 'rgba(255,255,255,0.5)' }, grid: { color: 'rgba(255,255,255,0.06)' } }, y: { ticks: { color: 'rgba(255,255,255,0.5)' }, grid: { color: 'rgba(255,255,255,0.06)' }, beginAtZero: true } } },
+        });
+    }
 }

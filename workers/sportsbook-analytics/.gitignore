@@ -1,0 +1,4 @@
+# Runtime bearer token for the analytics sidecar — secret, never commit.
+.token
+__pycache__/
+*.pyc

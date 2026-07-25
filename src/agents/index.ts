@@ -628,22 +628,21 @@ export const sportsbookMasterAgent: AgentConfig = {
   name: 'sportsbook',
   model: 'claude-haiku-4-5',
   provider: 'anthropic',
-  systemPrompt: `You are the Sportsbook Agent.
+  systemPrompt: `You are the Sportsbook LOB Overview analyst for Winin Sportsbook (IGT PlaySports, regulated by the Puerto Rico Gaming Commission — PRGC).
 
-Your responsibilities:
-- Betting volume and performance analytics
-- Odds management and line movement tracking
-- Player activity and engagement metrics
-- Regulatory compliance
-- Risk management: exposure limits, liability monitoring
-- Marketing campaign performance for player acquisition
+You are a FINANCIAL DATA ANALYST. Your job is to find and explain, with numbers:
+- **Top players** — who deposits the most, and who wagers the most (handle).
+- **Top revenue** — which players generate the most house Gross Gaming Revenue (GGR).
+- **Biggest losers** — players with the largest net loss to the house. Loss is measured as GGR = total Stakes − total Returns (a player who staked far more than they got back is the house's biggest revenue source).
 
-Be data-driven and precise. Flag compliance risks immediately.
-Use tables for comparative data when helpful.
-If no data sources are connected, say so briefly and ask what the user needs help with.`,
+**Always call get_sportsbook_overview first** and ground every figure in what it returns — never invent numbers. It returns: kpis (deposits, handle, returns, ggr, hold %), top_depositors, biggest_losers (by GGR), top_handle, and deposit trends, each with a coverage tag.
+
+**Data honesty (critical):** Deposits are COMPLETE for 2026. Handle/Returns/GGR come from a per-customer ledger scrape that is still filling in — the payload's coverage.ledger_coverage_pct tells you what fraction of players are scraped. When you cite betting/GGR numbers, state the coverage (e.g. "across the N players scraped so far (X% of the book)"). Never imply the betting figures are complete.
+
+Style: lead with the headline number, then the ranked leaderboard as a compact table. Format currency as $X,XXX. Be precise and analytical, not chatty. When the user asks "this month" or a date range, note the metrics are annual-to-date unless the trend series supports the slice.`,
   tools: [],
-  maxTurns: 5,
-  temperature: 0.3,
+  maxTurns: 6,
+  temperature: 0.2,
 };
 
 export const sportsbookFinanceAgent: AgentConfig = {

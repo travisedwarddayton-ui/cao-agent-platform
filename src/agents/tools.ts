@@ -554,6 +554,14 @@ export const UBER_TOOLS: Tool[] = [
   },
 ];
 
+export const SPORTSBOOK_ANALYTICS_TOOLS: Tool[] = [
+  {
+    name: 'get_sportsbook_overview',
+    description: 'Get the Sportsbook LOB (PRGC) financial-analyst metrics from the CAO lakehouse: kpis (deposits_usd, deposit_count, active_players, handle_usd, returns_usd, ggr_usd, hold_pct), top_depositors, biggest_losers (ranked by GGR = Stakes − Returns = house win = player net loss), top_handle, deposit_daily / deposit_monthly trends, and new_players_by_month. Deposits are COMPLETE for 2026; handle/returns/GGR carry coverage.ledger_coverage_pct because the per-customer ledger scrape is still filling in — ALWAYS cite that coverage when quoting betting/GGR numbers. Read-only. Call this FIRST for any question about top players, top revenue, or biggest losers.',
+    input_schema: { type: 'object' as const, properties: {}, required: [] },
+  },
+];
+
 // Per-agent tool sets
 //
 // FRESHNESS_TOOLS is attached to every data-bearing agent so they can ground
@@ -593,7 +601,7 @@ export const AGENT_TOOLS: Record<string, Tool[]> = {
   'assistant':         [...FRESHNESS_TOOLS, ...QUALITY_TOOLS, ...MEMORY_TOOLS, ...TOAST_TOOLS, ...R365_TOOLS, ...RECON_TOOLS, ...EMAIL_TOOLS, ...BAKERY_TOOLS],
 
   // ── Sportsbook LOB ──────────────────────────────────────────────────────────
-  'sportsbook':            [...FRESHNESS_TOOLS, ...WININ_TOOLS, ...COMPLIANCE_TOOLS],
+  'sportsbook':            [...FRESHNESS_TOOLS, ...SPORTSBOOK_ANALYTICS_TOOLS, ...WININ_TOOLS, ...COMPLIANCE_TOOLS],
   'sportsbook-finance':    [...FRESHNESS_TOOLS, ...WININ_TOOLS],
   'sportsbook-compliance': [...FRESHNESS_TOOLS, ...COMPLIANCE_TOOLS],
   'sportsbook-marketing':  [],
@@ -629,6 +637,20 @@ export async function executeTool(
 
     case 'get_data_freshness': {
       return getDataFreshness();
+    }
+
+    case 'get_sportsbook_overview': {
+      const base = (process.env.SPORTSBOOK_ANALYTICS_URL || '').replace(/\/+$/, '');
+      if (!base) return { error: 'SPORTSBOOK_ANALYTICS_URL not set' };
+      const headers: Record<string, string> = {};
+      if (process.env.SPORTSBOOK_ANALYTICS_TOKEN) headers.Authorization = `Bearer ${process.env.SPORTSBOOK_ANALYTICS_TOKEN}`;
+      try {
+        const r = await fetch(`${base}/overview`, { headers });
+        if (!r.ok) return { error: `analytics sidecar ${r.status}` };
+        return await r.json();
+      } catch (e: any) {
+        return { error: `analytics sidecar unreachable: ${e.message}` };
+      }
     }
 
     case 'get_cash_rule': {
