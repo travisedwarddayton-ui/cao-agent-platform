@@ -226,6 +226,55 @@ def test_deposit_gate_skipped_in_observe_mode(store):
     assert not check_no_duplicate(st).get("error")   # observe never posts → gate skipped
 
 
+def test_find_uncertain_deposit_returns_nonclean(store):
+    """G2: a same-amount credit that failed arithmetic verification is invisible
+    to find_matching_deposit (data-quality), but find_uncertain_deposit surfaces
+    it — the money gate must not read 'not clean' as 'not there'."""
+    import time as _t
+    from winin_worker.iwcs_ledger_store import RECON_QUARANTINE_MATH, RECON_UNVERIFIABLE
+    now = _t.time()
+    store.upsert_rows([
+        _ledger_row(transaction_id=30, reference="TR-30", credit_cents=5000,
+                    debit_cents=0, reconciled=RECON_QUARANTINE_MATH, scraped_at=now),
+        _ledger_row(transaction_id=31, reference="TR-31", credit_cents=5000,
+                    debit_cents=0, reconciled=RECON_UNVERIFIABLE, scraped_at=now),
+        _ledger_row(transaction_id=32, reference="TR-32", credit_cents=5000,
+                    debit_cents=0, scraped_at=now),                       # clean
+    ])
+    unc = store.find_uncertain_deposit(phone="5555550100", amount_cents=5000, since_days=3)
+    assert {r["transaction_id"] for r in unc} == {30, 31}                 # only non-clean
+    clean = store.find_matching_deposit(phone="5555550100", amount_cents=5000, since_days=3)
+    assert [r["transaction_id"] for r in clean] == [32]                   # only clean
+
+
+def test_deposit_gate_holds_on_uncertain_match(store):
+    """G2 fail-closed: no CLEAN duplicate, but a non-clean same-amount credit →
+    the gate refuses with needs_review rather than posting over it."""
+    import time as _t
+    from winin_worker.iwcs_ledger_store import RECON_QUARANTINE_MATH
+    from winin_worker.deposit_subgraph import check_no_duplicate
+    store.upsert_rows([_ledger_row(transaction_id=40, reference="TR-40", credit_cents=5000,
+                                   debit_cents=0, reconciled=RECON_QUARANTINE_MATH,
+                                   scraped_at=_t.time())])
+    st = {"phone": "5555550100", "amount": 50.0, "external_ref": "FRESH", "_dup_store": store}
+    out = check_no_duplicate(st)
+    assert out.get("error") and "FAILED arithmetic verification" in out["error"]
+    assert out.get("needs_review") is True
+
+
+def test_uncertain_hold_killswitch_lets_it_pass(store, monkeypatch):
+    """WININ_DUP_UNCERTAIN_HOLD=off reverts to clean-only behaviour (rollback lever)."""
+    import time as _t
+    from winin_worker.iwcs_ledger_store import RECON_QUARANTINE_MATH
+    from winin_worker.deposit_subgraph import check_no_duplicate
+    monkeypatch.setenv("WININ_DUP_UNCERTAIN_HOLD", "off")
+    store.upsert_rows([_ledger_row(transaction_id=41, reference="TR-41", credit_cents=5000,
+                                   debit_cents=0, reconciled=RECON_QUARANTINE_MATH,
+                                   scraped_at=_t.time())])
+    st = {"phone": "5555550100", "amount": 50.0, "external_ref": "FRESH2", "_dup_store": store}
+    assert not check_no_duplicate(st).get("error")   # kill switch off → uncertain ignored
+
+
 def test_deposit_graph_has_duplicate_gate_before_money_click():
     from winin_worker.deposit_subgraph import build_deposit_graph
     nodes = set(build_deposit_graph().get_graph().nodes)

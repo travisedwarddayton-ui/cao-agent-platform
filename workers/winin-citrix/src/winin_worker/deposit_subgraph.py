@@ -842,6 +842,24 @@ def check_no_duplicate(state: DepositState) -> DepositState:
                 f"credit(s) to {phone} in the recent ledger (txn {tids}). "
                 f"Possible double-post — refusing, needs human review.")
             return state
+        # G2 (WININ-001): a same-amount credit that FAILED arithmetic verification
+        # (quarantined_math / unverifiable) is not a proven duplicate, but it also
+        # cannot be cleared as non-duplicate. A money gate fails CLOSED on
+        # uncertainty rather than post over an unverifiable same-amount credit —
+        # hold for human review. Kill switch: WININ_DUP_UNCERTAIN_HOLD=off.
+        if os.environ.get("WININ_DUP_UNCERTAIN_HOLD", "on").strip().lower() != "off":
+            uncertain = store.find_uncertain_deposit(
+                phone=phone, amount_cents=amount_cents,
+                since_days=int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3")),
+                not_before=not_before, ath_clock=ath_clock)
+            if uncertain:
+                tids = ", ".join(str(m.get("transaction_id")) for m in uncertain[:3])
+                state["error"] = (
+                    f"duplicate-check: {len(uncertain)} same-${amount_cents/100:.2f} "
+                    f"credit(s) to {phone} that FAILED arithmetic verification "
+                    f"(txn {tids}) — cannot clear as non-duplicate. Needs human review.")
+                state["needs_review"] = True
+                return state
     except Exception as err:
         state["error"] = f"duplicate-check: mirror query failed ({err}) — refusing"
     return state

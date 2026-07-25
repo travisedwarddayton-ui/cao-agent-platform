@@ -238,35 +238,28 @@ class IwcsLedgerStore:
                        f"AND reconciled = '{RECON_CLEAN}'")
                 .limit(50).to_list())
 
-    def find_matching_deposit(self, *, phone: str, amount_cents: int,
-                              since_days: int = 3,
-                              not_before: Optional[str] = None,
-                              ath_clock: Optional[int] = None,
-                              time_tolerance_min: Optional[int] = None) -> list[dict]:
-        """Mirror-based double-post detection for a deposit we're about to post.
-
-        The live IWCS Balance-history FILTER fields do NOT match the displayed
-        columns (verified 2026-07-22: filtering by a known Transaction ID / the
-        shown Ext.reference returns 'no records'), so the gate queries our own
-        mirror instead — kept fresh by the 5-min cron + a pre-post sync. A
-        matching CREDIT (credit_cents == amount) to this customer within the
-        recent window is a candidate duplicate. Only CLEAN rows count.
-
-        ``not_before`` (an "MM/DD/YYYY" date, typically the deposit's own date):
-        a credit whose IWCS value_date PREDATES the deposit cannot be that
-        deposit's credit (it hadn't happened yet), so it is NOT a duplicate.
-        This stops a repeat customer's earlier same-amount deposit from
-        false-blocking a genuinely-owed later one (proven 2026-07-22: Manuel's
-        07/22 $20 vs a separate 07/20 $20 credit). Unparseable dates are kept
-        (conservative — still a candidate)."""
+    def _candidate_deposit_rows(self, *, phone: str, amount_cents: int,
+                                since_days: int, not_before: Optional[str],
+                                ath_clock: Optional[int],
+                                time_tolerance_min: Optional[int],
+                                clean: bool) -> list[dict]:
+        """Shared body for the same-customer / same-amount / in-window candidate
+        query. ``clean=True`` returns arithmetic-verified rows (the confirmed
+        duplicate signal — find_matching_deposit); ``clean=False`` returns the
+        NON-clean rows (quarantined_math / unverifiable) that a data-quality
+        filter drops but the money gate must still surface (find_uncertain_deposit,
+        WININ-001 G2). Both apply the ``not_before`` date floor and the ATH-time
+        proximity filter identically."""
         tbl = self._table(LEDGER_TABLE)
         if tbl is None:
             return []
         cutoff = time.time() - since_days * 86400
+        recon_pred = (f"reconciled = '{RECON_CLEAN}'" if clean
+                      else f"reconciled != '{RECON_CLEAN}'")
         rows = (tbl.search()
                 .where(f"customer_phone = '{_san(phone)}' "
                        f"AND credit_cents = {int(amount_cents)} "
-                       f"AND reconciled = '{RECON_CLEAN}' "
+                       f"AND {recon_pred} "
                        f"AND scraped_at >= {cutoff}")
                 .limit(50).to_list())
         if not_before:
@@ -293,8 +286,50 @@ class IwcsLedgerStore:
         # Conservative — see filter_by_time_proximity. No-op when ath_clock=None.
         tol = int(time_tolerance_min if time_tolerance_min is not None
                   else os.environ.get("WININ_DUP_TIME_TOLERANCE_MIN", "15"))
-        rows = filter_by_time_proximity(rows, ath_clock, tol)
-        return rows
+        return filter_by_time_proximity(rows, ath_clock, tol)
+
+    def find_matching_deposit(self, *, phone: str, amount_cents: int,
+                              since_days: int = 3,
+                              not_before: Optional[str] = None,
+                              ath_clock: Optional[int] = None,
+                              time_tolerance_min: Optional[int] = None) -> list[dict]:
+        """Mirror-based double-post detection for a deposit we're about to post.
+
+        The live IWCS Balance-history FILTER fields do NOT match the displayed
+        columns (verified 2026-07-22: filtering by a known Transaction ID / the
+        shown Ext.reference returns 'no records'), so the gate queries our own
+        mirror instead — kept fresh by the 5-min cron + a pre-post sync. A
+        matching CREDIT (credit_cents == amount) to this customer within the
+        recent window is a candidate duplicate. Only CLEAN rows count.
+
+        ``not_before`` (an "MM/DD/YYYY" date, typically the deposit's own date):
+        a credit whose IWCS value_date PREDATES the deposit cannot be that
+        deposit's credit (it hadn't happened yet), so it is NOT a duplicate.
+        This stops a repeat customer's earlier same-amount deposit from
+        false-blocking a genuinely-owed later one (proven 2026-07-22: Manuel's
+        07/22 $20 vs a separate 07/20 $20 credit). Unparseable dates are kept
+        (conservative — still a candidate)."""
+        return self._candidate_deposit_rows(
+            phone=phone, amount_cents=amount_cents, since_days=since_days,
+            not_before=not_before, ath_clock=ath_clock,
+            time_tolerance_min=time_tolerance_min, clean=True)
+
+    def find_uncertain_deposit(self, *, phone: str, amount_cents: int,
+                               since_days: int = 3,
+                               not_before: Optional[str] = None,
+                               ath_clock: Optional[int] = None,
+                               time_tolerance_min: Optional[int] = None) -> list[dict]:
+        """Same-customer / same-amount / in-window credits that are NOT arithmetic
+        -clean (quarantined_math / unverifiable). find_matching_deposit ignores
+        these as a data-quality measure, but for the pre-post MONEY gate a same-
+        amount credit we could not verify is exactly the case to STOP on — a
+        duplicate that scraped under shaky OCR must not slip through as 'no match'.
+        check_no_duplicate treats a hit here as needs_review (fail closed), not a
+        confirmed duplicate. WININ-001 G2."""
+        return self._candidate_deposit_rows(
+            phone=phone, amount_cents=amount_cents, since_days=since_days,
+            not_before=not_before, ath_clock=ath_clock,
+            time_tolerance_min=time_tolerance_min, clean=False)
 
     def summary(self) -> dict:
         tbl = self._table(LEDGER_TABLE)

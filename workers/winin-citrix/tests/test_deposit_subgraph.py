@@ -3,8 +3,9 @@
 The graph compiles, all 12 nodes are reachable, and the schema-typed
 state survives an end-to-end execution under a mocked XvfbPage. The
 deterministic xdotool nodes are stubbed via subprocess monkeypatching.
-The vision-touching nodes are stubbed by patching the module-level
-`_read_with_vision` helper.
+The screen reads are stubbed by patching the backend-agnostic `_read`
+boundary (canned reads), independent of WININ_READ_BACKEND and without
+invoking OCR/subprocess (which the xdotool stub would break).
 
 These tests run on any machine — they don't require Xvfb, IWCS, or
 Anthropic credits. They protect against:
@@ -98,8 +99,8 @@ def _typed_texts(stub):
 
 @pytest.fixture
 def vision_reads():
-    """Stub the three vision read helpers — return canned screen contents
-    that simulate a clean deposit cycle.
+    """Stub the backend-agnostic screen read (_read) — return canned screen
+    contents that simulate a clean deposit cycle, independent of the read backend.
 
     Test override pattern:
         vision_reads.update({"balance_before": 0.0, "balance_after": 5.0})
@@ -118,12 +119,14 @@ def vision_reads():
         "error_text":       None,
     }
 
-    def _fake_read(page, goal, schema, max_steps):
-        # Differentiate by which schema we got
-        props = schema.get("properties", {})
-        if "balance" in props and "customer_name" in props:
+    def _fake_read(page, kind, *, goal, schema, max_steps):
+        # Stub the BACKEND-AGNOSTIC read boundary (_read), keyed on the explicit
+        # read kind — so tests are independent of WININ_READ_BACKEND and never
+        # invoke OCR/subprocess (the autouse xdotool stub blocks subprocess.run,
+        # which would otherwise make the real tesseract engine look unavailable).
+        if kind == "balance":
             return {"balance": canned["balance_before"], "customer_name": "Suso Santana"}
-        if "form_visible" in props:
+        if kind == "form":
             return {
                 "form_visible":            canned["form_visible"],
                 "page_title":              canned["page_title"],
@@ -132,16 +135,16 @@ def vision_reads():
                 "transaction_type_value":  canned["tx_type"],
                 "amount_field_empty":      canned["amount_empty"],
             }
-        if "balance_after" in props:
+        if kind == "confirmation":
             return {
                 "balance_after":     canned["balance_after"],
                 "confirmation_text": canned["confirmation"],
                 "ledger_ref":        canned["ledger_ref"],
                 "error_text":        canned["error_text"],
             }
-        raise AssertionError(f"unexpected schema in test: {props.keys()}")
+        raise AssertionError(f"unexpected read kind in test: {kind!r}")
 
-    with patch.object(deposit_subgraph, "_read_with_vision", side_effect=_fake_read):
+    with patch.object(deposit_subgraph, "_read", side_effect=_fake_read):
         yield canned
 
 
@@ -560,11 +563,16 @@ class _RecordingSync:
 class _FakeDupStore:
     """Minimal store matching check_no_duplicate's interface."""
     def __init__(self):
-        self.rows = []
+        self.rows = []        # arithmetic-clean same-amount credits
+        self.uncertain = []   # non-clean (quarantined/unverifiable) credits — G2
 
     def add_credit(self, phone, amount_cents):
         self.rows.append({"phone": phone, "amount_cents": amount_cents,
                           "transaction_id": 999})
+
+    def add_uncertain_credit(self, phone, amount_cents):
+        self.uncertain.append({"phone": phone, "amount_cents": amount_cents,
+                               "transaction_id": 888})
 
     def find_by_ext_reference(self, ext):
         return []
@@ -572,6 +580,11 @@ class _FakeDupStore:
     def find_matching_deposit(self, *, phone, amount_cents, since_days=3,
                               not_before=None, ath_clock=None, time_tolerance_min=None):
         return [r for r in self.rows
+                if r["phone"] == phone and r["amount_cents"] == amount_cents]
+
+    def find_uncertain_deposit(self, *, phone, amount_cents, since_days=3,
+                               not_before=None, ath_clock=None, time_tolerance_min=None):
+        return [r for r in self.uncertain
                 if r["phone"] == phone and r["amount_cents"] == amount_cents]
 
 
@@ -636,6 +649,22 @@ def test_pre_post_sync_then_dup_gate_catches_employee_credit(monkeypatch):
     st = deposit_subgraph.check_no_duplicate(st)
     assert st.get("error")                   # ...but now the dup gate sees it
     assert "duplicate" in st["error"].lower()
+
+
+def test_pre_post_sync_then_dup_gate_holds_on_uncertain_credit(monkeypatch):
+    """G2: the live sync surfaces a same-amount credit that failed arithmetic
+    verification (quarantined/unverifiable). It is not a proven duplicate, but the
+    gate must fail CLOSED (needs_review) rather than post over it."""
+    monkeypatch.setenv("WININ_PREPOST_SYNC", "true")
+    store = _FakeDupStore()
+    sync = _RecordingSync(on_call=lambda phone, page: store.add_uncertain_credit(phone, 1000))
+    st = _base_state(_sync_fn=sync, _dup_store=store)
+
+    st = deposit_subgraph.pre_post_sync(st)
+    assert not st.get("error")
+    st = deposit_subgraph.check_no_duplicate(st)
+    assert st.get("error") and "FAILED arithmetic verification" in st["error"]
+    assert st.get("needs_review") is True
 
 
 def test_pre_post_sync_sits_between_parse_gate_and_dup_gate():
