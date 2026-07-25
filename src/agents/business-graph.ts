@@ -368,6 +368,7 @@ const RECOMMEND_RULES = [
   '5. Name a SPECIFIC lever from the OPPORTUNITIES block and quote what closing that gap is worth. Do not tell the operator to focus on a segment that is already above average unless the material shows headroom there — the weakest weekday and the below-median locations are where the money is.',
   '6. Be concrete: name the weekday, the location or the item. "Focus on weekends" is not advice; "Monday runs 20% below an average day, worth $X over the month" is.',
   '7. State the biggest assumption or risk in one sentence at the end.',
+  '8. Plain sentences only. Never emit a code block, JSON, markdown table or chart markup — the chart is rendered and sent separately as an image.',
   'Be concise and direct. Write for someone reading on a phone.',
 ].join('\n');
 
@@ -450,7 +451,13 @@ function factSheet(state: State): string {
 
 async function recommendNode(state: State): Promise<Partial<State>> {
   const facts = factSheet(state);
-  const system = `${RECOMMEND_RULES}\n\n${state.systemPrompt || ''}`.trim();
+  // The agent's own systemPrompt is deliberately NOT appended here. It carries
+  // instructions written for the descriptive path — including a literal "Always
+  // include charts. Use the chart format: ```chart" — which directly contradicts
+  // rule 8 and leaked raw chart JSON into a WhatsApp reply. RECOMMEND_RULES
+  // already establishes who the reader is, and the fact sheet is the only
+  // material this node is allowed to use.
+  const system = RECOMMEND_RULES;
   let answer = '';
   try {
     if (isLocalModel(state.model)) {
@@ -505,6 +512,38 @@ function graph() {
   return _compiled;
 }
 
+/**
+ * Which chart actually answers THIS question.
+ *
+ * Rendering a 30-day projection line for "how do I increase revenue" is a
+ * mismatch: the answer's lever is a weekday gap, so the picture should be the
+ * gaps. The choice is made from the shape of the question and what LEARN found —
+ * deterministically, with no model call, exactly like the routing decision.
+ */
+export type BusinessChartKind = 'projection' | 'weekday_gaps' | 'laggards' | 'none';
+
+const FORECAST_SHAPED = /when will|will we|will i|on track|forecast|projection|predict|hit \$|by when|how long until|target|goal/i;
+
+export function chooseBusinessChart(
+  h: Hypothesis | null,
+  weekdayGapCount: number,
+  laggardCount: number,
+  projectionOk: boolean,
+): BusinessChartKind {
+  if (!h) return projectionOk ? 'projection' : 'none';
+
+  // A question about whether or when a number will be reached is answered BY the
+  // forecast, so the forecast is the chart.
+  const forecastQuestion = !!h.target || FORECAST_SHAPED.test(h.question);
+  if (forecastQuestion && projectionOk) return 'projection';
+
+  // Otherwise the chart should show the lever the recommendation names. Weekday
+  // gaps come first because they are the cheapest thing an operator can act on.
+  if (weekdayGapCount > 0) return 'weekday_gaps';
+  if (laggardCount >= 2) return 'laggards';
+  return projectionOk ? 'projection' : 'none';
+}
+
 export interface BusinessResult {
   intent: Intent;
   /** Null when the question was descriptive: the caller should use the other graph. */
@@ -514,6 +553,8 @@ export interface BusinessResult {
   hypothesis: Hypothesis | null;
   series: Series | null;
   factSheet: string | null;
+  /** Which chart answers this question. Decided without a model call. */
+  chartKind: BusinessChartKind;
 }
 
 /**
@@ -538,8 +579,16 @@ export async function runBusinessGraph(
     learned: null, projection: null, answer: '', facts: {},
   });
 
+  const chartKind = chooseBusinessChart(
+    final.hypothesis ?? null,
+    final.learned?.weekdayGaps.length ?? 0,
+    final.learned?.locationGaps.laggards.length ?? 0,
+    final.projection?.ok === true,
+  );
+
   return {
     intent: final.intent,
+    chartKind,
     answer: final.intent === 'prescriptive' ? (final.answer || null) : null,
     projection: final.projection ?? null,
     learned: final.learned ?? null,

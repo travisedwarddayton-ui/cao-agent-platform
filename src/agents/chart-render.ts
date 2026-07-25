@@ -95,11 +95,14 @@ function barSvg(spec: ChartSpec): string {
   const lanes = spec.labels.length;
   const lane = Math.min(140, (bottom - top) / lanes);
   const barH = Math.max(28, Math.min(56, lane * 0.42));
+  // Centre the block vertically. A four-bar chart at a fixed top edge leaves two
+  // thirds of a phone screen empty and reads as a rendering fault.
+  const blockTop = top + Math.max(0, ((bottom - top) - lane * lanes) / 2);
   const max = niceCeil(Math.max(...spec.values, 0));
   const trackW = right - left;
 
   const marks = spec.labels.map((label, i) => {
-    const y = top + i * lane;
+    const y = blockTop + i * lane;
     const v = spec.values[i];
     const w = max > 0 ? Math.max(6, (v / max) * trackW) : 6;
     const isFolded = label.startsWith('Other (');
@@ -117,7 +120,7 @@ function barSvg(spec: ChartSpec): string {
   }).join('');
 
   return `${header(spec)}
-  <line x1="${left}" y1="${top + 30}" x2="${left}" y2="${bottom}" stroke="${GRID}" stroke-width="2"/>
+  <line x1="${left}" y1="${blockTop + 30}" x2="${left}" y2="${Math.min(bottom, blockTop + lane * lanes)}" stroke="${GRID}" stroke-width="2"/>
   ${marks}
   ${footer(spec)}`;
 }

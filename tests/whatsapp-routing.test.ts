@@ -299,6 +299,15 @@ describe('stripCharts', () => {
     expect(out).not.toContain('http');
   });
 
+  it('strips a chart fence from a BUSINESS answer too, not just a descriptive one', () => {
+    // The business branch handed the model's text straight to the sender, so a
+    // ```chart block the recommend prompt produced landed on a phone verbatim.
+    const withFence = 'Monday runs 22% below average.\n\n```chart\n{"type":"bar","data":[1,2]}\n```';
+    const out = stripCharts(withFence);
+    expect(out).toBe('Monday runs 22% below average.');
+    expect(out).not.toContain('{');
+  });
+
   it('can return empty when the model answered with nothing but a chart block', () => {
     // The caller must treat this as "no prose": sending an empty WhatsApp body
     // is rejected by the API, so an empty result needs a fallback caption.

@@ -39,7 +39,7 @@ const executeToolSpy = vi.fn(async (name: string) => {
   return {};
 });
 
-const localChatSpy = vi.fn(async () => 'Recommendation: hold staffing flat.');
+const localChatSpy = vi.fn(async (_opts?: any) => 'Recommendation: hold staffing flat.');
 
 // R365 is the DEEP source: 2,276 distinct dates from 2020 versus 43 days of Toast
 // orders. MEASURE must prefer it, and must drop partial-ingest days — real data
@@ -73,11 +73,11 @@ vi.mock('../src/agents/tools.js', () => ({
 }));
 vi.mock('../src/agents/local-llm.js', () => ({
   isLocalModel: (m: string) => !!m && !m.startsWith('claude'),
-  localChat: (...a: unknown[]) => localChatSpy(),
+  localChat: (opts: unknown) => localChatSpy(opts),
   LOCAL_MODEL: 'qwen3-30b',
 }));
 
-const { buildBusinessGraph, runBusinessGraph } = await import('../src/agents/business-graph.js');
+const { buildBusinessGraph, runBusinessGraph, chooseBusinessChart } = await import('../src/agents/business-graph.js');
 
 const AGENT = { name: 'executive', model: 'qwen3-30b', systemPrompt: 'You are the executive agent.' } as any;
 
@@ -124,6 +124,37 @@ describe('forced prescriptive routing', () => {
     expect(forced.answer).toBeTruthy();
     expect(r365Spy).toHaveBeenCalled();
     expect(forced.projection?.ok).toBe(true);
+  });
+});
+
+describe('chooseBusinessChart — the picture must match the question', () => {
+  const h = (question: string, target: number | null = null) => ({
+    metric: 'revenue', entity: null, lookbackDays: 365, horizonDays: 30, target, question,
+  }) as any;
+
+  it('shows the FORECAST when the question is about hitting or timing a number', () => {
+    expect(chooseBusinessChart(h('will we hit $200k next month', 200000), 3, 3, true)).toBe('projection');
+    expect(chooseBusinessChart(h('when will we hit $500k', 500000), 3, 3, true)).toBe('projection');
+    expect(chooseBusinessChart(h('are we on track'), 3, 3, true)).toBe('projection');
+  });
+
+  it('shows the GAPS when the question asks how to improve', () => {
+    // A 30-day forecast line does not answer "how do I increase revenue" — the
+    // answer's lever is the weekday gap, so that is what should be drawn.
+    expect(chooseBusinessChart(h('how to increase revenue'), 3, 3, true)).toBe('weekday_gaps');
+    expect(chooseBusinessChart(h('what should I do'), 2, 5, true)).toBe('weekday_gaps');
+  });
+
+  it('falls to laggard locations when there are no weekday gaps', () => {
+    expect(chooseBusinessChart(h('how to increase revenue'), 0, 3, true)).toBe('laggards');
+  });
+
+  it('needs at least two laggards before drawing a comparison', () => {
+    expect(chooseBusinessChart(h('how to increase revenue'), 0, 1, true)).toBe('projection');
+  });
+
+  it('draws nothing when there is neither a lever nor a projection', () => {
+    expect(chooseBusinessChart(h('how to increase revenue'), 0, 0, false)).toBe('none');
   });
 });
 
@@ -180,6 +211,30 @@ describe('the full BMLP path', () => {
       expect(out.projection.totalLow).toBeLessThan(out.projection.totalHigh);
       expect(out.projection.assumptions.length).toBeGreaterThan(0);
     }
+  });
+
+  it('picks the gaps chart for an improvement question end to end', async () => {
+    const out = await runBusinessGraph(AGENT, 'how to increase revenue');
+    expect(out.chartKind).toBe('weekday_gaps');
+  });
+
+  it('picks the projection chart for a target question end to end', async () => {
+    const out = await runBusinessGraph(AGENT, 'will we hit $200k next month');
+    expect(out.chartKind).toBe('projection');
+  });
+
+  it('does NOT inherit the agent prompt that demands chart blocks', async () => {
+    // src/agents/index.ts tells the descriptive agent "Always include charts. Use
+    // the chart format: ```chart". Appending that to the recommend rules made the
+    // model emit raw chart JSON into a WhatsApp reply on the one path that
+    // already sends a rendered PNG.
+    localChatSpy.mockClear();
+    const agentWithChartRule = { ...AGENT, systemPrompt: 'Always include charts. Use the chart format:\n```chart\n{"type":"bar"}\n```' };
+    await runBusinessGraph(agentWithChartRule, 'how to increase revenue');
+    expect(localChatSpy).toHaveBeenCalledTimes(1);
+    const system = localChatSpy.mock.calls[0]?.[0]?.system ?? '';
+    expect(system).not.toContain('```chart');
+    expect(system).toContain('Never emit a code block');
   });
 
   it('hands the model computed numbers and a projection marked as not measured', async () => {

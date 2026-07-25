@@ -54,7 +54,7 @@ import QRCode from 'qrcode';
 import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
 import { runAgentGraphWithChart } from '../agents/agent-graph.js';
 import { runBusinessGraph } from '../agents/business-graph.js';
-import { renderProjectionPng } from '../agents/chart-render.js';
+import { renderProjectionPng, renderChartPng } from '../agents/chart-render.js';
 import { formatDateLabel } from '../agents/chart-spec.js';
 import { ALL_AGENTS } from '../agents/index.js';
 import { AGENT_TOOLS } from '../agents/tools.js';
@@ -139,6 +139,8 @@ interface Link {
   replyWindow: number[];
   history: Array<{ role: string; content: string }>;
   convId: string;
+  /** Whether ensureConversation has run for convId. */
+  convPersisted: boolean;
   queue: Promise<void>;
 }
 
@@ -370,6 +372,7 @@ function getOrCreateLink(owner: LinkOwner): Link {
     replyWindow: [],
     history: [],
     convId: randomUUID(),
+    convPersisted: false,
     queue: Promise.resolve(),
   };
   links.set(owner.userId, link);
@@ -560,6 +563,52 @@ function fmtCompact(v: number, format: 'currency' | 'count'): string {
  * range shaded. Returns null when there is nothing to draw (projection refused,
  * or too little measured history) — the prose still carries the answer.
  */
+/**
+ * Render the chart that answers THIS question, not the same chart every time.
+ * The graph already decided which kind; this just builds the matching spec.
+ */
+async function businessChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>): Promise<Buffer | null> {
+  const money = biz.hypothesis?.metric === 'orders' ? 'count' : 'currency';
+  const fmt = money as 'currency' | 'count';
+
+  if (biz.chartKind === 'weekday_gaps') {
+    const gaps = biz.learned?.weekdayGaps ?? [];
+    if (gaps.length < 2) return projectionChart(biz);
+    // Plot the VALUE of closing each gap, which is the decision-relevant number,
+    // and name the multiple in the label so the index is still visible.
+    return renderChartPng({
+      type: 'bar',
+      title: `Where the headroom is`,
+      subtitle: `value of lifting each day to an average day · next ${biz.hypothesis?.horizonDays ?? 30} days`,
+      labels: gaps.map(g => `${g.weekday} (${g.index.toFixed(2)}x)`),
+      values: gaps.map(g => g.valueOverHorizon),
+      valueFormat: fmt,
+      sourceTool: 'weekday gaps vs the average day',
+      folded: 0,
+      rowCount: gaps.length,
+    });
+  }
+
+  if (biz.chartKind === 'laggards') {
+    const lg = biz.learned?.locationGaps;
+    if (!lg || lg.laggards.length < 2) return projectionChart(biz);
+    return renderChartPng({
+      type: 'bar',
+      title: 'Below the median location',
+      subtitle: `median ${money === 'currency' ? '$' : ''}${Math.round(lg.median).toLocaleString('en-US')} · bars show the uplift to reach it`,
+      labels: lg.laggards.map(l => l.label),
+      values: lg.laggards.map(l => l.upliftToMedian),
+      valueFormat: fmt,
+      sourceTool: 'gap to median location',
+      folded: 0,
+      rowCount: lg.laggards.length,
+    });
+  }
+
+  if (biz.chartKind === 'none') return null;
+  return projectionChart(biz);
+}
+
 async function projectionChart(biz: Awaited<ReturnType<typeof runBusinessGraph>>): Promise<Buffer | null> {
   const p = biz.projection;
   const s = biz.series;
@@ -594,7 +643,7 @@ async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): 
     forcedBusiness = true;
   } else if (cmd) {
     if (cmd.setAgent) { link.agent = cmd.setAgent; link.status.agent = cmd.setAgent; link.history = []; }
-    if (cmd.resetHistory) { link.history = []; link.convId = randomUUID(); }
+    if (cmd.resetHistory) { link.history = []; link.convId = randomUUID(); link.convPersisted = false; }
     const reply = text.trim().toLowerCase().startsWith('/whoami')
       ? `CAO account: ${link.owner.email}\nAgent: ${link.agent}\nWhatsApp: ${link.status.phone ?? 'unknown'}`
       : cmd.reply;
@@ -611,6 +660,20 @@ async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): 
   console.log(`[whatsapp] ${link.owner.email} → ${link.agent} (${CHANNEL_MODEL}): ${text.slice(0, 120)}`);
   link.status.messagesRouted += 1;
 
+  // The conversation record must exist before a turn can be appended to it.
+  // Without this every WhatsApp turn logged "appendTurn: conversation not found"
+  // and nothing was persisted — no audit trail of what the agent told the
+  // operator, and the conversation-memory tools could not see this channel.
+  if (!link.convPersisted) {
+    try {
+      const { ensureConversation } = await import('../conversations/store.js');
+      await ensureConversation(link.convId, link.owner.userId, link.agent);
+      link.convPersisted = true;
+    } catch (err: any) {
+      console.warn(`[whatsapp] could not create conversation record (turns will not persist): ${err.message}`);
+    }
+  }
+
   try { await link.sock?.sendPresenceUpdate('composing', jid); } catch { /* cosmetic */ }
 
   let answer: string;
@@ -625,11 +688,15 @@ async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): 
       forcedBusiness,
     );
     if ((biz.intent === 'prescriptive' || forcedBusiness) && biz.answer) {
-      const png = await projectionChart(biz);
+      const png = await businessChart(biz);
+      // stripCharts here as well as on the descriptive path. Skipping it was how
+      // raw ```chart JSON reached a phone: the business branch handed the model's
+      // text straight to the sender.
+      const prose = stripCharts(biz.answer) || 'Projection attached.';
       remember(link, 'user', text);
-      remember(link, 'assistant', biz.answer);
-      if (png) await sayWithChart(link, jid, biz.answer, { png, title: 'projection' });
-      else await say(link, jid, biz.answer);
+      remember(link, 'assistant', prose);
+      if (png) await sayWithChart(link, jid, prose, { png, title: biz.chartKind });
+      else await say(link, jid, prose);
       try { await link.sock?.sendPresenceUpdate('paused', jid); } catch { /* cosmetic */ }
       return;
     }
