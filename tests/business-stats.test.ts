@@ -178,6 +178,24 @@ describe('project — output contract', () => {
     expect(p.totalMid).toBeLessThanOrEqual(p.totalHigh);
   });
 
+  it('adds period errors in QUADRATURE for the total, not linearly', () => {
+    // Summing per-period bands assumes all errors move together — the worst
+    // case. On live data that gave a plus-or-minus 48% range on a monthly
+    // total, which is not actionable. Independent errors add in quadrature.
+    const { labels, values, dates } = mk(28, i => 57000 + (i % 7) * 4000);
+    const p = project(labels, values, dates, 30);
+    if (!p.ok) throw new Error('expected a projection');
+    const linearSum = p.points.reduce((s, pt) => s + (pt.high - pt.low) / 2, 0);
+    const actualBand = (p.totalHigh - p.totalLow) / 2;
+    expect(actualBand).toBeLessThan(linearSum);          // tighter than naive
+    expect(actualBand).toBeGreaterThan(0);               // but still a real band
+    // Quadrature over 30 periods should be several times tighter.
+    expect(actualBand * 3).toBeLessThan(linearSum);
+    // The total mid must still equal the sum of the mid path.
+    const midSum = p.points.reduce((s, pt) => s + pt.mid, 0);
+    expect(p.totalMid).toBeCloseTo(midSum, 6);
+  });
+
   it('widens the band as the horizon extends', () => {
     const { labels, values, dates } = mk(20, i => 1000 + i * 5 + (i % 4) * 60);
     const p = project(labels, values, dates, 10);

@@ -12,20 +12,31 @@ import { describe, it, expect, vi, beforeAll } from 'vitest';
 
 beforeAll(() => { process.env.ANTHROPIC_API_KEY ||= 'test-key-not-used'; });
 
+// These are the REAL shapes the warehouse tools return, verified against the
+// live container: wrapped objects, not bare arrays, with Neo4j integers as
+// {low,high}. An earlier version of this mock returned bare arrays, so the tests
+// passed while production measured zero periods. The mock mirrors reality now.
 const executeToolSpy = vi.fn(async (name: string) => {
   if (name === 'get_revenue_trend') {
-    return Array.from({ length: 21 }, (_, i) => ({
-      date: 20260701 + i, revenue: 9000 + i * 60, orders: { low: 300 + i, high: 0 },
-    }));
+    return {
+      trend: Array.from({ length: 21 }, (_, i) => ({
+        date: 20260701 + i, revenue: 9000 + i * 60, orders: { low: 300 + i, high: 0 },
+      })),
+      dateRange: { startDate: 20260701, endDate: 20260721 },
+    };
   }
   if (name === 'get_location_ranking') {
-    return [
-      { location: 'Bird Road', totalRevenue: 151179.94 },
-      { location: 'Islamorada', totalRevenue: 98431.2 },
-      { location: 'Kendall', totalRevenue: 40229.83 },
-    ];
+    return {
+      ranking: [
+        { location: 'Bird Road', totalRevenue: 151179.94 },
+        { location: 'Islamorada', totalRevenue: 98431.2 },
+        { location: 'Kendall', totalRevenue: 40229.83 },
+      ],
+      dateRange: { startDate: 20260701, endDate: 20260721 },
+      source: 'neo4j',
+    };
   }
-  return [];
+  return {};
 });
 
 const localChatSpy = vi.fn(async () => 'Recommendation: hold staffing flat.');
@@ -106,9 +117,9 @@ describe('the full BMLP path', () => {
   });
 
   it('refuses to project when the tool returns too little history', async () => {
-    executeToolSpy.mockImplementationOnce(async () => ([
-      { date: 20260701, revenue: 100 }, { date: 20260702, revenue: 120 },
-    ]));
+    executeToolSpy.mockImplementationOnce(async () => ({
+      trend: [{ date: 20260701, revenue: 100 }, { date: 20260702, revenue: 120 }],
+    }));
     const out = await runBusinessGraph(AGENT, 'will we hit $50k next month');
     expect(out.projection?.ok).toBe(false);
     if (out.projection && !out.projection.ok) {

@@ -32,6 +32,11 @@ import type { AgentConfig } from '@jackchen_me/open-multi-agent';
 import { executeTool } from './tools.js';
 import { isLocalModel, localChat } from './local-llm.js';
 import { classifyIntent, frameHypothesis, type Hypothesis, type Intent } from './business-intent.js';
+// The tool layer returns WRAPPED results ({trend:[...]}, {ranking:[...]}), never
+// bare arrays. rowsOf already knows every wrapper the warehouse tools use, so it
+// is reused here rather than reimplemented — assuming a bare array is what made
+// this stage silently measure zero periods against live data.
+import { rowsOf, toNumber } from './chart-spec.js';
 import {
   summaryStats, leastSquares, growthRate, concentration, weekdaySeasonality,
   outliers, project, periodsToTarget,
@@ -43,6 +48,24 @@ const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 /** Number of days of history to pull per lookback day requested, capped. */
 const MAX_LOOKBACK_DAYS = 365;
+/**
+ * Hard ceiling on a single MEASURE tool call.
+ *
+ * Without this the graph inherits the tool layer's worst case: a wide-range
+ * aggregate that takes minutes (or a fallback path that sweeps a live API)
+ * hangs every stage behind it, and the caller waits forever with no output.
+ * A measurement that misses this deadline is treated as missing data, which
+ * PROJECT already knows how to refuse on.
+ */
+const MEASURE_TIMEOUT_MS = Number(process.env.BUSINESS_MEASURE_TIMEOUT_MS || 45_000);
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms);
+    p.then(v => { clearTimeout(timer); resolve(v); },
+           e => { clearTimeout(timer); reject(e); });
+  });
+}
 
 interface Series { labels: string[]; values: number[]; dates: unknown[] }
 interface CrossSection { labels: string[]; values: number[] }
@@ -68,6 +91,8 @@ const BusinessState = Annotation.Root({
   hypothesis:   Annotation<Hypothesis | null>(),
   series:       Annotation<Series | null>(),
   crossSection: Annotation<CrossSection | null>(),
+  /** Measurements that timed out or errored — disclosed in the answer. */
+  measureFailures: Annotation<string[]>(),
   learned:      Annotation<Learned | null>(),
   projection:   Annotation<Projection | ProjectionRefusal | null>(),
   answer:       Annotation<string>(),
@@ -102,21 +127,26 @@ async function measureNode(state: State): Promise<Partial<State>> {
 
   // A time series for the trend and the projection; a cross-section for
   // concentration. Both come from tools the descriptive graph already uses.
-  const [trendRows, rankRows] = await Promise.all([
-    executeTool('get_revenue_trend', range, state.userId, state.userName).catch(err => {
-      console.warn(`[business] trend tool failed: ${err.message}`); return [];
-    }),
-    executeTool('get_location_ranking', range, state.userId, state.userName).catch(err => {
-      console.warn(`[business] ranking tool failed: ${err.message}`); return [];
-    }),
+  // Both measurements are independent and neither is allowed to stall the graph.
+  // allSettled + a per-call deadline means a slow or broken tool degrades this
+  // stage instead of hanging every stage after it.
+  const measured = await Promise.allSettled([
+    withTimeout(executeTool('get_revenue_trend', range, state.userId, state.userName), MEASURE_TIMEOUT_MS, 'get_revenue_trend'),
+    withTimeout(executeTool('get_location_ranking', range, state.userId, state.userName), MEASURE_TIMEOUT_MS, 'get_location_ranking'),
   ]);
-
-  const rows = Array.isArray(trendRows) ? trendRows : [];
-  const num = (v: unknown): number => {
-    if (typeof v === 'number') return v;
-    if (v && typeof v === 'object' && 'low' in (v as any)) return (v as any).low;
-    const n = Number(v); return Number.isFinite(n) ? n : NaN;
+  const unwrap = (r: PromiseSettledResult<unknown>, label: string): Record<string, unknown>[] => {
+    if (r.status === 'fulfilled') return rowsOf(r.value);
+    console.warn(`[business] ${label} unavailable: ${r.reason?.message ?? r.reason}`);
+    return [];
   };
+  const trendRows = unwrap(measured[0], 'get_revenue_trend');
+  const rankRows  = unwrap(measured[1], 'get_location_ranking');
+  const measureFailures = measured
+    .map((r, i) => r.status === 'rejected' ? ['revenue trend', 'location ranking'][i] : null)
+    .filter(Boolean) as string[];
+
+  const rows = trendRows;
+  const num = toNumber;   // handles Neo4j {low,high} integers
   const measureKey = h.metric === 'orders' ? 'orders' : 'revenue';
   const series: Series = {
     labels: rows.map((r: any) => String(r.date ?? '')),
@@ -124,7 +154,7 @@ async function measureNode(state: State): Promise<Partial<State>> {
     dates: rows.map((r: any) => r.date),
   };
 
-  const ranks = Array.isArray(rankRows) ? rankRows : [];
+  const ranks = rankRows;
   const crossSection: CrossSection | null = ranks.length
     ? {
         labels: ranks.map((r: any) => String(r.location ?? r.name ?? '')),
@@ -132,8 +162,8 @@ async function measureNode(state: State): Promise<Partial<State>> {
       }
     : null;
 
-  console.log(`[business] measured ${series.values.length} periods, ${crossSection?.values.length ?? 0} entities over ${h.lookbackDays}d`);
-  return { series, crossSection };
+  console.log(`[business] measured ${series.values.length} periods, ${crossSection?.values.length ?? 0} entities over ${h.lookbackDays}d${measureFailures.length ? ` (unavailable: ${measureFailures.join(', ')})` : ''}`);
+  return { series, crossSection, measureFailures };
 }
 
 // ─── node: learn — arithmetic only, no model call ─────────────────────────────
@@ -185,6 +215,7 @@ function factSheet(state: State): string {
     `METRIC: ${h.metric} · history ${h.lookbackDays} days · asked about the next ${h.horizonDays} days`,
     h.target ? `TARGET NAMED BY THE USER: ${money(h.target)}` : 'TARGET: none named',
     '',
+    ...(state.measureFailures?.length ? [`WARNING: these measurements were UNAVAILABLE and are missing from the analysis: ${state.measureFailures.join(', ')}. Say so.`, ''] : []),
     'MEASURED (actuals):',
     `- periods observed: ${l.stats.n}`,
     `- total: ${money(l.stats.total)} · mean per period: ${money(l.stats.mean)} · median: ${money(l.stats.median)}`,
@@ -304,7 +335,7 @@ export async function runBusinessGraph(
     systemPrompt: agentConfig.systemPrompt || '',
     userId, userName,
     intent: 'descriptive', intentMatched: [],
-    hypothesis: null, series: null, crossSection: null,
+    hypothesis: null, series: null, crossSection: null, measureFailures: [],
     learned: null, projection: null, answer: '', facts: {},
   });
 
