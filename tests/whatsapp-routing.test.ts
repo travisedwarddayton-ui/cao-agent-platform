@@ -38,7 +38,7 @@ vi.mock('../src/agents/tools.js', () => ({
 
 const {
   phoneOfJid, authDirFor, isOperatorSelfChat, extractText,
-  stripCharts, chunkReply, parseCommand, usableAgents, overReplyBudget,
+  stripCharts, chunkReply, parseCommand, usableAgents, overReplyBudget, shouldAnswer,
 } = await import('../src/channels/whatsapp-device.js');
 
 const OWN = '34600111222';
@@ -158,6 +158,50 @@ describe('parseCommand', () => {
 
   it('answers an unknown command instead of sending it to the model', () => {
     expect(parseCommand('/frobnicate', 'executive')?.reply).toContain('Unknown command');
+  });
+});
+
+describe('shouldAnswer — the reconnect-burst guard', () => {
+  // The incident this encodes: after a restart, WhatsApp replayed five queued
+  // "Hi" messages. All were recent, so a freshness-only check accepted them and
+  // the user got five answers in a burst that looked exactly like a loop. Only
+  // messages sent AFTER the socket came online may be answered.
+  const online = 1_700_000_000_000;          // ms, socket came online here
+  const now = online + 10_000;               // 10s later
+  const sec = (ms: number) => Math.floor(ms / 1000);
+
+  it('answers a message sent after we came online', () => {
+    expect(shouldAnswer(sec(online + 5_000), online, now).ok).toBe(true);
+  });
+
+  it('REJECTS messages queued before we came online, however recent', () => {
+    const queued = shouldAnswer(sec(online - 30_000), online, now);
+    expect(queued.ok).toBe(false);
+    if (!queued.ok) expect(queued.reason).toContain('before this device came online');
+  });
+
+  it('rejects a whole replayed burst, not just the oldest of it', () => {
+    const burst = [-120_000, -60_000, -45_000, -20_000, -6_000]
+      .map(off => shouldAnswer(sec(online + off), online, now));
+    expect(burst.every(v => v.ok === false)).toBe(true);
+  });
+
+  it('tolerates small clock skew around the watermark', () => {
+    expect(shouldAnswer(sec(online - 2_000), online, now).ok).toBe(true);
+  });
+
+  it('still enforces freshness for a late arrival while already connected', () => {
+    const late = shouldAnswer(sec(online + 1_000), online, online + 200_000);
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.reason).toContain('freshness window');
+  });
+
+  it('trusts the live stream when a message carries no timestamp', () => {
+    expect(shouldAnswer(0, online, now).ok).toBe(true);
+  });
+
+  it('does not gate on the watermark before the first connect', () => {
+    expect(shouldAnswer(sec(now - 1_000), 0, now).ok).toBe(true);
   });
 });
 

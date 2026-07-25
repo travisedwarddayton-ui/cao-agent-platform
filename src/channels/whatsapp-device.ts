@@ -23,9 +23,15 @@
 //        reach an agent; a message the user sends to a customer is in a
 //        different chat, so it can never reach one either. Groups, channels and
 //        status broadcasts are rejected outright.
-//     2. NO STALE REPLAY. Baileys replays offline/history messages on connect.
-//        Only fresh `notify` upserts are acted on, so a container restart never
-//        fires a backlog of agent runs at the user.
+//     2. ONLY ANSWER WHAT WAS SENT AFTER WE CAME ONLINE. On reconnect WhatsApp
+//        delivers everything from the gap, and those messages are recent enough
+//        that a freshness window alone lets them through — which turns five
+//        queued messages into five answers in a burst indistinguishable from a
+//        loop. The online watermark is the real guard; freshness is a second
+//        bound. See shouldAnswer().
+//     3. NEVER ANSWER OURSELVES. Our own reply lands back in the self-chat with
+//        fromMe true, identical to a typed command apart from its message id, so
+//        every id we send is recorded and those echoes are dropped. See say().
 //
 // WHAT ISOLATION DOES AND DOES NOT MEAN HERE
 //   Routing as the real CAO user makes the per-user tools correct: email search,
@@ -75,7 +81,10 @@ const DEVICE_LABEL = process.env.WHATSAPP_DEVICE_LABEL || 'CAO Agent Platform';
 const DEBUG = process.env.WHATSAPP_DEBUG === 'true';
 
 const MAX_REPLY_CHARS   = 3500;   // WhatsApp hard-caps body text at 4096
-const FRESHNESS_SECONDS = 180;    // ignore anything older than this on connect
+const FRESHNESS_SECONDS = 90;     // ignore anything older than this outright
+/** Clock-skew tolerance when comparing a message timestamp to the moment this
+ *  socket came online. WhatsApp stamps server-side; our clock is not theirs. */
+const ONLINE_SKEW_SECONDS = 5;
 const RATE_LIMIT_MAX    = 12;     // inbound messages per window, per link
 const RATE_LIMIT_WINDOW = 60_000;
 /** Hard ceiling on OUTBOUND replies per window. The last line of defence
@@ -115,6 +124,9 @@ interface Link {
   status: WaStatus;
   agent: string;
   connecting: boolean;
+  /** ms epoch when this socket last reached 'open'. 0 until first connect.
+   *  Everything older than this is gap-fill replayed by WhatsApp. */
+  onlineSince: number;
   reconnectAttempt: number;
   reconnectTimer: NodeJS.Timeout | null;
   seenIds: Set<string>;
@@ -297,6 +309,7 @@ function getOrCreateLink(owner: LinkOwner): Link {
     status: blankStatus(DEFAULT_AGENT),
     agent: DEFAULT_AGENT,
     connecting: false,
+    onlineSince: 0,
     reconnectAttempt: 0,
     reconnectTimer: null,
     seenIds: new Set(),
@@ -339,6 +352,40 @@ export function overReplyBudget(
   times: number[], now: number, max = REPLY_BUDGET_MAX, windowMs = REPLY_BUDGET_WINDOW,
 ): boolean {
   return times.filter(t => now - t < windowMs).length >= max;
+}
+
+/**
+ * Should this message drive an answer, given when the socket came online?
+ *
+ * On reconnect WhatsApp delivers everything sent during the gap. Those messages
+ * are usually well inside any "recent" window, so a freshness check alone cannot
+ * tell a live question from gap-fill — which is how five queued "Hi"s turned into
+ * five answers in a burst that looked exactly like a loop.
+ *
+ * The watermark is the honest test: only answer what was sent AFTER we came
+ * online. Freshness stays as a second bound for the case where a message arrives
+ * long after it was sent while we were already connected.
+ *
+ * Pure and exported so the burst case is covered by tests rather than by a live
+ * incident on someone's phone.
+ */
+export function shouldAnswer(
+  messageTsSeconds: number,
+  onlineSinceMs: number,
+  nowMs: number,
+  freshnessSeconds = FRESHNESS_SECONDS,
+  skewSeconds = ONLINE_SKEW_SECONDS,
+): { ok: true } | { ok: false; reason: string } {
+  if (!messageTsSeconds) return { ok: true };          // no timestamp: trust the live stream
+  const tsMs = messageTsSeconds * 1000;
+  if (onlineSinceMs && tsMs < onlineSinceMs - skewSeconds * 1000) {
+    return { ok: false, reason: `sent ${Math.round((onlineSinceMs - tsMs) / 1000)}s before this device came online (gap-fill, not a live question)` };
+  }
+  const ageSeconds = Math.round((nowMs - tsMs) / 1000);
+  if (ageSeconds > freshnessSeconds) {
+    return { ok: false, reason: `${ageSeconds}s old, past the ${freshnessSeconds}s freshness window` };
+  }
+  return { ok: true };
 }
 
 /**
@@ -402,10 +449,12 @@ async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLi
   link.seenIds.add(id);
   if (link.seenIds.size > 500) link.seenIds.delete(link.seenIds.values().next().value as string);
 
-  // Rule 2: never answer a backlog. messageTimestamp is seconds since epoch.
+  // Rule 2: never answer a backlog. Anything sent before this socket came online
+  // is gap-fill that WhatsApp replayed on reconnect, not a live question.
   const ts = Number(msg.messageTimestamp || 0);
-  if (ts && Date.now() / 1000 - ts > FRESHNESS_SECONDS) {
-    console.log(`[whatsapp] ignoring stale message for ${link.owner.email} (${Math.round(Date.now() / 1000 - ts)}s old)`);
+  const verdict = shouldAnswer(ts, link.onlineSince, Date.now());
+  if (!verdict.ok) {
+    console.log(`[whatsapp] not answering a message for ${link.owner.email}: ${verdict.reason}`);
     return;
   }
 
@@ -551,6 +600,7 @@ export async function connect(owner: LinkOwner): Promise<WaStatus> {
           linkedAt: new Date().toISOString(),
           lastError: undefined,
         };
+        link.onlineSince = Date.now();
         link.reconnectAttempt = 0;
         console.log(`[whatsapp] ${owner.email} linked as ${norm} → agent ${link.agent}`);
       }
