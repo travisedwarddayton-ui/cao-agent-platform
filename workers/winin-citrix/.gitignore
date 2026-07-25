@@ -9,3 +9,7 @@ venv/
 .pw-browsers/
 .env
 screenshots/
+
+# never commit the Fernet master key (encrypted blobs are safe; the key is not)
+*.key
+master.key
