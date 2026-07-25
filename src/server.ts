@@ -2055,6 +2055,18 @@ app.get('/api/sportsbook/player', async (req, res) => {
   }
 });
 
+// The Finance tab: the IWCS ledger (source of truth) filtered to TODAY (PR),
+// with is_reconciled (false|in_progress|finished) driving done vs outstanding.
+app.get('/api/sportsbook/iwcs-today', async (_req, res) => {
+  try {
+    const r = await sportsbookAnalyticsFetch('/iwcs-today');
+    res.status(r.status).json(await r.json());
+  } catch (err: any) {
+    console.error('[/api/sportsbook/iwcs-today] Error:', err.message);
+    res.status(502).json({ error: err.message, rows: [], summary: null });
+  }
+});
+
 // POST /api/winin/ledger/sync-all — the ON-LOGIN initial sync + manual refresh.
 // Kicks a BACKGROUND, serialized scrape of our deposit customers (the Citrix
 // session is single-user, so one at a time). Returns immediately; the ledger

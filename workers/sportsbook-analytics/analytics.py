@@ -182,6 +182,45 @@ def ledger_view(limit: int = 500) -> dict:
                         "customers": customers, "last_scrape_at": last}, "rows": rows}
 
 
+def iwcs_today() -> dict:
+    """Finance tab = the IWCS ledger (source of truth) filtered to TODAY in Puerto
+    Rico. is_reconciled (false|in_progress|finished, set by the RPA per row) drives
+    done vs outstanding. Equality email<->ledger = all finished = no work left."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("America/Puerto_Rico")).strftime("%m/%d/%Y")
+    db = lancedb.connect(LAKE)
+    L = db.open_table("iwcs_ledger").to_pandas()
+    L["vd"] = L.value_date.astype(str).str.extract(r"(\d{2}/\d{2}/\d{4})")[0]
+    td = L[L.vd == today].copy()
+
+    def c2(v):
+        return None if pd.isna(v) else round(float(v) / 100.0, 2)
+    rows = []
+    order = {"false": 0, "in_progress": 1, "finished": 2}
+    td["_o"] = td.is_reconciled.map(lambda s: order.get(str(s), 0))
+    for _, r in td.sort_values(["_o", "value_date"]).iterrows():
+        rows.append({
+            "phone": _s(r.customer_phone), "account": _s(r.customer_account),
+            "value_date": _s(r.value_date), "tx_type": _s(r.tx_type),
+            "reference": _s(r.reference), "ext_reference": _s(r.ext_reference),
+            "credit": c2(r.credit_cents), "debit": c2(r.debit_cents),
+            "balance": c2(r.current_balance_cents),
+            "is_reconciled": _s(r.is_reconciled) or "false",
+        })
+    vc = td.is_reconciled.astype(str).value_counts().to_dict()
+    n = len(td)
+    finished = int(vc.get("finished", 0))
+    inprog = int(vc.get("in_progress", 0))
+    return {
+        "date_pr": today, "count": n,
+        "summary": {"total": n, "finished": finished, "in_progress": inprog,
+                    "outstanding": n - finished,
+                    "reconciled_pct": round(finished / n * 100, 1) if n else 0.0},
+        "rows": rows,
+    }
+
+
 def known_index() -> dict:
     """Lakehouse-grounded 'is this phone a known IWCS customer' index — the SINGLE
     source of truth the deposit flow should consult instead of the (down) Citrix

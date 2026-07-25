@@ -523,8 +523,8 @@ function switchAgent(btn) {
         agentBriefed[agentId] = true;
         renderSportsbookOverview();
     } else if (agentId === 'sportsbook-finance') {
-        // Always re-render the ledger on switch so returning to the tab shows
-        // live data, not the cached snapshot from the previous visit.
+        // Same Finance pattern (shell + banner + tiles + table + 4s refresh);
+        // only the ledger table's data source changed to the lakehouse iwcs_ledger.
         thread.innerHTML = '';
         agentBriefed[agentId] = true;
         renderWininLedger();
@@ -3466,11 +3466,11 @@ function renderWininLedger() {
             <div class="msg-body">
                 <span class="msg-sender">Sportsbook Finance Agent</span>
                 <div style="margin-top:12px">
-                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">Winin Deposit Ledger</div>
+                    <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:6px">IWCS Ledger &middot; Today (PR)</div>
                     <p style="font-size:0.9rem;opacity:0.7;margin-bottom:16px">
-                        Deposit emails are verified against IWCS by the automation agent on the Winin VM.
-                        Approve to queue the IWCS deposit; the worker completes it via Citrix and records
-                        the transaction. Mismatches (phone not found, name doesn't match) cannot be approved.
+                        The IWCS ledger is the source of truth; today's transactions are shown below.
+                        <b>Done</b> = reconciled to a deposit email; <b>outstanding</b> = not yet. The RPA
+                        works through them and flips each row's reconciliation state.
                     </p>
                     <div id="winin-conn-banner" style="margin-bottom:14px"></div>
                     <div id="winin-summary" style="margin-bottom:14px"></div>
@@ -3559,64 +3559,22 @@ async function loadWininLedger() {
     pollWininConnection();   // refresh the connection banner on every ledger tick
 
     try {
-        // Before loading the ledger we check whether a deposit inbox is
-        // configured. If not, show the connect flow — no point fetching an
-        // empty ledger and leaving the user wondering why.
-        const cfgResp = await fetch('/api/winin/emails/config');
-        if (cfgResp.status === 401) {
+        // Ledger DATA now comes from the lakehouse iwcs_ledger (source of truth),
+        // filtered to TODAY (PR), with is_reconciled (false|in_progress|finished)
+        // driving done vs outstanding. No dependency on the (down) winin sidecar.
+        const resp = await fetch('/api/sportsbook/iwcs-today');
+        if (resp.status === 401) {
             renderWininError('Session expired. Refresh the page to sign in again.');
             return;
         }
-        if (!cfgResp.ok) throw new Error(`emails/config ${cfgResp.status}`);
-        const cfg = await cfgResp.json();
-        if (!cfg.configured || !cfg.tokenPresent) {
-            renderWininInboxSetup(cfg);
-            return;
-        }
-
-        const [summaryResp, listResp] = await Promise.all([
-            fetch('/api/winin/deposits/summary'),
-            fetch('/api/winin/deposits?limit=200'),
-        ]);
-
-        if (summaryResp.status === 401 || listResp.status === 401) {
-            renderWininError('Session expired. Refresh the page to sign in again.');
-            return;
-        }
-        if (!summaryResp.ok) throw new Error(`summary ${summaryResp.status}`);
-        if (!listResp.ok)    throw new Error(`list ${listResp.status}`);
-
-        const summary = await summaryResp.json();
-        const { deposits } = await listResp.json();
+        if (!resp.ok) throw new Error(`iwcs-today ${resp.status}`);
+        const d = await resp.json();
+        if (d.error) throw new Error(d.error);
 
         _wininLastLoadedAt = new Date();
-        renderWininConnectedBanner(cfg);
-        // CFO-grade tile strip replaces the legacy raw-status counts.
-        // Pulls a richer aggregation (volume, source mix, SLA, trend, queue).
-        // Tier 2/3 (IWCS balances + P&L) render as "—" placeholders until
-        // the Citrix worker writes the underlying Mongo collections.
-        try {
-            // Fetch CFO dashboard + reconcile status in parallel so the
-            // BACKLOG tile's subtitle ("last reconcile X min ago · Y matched")
-            // is consistent with the count it sits under.
-            const [cfoResp, recResp] = await Promise.all([
-                fetch('/api/winin/cfo/dashboard?days=30'),
-                fetch('/api/winin/reconcile/status').catch(() => null),
-            ]);
-            if (recResp && recResp.ok) {
-                try { _wininReconcileStatus = await recResp.json(); } catch { _wininReconcileStatus = null; }
-            }
-            if (cfoResp.ok) {
-                renderWininCfoDashboard(await cfoResp.json());
-            } else {
-                // Fall back to legacy tile strip if the new endpoint fails.
-                renderWininSummary(summary);
-            }
-        } catch {
-            renderWininSummary(summary);
-        }
-        renderWininTable(deposits);
-        updateWininFooter(summary.total);
+        renderIwcsTodaySummaryInto(d);       // #winin-summary tiles
+        renderIwcsTodayTableInto(d.rows);    // #winin-table-inner
+        updateWininFooter(d.count);
         // Refresh cached HTML so switching away/back shows the latest snapshot
         const ledgerEl = document.getElementById('winin-ledger');
         if (ledgerEl) agentThreads[agentId] = ledgerEl.outerHTML;
@@ -7774,4 +7732,56 @@ async function sbPlayer(phone) {
         </div>
     </div>`;
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+// ─── Finance ledger data: IWCS ledger (source of truth) filtered to TODAY (PR) ──
+// These fill the EXISTING Finance shell (#winin-summary tiles + #winin-table-inner
+// table) — same pattern as before, only the data source is the lakehouse. Done vs
+// outstanding is driven by is_reconciled (false|in_progress|finished), set by the RPA.
+function _iwcsReconciledBadge(st) {
+    return st === 'finished'
+        ? '<span style="color:#00b894;font-weight:700">✓ done</span>'
+        : st === 'in_progress'
+        ? '<span style="color:#f0a500;font-weight:700">⏳ in progress</span>'
+        : '<span style="color:#ff6b6b;font-weight:700">○ outstanding</span>';
+}
+function renderIwcsTodaySummaryInto(d) {
+    const host = document.getElementById('winin-summary');
+    if (!host) return;
+    const s = d.summary || {};
+    const tile = (label, val, color) => `<div style="flex:1;min-width:118px;background:var(--k-25);border:1px solid var(--w-07);border-radius:10px;padding:10px 14px">
+        <div style="font-size:0.66rem;text-transform:uppercase;letter-spacing:.06em;opacity:0.5;font-weight:700">${label}</div>
+        <div style="font-size:1.35rem;font-weight:800;margin-top:2px${color ? `;color:${color}` : ''}">${val}</div></div>`;
+    host.innerHTML = `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:stretch">
+        ${tile('Date (PR)', d.date_pr || '', '')}
+        ${tile('Transactions', s.total ?? 0, '')}
+        ${tile('Done', s.finished ?? 0, '#00b894')}
+        ${tile('In progress', s.in_progress ?? 0, '#f0a500')}
+        ${tile('Outstanding', s.outstanding ?? 0, '#ff6b6b')}
+        ${tile('% reconciled', (s.reconciled_pct ?? 0) + '%', '')}
+    </div>`;
+}
+function renderIwcsTodayTableInto(rows) {
+    const host = document.getElementById('winin-table-inner');
+    if (!host) return;
+    if (!rows || rows.length === 0) {
+        host.innerHTML = `<div style="text-align:center;padding:36px;color:var(--w-45);font-size:0.88rem">
+            No IWCS transactions for today yet.</div>`;
+        return;
+    }
+    const money = v => v == null ? '' : '$' + Number(v).toFixed(2);
+    const th = (label, extra = '') => `<th style="padding:10px 14px;font-size:0.68rem;text-transform:uppercase;letter-spacing:0.06em;opacity:0.5;font-weight:700;${extra}">${label}</th>`;
+    const body = rows.map(r => `<tr style="border-top:1px solid var(--w-06)">
+        <td style="padding:8px 14px">${_iwcsReconciledBadge(r.is_reconciled)}</td>
+        <td style="padding:8px 14px;font-family:ui-monospace,monospace">${r.account ?? r.phone ?? ''}</td>
+        <td style="padding:8px 14px">${r.tx_type ?? ''}</td>
+        <td style="padding:8px 14px;font-family:ui-monospace,monospace;opacity:0.8">${r.reference ?? ''}</td>
+        <td style="padding:8px 14px;text-align:right;color:#e0603a;font-variant-numeric:tabular-nums">${r.debit ? money(r.debit) : ''}</td>
+        <td style="padding:8px 14px;text-align:right;color:#2ecc71;font-variant-numeric:tabular-nums">${r.credit ? money(r.credit) : ''}</td>
+        <td style="padding:8px 14px;text-align:right;font-variant-numeric:tabular-nums">${money(r.balance)}</td></tr>`).join('');
+    host.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:0.82rem">
+        <thead><tr style="background:var(--w-04);text-align:left">
+            ${th('Reconciled')}${th('Account')}${th('Type')}${th('Reference')}${th('Debit', 'text-align:right')}${th('Credit', 'text-align:right')}${th('Balance', 'text-align:right')}
+        </tr></thead>
+        <tbody>${body}</tbody></table>`;
 }

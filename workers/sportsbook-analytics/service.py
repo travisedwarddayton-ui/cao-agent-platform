@@ -104,6 +104,15 @@ class H(BaseHTTPRequestHandler):
                 sys.stderr.write(traceback.format_exc())
                 self._json(500, {"error": str(e), "rows": [], "summary": None})
             return
+        if path == "/iwcs-today":
+            if not self._authed():
+                return
+            try:
+                self._json(200, analytics.iwcs_today())
+            except Exception as e:
+                sys.stderr.write(traceback.format_exc())
+                self._json(500, {"error": str(e), "rows": [], "summary": None})
+            return
         if path == "/known":
             if not self._authed():
                 return
