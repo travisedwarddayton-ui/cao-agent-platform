@@ -20,7 +20,7 @@
 //   week". Those groups are opt-in, individually, by environment variable.
 
 /** Tool groups, ordered from least to most sensitive. */
-export type ToolGroup = 'business' | 'compliance' | 'uber' | 'staff' | 'sportsbook' | 'email' | 'memory';
+export type ToolGroup = 'business' | 'warehouse' | 'compliance' | 'uber' | 'staff' | 'sportsbook' | 'email' | 'memory';
 
 export const TOOL_GROUPS: Record<ToolGroup, readonly string[]> = {
   /**
@@ -37,6 +37,14 @@ export const TOOL_GROUPS: Record<ToolGroup, readonly string[]> = {
     'get_data_quality_report', 'get_proven_cash_overshort', 'get_cash_rule',
     'get_data_freshness',
   ],
+  /**
+   * The CAO lakehouse itself: schema listing plus read-only SQL over every
+   * table. On by default because it IS the warehouse — the fixed-shape tools
+   * above only cover the questions someone anticipated, and this covers the
+   * rest. The sidecar enforces read-only and tenant filtering; nothing here can
+   * write, and there is no table it can reach that the sidecar does not expose.
+   */
+  warehouse: ['list_cao_tables', 'query_cao_warehouse'],
   /** Regulatory calendar and sources. Public-facing information, low risk. */
   compliance: [
     'list_compliance_items', 'list_compliance_deadlines',
@@ -58,10 +66,11 @@ export const TOOL_GROUPS: Record<ToolGroup, readonly string[]> = {
 };
 
 /** On unless explicitly disabled; everything else is off unless enabled. */
-const DEFAULT_ON: ToolGroup[] = ['business'];
+const DEFAULT_ON: ToolGroup[] = ['business', 'warehouse'];
 
 export const GROUP_ENV: Record<ToolGroup, string> = {
   business:   'MCP_ENABLE_BUSINESS',
+  warehouse:  'MCP_ENABLE_WAREHOUSE',
   compliance: 'MCP_ENABLE_COMPLIANCE',
   uber:       'MCP_ENABLE_UBER',
   staff:      'MCP_ENABLE_STAFF',

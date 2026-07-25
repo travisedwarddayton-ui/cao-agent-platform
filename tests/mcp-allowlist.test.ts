@@ -23,8 +23,10 @@ vi.mock('../src/agents/tools.js', () => ({
 const env = (over: Record<string, string> = {}) => ({ ...over });
 
 describe('default posture', () => {
-  it('exposes business aggregates and NOTHING else', () => {
-    expect(enabledGroups(env())).toEqual(['business']);
+  it('exposes business aggregates and the warehouse, nothing else', () => {
+    // warehouse IS the data — the fixed-shape tools only cover anticipated
+    // questions. Both carry company figures, no personal data.
+    expect(enabledGroups(env())).toEqual(['business', 'warehouse']);
   });
 
   it('does not expose employees, sportsbook customers, or the mailbox by default', () => {
@@ -49,8 +51,9 @@ describe('default posture', () => {
     }
   });
 
-  it('can disable the default group explicitly', () => {
-    expect(enabledGroups(env({ MCP_ENABLE_BUSINESS: 'false' }))).toEqual([]);
+  it('can disable a default group explicitly', () => {
+    expect(enabledGroups(env({ MCP_ENABLE_BUSINESS: 'false' }))).toEqual(['warehouse']);
+    expect(enabledGroups(env({ MCP_ENABLE_BUSINESS: 'false', MCP_ENABLE_WAREHOUSE: 'false' }))).toEqual([]);
   });
 });
 
@@ -108,9 +111,9 @@ describe('the groups themselves', () => {
   it('keeps personal data out of the business group', () => {
     // The business group is the one that is on by default, so this is the line
     // that decides what a fresh install exposes.
-    const business = TOOL_GROUPS.business.join(' ');
-    for (const word of ['employee', 'winin', 'email', 'inbox', 'clocked_in', 'conversations']) {
-      expect(business, word).not.toContain(word);
+    const onByDefault = [...TOOL_GROUPS.business, ...TOOL_GROUPS.warehouse].join(' ');
+    for (const word of ['employee', 'winin_deposit', 'search_emails', 'inbox', 'clocked_in', 'past_conversations']) {
+      expect(onByDefault, word).not.toContain(word);
     }
   });
 
@@ -133,9 +136,29 @@ describe('classification stays complete as tools.ts grows', () => {
     // fail on the day someone adds a tool and forgets to place it, which a mock
     // would hide.
     const { readFileSync } = await import('node:fs');
-    const src = readFileSync(new URL('../src/agents/tools.ts', import.meta.url), 'utf8');
+    const src = readFileSync(new URL('../src/agents/tools.ts', import.meta.url), 'utf8')
+      + readFileSync(new URL('../src/mcp/warehouse-tools.ts', import.meta.url), 'utf8');
     const names = [...src.matchAll(/^    name: '([a-z0-9_]+)',/gm)].map(m => m[1]);
     expect(names.length).toBeGreaterThan(30);       // guard the regex itself
     expect(unclassified([...new Set(names)])).toEqual([]);
+  });
+});
+
+describe('the warehouse tools', () => {
+  it('are reachable by default — they ARE the data', () => {
+    expect(mayCall('list_cao_tables', env()).allowed).toBe(true);
+    expect(mayCall('query_cao_warehouse', env()).allowed).toBe(true);
+  });
+
+  it('can be switched off on their own', () => {
+    const off = env({ MCP_ENABLE_WAREHOUSE: 'false' });
+    expect(mayCall('query_cao_warehouse', off).allowed).toBe(false);
+    // ...without taking the fixed-shape tools with them.
+    expect(mayCall('get_location_ranking', off).allowed).toBe(true);
+  });
+
+  it('sit in their own group, not folded into business', () => {
+    expect(groupOf('query_cao_warehouse')).toBe('warehouse');
+    expect(TOOL_GROUPS.business).not.toContain('query_cao_warehouse');
   });
 });

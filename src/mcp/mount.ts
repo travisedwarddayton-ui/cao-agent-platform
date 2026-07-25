@@ -23,8 +23,7 @@ import express from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { executeTool } from '../agents/tools.js';
-import { exposedTools, toMcpTool, toolResultContent } from './server.js';
+import { exposedTools, toMcpTool, toolResultContent, callMcpTool } from './server.js';
 import { mayCall } from './allowlist.js';
 import {
   protectedResourceMetadata, authorizationServerMetadata, wwwAuthenticate,
@@ -111,7 +110,7 @@ function serverForUser(user: Authed): Server {
     try {
       // Runs as the authenticated CAO user, so the per-user tools resolve to
       // their own accounts exactly as they do in the dashboard.
-      const result = await executeTool(name, args, user.userId, user.userEmail);
+      const result = await callMcpTool(name, args, user.userId, user.userEmail, user.tenantId);
       console.log(`[mcp-remote] ${user.userEmail} ${name} ok in ${Date.now() - t0}ms`);
       return { content: toolResultContent(result) };
     } catch (err: any) {
@@ -150,6 +149,13 @@ export function mountMcp(app: express.Express): void {
     const client = await getClient(q.client_id || '');
     if (!client) return res.status(400).send('Unknown client_id.');
     if (!redirectUriAllowed(client.redirectUris, q.redirect_uri || '')) {
+      // Log what was actually attempted. This is the failure that bites during
+      // first setup — the client's real callback URL is not something we can
+      // know in advance, and without this the operator sees a flat rejection
+      // with nothing to register.
+      console.warn(
+        `[mcp-remote] redirect_uri rejected for ${client._id}: got "${q.redirect_uri}", registered ${JSON.stringify(client.redirectUris)}`,
+      );
       // Never redirect to an unregistered URI, not even to report the error —
       // that is the open-redirect the spec warns about.
       return res.status(400).send('redirect_uri does not match a registered value.');

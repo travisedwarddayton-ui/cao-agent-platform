@@ -32,6 +32,7 @@ import {
 import type { Tool } from '@anthropic-ai/sdk/resources/messages';
 import { AGENT_TOOLS, executeTool } from '../agents/tools.js';
 import { allowedTools, enabledGroups, mayCall, groupOf } from './allowlist.js';
+import { WAREHOUSE_TOOLS, isWarehouseTool, executeWarehouseTool } from './warehouse-tools.js';
 
 /**
  * The CAO user these calls run as.
@@ -43,14 +44,35 @@ import { allowedTools, enabledGroups, mayCall, groupOf } from './allowlist.js';
  */
 const MCP_USER_ID = process.env.MCP_USER_ID || '';
 const MCP_USER_NAME = process.env.MCP_USER_NAME || 'MCP client';
+/** Which tenant's rows the warehouse tools may read. */
+const MCP_TENANT_ID = process.env.MCP_TENANT_ID || 'cao';
 
-/** Everything defined in tools.ts, deduplicated across agents. */
+/**
+ * Everything callable over MCP: the agent tools, plus the warehouse pair.
+ *
+ * The warehouse tools are MCP-only on purpose. They give a model arbitrary SQL,
+ * which is right for exploration and wrong for the WhatsApp channel, where the
+ * answer has to be one grounded number and a chart.
+ */
 export function allToolDefinitions(): Tool[] {
   const seen = new Map<string, Tool>();
   for (const tools of Object.values(AGENT_TOOLS)) {
     for (const t of tools) if (!seen.has(t.name)) seen.set(t.name, t);
   }
+  for (const t of WAREHOUSE_TOOLS) seen.set(t.name, t);
   return [...seen.values()];
+}
+
+/**
+ * Dispatch one MCP tool call. Shared by the stdio and remote servers so the
+ * routing and the allowlist decision cannot drift between them.
+ */
+export async function callMcpTool(
+  name: string, args: Record<string, any>, userId: string | undefined, userName: string, tenantId: string,
+): Promise<unknown> {
+  return isWarehouseTool(name)
+    ? executeWarehouseTool(name, args, tenantId)
+    : executeTool(name, args, userId, userName);
 }
 
 /** The subset this server exposes, in a stable order so listings do not churn. */
@@ -128,7 +150,7 @@ export function buildServer(): Server {
 
     const t0 = Date.now();
     try {
-      const result = await executeTool(name, args, MCP_USER_ID || undefined, MCP_USER_NAME);
+      const result = await callMcpTool(name, args, MCP_USER_ID || undefined, MCP_USER_NAME, MCP_TENANT_ID);
       // stderr, never stdout: stdout carries the protocol and anything else
       // written there corrupts the stream.
       console.error(`[mcp] ${name}(${JSON.stringify(args).slice(0, 120)}) ok in ${Date.now() - t0}ms`);
