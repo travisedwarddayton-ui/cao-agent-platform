@@ -16,6 +16,12 @@ import type { ChatRequest } from './orchestrator.js';
 import { type StreamEvent } from './agents/loop.js';
 import { runAgentGraph, runAgentGraphStream } from './agents/agent-graph.js';
 import { ALL_AGENTS } from './agents/index.js';
+import {
+  initWhatsApp,
+  connect as waConnect,
+  unlink as waUnlink,
+  getStatus as waGetStatus,
+} from './channels/whatsapp-device.js';
 import { AGENT_TOOLS } from './agents/tools.js';
 import { handleEmailQuery } from './email/agent.js';
 import { getInbox, getUserAccounts, searchInbox, invalidateCache } from './email/inbox.js';
@@ -136,6 +142,15 @@ app.get('/dashboard.html', (_req, res) => {
   res.setHeader('Content-Type', 'text/html');
   res.setHeader('Cache-Control', 'no-store');
   res.send(html);
+});
+
+// WhatsApp pairing page. MUST be registered before express.static, otherwise
+// static serves it unauthenticated — and this page renders a QR that links a
+// real WhatsApp account to this server. requireAuth is a hoisted function
+// declaration further down the file, so referencing it here is fine.
+app.get('/whatsapp.html', requireAuth, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(join(__dirname, '..', 'public', 'whatsapp.html'));
 });
 
 app.use(express.static(join(__dirname, '..', 'public'), {
@@ -453,6 +468,9 @@ app.use('/api/chat', requireAuth);
 app.use('/api/email', requireAuth);
 app.use('/api/ops', requireAuth);
 app.use('/api/team', requireAuth);
+// The pairing QR and the linked phone number are both sensitive; session only,
+// no worker-token path.
+app.use('/api/whatsapp', requireAuth);
 
 app.get('/dashboard.html', (req, res, next) => {
   if (!req.session.user) { res.redirect('/'); return; }
@@ -4480,6 +4498,40 @@ app.delete('/api/me/extension-token', requireSessionUser, async (req, res) => {
   }
 });
 
+// ── WhatsApp linked-device channel ───────────────────────────────────────────
+// Pairing is always an explicit operator action: nothing here connects on its
+// own except a resume of an existing link at boot (see initWhatsApp). Gated by
+// app.use('/api/whatsapp', requireAuth) above.
+
+// Every route below is scoped to the CALLER's own link — a user can only see,
+// pair, or destroy their own WhatsApp session. The session user is the identity;
+// there is no userId parameter to tamper with.
+
+app.get('/api/whatsapp/status', (req, res) => {
+  res.json(waGetStatus(req.session.user!.userId));
+});
+
+/** Open the socket and start emitting a pairing QR (or resume an existing link). */
+app.post('/api/whatsapp/link', async (req, res) => {
+  try {
+    const u = req.session.user!;
+    res.json(await waConnect({ userId: u.userId, email: u.email, name: u.name }));
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message });
+  }
+});
+
+/** Drop the device on WhatsApp's side and destroy the local credentials. */
+app.post('/api/whatsapp/unlink', async (req, res) => {
+  try {
+    const u = req.session.user!;
+    console.log(`[whatsapp] unlink requested by ${u.email}`);
+    res.json(await waUnlink(u.userId));
+  } catch (err: any) {
+    res.status(500).json({ detail: err.message });
+  }
+});
+
 // Catch-all
 app.get('*', (req, res) => {
   if (req.path.startsWith('/auth/')) { res.status(404).send('Not found'); return; }
@@ -4498,6 +4550,10 @@ app.listen(PORT, () => {
   import('./reconciliation/uem-login.js')
     .then(({ preflightUberLiveDriverEnv }) => preflightUberLiveDriverEnv())
     .catch((err) => console.warn(`[uber preflight] check skipped: ${String(err)}`));
+
+  // WhatsApp channel: resumes an existing link so a container restart doesn't
+  // need a re-scan. Never volunteers a QR, never blocks boot.
+  initWhatsApp().catch((err) => console.warn(`[whatsapp] init skipped: ${String(err)}`));
 
   // App-alive trigger: IFF the app is up, the IWCS connection is created. On
   // boot, if the monitor shows the tunnel down (and no reconnect already

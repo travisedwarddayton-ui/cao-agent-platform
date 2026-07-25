@@ -52,6 +52,12 @@ services:
       context: .
     ports:
       - "3100:3100"
+    # host.docker.internal is not resolvable by default on Linux, so without this
+    # every host-facing URL that falls back to it silently fails: the local Qwen
+    # endpoint (:8000), the gpu-swap service (:8098), and the CAO_BASE_URL
+    # default below.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - tokens_data:/app/tokens
       # Read-only view of the engineered winin monitor verdict (latest.json), so
@@ -135,6 +141,10 @@ services:
       # has no host route. Override with the host's LAN IP so the worker
       # can POST proposals back. Set CAO_HOST_LAN_IP in the project .env.
       - CAO_BASE_URL=http://${CAO_HOST_LAN_IP:-host.docker.internal}:3100
+      # Persist EVERY RPA node's post-node screenshot + state to CAO.winin_process_ledger
+      # (lakehouse). Requires WININ_LAKEHOUSE_CAO to be reachable (host-nsenter run has it;
+      # a containerized run needs the lakehouse dir bind-mounted). PII → keep lakehouse LOCAL.
+      - WININ_PROCESS_LEDGER=on
     depends_on:
       winin-vpn:
         condition: service_healthy

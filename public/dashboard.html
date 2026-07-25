@@ -37,6 +37,11 @@
                     <a href="#" class="account-menu-add account-menu-add-outlook" id="add-outlook-btn" onclick="event.stopPropagation()">+ Add Outlook Account</a>
                 </div>
                 <div class="account-menu-divider"></div>
+                <!-- Per-user WhatsApp link. Hidden until /api/whatsapp/status
+                     reports the channel is enabled, so a deployment with
+                     WHATSAPP_ENABLED=false shows no dead entry. -->
+                <a href="/whatsapp.html" class="account-menu-add" id="whatsapp-menu-link" onclick="event.stopPropagation()" style="display:none">Link WhatsApp</a>
+                <div class="account-menu-divider"></div>
                 <a href="/auth/logout" class="account-menu-signout" onclick="event.stopPropagation()">Sign out</a>
             </div>
         </div>

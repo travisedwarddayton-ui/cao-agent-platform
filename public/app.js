@@ -285,6 +285,7 @@ let userPicture = null;
 
         // Session loaded — Bakery master is the default view; everything else pre-loads in background
         loadAccountMenu();
+        loadWhatsAppMenu();
         const defaultAgent = document.querySelector('[data-agent="bakery"]');
         if (defaultAgent) switchAgent(defaultAgent);
         pollEmailBadge();
@@ -389,6 +390,32 @@ async function loadAccountMenu() {
         }
     } catch (err) {
         console.error('[accounts] Failed to load:', err);
+    }
+}
+
+// ── WhatsApp channel entry (account menu) ─────────────────────────────────────
+// The entry starts hidden in dashboard.html and is only revealed when the server
+// reports the channel is enabled — a deployment with WHATSAPP_ENABLED=false, or
+// an older server without these routes, shows nothing rather than a dead link.
+// The label doubles as this user's link status; each user links their own number.
+async function loadWhatsAppMenu() {
+    const el = document.getElementById('whatsapp-menu-link');
+    if (!el) return;
+    try {
+        const resp = await fetch('/api/whatsapp/status');
+        if (!resp.ok) return;                    // 401/404 → stay hidden
+        const s = await resp.json();
+        if (s.state === 'disabled') return;      // channel off server-side
+
+        el.textContent =
+            s.state === 'connected' ? `WhatsApp linked${s.phone ? ' · +' + s.phone : ''}`
+          : s.state === 'pairing'   ? 'WhatsApp · waiting for scan'
+          : s.state === 'error'     ? 'WhatsApp · needs attention'
+          : 'Link WhatsApp';
+        // Drop the inline display:none so the stylesheet decides the layout.
+        el.style.removeProperty('display');
+    } catch {
+        /* network error — leave the entry hidden */
     }
 }
 

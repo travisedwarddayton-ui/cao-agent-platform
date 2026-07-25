@@ -1,0 +1,683 @@
+// WhatsApp linked-device channel — one link per CAO user
+//
+// WHAT THIS IS
+//   Every person who logs into CAO can pair their OWN WhatsApp account to the
+//   platform. CAO registers as a linked device (the slot WhatsApp Web occupies)
+//   on that person's account; they then talk to the agent in their own
+//   "Message yourself" thread and get answers back in the same place.
+//
+//   This is NOT the WhatsApp Business Cloud API. It speaks the multi-device
+//   protocol via Baileys, which is unofficial and against WhatsApp's ToS. The
+//   linked account carries the ban risk, so each user is pairing their own
+//   number and accepting that for themselves.
+//
+// IDENTITY — the pairing act IS the binding
+//   There is no phone allowlist to maintain and no way to spoof your way in.
+//   Whoever is logged into CAO when they scan the QR owns that socket, and every
+//   message it routes runs as that CAO user (their `users._id`, their email).
+//   Two rules follow, and together they are the whole security boundary:
+//
+//     1. SELF-CHAT ONLY. A linked device sees every chat on the account. We act
+//        only on messages where fromMe is true AND the chat is the account's own
+//        number. A stranger messaging the user has fromMe false, so it can never
+//        reach an agent; a message the user sends to a customer is in a
+//        different chat, so it can never reach one either. Groups, channels and
+//        status broadcasts are rejected outright.
+//     2. NO STALE REPLAY. Baileys replays offline/history messages on connect.
+//        Only fresh `notify` upserts are acted on, so a container restart never
+//        fires a backlog of agent runs at the user.
+//
+// WHAT ISOLATION DOES AND DOES NOT MEAN HERE
+//   Routing as the real CAO user makes the per-user tools correct: email search,
+//   inbox and conversation memory all scope to that person's own accounts,
+//   because executeTool already gates them on userId. The warehouse tools
+//   (Toast, R365, reconciliation, winin) are NOT user-scoped — anyone who links
+//   sees the same business numbers, exactly as they would in the web UI. This
+//   channel deliberately does not invent an entitlement model that the platform
+//   does not yet have; it inherits the web app's scope, no more.
+//
+// The Baileys runtime is imported lazily. It is a heavy optional dependency with
+// a git-sourced transitive dep (libsignal); if it is missing or throws on load,
+// links go to state 'error' and the rest of :3100 (bakery DSS, winin ledger)
+// keeps serving.
+
+import { existsSync, mkdirSync, rmSync, chmodSync, readdirSync } from 'fs';
+import { join } from 'path';
+import { randomUUID } from 'crypto';
+import QRCode from 'qrcode';
+import type { WASocket, WAMessage } from '@whiskeysockets/baileys';
+import { runAgentGraph } from '../agents/agent-graph.js';
+import { ALL_AGENTS } from '../agents/index.js';
+import { AGENT_TOOLS } from '../agents/tools.js';
+import { LOCAL_MODEL } from '../agents/local-llm.js';
+
+// ─── config ───────────────────────────────────────────────────────────────────
+
+const ENABLED    = process.env.WHATSAPP_ENABLED === 'true';
+const AUTH_ROOT  = process.env.WHATSAPP_AUTH_DIR || '/app/tokens/wa-auth';
+const MAX_LINKS  = Number(process.env.WHATSAPP_MAX_LINKS || 10);
+/** Agent a freshly linked user talks to. Switchable in-chat with /agent. */
+const DEFAULT_AGENT = process.env.WHATSAPP_DEFAULT_AGENT || 'executive';
+/**
+ * Model that answers on this channel. Defaults to the local Qwen on the host
+ * 4090, so WhatsApp traffic runs on CAO's own hardware against CAO's own data
+ * and costs nothing per message. Set WHATSAPP_MODEL to a claude-* id to route
+ * this channel to the Anthropic API instead; the graph picks the provider from
+ * the model id, so nothing else changes.
+ */
+const CHANNEL_MODEL = process.env.WHATSAPP_MODEL || LOCAL_MODEL;
+/** Device label in WhatsApp → Settings → Linked devices. Identifiable on purpose:
+ *  the user should be able to spot and revoke it without asking us. */
+const DEVICE_LABEL = process.env.WHATSAPP_DEVICE_LABEL || 'CAO Agent Platform';
+
+/** Log every upsert and every drop reason. Off by default: on a busy personal
+ *  account this logs a line per incoming message from anyone. */
+const DEBUG = process.env.WHATSAPP_DEBUG === 'true';
+
+const MAX_REPLY_CHARS   = 3500;   // WhatsApp hard-caps body text at 4096
+const FRESHNESS_SECONDS = 180;    // ignore anything older than this on connect
+const RATE_LIMIT_MAX    = 12;     // inbound messages per window, per link
+const RATE_LIMIT_WINDOW = 60_000;
+/** Hard ceiling on OUTBOUND replies per window. The last line of defence
+ *  against a self-reply loop if id tracking ever fails to identify our own
+ *  message — see the sentIds comment in say(). */
+const REPLY_BUDGET_MAX    = 8;
+const REPLY_BUDGET_WINDOW = 60_000;
+const HISTORY_TURNS     = 8;      // rolling context handed to the graph
+
+/** The CAO identity a link runs as. Comes from the session that paired it. */
+export interface LinkOwner {
+  userId: string;
+  email: string;
+  name: string;
+}
+
+export type WaState = 'disabled' | 'idle' | 'pairing' | 'connected' | 'error';
+
+export interface WaStatus {
+  state: WaState;
+  /** data: URL PNG of the pairing QR. Present only while state === 'pairing'. */
+  qrDataUrl?: string;
+  /** The linked WhatsApp account, once connected. */
+  jid?: string;
+  phone?: string;
+  linkedAt?: string;
+  lastError?: string;
+  /** Which CAO agent this user's messages are routed to. */
+  agent: string;
+  availableAgents: string[];
+  messagesRouted: number;
+}
+
+interface Link {
+  owner: LinkOwner;
+  sock: WASocket | null;
+  status: WaStatus;
+  agent: string;
+  connecting: boolean;
+  reconnectAttempt: number;
+  reconnectTimer: NodeJS.Timeout | null;
+  seenIds: Set<string>;
+  /** Ids of messages WE sent. See say() — without this the channel answers itself. */
+  sentIds: Set<string>;
+  rateWindow: number[];
+  replyWindow: number[];
+  history: Array<{ role: string; content: string }>;
+  convId: string;
+  queue: Promise<void>;
+}
+
+/** Keyed by CAO users._id. One WhatsApp account per CAO user. */
+const links = new Map<string, Link>();
+
+/** Agents that actually have tools — the only ones worth routing chat to. */
+export function usableAgents(): string[] {
+  return Object.keys(ALL_AGENTS)
+    .filter(name => (AGENT_TOOLS[name]?.length ?? 0) > 0)
+    .sort();
+}
+
+// ─── pure helpers (unit-tested; no Baileys, no network, no filesystem) ─────────
+
+/** Digits-only user part of a JID: "34600111222:12@s.whatsapp.net" → "34600111222". */
+export function phoneOfJid(jid: string): string {
+  return (jid.split('@')[0] || '').split(':')[0].replace(/\D/g, '');
+}
+
+/**
+ * The credentials directory for a user. The CAO user id lands in a filesystem
+ * path, so anything outside a conservative charset is rejected rather than
+ * sanitised — a silently rewritten id could collide two users onto one
+ * credential store, which would hand one person's WhatsApp to another.
+ */
+export function authDirFor(userId: string, root = AUTH_ROOT): string {
+  if (!/^[A-Za-z0-9._@-]{1,128}$/.test(userId) || userId.includes('..')) {
+    throw new Error(`refusing to derive a credential path from user id "${userId}"`);
+  }
+  return join(root, userId);
+}
+
+/**
+ * Is this message a command from the account's own operator?
+ *
+ * Self-chat only. Both conditions are load-bearing: fromMe alone is true for
+ * every message the user sends to ANY chat from ANY of their devices, so the
+ * chat must also be the account's own address, or CAO would answer inside their
+ * private conversations with other people.
+ *
+ * "Own address" has two spellings. WhatsApp is migrating to LID addressing, so
+ * the same self-chat can arrive as `<phone>@s.whatsapp.net` or `<lid>@lid`
+ * depending on the account. Accepting either keeps the security property intact
+ * (it must still be this account's own chat) while working on both.
+ */
+export function isOperatorSelfChat(
+  remoteJid: string,
+  fromMe: boolean,
+  ownPhone: string,
+  ownLid?: string,
+): boolean {
+  if (!remoteJid) return false;
+  if (remoteJid.endsWith('@g.us')) return false;        // group
+  if (remoteJid.endsWith('@newsletter')) return false;  // channel
+  if (remoteJid === 'status@broadcast') return false;   // status
+  if (!fromMe) return false;
+
+  const chat = phoneOfJid(remoteJid);
+  if (!chat) return false;
+  if (ownPhone && chat === ownPhone) return true;
+  const lid = ownLid ? phoneOfJid(ownLid) : '';
+  return !!lid && chat === lid;
+}
+
+/** Pull plain text out of a Baileys message, unwrapping the ephemeral envelope. */
+export function extractText(msg: WAMessage): string | null {
+  const m = msg.message?.ephemeralMessage?.message ?? msg.message;
+  const text = m?.conversation ?? m?.extendedTextMessage?.text ?? null;
+  const trimmed = text?.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * Strip the ```chart fenced blocks the synthesize node injects. They render as a
+ * wall of JSON on a phone. If any were removed, point at the dashboard where
+ * the same answer draws the chart properly.
+ */
+export function stripCharts(answer: string): string {
+  const stripped = answer.replace(/```chart\s*[\s\S]*?```/g, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (stripped === answer.trim()) return stripped;
+  return `${stripped}\n\n(chart in the dashboard: https://cao.realtimedata.ai)`;
+}
+
+/** Split a reply into WhatsApp-sized chunks, preferring paragraph boundaries. */
+export function chunkReply(text: string, max = MAX_REPLY_CHARS): string[] {
+  if (text.length <= max) return [text];
+  const out: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    const window = rest.slice(0, max);
+    const cut = Math.max(window.lastIndexOf('\n\n'), window.lastIndexOf('\n'), window.lastIndexOf(' '));
+    const at = cut > max * 0.5 ? cut : max;   // don't take a pathologically early break
+    out.push(rest.slice(0, at).trim());
+    rest = rest.slice(at).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+/**
+ * In-chat slash commands, handled without spending an LLM call. Returns the
+ * reply text plus any state change, or null when the text is a normal question.
+ */
+export function parseCommand(
+  text: string,
+  current: string,
+  agents: string[] = usableAgents(),
+): { reply: string; setAgent?: string; resetHistory?: boolean } | null {
+  const t = text.trim();
+  if (!t.startsWith('/')) return null;
+  const [cmd, ...rest] = t.slice(1).split(/\s+/);
+  const arg = rest.join(' ').trim();
+
+  switch (cmd.toLowerCase()) {
+    case 'help':
+      return { reply: [
+        'Commands:',
+        '/agent — show the agent you are talking to',
+        '/agent <name> — switch agent',
+        '/agents — list available agents',
+        '/reset — forget this conversation\'s context',
+        '/whoami — show the CAO account this chat runs as',
+      ].join('\n') };
+    case 'agents':
+      return { reply: `Available agents:\n${agents.join('\n')}` };
+    case 'agent':
+      if (!arg) return { reply: `You are talking to: ${current}\nSwitch with /agent <name>, list with /agents` };
+      if (!agents.includes(arg)) return { reply: `No agent named "${arg}". Try /agents.` };
+      return { reply: `Switched to ${arg}.`, setAgent: arg };
+    case 'reset':
+      return { reply: 'Context cleared.', resetHistory: true };
+    case 'whoami':
+      return { reply: '' };   // filled in by the caller, which knows the owner
+    default:
+      return { reply: `Unknown command "/${cmd}". Try /help.` };
+  }
+}
+
+// ─── per-link plumbing ────────────────────────────────────────────────────────
+
+// Baileys wants a pino-shaped logger. Hand-rolling one avoids a direct
+// dependency on a package we only need transitively, and keeps protocol noise
+// (very loud at info level) out of the container logs.
+const logger: any = {
+  level: 'silent',
+  child: () => logger,
+  trace: () => {}, debug: () => {}, info: () => {}, warn: () => {},
+  error: (...a: unknown[]) => console.warn('[whatsapp][baileys]', ...a),
+  fatal: (...a: unknown[]) => console.error('[whatsapp][baileys]', ...a),
+};
+
+function blankStatus(agent: string): WaStatus {
+  return {
+    state: ENABLED ? 'idle' : 'disabled',
+    agent,
+    availableAgents: usableAgents(),
+    messagesRouted: 0,
+  };
+}
+
+function getOrCreateLink(owner: LinkOwner): Link {
+  const existing = links.get(owner.userId);
+  if (existing) {
+    existing.owner = owner;           // refresh display name/email on re-login
+    return existing;
+  }
+  const link: Link = {
+    owner,
+    sock: null,
+    status: blankStatus(DEFAULT_AGENT),
+    agent: DEFAULT_AGENT,
+    connecting: false,
+    reconnectAttempt: 0,
+    reconnectTimer: null,
+    seenIds: new Set(),
+    sentIds: new Set(),
+    rateWindow: [],
+    replyWindow: [],
+    history: [],
+    convId: randomUUID(),
+    queue: Promise.resolve(),
+  };
+  links.set(owner.userId, link);
+  return link;
+}
+
+export function getStatus(userId: string): WaStatus {
+  const link = links.get(userId);
+  if (link) return { ...link.status, agent: link.agent };
+  const s = blankStatus(DEFAULT_AGENT);
+  // A user who has never paired in this process may still have creds on disk
+  // (e.g. the resume-at-boot pass has not reached them yet).
+  try { if (existsSync(join(authDirFor(userId), 'creds.json'))) s.lastError = 'credentials on disk — press Connect to resume'; }
+  catch { /* invalid id: report as-is */ }
+  return s;
+}
+
+function rateLimited(link: Link): boolean {
+  const now = Date.now();
+  link.rateWindow = link.rateWindow.filter(t => now - t < RATE_LIMIT_WINDOW);
+  link.rateWindow.push(now);
+  return link.rateWindow.length > RATE_LIMIT_MAX;
+}
+
+function remember(link: Link, role: string, content: string) {
+  link.history.push({ role, content });
+  if (link.history.length > HISTORY_TURNS) link.history = link.history.slice(-HISTORY_TURNS);
+}
+
+/** True when this link has already spent its outbound budget for the window. */
+export function overReplyBudget(
+  times: number[], now: number, max = REPLY_BUDGET_MAX, windowMs = REPLY_BUDGET_WINDOW,
+): boolean {
+  return times.filter(t => now - t < windowMs).length >= max;
+}
+
+/**
+ * Send a reply, and REMEMBER THAT WE SENT IT.
+ *
+ * This is the fix for a self-reply loop. Our own reply is delivered back to this
+ * device as a message in the operator's self-chat with fromMe === true — byte
+ * for byte the same shape as a command the operator typed. The message id is the
+ * only thing that distinguishes them, so every id we send is recorded here and
+ * rejected in handleMessage. Without it the channel reads its own answer as the
+ * next question and runs forever.
+ *
+ * The reply budget is the backstop for the case where sendMessage returns no id:
+ * id tracking would fail, and something has to stop the loop regardless.
+ */
+async function say(link: Link, jid: string, text: string): Promise<void> {
+  for (const chunk of chunkReply(text)) {
+    if (overReplyBudget(link.replyWindow, Date.now())) {
+      console.error(`[whatsapp] reply budget exhausted for ${link.owner.email} — suppressing output (possible loop); channel will settle within a minute`);
+      return;
+    }
+    link.replyWindow.push(Date.now());
+    try {
+      const sent = await link.sock?.sendMessage(jid, { text: chunk });
+      const id = sent?.key?.id;
+      if (id) {
+        link.sentIds.add(id);
+        if (link.sentIds.size > 500) link.sentIds.delete(link.sentIds.values().next().value as string);
+      } else {
+        console.warn('[whatsapp] sendMessage returned no message id — self-echo can only be caught by the reply budget');
+      }
+    } catch (err: any) {
+      console.error(`[whatsapp] send failed for ${link.owner.email}: ${err.message}`);
+      return;
+    }
+    await new Promise(r => setTimeout(r, 700));   // human-ish pacing between parts
+  }
+}
+
+// ─── message handling ─────────────────────────────────────────────────────────
+
+async function handleMessage(link: Link, msg: WAMessage, ownPhone: string, ownLid?: string): Promise<void> {
+  const jid = msg.key.remoteJid || '';
+  if (!isOperatorSelfChat(jid, !!msg.key.fromMe, ownPhone, ownLid)) {   // rule 1
+    if (DEBUG) console.log(`[whatsapp][debug] drop: not the operator self-chat (jid=${jid} fromMe=${msg.key.fromMe} ownPhone=${ownPhone} ownLid=${ownLid ?? '-'})`);
+    return;
+  }
+
+  const id = msg.key.id;
+  if (!id || link.seenIds.has(id)) {
+    if (DEBUG) console.log(`[whatsapp][debug] drop: ${id ? 'already seen' : 'no message id'} (${id ?? '-'})`);
+    return;
+  }
+
+  // Our own reply, echoed back into the same self-chat. Identical to an operator
+  // command except for this id — dropping it here is what breaks the loop.
+  if (link.sentIds.has(id)) {
+    if (DEBUG) console.log(`[whatsapp][debug] drop: our own reply echoing back (${id})`);
+    return;
+  }
+  link.seenIds.add(id);
+  if (link.seenIds.size > 500) link.seenIds.delete(link.seenIds.values().next().value as string);
+
+  // Rule 2: never answer a backlog. messageTimestamp is seconds since epoch.
+  const ts = Number(msg.messageTimestamp || 0);
+  if (ts && Date.now() / 1000 - ts > FRESHNESS_SECONDS) {
+    console.log(`[whatsapp] ignoring stale message for ${link.owner.email} (${Math.round(Date.now() / 1000 - ts)}s old)`);
+    return;
+  }
+
+  const text = extractText(msg);
+  if (!text) {                             // media/reactions/system — not commands
+    if (DEBUG) console.log(`[whatsapp][debug] drop: no text payload (keys=${Object.keys(msg.message || {}).join(',') || 'none'})`);
+    return;
+  }
+
+  if (rateLimited(link)) {
+    console.warn(`[whatsapp] rate limit hit for ${link.owner.email} — dropping`);
+    return;
+  }
+
+  // Serialise per link so a fast follow-up cannot interleave two agent runs
+  // against the same rolling history.
+  const run = link.queue
+    .then(() => dispatch(link, msg, jid, text))
+    .catch(err => console.error(`[whatsapp] handler failed for ${link.owner.email}: ${err.message}`));
+  link.queue = run;
+  await run;
+}
+
+async function dispatch(link: Link, msg: WAMessage, jid: string, text: string): Promise<void> {
+  try { await link.sock?.readMessages([msg.key]); } catch { /* cosmetic */ }
+
+  // Slash commands never reach the model.
+  const cmd = parseCommand(text, link.agent);
+  if (cmd) {
+    if (cmd.setAgent) { link.agent = cmd.setAgent; link.status.agent = cmd.setAgent; link.history = []; }
+    if (cmd.resetHistory) { link.history = []; link.convId = randomUUID(); }
+    const reply = text.trim().toLowerCase().startsWith('/whoami')
+      ? `CAO account: ${link.owner.email}\nAgent: ${link.agent}\nWhatsApp: ${link.status.phone ?? 'unknown'}`
+      : cmd.reply;
+    await say(link, jid, reply);
+    return;
+  }
+
+  const agentConfig = ALL_AGENTS[link.agent];
+  if (!agentConfig) {
+    await say(link, jid, `Agent "${link.agent}" is not configured. Try /agents.`);
+    return;
+  }
+
+  console.log(`[whatsapp] ${link.owner.email} → ${link.agent} (${CHANNEL_MODEL}): ${text.slice(0, 120)}`);
+  link.status.messagesRouted += 1;
+
+  try { await link.sock?.sendPresenceUpdate('composing', jid); } catch { /* cosmetic */ }
+
+  let answer: string;
+  try {
+    // Runs as the real CAO user: the per-user tools (email, inbox, conversation
+    // memory) resolve to this person's own accounts. The model override is what
+    // sends this channel to the local endpoint — the agent keeps its own tools,
+    // prompt and grounding rules, only the inference host changes.
+    answer = await runAgentGraph(
+      { ...agentConfig, model: CHANNEL_MODEL }, text, link.history,
+      link.owner.userId, link.owner.name, link.convId,
+    );
+  } catch (err: any) {
+    console.error(`[whatsapp] agent error for ${link.owner.email}: ${err.message}`);
+    answer = `I hit an error answering that: ${err.message}`;
+  }
+
+  remember(link, 'user', text);
+  remember(link, 'assistant', answer);
+
+  await say(link, jid, stripCharts(answer));
+  try { await link.sock?.sendPresenceUpdate('paused', jid); } catch { /* cosmetic */ }
+}
+
+// ─── lifecycle ────────────────────────────────────────────────────────────────
+
+/**
+ * Open (or resume) this user's link. Emits a QR when their credential dir is
+ * empty, resumes silently when it is not. Idempotent: calling it while their
+ * socket is live is a no-op, so the UI can poll/press freely.
+ */
+export async function connect(owner: LinkOwner): Promise<WaStatus> {
+  if (!ENABLED) return getStatus(owner.userId);
+
+  const link = getOrCreateLink(owner);
+  if (link.sock || link.connecting) return { ...link.status, agent: link.agent };
+
+  const liveLinks = [...links.values()].filter(l => l.sock).length;
+  if (liveLinks >= MAX_LINKS && !link.sock) {
+    link.status = { ...link.status, state: 'error', lastError: `link cap reached (${MAX_LINKS} active)` };
+    return link.status;
+  }
+
+  link.connecting = true;
+
+  try {
+    // Lazy so a missing/broken Baileys install cannot take the server down.
+    const baileys = await import('@whiskeysockets/baileys');
+    const makeWASocket = (baileys as any).default ?? (baileys as any).makeWASocket;
+    const { useMultiFileAuthState, jidNormalizedUser, DisconnectReason, fetchLatestBaileysVersion } = baileys as any;
+
+    const dir = authDirFor(owner.userId);
+    mkdirSync(dir, { recursive: true });
+    try { chmodSync(dir, 0o700); } catch { /* best effort on odd filesystems */ }
+
+    const { state, saveCreds } = await useMultiFileAuthState(dir);
+    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+
+    const sock = makeWASocket({
+      auth: state,
+      logger,
+      version,
+      browser: [DEVICE_LABEL, 'Chrome', '1.0.0'],
+      // Don't advertise as online: this device must not steal notification
+      // delivery from the user's phone.
+      markOnlineOnConnect: false,
+      // We only ever act on fresh messages, so pulling history back is pure
+      // cost — and it would drag the user's private chats into this process.
+      syncFullHistory: false,
+      getMessage: async () => undefined,
+    }) as WASocket;
+    link.sock = sock;
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (u: any) => {
+      const { connection, lastDisconnect, qr } = u;
+
+      if (qr) {
+        link.status = {
+          ...link.status,
+          state: 'pairing',
+          qrDataUrl: await QRCode.toDataURL(qr, { margin: 1, width: 320 }),
+        };
+        console.log(`[whatsapp] pairing QR ready for ${owner.email}`);
+      }
+
+      if (connection === 'open') {
+        const norm = jidNormalizedUser(sock.user?.id || '');
+        link.status = {
+          ...link.status,
+          state: 'connected',
+          qrDataUrl: undefined,
+          jid: norm,
+          phone: phoneOfJid(norm),
+          linkedAt: new Date().toISOString(),
+          lastError: undefined,
+        };
+        link.reconnectAttempt = 0;
+        console.log(`[whatsapp] ${owner.email} linked as ${norm} → agent ${link.agent}`);
+      }
+
+      if (connection === 'close') {
+        const code = (lastDisconnect?.error as any)?.output?.statusCode;
+        link.sock = null;
+        link.connecting = false;
+
+        if (code === DisconnectReason.loggedOut) {
+          // The user unlinked us (or WhatsApp did). Stored creds are dead: wipe
+          // them so the next connect shows a fresh QR instead of looping on a
+          // rejected session.
+          wipeAuth(owner.userId);
+          link.status = {
+            ...link.status, state: 'idle', jid: undefined, phone: undefined,
+            qrDataUrl: undefined, linkedAt: undefined,
+            lastError: 'logged out — scan again to re-link',
+          };
+          console.warn(`[whatsapp] ${owner.email} logged out; credentials wiped`);
+          return;
+        }
+
+        link.status = { ...link.status, state: 'idle', lastError: `connection closed (${code ?? 'unknown'})` };
+        const delay = Math.min(60_000, 1_000 * 2 ** link.reconnectAttempt++);
+        console.warn(`[whatsapp] ${owner.email} closed (${code ?? '?'}) — reconnecting in ${delay}ms`);
+        if (link.reconnectTimer) clearTimeout(link.reconnectTimer);
+        link.reconnectTimer = setTimeout(() => { void connect(link.owner); }, delay);
+      }
+    });
+
+    sock.ev.on('messages.upsert', async (up: any) => {
+      // A message the operator types on their PHONE arrives here as a mirror of
+      // an outgoing message, and Baileys classifies those as 'append' rather
+      // than 'notify' — so a notify-only filter silently drops exactly the
+      // traffic this channel exists to serve. Both are accepted. What actually
+      // stops a reconnect replaying history is the freshness window plus the
+      // dedupe set in handleMessage, not the upsert type.
+      if (up.type !== 'notify' && up.type !== 'append') return;
+      const ownPhone = link.status.phone || phoneOfJid(sock.user?.id || '');
+      const ownLid   = (sock.user as any)?.lid || undefined;
+      if (!ownPhone && !ownLid) return;
+      for (const msg of up.messages || []) {
+        if (DEBUG) {
+          console.log(`[whatsapp][debug] upsert type=${up.type} jid=${msg.key?.remoteJid} fromMe=${msg.key?.fromMe} ownPhone=${ownPhone} ownLid=${ownLid ?? '-'} ts=${msg.messageTimestamp} payload=${Object.keys(msg.message || {}).join(',') || 'none'}`);
+        }
+        try { await handleMessage(link, msg, ownPhone, ownLid); }
+        catch (err: any) { console.error(`[whatsapp] upsert error: ${err.message}`); }
+      }
+    });
+
+    link.connecting = false;
+    return { ...link.status, agent: link.agent };
+  } catch (err: any) {
+    link.connecting = false;
+    link.sock = null;
+    link.status = { ...link.status, state: 'error', lastError: err.message };
+    console.error(`[whatsapp] connect failed for ${owner.email}: ${err.message}`);
+    return link.status;
+  }
+}
+
+function wipeAuth(userId: string) {
+  try {
+    const dir = authDirFor(userId);
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+  } catch (err: any) {
+    console.warn(`[whatsapp] could not wipe credentials for ${userId}: ${err.message}`);
+  }
+}
+
+/** Unlink this user: drop the device on WhatsApp's side, then destroy creds. */
+export async function unlink(userId: string): Promise<WaStatus> {
+  const link = links.get(userId);
+  if (link) {
+    try { await link.sock?.logout(); } catch { /* offline logout still wipes locally */ }
+    try { (link.sock as any)?.end?.(undefined); } catch { /* ignore */ }
+    link.sock = null;
+    if (link.reconnectTimer) { clearTimeout(link.reconnectTimer); link.reconnectTimer = null; }
+    link.history = [];
+    link.status = { ...blankStatus(link.agent), messagesRouted: link.status.messagesRouted };
+    console.log(`[whatsapp] ${link.owner.email} unlinked; credentials wiped`);
+  }
+  wipeAuth(userId);
+  return getStatus(userId);
+}
+
+/** Which users have credentials on disk (i.e. previously paired). */
+export function pairedUserIds(root = AUTH_ROOT): string[] {
+  try {
+    if (!existsSync(root)) return [];
+    return readdirSync(root, { withFileTypes: true })
+      .filter(e => e.isDirectory() && existsSync(join(root, e.name, 'creds.json')))
+      .map(e => e.name);
+  } catch { return []; }
+}
+
+/**
+ * Called once at boot. Resumes links that already have credentials so a
+ * container restart does not force everyone to re-scan. Never volunteers a QR:
+ * pairing is always an explicit action by a logged-in user.
+ *
+ * A resumed link needs the owner's email/name for logging, which lives in
+ * Mongo; the lookup is best-effort and a miss degrades to the id alone rather
+ * than blocking the resume.
+ */
+export async function initWhatsApp(): Promise<void> {
+  if (!ENABLED) { console.log('[whatsapp] disabled (set WHATSAPP_ENABLED=true to enable)'); return; }
+
+  const ids = pairedUserIds();
+  if (!ids.length) { console.log('[whatsapp] enabled, no paired users — users pair at /whatsapp.html'); return; }
+
+  for (const userId of ids.slice(0, MAX_LINKS)) {
+    let email = userId;
+    let name  = 'CAO user';
+    try {
+      const { usersCol } = await import('../db/mongo.js');
+      const doc = await (await usersCol()).findOne({ _id: userId });
+      if (doc) { email = doc.email ?? userId; name = doc.name ?? name; }
+    } catch (err: any) {
+      console.warn(`[whatsapp] could not load user ${userId} for resume: ${err.message}`);
+    }
+    console.log(`[whatsapp] resuming link for ${email}`);
+    await connect({ userId, email, name });
+  }
+
+  if (ids.length > MAX_LINKS) {
+    console.warn(`[whatsapp] ${ids.length} paired users but WHATSAPP_MAX_LINKS=${MAX_LINKS} — ${ids.length - MAX_LINKS} not resumed`);
+  }
+}

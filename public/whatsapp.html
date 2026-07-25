@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Link WhatsApp · CAO Agent Platform</title>
+  <style>
+    :root { --bg:#0f1115; --card:#171a21; --line:#252a34; --ink:#e8eaed; --dim:#9aa2b1; --ok:#00b894; --warn:#e0a030; --err:#e05555; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+    a { color:#5aa9e6; }
+    h1 { font-size:22px; margin:0 0 4px; }
+    .sub { color:var(--dim); margin:0 0 28px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:18px; }
+    .row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+    .pill { display:inline-flex; align-items:center; gap:7px; padding:4px 11px; border-radius:999px; font-size:13px; background:#1f242e; border:1px solid var(--line); }
+    .dot { width:8px; height:8px; border-radius:50%; background:var(--dim); }
+    .dot.connected { background:var(--ok); }
+    .dot.pairing { background:var(--warn); }
+    .dot.error { background:var(--err); }
+    button { font:inherit; padding:9px 16px; border-radius:8px; border:1px solid var(--line); background:#222835; color:var(--ink); cursor:pointer; }
+    button:hover:not(:disabled) { border-color:#3a424f; }
+    button.primary { background:var(--ok); border-color:var(--ok); color:#04150f; font-weight:600; }
+    button.danger { background:transparent; border-color:#4a2a2a; color:#e08080; }
+    button:disabled { opacity:.5; cursor:default; }
+    #qr { display:none; margin:18px 0 6px; }
+    #qr img { width:280px; height:280px; background:#fff; padding:10px; border-radius:10px; display:block; }
+    dl { display:grid; grid-template-columns:auto 1fr; gap:6px 16px; margin:14px 0 0; font-size:14px; }
+    dt { color:var(--dim); }
+    dd { margin:0; font-variant-numeric:tabular-nums; }
+    ol { padding-left:22px; margin:10px 0 0; }
+    li { margin-bottom:7px; }
+    code { background:#1f242e; padding:1px 6px; border-radius:5px; font-size:13px; }
+    .note { border-left:3px solid var(--warn); padding:10px 14px; background:#1c1a14; border-radius:0 8px 8px 0; color:#d9cba8; font-size:14px; }
+    .err { color:#e08080; font-size:14px; margin-top:10px; }
+    .muted { color:var(--dim); font-size:13px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Link WhatsApp</h1>
+  <p class="sub">Pair <strong>your own</strong> WhatsApp account to CAO, then ask questions from your phone.
+    <a href="/dashboard.html">Back to dashboard</a></p>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <span class="pill"><span class="dot" id="dot"></span><span id="state">loading…</span></span>
+      <span class="row">
+        <button class="primary" id="connect">Connect</button>
+        <button class="danger" id="unlink" style="display:none">Unlink</button>
+      </span>
+    </div>
+
+    <div id="qr">
+      <img id="qrimg" alt="WhatsApp pairing QR code">
+      <p class="muted">Scan within about 20 seconds. The code refreshes on its own if it expires.</p>
+    </div>
+
+    <dl id="details" style="display:none">
+      <dt>WhatsApp</dt><dd id="phone">—</dd>
+      <dt>Agent</dt><dd id="agent">—</dd>
+      <dt>Linked</dt><dd id="linkedAt">—</dd>
+      <dt>Messages routed</dt><dd id="routed">0</dd>
+    </dl>
+
+    <p class="err" id="error" style="display:none"></p>
+  </div>
+
+  <div class="card">
+    <strong>How to pair</strong>
+    <ol>
+      <li>Press <strong>Connect</strong> above to get a QR code.</li>
+      <li>On your phone: WhatsApp → <strong>Settings</strong> → <strong>Linked devices</strong> → <strong>Link a device</strong>.</li>
+      <li>Scan the code. CAO appears in that list as <em>CAO Agent Platform</em>, and you can revoke it there at any time.</li>
+      <li>In WhatsApp, open the chat with <strong>yourself</strong> (search your own name, or "Message yourself") and type a question.</li>
+    </ol>
+    <p class="muted" style="margin-top:14px">Try: <code>how were croqueta sales last week</code> · <code>/agents</code> to see what you can talk to · <code>/help</code> for commands.</p>
+  </div>
+
+  <div class="card">
+    <strong>What this can and cannot do</strong>
+    <ol>
+      <li>Only messages <strong>you send in your own self-chat</strong> reach the agent. Messages from anyone else, in any other chat, and in any group are ignored, so nobody can drive CAO by texting you.</li>
+      <li>It answers as <strong>you</strong>: your email and inbox questions resolve against your own accounts. Business figures (Toast, R365, reconciliation) are the same numbers you see in the dashboard.</li>
+      <li>It reads only. Approving a deposit or posting to R365 still needs a click in the web UI.</li>
+    </ol>
+    <p class="note" style="margin-top:14px">This uses WhatsApp's linked-device protocol through an unofficial library, which is against WhatsApp's terms of service. The account you pair carries the risk of being banned. Pair a number you can afford to lose rather than one your business depends on.</p>
+  </div>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let timer = null;
+
+  function render(s) {
+    $('state').textContent = {
+      disabled: 'disabled on the server',
+      idle: 'not linked',
+      pairing: 'waiting for scan',
+      connected: 'linked',
+      error: 'error',
+    }[s.state] || s.state;
+    $('dot').className = 'dot ' + s.state;
+
+    $('qr').style.display = s.qrDataUrl ? 'block' : 'none';
+    if (s.qrDataUrl) $('qrimg').src = s.qrDataUrl;
+
+    const linked = s.state === 'connected';
+    $('details').style.display = linked ? 'grid' : 'none';
+    $('unlink').style.display  = (linked || s.phone) ? 'inline-block' : 'none';
+    $('connect').style.display = linked ? 'none' : 'inline-block';
+    $('connect').disabled = s.state === 'disabled' || s.state === 'pairing';
+    $('connect').textContent = s.state === 'pairing' ? 'waiting…' : 'Connect';
+
+    $('phone').textContent    = s.phone ? '+' + s.phone : '—';
+    $('agent').textContent    = s.agent || '—';
+    $('linkedAt').textContent = s.linkedAt ? new Date(s.linkedAt).toLocaleString() : '—';
+    $('routed').textContent   = s.messagesRouted ?? 0;
+
+    $('error').style.display = s.lastError ? 'block' : 'none';
+    $('error').textContent   = s.lastError || '';
+
+    // Poll fast while a QR is on screen (it rotates), slowly once settled.
+    const every = s.state === 'pairing' ? 2000 : 8000;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(poll, every);
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch('/api/whatsapp/status', { credentials: 'same-origin' });
+      if (r.status === 401) { location.href = '/'; return; }
+      render(await r.json());
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(poll, 8000);
+    }
+  }
+
+  async function post(path) {
+    const r = await fetch(path, { method: 'POST', credentials: 'same-origin' });
+    if (r.status === 401) { location.href = '/'; return; }
+    render(await r.json());
+  }
+
+  $('connect').onclick = () => { $('connect').disabled = true; post('/api/whatsapp/link'); };
+  $('unlink').onclick  = () => {
+    if (confirm('Unlink WhatsApp? CAO will stop answering and the stored session is destroyed.')) post('/api/whatsapp/unlink');
+  };
+
+  poll();
+</script>
+</body>
+</html>

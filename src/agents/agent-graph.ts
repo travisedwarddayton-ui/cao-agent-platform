@@ -23,6 +23,7 @@ import { AGENT_TOOLS, executeTool } from './tools.js';
 import { appendTurn, type ToolCallRecord } from '../conversations/store.js';
 import { verifyAnswer } from './grounding.js';
 import type { StreamEvent } from './loop.js';
+import { isLocalModel, localChat, renderToolData } from './local-llm.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const DEFAULT_TEMPERATURE = 0.2;
@@ -140,12 +141,23 @@ async function planNode(state: State): Promise<Partial<State>> {
 
   let parsed: any = null;
   try {
-    const resp = await anthropic.messages.create({
-      model: state.model, max_tokens: 700, temperature: 0,
-      system: sys, messages: [{ role: 'user', content: userMsg }],
-    });
-    const text = resp.content.filter(b => b.type === 'text').map((b: any) => b.text).join('');
-    parsed = extractJson(text);
+    // Provider is chosen by model id: anything not "claude*" goes to the local
+    // vLLM endpoint. Same prompt, same JSON contract, same downstream handling.
+    if (isLocalModel(state.model)) {
+      const text = await localChat({
+        model: state.model, system: sys,
+        messages: [{ role: 'user', content: userMsg }],
+        maxTokens: 700, temperature: 0,
+      });
+      parsed = extractJson(text);
+    } else {
+      const resp = await anthropic.messages.create({
+        model: state.model, max_tokens: 700, temperature: 0,
+        system: sys, messages: [{ role: 'user', content: userMsg }],
+      });
+      const text = resp.content.filter(b => b.type === 'text').map((b: any) => b.text).join('');
+      parsed = extractJson(text);
+    }
   } catch (err: any) {
     console.warn(`[agent-graph] plan call failed: ${err.message}`);
   }
@@ -209,6 +221,46 @@ async function synthesizeNode(state: State): Promise<Partial<State>> {
   const model = state.model;
   state.onEvent({ type: 'turn_start', turn: 0, model });
 
+  const missingNoteFor = (): string => state.missing?.length
+    ? `\n\nThe available tools do NOT provide: ${state.missing.join('; ')}. Do NOT state any figure or fact for those — explicitly say you don't have that data.`
+    : '';
+
+  // ── local model path ───────────────────────────────────────────────────────
+  // vLLM has no native tool_use/tool_result blocks, and synthesis runs with NO
+  // tools anyway (the graph forces a text answer), so the data is rendered as
+  // flat text under the same grounding rules. Chart instructions are omitted:
+  // the only local consumer today is WhatsApp, which strips chart blocks, and
+  // the tokens are better spent on the data inside a 24k window.
+  if (isLocalModel(model)) {
+    const data = state.plan.length > 0 ? renderToolData(state.results) : '';
+    const system = state.plan.length > 0
+      ? `${GROUNDING}${missingNoteFor()}\n\n${state.systemPrompt}`
+      : state.systemPrompt;
+    const userContent = data
+      ? `${state.question}\n\nDATA (the ONLY permitted source of truth):\n${data}`
+      : state.question;
+
+    let answer = '';
+    try {
+      answer = await localChat({
+        model, system,
+        messages: [
+          ...state.history.map(h => ({ role: h.role === 'assistant' ? 'assistant' as const : 'user' as const, content: h.content })),
+          { role: 'user' as const, content: userContent },
+        ],
+        maxTokens: 1200, temperature: state.temperature,
+      });
+    } catch (err: any) {
+      console.error(`[agent-graph] local synthesis failed: ${err.message}`);
+      answer = `I could not reach the local model to answer that (${err.message}).`;
+    }
+    state.onEvent({ type: 'text_delta', delta: answer });
+    // synthMessages stays empty: the verify node's regenerate path is
+    // Anthropic-shaped, and the local path is gated to the deterministic
+    // numeric check, which never regenerates.
+    return { answer, synthSystem: system, synthMessages: [] };
+  }
+
   const messages: Anthropic.MessageParam[] = [
     ...state.history.map(h => ({ role: h.role as 'user' | 'assistant', content: h.content })),
   ];
@@ -257,12 +309,27 @@ async function verifyNode(state: State): Promise<Partial<State>> {
   if (state.plan.length === 0) return {};   // conversational answer — nothing to ground
   // Only pay for the LLM judge when the results carry text worth semantic-checking
   // (semantic search / email / compliance); pure aggregates use the fast numeric gate.
-  const useJudge = state.plan.some(p =>
+  // The LLM judge is Anthropic-shaped; on the local path it is skipped and the
+  // deterministic numeric provenance check carries the gate on its own. Skipping
+  // it loses entity-level checking, so a local answer is grounded on numbers but
+  // not fact-checked on names — a real reduction, made explicit rather than
+  // silently routing a judge call to a different provider than the answer.
+  const useJudge = !isLocalModel(state.model) && state.plan.some(p =>
     p.name.startsWith('search_') || p.name.includes('email') || p.name.includes('compliance'));
 
   const resultsForCheck = state.results.map(r => r.error ? { error: r.error } : r.result);
   const v = await verifyAnswer(state.model, resultsForCheck, state.answer, useJudge);
   if (v.ok) return {};
+
+  // No Anthropic-shaped history to regenerate from on the local path: report the
+  // ungrounded draft rather than silently shipping it.
+  if (isLocalModel(state.model)) {
+    console.warn(`[agent-graph] ${state.agentName} local answer failed the numeric gate: ${v.unsupported.slice(0, 6).join(' | ')}`);
+    state.onEvent({ type: 'correction', reason: 'numbers in that answer are not supported by the data' });
+    const msg = `I had to discard that answer: it contained figures the data does not support (${v.unsupported.slice(0, 3).join('; ')}). Ask me again and I will stick to the retrieved numbers.`;
+    state.onEvent({ type: 'text_delta', delta: msg });
+    return { answer: msg };
+  }
 
   console.warn(`[agent-graph] ${state.agentName} verify FAILED — ungrounded: ${v.unsupported.slice(0, 6).join(' | ')}`);
   // Tell the UI to discard the streamed draft, then regenerate under a hard constraint.
