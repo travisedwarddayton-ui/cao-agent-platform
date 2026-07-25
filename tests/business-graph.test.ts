@@ -54,12 +54,13 @@ const r365Spy = vi.fn(async () => {
     // Saturdays run hot, so weekday seasonality has something real to find.
     const dayFactor = cursor.getUTCDay() === 6 ? 1.4 : cursor.getUTCDay() === 1 ? 0.7 : 1;
     for (const location of LOCATIONS) {
-      rows.push({ date, location, netSales: 11_000 * dayFactor, laborCost: 3_000, guestCount: 400 });
+      // laborCost 0 mirrors reality: R365 stopped carrying it on 2022-02-13.
+      rows.push({ date, location, netSales: 11_000 * dayFactor, laborCost: 0, guestCount: 700 * (dayFactor < 1 ? 0.7 : 1), overShort: -12 });
     }
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   // One deliberately incomplete day: a single location reporting.
-  rows.push({ date: '2026-07-11', location: 'Bird Road', netSales: 11_000, laborCost: 3_000, guestCount: 400 });
+  rows.push({ date: '2026-07-11', location: 'Bird Road', netSales: 11_000, laborCost: 0, guestCount: 700, overShort: 0 });
   return rows;
 });
 vi.mock('../src/r365/store.js', () => ({
@@ -221,6 +222,22 @@ describe('the full BMLP path', () => {
   it('picks the projection chart for a target question end to end', async () => {
     const out = await runBusinessGraph(AGENT, 'will we hit $200k next month');
     expect(out.chartKind).toBe('projection');
+  });
+
+  it('refuses to imply margin when labour data is absent, and says so', async () => {
+    // Revenue is not profit. R365 has carried no labour cost since 2022-02-13, so
+    // the material must state that rather than let a margin claim through.
+    const out = await runBusinessGraph(AGENT, 'how to increase revenue');
+    expect(out.factSheet).toContain('NO labour cost or labour %');
+    expect(out.factSheet).toContain('Revenue is not profit');
+  });
+
+  it('gives the model unit economics and a traffic/ticket split', async () => {
+    const out = await runBusinessGraph(AGENT, 'how to increase revenue');
+    expect(out.factSheet).toContain('UNIT ECONOMICS');
+    expect(out.factSheet).toContain('average check');
+    expect(out.factSheet).toContain('TRAFFIC vs TICKET');
+    expect(out.learned?.decomposition.length).toBeGreaterThan(0);
   });
 
   it('does NOT inherit the agent prompt that demands chart blocks', async () => {

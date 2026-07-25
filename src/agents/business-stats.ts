@@ -428,3 +428,79 @@ export function laggards(
     totalUplift: below.reduce((s, p) => s + p.upliftToMedian, 0),
   };
 }
+
+// ─── traffic versus ticket ────────────────────────────────────────────────────
+//
+// Revenue = guests x average check. Knowing WHICH moved is the difference between
+// a marketing problem and a merchandising one, and it is the first thing an
+// analyst decomposes. "Monday is 22% below average" is an observation; "Monday is
+// down on traffic, not ticket" is a diagnosis that points at a different fix.
+//
+// Labor is deliberately absent: R365 stopped carrying laborCost and laborPct on
+// 2022-02-13, so margin and contribution cannot be computed for any recent window
+// and must not be implied.
+
+export interface Decomposition {
+  weekday: string;
+  /** Guests on this weekday relative to the average day. */
+  trafficIndex: number;
+  /** Average check on this weekday relative to the average day. */
+  ticketIndex: number;
+  avgCheck: number;
+  /** Which factor accounts for more of the deviation from an average day. */
+  driver: 'traffic' | 'ticket' | 'both' | 'neither';
+}
+
+/**
+ * Split each weekday's deviation into a traffic component and a ticket
+ * component. Indices multiply back to the revenue index, so a day at 0.78x
+ * revenue with 0.80x traffic and 0.98x ticket is a footfall problem.
+ */
+export function decomposeByWeekday(
+  dates: unknown[], revenue: number[], guests: number[],
+): Decomposition[] {
+  const buckets = new Map<number, { rev: number; gst: number; n: number }>();
+  for (let i = 0; i < Math.min(dates.length, revenue.length, guests.length); i++) {
+    const d = parseBusinessDate(dates[i]);
+    if (!d || !Number.isFinite(revenue[i]) || !Number.isFinite(guests[i]) || guests[i] <= 0) continue;
+    const k = d.getUTCDay();
+    if (!buckets.has(k)) buckets.set(k, { rev: 0, gst: 0, n: 0 });
+    const b = buckets.get(k)!;
+    b.rev += revenue[i]; b.gst += guests[i]; b.n += 1;
+  }
+  const all = [...buckets.values()];
+  if (!all.length) return [];
+  const totalRev = all.reduce((s, b) => s + b.rev, 0);
+  const totalGst = all.reduce((s, b) => s + b.gst, 0);
+  const totalN = all.reduce((s, b) => s + b.n, 0);
+  if (!totalN || !totalGst) return [];
+  const meanRevPerDay = totalRev / totalN;
+  const meanGstPerDay = totalGst / totalN;
+  const meanCheck = totalRev / totalGst;
+
+  return [...buckets.entries()]
+    .filter(([, b]) => b.n >= 2)
+    .map(([k, b]) => {
+      const revPerDay = b.rev / b.n;
+      const gstPerDay = b.gst / b.n;
+      const avgCheck = b.rev / b.gst;
+      const trafficIndex = meanGstPerDay ? gstPerDay / meanGstPerDay : 1;
+      const ticketIndex = meanCheck ? avgCheck / meanCheck : 1;
+      // The driver names what is DRAGGING A DAY DOWN, so it is only assigned to
+      // days below parity. An above-average day would otherwise be labelled a
+      // "traffic" story purely because one weak day pulls the mean down — every
+      // normal day then reads as +4% traffic, which invites the model to
+      // recommend against a day that is performing fine.
+      const revenueIndex = trafficIndex * ticketIndex;
+      const MATERIAL = 0.03;
+      let driver: Decomposition['driver'] = 'neither';
+      if (revenueIndex < 1 - MATERIAL) {
+        const tShort = Math.max(0, 1 - trafficIndex);
+        const kShort = Math.max(0, 1 - ticketIndex);
+        if (tShort >= MATERIAL && kShort >= MATERIAL && Math.abs(tShort - kShort) < MATERIAL) driver = 'both';
+        else driver = tShort >= kShort ? 'traffic' : 'ticket';
+      }
+      return { weekday: WEEKDAYS[k], trafficIndex, ticketIndex, avgCheck, driver };
+    })
+    .sort((a, b) => a.trafficIndex * a.ticketIndex - b.trafficIndex * b.ticketIndex);
+}

@@ -39,10 +39,10 @@ import { classifyIntent, frameHypothesis, type Hypothesis, type Intent } from '.
 import { rowsOf, toNumber } from './chart-spec.js';
 import {
   summaryStats, leastSquares, growthRate, concentration, weekdaySeasonality,
-  outliers, project, periodsToTarget, weekdayOpportunities, laggards,
+  outliers, project, periodsToTarget, weekdayOpportunities, laggards, decomposeByWeekday,
   type SummaryStats, type Trend, type Concentration, type WeekdayProfile,
   type Outlier, type Projection, type ProjectionRefusal,
-  type WeekdayOpportunity, type LaggardOpportunity,
+  type WeekdayOpportunity, type LaggardOpportunity, type Decomposition,
 } from './business-stats.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
@@ -80,6 +80,8 @@ interface Learned {
   outliers: Outlier[];
   /** Where the headroom is, with the value of closing each gap. */
   weekdayGaps: WeekdayOpportunity[];
+  /** Traffic versus ticket per weekday — the diagnosis behind the gap. */
+  decomposition: Decomposition[];
   locationGaps: { median: number; laggards: LaggardOpportunity[]; totalUplift: number };
 }
 
@@ -104,6 +106,12 @@ const BusinessState = Annotation.Root({
   entityNote: Annotation<string | null>(),
   /** Which source the series came from, and over what span. Always disclosed. */
   sourceNote:   Annotation<string>(),
+  /** Guest counts per period, so revenue can be split into traffic and ticket. */
+  guests:       Annotation<number[]>(),
+  avgCheck:     Annotation<number>(),
+  overShortTotal: Annotation<number>(),
+  /** False for any recent window: R365 stopped carrying labour on 2022-02-13. */
+  laborAvailable: Annotation<boolean>(),
   learned:      Annotation<Learned | null>(),
   projection:   Annotation<Projection | ProjectionRefusal | null>(),
   answer:       Annotation<string>(),
@@ -181,6 +189,7 @@ function iso(d: Date): string { return d.toISOString().slice(0, 10); }
  */
 async function r365Series(startIso: string, endIso: string, metric: string): Promise<{
   series: Series; crossSection: CrossSection | null; span: string; droppedDays: number;
+  guests: number[]; avgCheck: number; overShortTotal: number; laborAvailable: boolean;
 } | null> {
   const { getR365RowsInRange } = await import('../r365/store.js');
   const rows = await getR365RowsInRange(startIso, endIso);
@@ -188,15 +197,20 @@ async function r365Series(startIso: string, endIso: string, metric: string): Pro
 
   const field = metric === 'labor cost' ? 'laborCost' : metric === 'orders' ? 'guestCount' : 'netSales';
 
-  const byDate = new Map<string, { total: number; locations: Set<string> }>();
+  const byDate = new Map<string, { total: number; guests: number; locations: Set<string> }>();
   const byLocation = new Map<string, number>();
+  let overShortTotal = 0;
+  let laborRows = 0;
   for (const r of rows as any[]) {
     const date = String(r.date ?? '').slice(0, 10);
     const v = Number(r[field]);
+    if (Number(r.laborCost) > 0) laborRows++;
+    overShortTotal += Number(r.overShort) || 0;
     if (!date || !Number.isFinite(v)) continue;
-    if (!byDate.has(date)) byDate.set(date, { total: 0, locations: new Set() });
+    if (!byDate.has(date)) byDate.set(date, { total: 0, guests: 0, locations: new Set() });
     const d = byDate.get(date)!;
     d.total += v;
+    d.guests += Number(r.guestCount) || 0;
     if (r.location) d.locations.add(String(r.location));
     if (r.location) byLocation.set(String(r.location), (byLocation.get(String(r.location)) ?? 0) + v);
   }
@@ -213,7 +227,18 @@ async function r365Series(startIso: string, endIso: string, metric: string): Pro
   const droppedDays = byDate.size - kept.length;
   if (kept.length < 2) return null;
 
+  const guests = kept.map(([, d]) => d.guests);
+  const revTotal = kept.reduce((sum, [, d]) => sum + d.total, 0);
+  const gstTotal = guests.reduce((sum, g) => sum + g, 0);
+
   return {
+    guests,
+    avgCheck: gstTotal > 0 ? revTotal / gstTotal : 0,
+    overShortTotal,
+    // R365 stopped carrying labour on 2022-02-13, so margin cannot be computed
+    // for any recent window. Reported so the answer can say so rather than imply
+    // a margin analysis it has no data for.
+    laborAvailable: laborRows > 0,
     series: {
       labels: kept.map(([date]) => date),
       values: kept.map(([, d]) => d.total),
@@ -249,6 +274,10 @@ async function measureNode(state: State): Promise<Partial<State>> {
         measureFailures: [],
         entityNote: null,
         sourceNote,
+        guests: r365.guests,
+        avgCheck: r365.avgCheck,
+        overShortTotal: r365.overShortTotal,
+        laborAvailable: r365.laborAvailable,
       };
     }
     console.warn('[business] R365 returned nothing — falling back to Toast');
@@ -321,7 +350,7 @@ async function measureNode(state: State): Promise<Partial<State>> {
       }
     : null;
 
-  return { series, crossSection, items, measureFailures, entityNote, sourceNote: `Toast orders, ${series.values.length} days (fallback source)` };
+  return { series, crossSection, items, measureFailures, entityNote, sourceNote: `Toast orders, ${series.values.length} days (fallback source)`, guests: [], avgCheck: 0, overShortTotal: 0, laborAvailable: false };
 }
 
 // ─── node: learn — arithmetic only, no model call ─────────────────────────────
@@ -335,6 +364,7 @@ function learnNode(state: State): Partial<State> {
     weekday: weekdaySeasonality(s.dates, s.values),
     outliers: outliers(s.labels, s.values, 2).slice(0, 3),
     weekdayGaps: [],
+    decomposition: state.guests?.length ? decomposeByWeekday(s.dates, s.values, state.guests) : [],
     locationGaps: { median: 0, laggards: [], totalUplift: 0 },
   };
   learned.weekdayGaps = weekdayOpportunities(learned.weekday, learned.stats.mean, state.hypothesis!.horizonDays);
@@ -358,25 +388,40 @@ function projectNode(state: State): Partial<State> {
 
 // ─── node: recommend — the only model call in the graph ───────────────────────
 const RECOMMEND_RULES = [
-  'You are advising the operator of a multi-location bakery business.',
+  'You are a financial analyst reporting to the operator of a 17-location bakery and cafe group. Write the way an analyst writes to a principal: the conclusion, the numbers that force it, and what you cannot see.',
+  '',
   'You are given COMPUTED STATISTICS and, sometimes, a PROJECTION. These are the only quantities you may state.',
+  '',
+  'HOW TO REASON:',
+  'a. Revenue is traffic times ticket. Before recommending anything, say which one moved. A day that is down on guests is a demand problem; a day that is down on average check is a mix or merchandising problem. They do not have the same fix, and saying "sales are down" without splitting them is not analysis.',
+  'b. Rank by money, not by percentage. A 20% gap on a small base can be worth less than a 4% gap on a large one; the OPPORTUNITIES block is already priced, so use those figures.',
+  'c. Compare to the median, not the mean, when judging a location. One large site pulls the mean up and makes healthy sites look like failures.',
+  'd. Separate a trend from a level. A flat trend with a large weekday spread is a scheduling and demand-shaping question, not a growth question.',
+  '',
   'HARD RULES:',
   '1. Never state a number that is not in the material below. Do not re-derive, re-round or re-scale anything.',
   '2. A projection is not an actual. When you cite a projected figure, say it is a projection, give its range, and name the method in plain words.',
   '3. If the projection was refused, say plainly that there is not enough history to project, and answer only from the measured statistics.',
-  '4. Lead with the recommendation, then the two or three numbers that justify it. No preamble.',
-  '5. Name a SPECIFIC lever from the OPPORTUNITIES block and quote what closing that gap is worth. Do not tell the operator to focus on a segment that is already above average unless the material shows headroom there — the weakest weekday and the below-median locations are where the money is.',
-  '6. Be concrete: name the weekday, the location or the item. "Focus on weekends" is not advice; "Monday runs 20% below an average day, worth $X over the month" is.',
-  '7. State the biggest assumption or risk in one sentence at the end.',
-  '8. Plain sentences only. Never emit a code block, JSON, markdown table or chart markup — the chart is rendered and sent separately as an image.',
-  'Be concise and direct. Write for someone reading on a phone.',
+  '4. Never state or imply a margin, profit, contribution or labour figure unless labour data is present in the material. It is usually absent, and revenue is not profit. If asked about profitability, say which data is missing.',
+  '5. Lead with the recommendation. Then the two or three numbers that force it. No preamble, no restating the question.',
+  '6. Name a SPECIFIC lever from the OPPORTUNITIES block and quote what closing that gap is worth. Never point at a segment that is already above average — the weakest weekday and the below-median locations are where the money is.',
+  '7. Be concrete: name the weekday, the location or the item, and attach its number. "Focus on weekends" is not advice. "Monday runs 22% below an average day on traffic, not ticket, worth $53,256 over the month" is.',
+  '8. Close with the one assumption or data limitation that would most change your answer if it were wrong.',
+  '9. Plain sentences only. Never emit a code block, JSON, markdown table or chart markup — the chart is rendered and sent separately as an image.',
+  '',
+  'Be concise and direct. Six sentences at most. Write for someone reading on a phone between meetings.',
 ].join('\n');
 
 function factSheet(state: State): string {
   const h = state.hypothesis!;
   const l = state.learned!;
   const p = state.projection;
-  const money = (v: number) => `$${Math.round(v).toLocaleString('en-US')}`;
+  // Cents matter below $1,000: an average check rounded from $15.08 to $15 hides
+  // $110k across 1.37M guests, which is exactly the kind of figure this node is
+  // meant to reason about.
+  const money = (v: number) => Math.abs(v) >= 1000
+    ? `$${Math.round(v).toLocaleString('en-US')}`
+    : `$${v.toFixed(2)}`;
   const lines = [
     `QUESTION: ${state.question}`,
     `METRIC: ${h.metric} · history ${h.lookbackDays} days · asked about the next ${h.horizonDays} days`,
@@ -401,6 +446,26 @@ function factSheet(state: State): string {
   if (l.outliers.length) {
     lines.push(`- outliers: ${l.outliers.map(o => `${o.label} ${money(o.value)} (${o.z > 0 ? '+' : ''}${o.z.toFixed(1)} sd)`).join(', ')}`);
   }
+  if (state.avgCheck > 0) {
+    lines.push('', 'UNIT ECONOMICS (measured):');
+    lines.push(`- average check ${money(state.avgCheck)} across ${Math.round((state.guests || []).reduce((a, b) => a + b, 0)).toLocaleString('en-US')} guests`);
+    const g = summaryStats(state.guests || []);
+    if (g.n) lines.push(`- guests per day: mean ${Math.round(g.mean).toLocaleString('en-US')}, median ${Math.round(g.median).toLocaleString('en-US')}`);
+    if (state.overShortTotal) lines.push(`- cumulative cash over/short ${money(state.overShortTotal)} over the period`);
+  }
+
+  if (l.decomposition.length) {
+    lines.push('', 'TRAFFIC vs TICKET (the diagnosis behind each gap):');
+    for (const d of l.decomposition.slice(0, 4)) {
+      lines.push(`- ${d.weekday}: traffic ${d.trafficIndex.toFixed(2)}x, ticket ${d.ticketIndex.toFixed(2)}x (avg check ${money(d.avgCheck)}) → driven by ${d.driver}`);
+    }
+  }
+
+  lines.push('', 'DATA LIMITS (state these if they bear on the answer):');
+  lines.push(state.laborAvailable
+    ? '- labour data present for this window'
+    : '- NO labour cost or labour % for this window (R365 stopped carrying it on 2022-02-13). Margin, profit and contribution CANNOT be computed. Revenue is not profit.');
+
   if (l.weekdayGaps.length || l.locationGaps.laggards.length || state.items?.labels.length) {
     lines.push('', 'OPPORTUNITIES (computed gaps, not opinions):');
     for (const w of l.weekdayGaps.slice(0, 3)) {
@@ -575,7 +640,7 @@ export async function runBusinessGraph(
     userId, userName,
     forceIntent: forcePrescriptive,
     intent: 'descriptive', intentMatched: [],
-    hypothesis: null, series: null, crossSection: null, items: null, measureFailures: [], entityNote: null, sourceNote: '',
+    hypothesis: null, series: null, crossSection: null, items: null, measureFailures: [], entityNote: null, sourceNote: '', guests: [], avgCheck: 0, overShortTotal: 0, laborAvailable: false,
     learned: null, projection: null, answer: '', facts: {},
   });
 

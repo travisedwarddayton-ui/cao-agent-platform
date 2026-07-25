@@ -8,7 +8,7 @@ import { describe, it, expect } from 'vitest';
 import {
   summaryStats, leastSquares, growthRate, concentration, weekdaySeasonality,
   outliers, project, chooseMethod, periodsToTarget, parseBusinessDate,
-  weekdayOpportunities, laggards,
+  weekdayOpportunities, laggards, decomposeByWeekday,
   MIN_OBSERVATIONS, MIN_SEASONAL_OBSERVATIONS,
 } from '../src/agents/business-stats.js';
 import { classifyIntent, frameHypothesis, extractEntity } from '../src/agents/business-intent.js';
@@ -184,6 +184,59 @@ describe('laggards — measured against the MEDIAN, not the mean', () => {
 
   it('declines to judge fewer than three entities', () => {
     expect(laggards(['a', 'b'], [10, 20]).laggards).toEqual([]);
+  });
+});
+
+describe('decomposeByWeekday — traffic versus ticket', () => {
+  // Revenue = guests x average check. Which one moved decides whether the fix is
+  // marketing or merchandising, and an analyst splits it before recommending.
+  const build = (weakDay: number, mode: 'traffic' | 'ticket') => {
+    const dates: number[] = [], rev: number[] = [], gst: number[] = [];
+    const cursor = new Date(Date.UTC(2026, 5, 1));
+    for (let i = 0; i < 28; i++) {
+      const weak = cursor.getUTCDay() === weakDay;
+      // Baseline: 1000 guests at $15. Weak day loses either footfall or spend.
+      const guests = weak && mode === 'traffic' ? 700 : 1000;
+      const check = weak && mode === 'ticket' ? 10.5 : 15;
+      dates.push(Number(cursor.toISOString().slice(0, 10).replace(/-/g, '')));
+      gst.push(guests); rev.push(guests * check);
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    return { dates, rev, gst };
+  };
+
+  it('attributes a footfall shortfall to TRAFFIC', () => {
+    const { dates, rev, gst } = build(1, 'traffic');       // Monday
+    const d = decomposeByWeekday(dates, rev, gst).find(x => x.weekday === 'Mon')!;
+    expect(d.driver).toBe('traffic');
+    expect(d.trafficIndex).toBeLessThan(0.9);
+    expect(d.ticketIndex).toBeCloseTo(1, 1);               // spend per guest unchanged
+  });
+
+  it('attributes a spend shortfall to TICKET', () => {
+    const { dates, rev, gst } = build(1, 'ticket');
+    const d = decomposeByWeekday(dates, rev, gst).find(x => x.weekday === 'Mon')!;
+    expect(d.driver).toBe('ticket');
+    expect(d.trafficIndex).toBeCloseTo(1, 1);              // same guests came in
+    expect(d.ticketIndex).toBeLessThan(0.9);
+  });
+
+  it('assigns a driver only to days BELOW parity', () => {
+    // One weak day drags the mean down, so every normal day sits a few percent
+    // ABOVE it. Labelling those "traffic" would invite a recommendation against
+    // a day that is performing perfectly well.
+    const { dates, rev, gst } = build(1, 'traffic');
+    const rows = decomposeByWeekday(dates, rev, gst);
+    const wed = rows.find(x => x.weekday === 'Wed')!;
+    expect(wed.trafficIndex).toBeGreaterThan(1);     // genuinely above the mean
+    expect(wed.driver).toBe('neither');              // but not a problem to fix
+    expect(rows.filter(r => r.driver !== 'neither').map(r => r.weekday)).toEqual(['Mon']);
+  });
+
+  it('needs guests to decompose at all, and says nothing without them', () => {
+    const { dates, rev } = build(1, 'traffic');
+    expect(decomposeByWeekday(dates, rev, [])).toEqual([]);
+    expect(decomposeByWeekday(dates, rev, rev.map(() => 0))).toEqual([]);
   });
 });
 
