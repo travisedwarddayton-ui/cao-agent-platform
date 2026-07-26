@@ -26,7 +26,10 @@ def main() -> int:
     from winin_worker.prepost_validate import build_oracle, run_validation
 
     page = XvfbPage(display=os.environ.get("WININ_DISPLAY", ":99"), viewport=(1920, 1080))
-    items = build_oracle()
+    day = os.environ.get("WININ_VALIDATE_DAY") or (sys.argv[1] if len(sys.argv) > 1 else None)
+    items = build_oracle(day=day)
+    if day:
+        print(f"[validate] oracle day = {day} (PR)", flush=True)
     exp_refuse = sum(1 for i in items if i["expected"] == "refuse")
     exp_pass = sum(1 for i in items if i["expected"] == "pass")
     print(f"[validate] oracle: {len(items)} deposit(s) — {exp_refuse} expect REFUSE, "

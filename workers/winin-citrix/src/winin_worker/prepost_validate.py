@@ -123,16 +123,30 @@ def run_validation(items: list[dict], *, page: Any = None,
     return summary, results
 
 
-def build_oracle(lake_uri: Optional[str] = None) -> list[dict]:
-    """Today's (PR) gmail deposits as a labeled oracle: reconciled emails -> expect
-    the gate to REFUSE (already posted in IWCS); outstanding -> expect PASS."""
+def pr_day_window(day=None) -> tuple[str, str]:
+    """(since_utc_iso, until_utc_iso) half-open window for a PR calendar day.
+    `day` is a datetime.date, a 'YYYY-MM-DD' string, or None (today PR). Pure —
+    unit-testable without the lakehouse."""
+    if day is None:
+        d = datetime.now(_PR).date()
+    elif isinstance(day, str):
+        d = datetime.strptime(day, "%Y-%m-%d").date()
+    else:
+        d = day
+    start = datetime(d.year, d.month, d.day, tzinfo=_PR).astimezone(timezone.utc)
+    end = start + timedelta(days=1)
+    return (start.strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+def build_oracle(lake_uri: Optional[str] = None, day=None) -> list[dict]:
+    """A PR day's gmail deposits as a labeled oracle: reconciled emails -> expect
+    the gate to REFUSE (already posted in IWCS); outstanding -> expect PASS.
+    `day` defaults to today PR; pass e.g. '2026-07-25' to validate against a prior
+    day's bench when today is empty (early morning / pre-business-hours)."""
     import lancedb
     uri = lake_uri or os.environ.get(
         "WININ_LAKEHOUSE_CAO", "/mnt/projects/Deathstar-Lakehouse/lance/CAO")
-    d = datetime.now(_PR).date()
-    start = datetime(d.year, d.month, d.day, tzinfo=_PR).astimezone(timezone.utc)
-    end = start + timedelta(days=1)
-    since, until = (start.strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    since, until = pr_day_window(day)
     rows = lancedb.connect(uri).open_table("sportsbook_emails").search().where(
         f"parse_ok = true AND received_at >= '{since}' AND received_at < '{until}'"
     ).limit(100000).to_list()

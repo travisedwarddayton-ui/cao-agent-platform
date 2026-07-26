@@ -78,6 +78,13 @@ def test_run_validation_scores_against_oracle():
     assert all(r["ok"] for r in results)
 
 
+def test_pr_day_window_for_a_given_pr_day():
+    from winin_worker.prepost_validate import pr_day_window
+    since, until = pr_day_window("2026-07-25")
+    assert since == "2026-07-25T04:00:00Z"   # PR is UTC-4 → PR midnight = 04:00Z
+    assert until == "2026-07-26T04:00:00Z"
+
+
 def test_run_validation_flags_a_wrong_verdict():
     # oracle says already-posted (refuse) but the mirror has no match → gate passes → WRONG
     items = [_item("c", "7875550100", 2000, expected="refuse")]
