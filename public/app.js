@@ -7784,10 +7784,11 @@ function renderFinanceTableInto(rows) {
         <td style="padding:8px 14px;font-family:ui-monospace,monospace">${r.phone ?? ''}</td>
         <td style="padding:8px 14px;text-align:right;color:#2ecc71;font-variant-numeric:tabular-nums">${money(r.amount_usd)}</td>
         <td style="padding:8px 14px;white-space:nowrap">${r.time_pr ?? ''}</td>
+        <td style="padding:8px 14px">${escapeHtml(r.posted_by || '')}</td>
         <td style="padding:8px 14px;font-family:ui-monospace,monospace;opacity:0.7">${r.iwcs_ref ?? ''}</td></tr>`).join('');
     host.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:0.82rem">
         <thead><tr style="background:var(--w-04);text-align:left">
-            ${th('Status')}${th('Customer')}${th('Phone')}${th('Amount', 'text-align:right')}${th('When (PR)')}${th('IWCS ref')}
+            ${th('Status')}${th('Customer')}${th('Phone')}${th('Amount', 'text-align:right')}${th('When (PR)')}${th('Posted by')}${th('IWCS ref')}
         </tr></thead>
         <tbody>${body}</tbody></table>`;
 }

@@ -94,6 +94,42 @@ def test_drifted_rows_reconcile_clean_end_to_end():
     assert verdicts[1] == RECON_CLEAN                 # 10.00 - 10.00 = 0.00 ✓
 
 
+# ─── created_by_user: header-anchored split from Description ──────────────────
+
+def test_created_by_user_split_from_description_by_header_anchor():
+    """A deposit (Account top-up) row: the ATH note is the Description; the poster's
+    username is the ADJACENT 'Created by user' column. Content alone can't split two
+    free-text columns — the 'Created by user' header x does it."""
+    from winin_worker.ledger_parse import _header_x_positions
+    header = [T("Transaction", 60), T("Value", 155), T("Tx", 232), T("Reference", 338),
+              T("Ext.", 428), T("Description", 660), T("Created", 840), T("Ccy", 980),
+              T("Debit", 1265), T("Credit", 1385)]
+    hx = _header_x_positions(header)
+    assert hx.get("created_by_user") == 840 and hx.get("ccy") == 980
+    row = [
+        T("1295706", 130), T("07/26/2026", 208), T("Account", 305), T("JO-97501", 393),
+        T("5:05am", 665), T("suso", 730), T("j.santana", 850),   # note words | username
+        T("USD", 985), T("0.00", 1265), T("20.00", 1385),
+        T("20.19", 1500), T("20.19", 1710), T("20.19", 1884),
+    ]
+    v = assign_row_columns(row, header_x=hx)
+    assert v["created_by_user"] == "j.santana"            # the poster, cleanly split out
+    assert "j.santana" not in (v["description"] or "")    # no longer lumped into desc
+    assert v["description"] == "5:05am suso"
+    assert v["credit_amount"] == "20.00"                  # money anchoring unaffected
+
+
+def test_no_header_lumps_poster_into_description_unchanged():
+    """Without a header anchor, behavior is exactly as before — created_by_user None,
+    poster stays in description — so nothing regresses when the header isn't read."""
+    row = [T("1295706", 130), T("07/26/2026", 208), T("Account", 305),
+           T("5:05am", 665), T("j.santana", 850), T("USD", 985),
+           T("0.00", 1265), T("20.00", 1385), T("20.19", 1884)]
+    v = assign_row_columns(row)                            # no header_x
+    assert v["created_by_user"] is None
+    assert "j.santana" in (v["description"] or "")
+
+
 # ─── Part B: OCR digit-confusion recovery + confidence floor (P4.1) ──────────
 
 import pytest

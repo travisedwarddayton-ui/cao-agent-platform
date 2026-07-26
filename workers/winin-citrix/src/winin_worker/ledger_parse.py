@@ -222,6 +222,32 @@ def _ocr_box(image, box):
     return toks
 
 
+# Left-x tolerance when snapping a data token to its header column. Text columns
+# left-align, so a data token sits at ~the header's left-x; allow a little slack.
+_CBU_ANCHOR_MARGIN = 20
+
+
+def _header_x_positions(header_tokens: list[dict]) -> dict:
+    """Left-x of each anchorable column header, from the OCR'd header row. Header
+    and body share the same x origin (both crops use the same left edge), so these
+    bound the DATA columns drift-invariantly — the fix for the two adjacent free
+    -text columns (Description | Created by user) that content alone can't split.
+    Fuzzy first-word match; a multi-word header ('Created by user') anchors on its
+    first word ('created'). Returns {field: x_left}."""
+    pos: dict = {}
+    toks = sorted(header_tokens, key=lambda t: t.get("x", 0))
+    for label, field in _HEADER_COLUMNS:
+        if field in pos:
+            continue
+        key = label.split()[0][:5]              # 'creat','descr','ccy','credi',...
+        for t in toks:
+            tl = t.get("text", "").lower()
+            if tl.startswith(key) or key in tl:
+                pos[field] = t.get("x", 0)
+                break
+    return pos
+
+
 # ── Content-anchored column assignment (drift/scale-invariant) ───────────────
 #
 # Fixed x-bands assume the captured table's horizontal origin AND column spacing
@@ -248,10 +274,13 @@ _TXTYPE_WORDS = {"stake", "return", "account", "deposit", "top", "up", "bonus",
                  "void", "adjustment", "manual", "movil", "ach"}
 
 
-def assign_row_columns(tokens: list[dict]) -> dict:
+def assign_row_columns(tokens: list[dict], header_x: Optional[dict] = None) -> dict:
     """Assign one table row's OCR tokens to columns by CONTENT + ORDER, with no
     dependence on absolute pixel bands. ``tokens`` = dicts with at least ``text``
-    and ``x``. Returns a field→string dict (missing cells are None).
+    and ``x``. ``header_x`` (optional) = {field: header_left_x} from
+    _header_x_positions; when given, the two adjacent free-text columns
+    (description | created_by_user) are split on the 'Created by user' header x.
+    Returns a field→string dict (missing cells are None).
 
     Anchors (robust): transaction_id = leftmost 6-9 digit int; value_date = first
     M/D/Y date; money columns = the N.NN tokens right-anchored onto
@@ -312,7 +341,14 @@ def assign_row_columns(tokens: list[dict]) -> dict:
            and (money_left_x is None or t["x"] < money_left_x)
            and _normalize_money(t["text"]) is None and not _RE_CCY.match(t["text"])
            and t["text"] != out.get("reference")]
-    tx_words, desc_words, ext_val = [], [], None
+    # Header-anchored split of the two adjacent free-text columns (Description |
+    # Created by user). Both left-align, so the 'Created by user' header's left-x
+    # bounds its data column drift-invariantly. Without a header anchor we fall
+    # back to lumping everything into description (prior behavior) so we never
+    # regress the money/txid/date anchoring.
+    x_cbu = (header_x or {}).get("created_by_user")
+    x_ccy = (header_x or {}).get("ccy")
+    tx_words, desc_words, cbu_words, ext_val = [], [], [], None
     for t in mid:
         txt = t["text"]
         low = txt.lower()
@@ -323,11 +359,15 @@ def assign_row_columns(tokens: list[dict]) -> dict:
             ext_val = txt                      # short number/ratio just after reference
         elif low in _TXTYPE_WORDS:
             tx_words.append(txt)
+        elif x_cbu is not None and t["x"] >= x_cbu - _CBU_ANCHOR_MARGIN \
+                and (x_ccy is None or t["x"] < x_ccy):
+            cbu_words.append(txt)              # under the 'Created by user' header
         else:
             desc_words.append(txt)
     out["tx_type"] = " ".join(tx_words) or None
     out["ext_reference"] = ext_val
     out["description"] = " ".join(desc_words) or None
+    out["created_by_user"] = " ".join(cbu_words) or None
     return out
 
 
@@ -340,6 +380,7 @@ def parse_ledger_table(image, *, row_tolerance: int = 6,
     joined = " ".join(t["text"].lower() for t in header_line)
     if "transaction" not in joined:
         return []
+    header_x = _header_x_positions(header_line)   # for the description|created_by split
 
     body = _ocr_box(image, body_box)
     if not body:
@@ -354,7 +395,7 @@ def parse_ledger_table(image, *, row_tolerance: int = 6,
 
     out = []
     for row in rows:
-        vals = assign_row_columns(row)
+        vals = assign_row_columns(row, header_x=header_x)
         # A real row is anchored by a numeric Transaction ID.
         tid = (vals.get("transaction_id") or "").replace(" ", "")
         if not re.match(r"^\d{4,}$", tid):

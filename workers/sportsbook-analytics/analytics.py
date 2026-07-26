@@ -274,7 +274,25 @@ def finance_today() -> dict:
             "time_pr": t, "received_at": r.get("received_at"), "source": r.get("source"),
             "status": "done" if done else "outstanding",
             "iwcs_ref": (r.get("reconciled_ref") or None) if done else None,
+            "posted_by": None,
         })
+
+    # Who posted each reconciled deposit — the IWCS "Created by user", joined from
+    # iwcs_ledger by the matched transaction id (reconciled_ref = "phone:txn" or "txn").
+    tids = {str(x["iwcs_ref"]).split(":")[-1] for x in rows if x.get("iwcs_ref")}
+    ids = ",".join(t for t in tids if t.isdigit())
+    if ids:
+        try:
+            led = db.open_table("iwcs_ledger").search().where(
+                f"transaction_id IN ({ids})").limit(100000).to_list()
+            by = {str(l.get("transaction_id")): (_s(l.get("created_by_user")) or None) for l in led}
+            for x in rows:
+                ref = x.get("iwcs_ref")
+                if ref:
+                    x["posted_by"] = by.get(str(ref).split(":")[-1])
+        except Exception:
+            pass
+
     rows.sort(key=lambda x: str(x.get("received_at") or ""), reverse=True)   # newest first
     rows.sort(key=lambda x: 0 if x["status"] == "outstanding" else 1)         # outstanding on top
 
