@@ -6,10 +6,38 @@ when the deposit graph returns no journal ref, on a needs-review hold, or when
 execute is off — and it must never flip the email 'reconciled' without a real
 journal ref. All effects are injected fakes: no IWCS, no money.
 """
+from datetime import datetime
+
 from winin_worker.deposit_pipeline import (
     route_after_select, route_after_post, post_deposit, persist_posted,
-    run_pipeline_once, build_deposit_pipeline,
+    run_pipeline_once, build_deposit_pipeline, _in_write_window, _should_write,
 )
+
+
+# ─── L1: TIME is the mode selector (8PM-6AM PR write window) ──────────────────
+
+def _at(h):
+    return datetime(2026, 7, 26, h, 0)
+
+def test_in_write_window_default_8pm_to_6am():
+    assert _in_write_window(_at(21)) is True        # night: write
+    assert _in_write_window(_at(3)) is True
+    assert _in_write_window(_at(20)) is True         # start inclusive
+    assert _in_write_window(_at(5)) is True
+    assert _in_write_window(_at(6)) is False         # end exclusive -> sync
+    assert _in_write_window(_at(9)) is False         # daytime: sync
+    assert _in_write_window(_at(19)) is False
+
+def test_should_write_requires_armed_AND_window(monkeypatch):
+    monkeypatch.setenv("WININ_EXECUTE_ENABLED", "true")
+    monkeypatch.setenv("WININ_WRITE_WINDOW_START", "0")     # force in-window
+    monkeypatch.setenv("WININ_WRITE_WINDOW_END", "24")
+    assert _should_write({}) is True                         # armed + in-window
+    monkeypatch.setenv("WININ_WRITE_WINDOW_END", "0")        # force out-of-window
+    assert _should_write({}) is False                        # armed but window closed -> SYNC
+    monkeypatch.setenv("WININ_EXECUTE_ENABLED", "false")     # not armed
+    monkeypatch.setenv("WININ_WRITE_WINDOW_END", "24")
+    assert _should_write({}) is False                        # in-window but not armed -> SYNC
 
 
 class FakeReader:
@@ -67,10 +95,10 @@ def test_route_guard_already_finalizes():
     assert route_after_select({"outcome": "already"}) == "finalize"
 
 def test_route_outstanding_execute_off_is_sync_only():
-    assert route_after_select({"matched": False, "customer_found": True, "execute_enabled": False}) == "mark_outstanding"
+    assert route_after_select({"matched": False, "customer_found": True, "write_mode": False}) == "mark_outstanding"
 
 def test_route_outstanding_execute_on_writes():
-    assert route_after_select({"matched": False, "customer_found": True, "execute_enabled": True}) == "post_deposit"
+    assert route_after_select({"matched": False, "customer_found": True, "write_mode": True}) == "post_deposit"
 
 
 # ─── L1: post_deposit / persist ──────────────────────────────────────────────
@@ -112,7 +140,7 @@ def test_persist_posted_email_flip_failure_is_error():
 def test_e2e_already_posted_syncs_never_writes():
     dg = FakeDepositGraph({"ledger_ref": "SHOULD-NOT-BE-USED"})
     st = _state(reader=FakeReader(found=True, candidates=[{"row_key": "k1", "credit_cents": 2000}]),
-                deposit_graph=dg, execute_enabled=True)
+                deposit_graph=dg, write_mode=True)
     out = run_pipeline_once(st)
     assert out["outcome"] == "reconciled"
     assert dg.calls == []                                   # detected as posted -> NO write
@@ -122,7 +150,7 @@ def test_e2e_outstanding_execute_on_posts():
     es = FakeEmailStore()
     dg = FakeDepositGraph({"ledger_ref": "JO-500"})
     st = _state(reader=FakeReader(found=True, candidates=[]), email_store=es,
-                deposit_graph=dg, execute_enabled=True)
+                deposit_graph=dg, write_mode=True)
     out = run_pipeline_once(st)
     assert out["outcome"] == "posted"
     assert len(dg.calls) == 1 and es.flips == [("m1", "JO-500")]
@@ -131,7 +159,7 @@ def test_e2e_outstanding_execute_off_is_sync_only():
     es = FakeEmailStore()
     dg = FakeDepositGraph({"ledger_ref": "NOPE"})
     st = _state(reader=FakeReader(found=True, candidates=[]), email_store=es,
-                deposit_graph=dg, execute_enabled=False)
+                deposit_graph=dg, write_mode=False)
     out = run_pipeline_once(st)
     assert out["outcome"] == "outstanding"
     assert dg.calls == [] and es.flips == []                # no money, no flip
@@ -140,33 +168,33 @@ def test_e2e_needs_review_does_not_flip_email():
     es = FakeEmailStore()
     st = _state(reader=FakeReader(found=True, candidates=[]), email_store=es,
                 deposit_graph=FakeDepositGraph({"needs_review": True, "error": "dup"}),
-                execute_enabled=True)
+                write_mode=True)
     out = run_pipeline_once(st)
     assert out["outcome"] == "needs_review" and es.flips == []
 
 def test_e2e_customer_not_found_holds():
     dg = FakeDepositGraph({"ledger_ref": "NOPE"})
-    st = _state(reader=FakeReader(found=False), deposit_graph=dg, execute_enabled=True)
+    st = _state(reader=FakeReader(found=False), deposit_graph=dg, write_mode=True)
     out = run_pipeline_once(st)
     assert out["outcome"] == "needs_review" and dg.calls == []
 
 def test_e2e_deposit_error_does_not_flip_email():
     es = FakeEmailStore()
     st = _state(reader=FakeReader(found=True, candidates=[]), email_store=es,
-                deposit_graph=FakeDepositGraph({"error": "iwcs failed"}), execute_enabled=True)
+                deposit_graph=FakeDepositGraph({"error": "iwcs failed"}), write_mode=True)
     out = run_pipeline_once(st)
     assert out["outcome"] == "error" and es.flips == []
 
 def test_e2e_scrape_error_never_writes():
     dg = FakeDepositGraph({"ledger_ref": "NOPE"})
-    st = _state(reader=FakeReader(raises=True), deposit_graph=dg, execute_enabled=True)
+    st = _state(reader=FakeReader(raises=True), deposit_graph=dg, write_mode=True)
     out = run_pipeline_once(st)
     assert out["outcome"] == "error" and dg.calls == []
 
 def test_e2e_already_reconciled_skips_read_and_write():
     reader = FakeReader(found=True, candidates=[{"row_key": "k1", "credit_cents": 2000}])
     dg = FakeDepositGraph({"ledger_ref": "NOPE"})
-    st = _state(reader=reader, email_store=FakeEmailStore(already=True), deposit_graph=dg, execute_enabled=True)
+    st = _state(reader=reader, email_store=FakeEmailStore(already=True), deposit_graph=dg, write_mode=True)
     out = run_pipeline_once(st)
     assert out["outcome"] == "already"
     assert reader.calls == [] and dg.calls == []            # guard short-circuits everything
@@ -178,6 +206,6 @@ def test_compiled_graph_posts_end_to_end():
     es = FakeEmailStore()
     dg = FakeDepositGraph({"ledger_ref": "JO-777"})
     st = _state(reader=FakeReader(found=True, candidates=[]), email_store=es,
-                deposit_graph=dg, execute_enabled=True)
+                deposit_graph=dg, write_mode=True)
     out = build_deposit_pipeline().invoke(st)
     assert out["outcome"] == "posted" and es.flips == [("m1", "JO-777")]

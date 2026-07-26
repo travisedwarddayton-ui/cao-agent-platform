@@ -31,18 +31,23 @@ def main() -> int:
     from winin_worker.sportsbook_email_store import SportsbookEmailStore
     from winin_worker.reconcile_reader import IwcsDepositReader
     from winin_worker.reconcile_run import build_queue
-    from winin_worker.deposit_pipeline import run_pipeline_once
+    from winin_worker.deposit_pipeline import run_pipeline_once, _in_write_window
     from winin_worker.deposit_subgraph import DEPOSIT_GRAPH
 
+    # `execute` is the master arm; the pipeline ALSO gates each write on the PR
+    # window, so outside 8PM-6AM PR this syncs even when armed. TIME is the gate.
     execute = os.environ.get("WININ_EXECUTE_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+    in_win = _in_write_window()
+    mode = ("WRITE (armed + in PR window)" if (execute and in_win)
+            else "SYNC (armed, PR window CLOSED)" if execute
+            else "SYNC-ONLY (not armed)")
     page = XvfbPage(display=os.environ.get("WININ_DISPLAY", ":99"), viewport=(1920, 1080))
     store = IwcsLedgerStore()
     email_store = SportsbookEmailStore()
     reader = IwcsDepositReader(page=page)
 
     queue = build_queue(email_store, limit=limit)
-    print(f"[pipeline] mode={'WRITE (MONEY ARMED)' if execute else 'SYNC-ONLY (no money)'} "
-          f"queue={len(queue)} item(s) (limit {limit})", flush=True)
+    print(f"[pipeline] mode={mode} queue={len(queue)} item(s) (limit {limit})", flush=True)
 
     summary = {"total": 0, "reconciled": 0, "posted": 0, "outstanding": 0,
                "needs_review": 0, "already": 0, "error": 0}

@@ -32,11 +32,31 @@ from .reconcile_subgraph import (
 log = logging.getLogger(__name__)
 
 
-def _execute_enabled(state: Optional[dict] = None) -> bool:
-    """Test seam: state['execute_enabled'] overrides; prod reads WININ_EXECUTE_ENABLED."""
+def _in_write_window(now_pr=None) -> bool:
+    """True inside the PR money-write window (default 8PM-6AM PR, wraps midnight).
+    Bounds overridable via WININ_WRITE_WINDOW_START / _END (hours, 0-23)."""
+    from zoneinfo import ZoneInfo
+    start = int(os.environ.get("WININ_WRITE_WINDOW_START", "20"))
+    end = int(os.environ.get("WININ_WRITE_WINDOW_END", "6"))
+    h = (now_pr or datetime.now(ZoneInfo("America/Puerto_Rico"))).hour
+    return (h >= start or h < end) if start > end else (start <= h < end)
+
+
+def _armed(state: Optional[dict] = None) -> bool:
+    """The master money kill-switch. Test seam: state['execute_enabled'] overrides."""
     if state is not None and state.get("execute_enabled") is not None:
         return bool(state["execute_enabled"])
     return os.environ.get("WININ_EXECUTE_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _should_write(state: Optional[dict] = None) -> bool:
+    """Write ONLY when ARMED (kill-switch) AND inside the PR write window. TIME is a
+    hard money gate: outside 8PM-6AM PR the pipeline SYNCS, it never posts — so the
+    process is safe to run continuously and self-selects sync vs write by the clock.
+    Test seam: state['write_mode'] forces the decision deterministically."""
+    if state is not None and state.get("write_mode") is not None:
+        return bool(state["write_mode"])
+    return _armed(state) and _in_write_window()
 
 
 class PipelineState(TypedDict, total=False):
@@ -48,7 +68,8 @@ class PipelineState(TypedDict, total=False):
     expected_name: Optional[str]
     note:          Optional[str]
     idempotency_key: Optional[str]
-    execute_enabled: Optional[bool]
+    execute_enabled: Optional[bool]   # master arm (test/override)
+    write_mode:      Optional[bool]   # forced decision (test/override); else armed AND in-window
     # injected effects (fakes in tests)
     reader:        Any
     store:         Any
@@ -95,9 +116,9 @@ def route_after_select(state: PipelineState) -> str:
         return "mark_reconciled"               # already posted -> sync only
     if not state.get("customer_found"):
         return "hold_for_review"               # no IWCS account -> never post
-    if not _execute_enabled(state):
-        return "mark_outstanding"              # SYNC-ONLY / P2: would-write, no money
-    return "post_deposit"                       # live-confirmed not-there -> WRITE
+    if not _should_write(state):
+        return "mark_outstanding"              # not armed OR outside PR window -> SYNC only
+    return "post_deposit"                       # armed + in-window + not-there -> WRITE
 
 
 def post_deposit(state: PipelineState) -> PipelineState:
