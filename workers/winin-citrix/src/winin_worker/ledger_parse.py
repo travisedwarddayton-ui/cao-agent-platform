@@ -346,8 +346,21 @@ def assign_row_columns(tokens: list[dict], header_x: Optional[dict] = None) -> d
     # bounds its data column drift-invariantly. Without a header anchor we fall
     # back to lumping everything into description (prior behavior) so we never
     # regress the money/txid/date anchoring.
+    # Boundary between Description and Created-by-user = MIDPOINT of their header
+    # x's. The header LABEL left-edge sits ~30-100px RIGHT of the data column's
+    # left-edge (measured on the real page: 'Created' header at 951, data username
+    # at 921), so a small margin off x_cbu misses the data. The midpoint of the two
+    # headers is drift-invariant and lands cleanly in the gap. Falls back to a
+    # margin off x_cbu when the Description header wasn't read.
+    x_desc = (header_x or {}).get("description")
     x_cbu = (header_x or {}).get("created_by_user")
     x_ccy = (header_x or {}).get("ccy")
+    if x_desc is not None and x_cbu is not None:
+        cbu_boundary = (x_desc + x_cbu) // 2
+    elif x_cbu is not None:
+        cbu_boundary = x_cbu - _CBU_ANCHOR_MARGIN
+    else:
+        cbu_boundary = None
     tx_words, desc_words, cbu_words, ext_val = [], [], [], None
     for t in mid:
         txt = t["text"]
@@ -359,9 +372,9 @@ def assign_row_columns(tokens: list[dict], header_x: Optional[dict] = None) -> d
             ext_val = txt                      # short number/ratio just after reference
         elif low in _TXTYPE_WORDS:
             tx_words.append(txt)
-        elif x_cbu is not None and t["x"] >= x_cbu - _CBU_ANCHOR_MARGIN \
+        elif cbu_boundary is not None and t["x"] >= cbu_boundary \
                 and (x_ccy is None or t["x"] < x_ccy):
-            cbu_words.append(txt)              # under the 'Created by user' header
+            cbu_words.append(txt)              # right of the desc|created midpoint
         else:
             desc_words.append(txt)
     out["tx_type"] = " ".join(tx_words) or None
