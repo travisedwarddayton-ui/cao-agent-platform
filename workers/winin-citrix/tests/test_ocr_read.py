@@ -162,6 +162,26 @@ def test_read_form_state_amount_value_none_when_field_blank():
     assert out["amount_value"] is None
 
 
+def test_read_form_state_reads_live_trading_balance():
+    """Pre-click grounding reads IWCS's live 'Trading balance' from the on-form
+    panel — and must pick it out of the adjacent Current/Withdrawal rows, whose
+    values can differ."""
+    toks = _adjust_balance_form_tokens() + [
+        _t("Current", 700, 322),   _t("balance:", 772, 322), _t("9.99", 862, 322), _t("USD", 905, 322),
+        _t("Trading", 700, 340),   _t("balance:", 772, 340), _t("8.28", 862, 340), _t("USD", 905, 340),
+        _t("Withdrawal", 690, 358), _t("balance:", 772, 358), _t("8.28", 862, 358), _t("USD", 905, 358),
+    ]
+    out = read_form_state_from_tokens(toks)
+    assert out["trading_balance"] == 8.28
+
+
+def test_read_form_state_trading_balance_none_when_absent():
+    """No balance panel on screen → trading_balance is None → ground_on_live_state
+    fails closed rather than clicking Save ungrounded."""
+    out = read_form_state_from_tokens(_adjust_balance_form_tokens())
+    assert out["trading_balance"] is None
+
+
 def test_read_form_state_rejects_lookalike_transactions_search():
     # Same dropdown labels, but title is 'Transactions search', button 'Search',
     # no Amount field → must NOT be marked form_visible.

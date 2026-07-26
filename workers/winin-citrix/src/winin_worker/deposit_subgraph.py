@@ -126,6 +126,9 @@ class DepositState(TypedDict, total=False):
     _tx_type_verified:  Optional[str]
     _tx_class_value:    Optional[str]
     _tx_type_value:     Optional[str]
+    _amount_readback:   Optional[float]   # pre-click typed-amount read-back (type_amount → gate)
+    _live_ground_ok:    Optional[bool]    # live IWCS balance grounded the save decision (ground node → gate)
+    _live_balance:      Optional[float]   # the live on-form Trading balance the decision was grounded in
 
     # ── Terminal markers. ──
     submit_dispatched: Optional[bool] # set BEFORE the irreversible click — crash evidence
@@ -322,6 +325,10 @@ _FORM_VISIBLE_SCHEMA = {
         "amount_value": {
             "type": ["number", "null"],
             "description": "The numeric value currently shown in the 'Amount to be credited' input (read back to verify the typed amount before posting). Null if unreadable.",
+        },
+        "trading_balance": {
+            "type": ["number", "null"],
+            "description": "IWCS's live 'Trading balance' from the balance panel on the Adjust-balance form (e.g. 8.28). This is the customer's realtime server-side balance on this very screen — read to ground the pre-click save decision. Null if unreadable.",
         },
     },
     "required": [
@@ -715,6 +722,110 @@ def _duplicate_hit(state: DepositState, store) -> Optional[tuple]:
     return None
 
 
+def _live_ground_enabled() -> bool:
+    """Kill-switch for the pre-click live-balance grounding (default ON). Set
+    WININ_LIVE_GROUND=off only to fall back to mirror-only gating during a
+    live-window rollback."""
+    return os.environ.get("WININ_LIVE_GROUND", "on").strip().lower() != "off"
+
+
+def ground_on_live_state(state: DepositState) -> DepositState:
+    """THINK-ACT-OBSERVE, grounded in IWCS's OWN realtime state, IMMEDIATELY
+    before the irreversible Adjust-account click.
+
+    The mirror is not a sound basis for the save decision — it lags live IWCS by
+    up to the cron cadence. But IWCS renders the customer's Trading balance on the
+    Adjust-balance form itself, so we read the AUTHORITATIVE live balance on the
+    very screen we are about to commit on — no navigating away (which would
+    destroy the half-filled form).
+
+      THINK   : I read Trading balance B0 at entry and plan to credit `amount`.
+                If nothing touched this account since, the live on-form balance
+                must STILL equal B0, and my post will make it B0 + amount.
+      ACT/OBS : re-read the live Trading balance from the on-form panel now.
+      DECIDE  : quiescent (live == B0)     -> clear to click Save.
+                credited  (live  > B0)     -> a deposit already landed (if
+                                              live == B0+amount, it is THIS one)
+                                              -> refuse, needs human review.
+                decreased (live  < B0)     -> bets/withdrawals, not a duplicate;
+                                              re-baseline balance_before to the
+                                              live value so strict_zero_check
+                                              verifies our +amount cleanly, then
+                                              proceed.
+
+    Fail CLOSED if the live balance can't be read — an ungrounded save is not a
+    save. Skipped on observe_only dry runs (which never click) and when the
+    WININ_LIVE_GROUND kill-switch is off (mirror-only fallback)."""
+    if state.get("error"):
+        return state
+    if state.get("observe_only"):
+        return state                      # dry run never clicks — no grounding needed
+    if not _live_ground_enabled():
+        return state                      # kill-switch: mirror-only fallback
+
+    b0 = state.get("balance_before")
+    amt = state.get("amount")
+    if b0 is None or amt is None:
+        state["error"] = ("ground_on_live_state: no entry balance/amount to ground "
+                          "the save against — refusing (fail closed)")
+        return state
+
+    try:
+        out = _read(
+            state["page"], "form",
+            goal=("On the IWCS Adjust-balance form, read the customer's live "
+                  "'Trading balance' from the balance panel to the right of the "
+                  "fields. Return it as a number. Call done() once read."),
+            schema=_FORM_VISIBLE_SCHEMA, max_steps=10,
+        )
+    except DepositReadError as err:
+        state["error"] = (f"ground_on_live_state: could not read IWCS live trading "
+                          f"balance ({err}) — refusing to click Save ungrounded")
+        return state
+
+    live = out.get("trading_balance")
+    if live is None:
+        state["error"] = ("ground_on_live_state: IWCS live trading balance unreadable "
+                          "— refusing to click Save ungrounded (fail closed)")
+        return state
+
+    tol = float(os.environ.get("WININ_LIVE_GROUND_TOL", "0.005"))
+    live = float(live); b0 = float(b0); amt = float(amt)
+    delta = live - b0
+
+    if delta > tol:
+        # The account was CREDITED since entry — the duplicate-risk direction.
+        if abs(live - (b0 + amt)) <= tol:
+            reason = (f"live Trading balance {live:.2f} == entry balance {b0:.2f} + "
+                      f"amount {amt:.2f}: a credit of ${amt:.2f} ALREADY posted "
+                      f"(duplicate)")
+        else:
+            reason = (f"live Trading balance moved {b0:.2f} -> {live:.2f} (a credit "
+                      f"landed) since entry")
+        state["error"] = (f"ground_on_live_state (money gate): {reason} — IWCS "
+                          f"realtime state contradicts the plan, refusing to click "
+                          f"Save. Needs human review.")
+        state["needs_review"] = True
+        log.error("DEPOSIT ABORTED pre-click on live state: %s", state["error"])
+        return state
+
+    if b0 - live > tol:
+        # Decreased (bets/withdrawals) — not a duplicate. Re-baseline so the
+        # post-commit strict-zero check verifies OUR +amount against the true
+        # pre-click balance rather than a stale entry read.
+        log.info("ground_on_live_state: account decreased %.2f -> %.2f since entry "
+                 "(bets/withdrawals); re-baselining balance_before for strict-zero",
+                 b0, live)
+        state["balance_before"] = live
+
+    state["_live_balance"] = live
+    state["_live_ground_ok"] = True
+    log.info("ground_on_live_state: IWCS live Trading balance %.2f grounds the save "
+             "(entry %.2f, amount %.2f) — clear to proceed to the pre-commit gate.",
+             live, b0, amt)
+    return state
+
+
 def assert_ready_to_post(state: DepositState) -> DepositState:
     """PRE-COMMIT MONEY GATE — a living graph node, sits IMMEDIATELY before the
     one irreversible click. The single consolidated checkpoint that re-asserts
@@ -722,11 +833,13 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
     state['error'] so click_adjust_account skips — fail closed, NO retry, never
     ``assert``.
 
-    Division of labour: this gate BOUNDS THE INTENT (right button calibrated,
-    class+type verified this run, amount positive & under the hard cap, keyed,
-    balance captured, AND still not a duplicate — re-checked here against the
-    mirror, co-located with the click); strict_zero_check VERIFIES THE EFFECT
-    afterwards (delta == amount). Together they bracket the click."""
+    Division of labour: ground_on_live_state OBSERVES IWCS realtime state (the
+    live on-form Trading balance) just before this gate; this gate BOUNDS THE
+    INTENT (right button calibrated, class+type verified this run, amount positive
+    & under the hard cap, keyed, balance captured, live-grounded, AND still not a
+    duplicate — re-checked here against the mirror, co-located with the click);
+    strict_zero_check VERIFIES THE EFFECT afterwards (delta == amount). Together
+    they bracket the click."""
     if state.get("error"):
         return state
 
@@ -753,6 +866,11 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
             abs(float(state.get("_amount_readback")) - float(amt)) >= 0.005:   # type: ignore[typeddict-item]
         fail = (f"typed amount not verified == {float(amt):.2f} "
                 f"(read back {float(state.get('_amount_readback')):.2f})")     # type: ignore[typeddict-item]
+    elif not state.get("observe_only") and _live_ground_enabled() and \
+            state.get("_live_ground_ok") is not True:                          # type: ignore[typeddict-item]
+        fail = ("save decision not grounded in IWCS live balance "
+                "(_live_ground_ok != True) — the click must be driven by realtime "
+                "state, not the mirror")
     elif state.get("balance_before") is None:
         fail = "balance_before not read — strict-zero could not verify the effect post-commit"
 
@@ -1623,6 +1741,7 @@ def build_deposit_graph():
     builder.add_node("type_amount",               type_amount)
     builder.add_node("type_reason",           type_reason)
     builder.add_node("type_external_ref",     type_external_ref)
+    builder.add_node("ground_on_live_state",  ground_on_live_state)   # live-state think-act-observe
     builder.add_node("assert_ready_to_post",  assert_ready_to_post)   # pre-commit money gate
     builder.add_node("click_adjust_account",  click_adjust_account)
     builder.add_node("read_confirmation",     read_confirmation)
@@ -1647,7 +1766,8 @@ def build_deposit_graph():
     builder.add_edge("select_transaction_type",   "type_amount")
     builder.add_edge("type_amount",           "type_reason")
     builder.add_edge("type_reason",           "type_external_ref")
-    builder.add_edge("type_external_ref",     "assert_ready_to_post")
+    builder.add_edge("type_external_ref",     "ground_on_live_state")
+    builder.add_edge("ground_on_live_state",  "assert_ready_to_post")
 
     # OBSERVE MODE gate: after the pre-commit money gate passes, an observe-only
     # run routes to END, so the irreversible Save click (click_adjust_account)

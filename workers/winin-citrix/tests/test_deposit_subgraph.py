@@ -143,6 +143,12 @@ def vision_reads():
             return {"balance": canned["balance_before"], "customer_name": "Suso Santana"}
         if kind == "form":
             av = typed["amount"] if typed["amount"] is not None else canned["amount_value"]
+            # Live on-form Trading balance: default to balance_before (quiescent →
+            # the pre-click live grounding passes). A test can override with
+            # vision_reads.update({"trading_balance": X}) to drive a moved account.
+            tb = canned.get("trading_balance")
+            if tb is None:
+                tb = canned["balance_before"]
             return {
                 "form_visible":            canned["form_visible"],
                 "page_title":              canned["page_title"],
@@ -151,6 +157,7 @@ def vision_reads():
                 "transaction_type_value":  canned["tx_type"],
                 "amount_field_empty":      canned["amount_empty"],
                 "amount_value":            av,
+                "trading_balance":         tb,
             }
         if kind == "confirmation":
             return {
@@ -677,7 +684,7 @@ def _ready_state(**over):
         note="ATH Movil 7/22/2026 9:25 AM Devo", balance_before=0.0,
         _tx_class_verified=deposit_subgraph.TRANSACTION_CLASS,
         _tx_type_verified=deposit_subgraph.TRANSACTION_TYPE,
-        _amount_readback=5.00,
+        _amount_readback=5.00, _live_ground_ok=True,
     )
     st.update(over)
     return st
@@ -727,6 +734,90 @@ def test_assert_ready_to_post_skips_dup_recheck_on_dry_run():
     out = deposit_subgraph.assert_ready_to_post(
         _ready_state(observe_only=True, _dup_store=_BoomStore()))
     assert not out.get("error")
+
+
+# ─── pre-click LIVE-STATE grounding (think-act-observe on IWCS realtime balance) ─
+
+def _ground_input(**over):
+    st = _base_state(amount=5.00, balance_before=0.00)
+    st.update(over)
+    return st
+
+
+def _patch_form_read(trading_balance):
+    return patch.object(deposit_subgraph, "_read",
+                        return_value={"trading_balance": trading_balance})
+
+
+def test_ground_on_live_state_clears_when_quiescent():
+    with _patch_form_read(0.00):                       # live == entry balance
+        out = deposit_subgraph.ground_on_live_state(_ground_input())
+    assert not out.get("error")
+    assert out.get("_live_ground_ok") is True
+    assert out.get("_live_balance") == 0.00
+
+
+def test_ground_on_live_state_refuses_exact_duplicate():
+    # live == entry + amount → the deposit already landed (duplicate)
+    with _patch_form_read(5.00):
+        out = deposit_subgraph.ground_on_live_state(_ground_input())
+    assert out.get("error") and "duplicate" in out["error"].lower()
+    assert out.get("needs_review") is True
+    assert out.get("_live_ground_ok") is not True
+
+
+def test_ground_on_live_state_refuses_unexplained_credit():
+    # live > entry but not exactly +amount → a credit landed → hold
+    with _patch_form_read(9.00):
+        out = deposit_subgraph.ground_on_live_state(_ground_input())
+    assert out.get("error") and "credit landed" in out["error"].lower()
+    assert out.get("needs_review") is True
+
+
+def test_ground_on_live_state_rebaselines_on_decrease():
+    # live < entry (bets/withdrawals) → not a duplicate; re-baseline + proceed
+    st = _ground_input(balance_before=20.00)
+    with _patch_form_read(12.00):
+        out = deposit_subgraph.ground_on_live_state(st)
+    assert not out.get("error")
+    assert out.get("_live_ground_ok") is True
+    assert out.get("balance_before") == 12.00         # re-baselined for strict-zero
+
+
+def test_ground_on_live_state_fails_closed_when_unreadable():
+    with _patch_form_read(None):
+        out = deposit_subgraph.ground_on_live_state(_ground_input())
+    assert out.get("error") and "unreadable" in out["error"].lower()
+    assert out.get("_live_ground_ok") is not True
+
+
+def test_ground_on_live_state_skips_on_dry_run():
+    def _boom(*a, **k): raise AssertionError("must not read on a dry run")
+    with patch.object(deposit_subgraph, "_read", side_effect=_boom):
+        out = deposit_subgraph.ground_on_live_state(_ground_input(observe_only=True))
+    assert not out.get("error")
+    assert out.get("_live_ground_ok") is not True      # skipped, not confirmed
+
+
+def test_ground_on_live_state_skips_when_killswitch_off(monkeypatch):
+    monkeypatch.setenv("WININ_LIVE_GROUND", "off")
+    def _boom(*a, **k): raise AssertionError("must not read when grounding is off")
+    with patch.object(deposit_subgraph, "_read", side_effect=_boom):
+        out = deposit_subgraph.ground_on_live_state(_ground_input())
+    assert not out.get("error") and out.get("_live_ground_ok") is not True
+
+
+def test_assert_ready_to_post_refuses_when_live_ground_missing():
+    # A fully valid state, but the live grounding never confirmed → gate refuses.
+    out = deposit_subgraph.assert_ready_to_post(
+        _ready_state(_live_ground_ok=None, _dup_store=_FakeDupStore()))
+    assert out.get("error") and "grounded in iwcs live balance" in out["error"].lower()
+
+
+def test_ground_node_sits_between_ext_ref_and_the_gate():
+    g = DEPOSIT_GRAPH.get_graph()
+    assert {e.source for e in g.edges if e.target == "assert_ready_to_post"} == {"ground_on_live_state"}
+    assert {e.source for e in g.edges if e.target == "ground_on_live_state"} == {"type_external_ref"}
 
 
 def test_pre_post_sync_off_by_default_passes_through(monkeypatch):

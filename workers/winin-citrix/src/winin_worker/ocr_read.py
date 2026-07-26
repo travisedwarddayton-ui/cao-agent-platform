@@ -465,6 +465,31 @@ def _amount_value_near_label(tokens: Sequence[Token]) -> Optional[float]:
     return cands[0][1]
 
 
+def _trading_balance_near_label(tokens: Sequence[Token]) -> Optional[float]:
+    """The customer's live TRADING balance from the on-form balance panel of the
+    IWCS Adjust-balance screen ('Trading balance: N USD'). Anchored on the exact
+    two-word label so it never picks the adjacent Current / Withdrawal / Promo /
+    Unused / Locked rows, whose values can differ. None if not readably present.
+
+    This is IWCS's OWN realtime, server-rendered balance on the very screen where
+    the Adjust-account click commits — the live signal the pre-click save decision
+    is grounded in (never the cron mirror). Distinct from parse_balance, which
+    anchors on the single-word 'Balance' of the customer-details banner and would
+    match the first balance row ('Current balance') on this multi-row panel."""
+    lab = _find_label(tokens, "Trading balance")
+    if lab is None:
+        return None
+    # The panel rows (Current / Trading / Withdrawal ...) are only ~18px apart, so
+    # a plain row-band would also catch a neighbour's money. Pick the money token
+    # on the row NEAREST the label (then leftmost) — the label's own row wins.
+    cands = [(abs(t.cy - lab.cy), t.cx, parse_money(t.text)) for t in tokens
+             if abs(t.cy - lab.cy) <= 18 and t.cx > lab.cx and parse_money(t.text) is not None]
+    if not cands:
+        return None
+    cands.sort(key=lambda c: (c[0], c[1]))   # nearest row first, then leftmost
+    return cands[0][2]
+
+
 def read_form_state_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
     """Build the _FORM_VISIBLE_SCHEMA dict from tokens. Mirrors the vision
     node's output so deposit_subgraph.verify_form_visible is backend-agnostic."""
@@ -504,6 +529,9 @@ def read_form_state_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
         "amount_field_empty": has_amount_label,
         # The TYPED amount value, read back for the pre-click verify loop.
         "amount_value": _amount_value_near_label(tokens),
+        # IWCS's live server-rendered Trading balance on this very screen — the
+        # realtime signal the pre-click save decision is grounded in.
+        "trading_balance": _trading_balance_near_label(tokens),
     }
 
 
