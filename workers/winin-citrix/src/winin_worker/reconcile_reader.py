@@ -50,19 +50,26 @@ class IwcsDepositReader:
             from .ledger_scrape_subgraph import build_ledger_scrape_graph
             self._scrape = build_ledger_scrape_graph()
 
-    def read_deposits(self, phone: str, expected_name: Optional[str] = None) -> list[dict]:
+    def read_customer(self, phone: str, expected_name: Optional[str] = None) -> dict:
+        """{found, candidates}. `found` = the targeted search resolved this customer
+        in IWCS. The write pipeline needs this: a customer we could NOT resolve has
+        no account to credit, so it must HOLD rather than post. Read-only re money."""
         self._lazy_graphs()
         # 1. targeted search — land on THIS customer (fail-closed name gate inside).
         s = self._search.invoke({"phone": phone, "expected_name": expected_name, "page": self._page})
         if not s.get("found"):
             # customer not resolvable / not enrolled -> no IWCS state for them yet.
-            return []
+            return {"found": False, "candidates": []}
         # 2. scrape their Balance history -> upserts into iwcs_ledger (is_reconciled
         #    defaults 'false'; a re-scrape preserves in_progress/finished).
         self._scrape.invoke({"phone": phone, "account": phone, "page": self._page,
                              "date_from": self._date_from, "max_pages": self._max_pages})
         # 3. return the customer's still-outstanding DEPOSIT rows as candidates.
-        return self._read_candidates(phone)
+        return {"found": True, "candidates": self._read_candidates(phone)}
+
+    def read_deposits(self, phone: str, expected_name: Optional[str] = None) -> list[dict]:
+        """Back-compat: just the candidates (the reconcile subgraph's contract)."""
+        return self.read_customer(phone, expected_name)["candidates"]
 
     def _read_candidates(self, phone: str) -> list[dict]:
         if self._candidate_source is not None:
