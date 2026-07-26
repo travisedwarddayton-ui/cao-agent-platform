@@ -25,6 +25,8 @@ import type { Collection } from 'mongodb';
 import { randomUUID } from 'crypto';
 
 import { getDb } from '../db/mongo.js';
+import { useLance } from '../db/lance.js';
+import * as L from './uber-audit-store.lance.js';
 import type {
   UberReconEventDoc,
   UberReconInput,
@@ -46,6 +48,7 @@ export async function uberReconCol(): Promise<Collection<UberReconEventDoc>> {
 }
 
 export async function ensureUberReconIndexes(): Promise<void> {
+  if (useLance()) { await L.ensureTable(); return; }
   const col = await uberReconCol();
   await col.createIndex({ locationCode: 1, payPeriodStart: 1, startedAt: 1 });
   await col.createIndex({ triggeredBy:  1, startedAt: -1 });
@@ -79,15 +82,10 @@ export interface RecordUberReconAttemptInput {
 export async function recordUberReconAttempt(
   input: RecordUberReconAttemptInput,
 ): Promise<string> {
-  const col = await uberReconCol();
-  const priorCount = await col.countDocuments({
-    locationCode:   input.locationCode,
-    payPeriodStart: input.payPeriodStart,
-  });
   const denorm = denormaliseFromPlanAndPayout(input.plan, input.uberPayout);
   const doc: UberReconEventDoc = {
     _id:                input.runId || randomUUID(),
-    attemptNumber:      priorCount + 1,
+    attemptNumber:      0,   // set atomically by the backend from the prior count
     locationCode:       input.locationCode,
     payPeriodStart:     input.payPeriodStart,
     payPeriodEnd:       input.payPeriodEnd,
@@ -108,6 +106,19 @@ export async function recordUberReconAttempt(
     reason:             null,
     ...denorm,
   };
+  return appendEvent(doc);
+}
+
+/** Backend-dispatched: set attemptNumber = 1 + prior count for the
+ *  (locationCode, payPeriodStart) and insert the pending row atomically. */
+async function appendEvent(doc: UberReconEventDoc): Promise<string> {
+  if (useLance()) return L.appendEvent(doc);
+  const col = await uberReconCol();
+  const priorCount = await col.countDocuments({
+    locationCode:   doc.locationCode,
+    payPeriodStart: doc.payPeriodStart,
+  });
+  doc.attemptNumber = priorCount + 1;
   await col.insertOne(doc);
   return doc._id;
 }
@@ -152,7 +163,6 @@ export async function completeUberReconAttempt(
   eventId: string,
   patch:   CompleteUberReconAttemptInput,
 ): Promise<void> {
-  const col = await uberReconCol();
   const $set: Partial<UberReconEventDoc> = {
     status:      patch.status,
     outcome:     patch.outcome,
@@ -171,6 +181,8 @@ export async function completeUberReconAttempt(
     $set.residualAmount    = denorm.residualAmount;
     $set.residualAccountId = denorm.residualAccountId;
   }
+  if (useLance()) return L.patchEvent(eventId, $set);
+  const col = await uberReconCol();
   await col.updateOne({ _id: eventId }, { $set });
 }
 
@@ -183,6 +195,7 @@ export async function getRecentLocationResiduals(
   locationCode: string,
   limit:        number,
 ): Promise<number[]> {
+  if (useLance()) return L.getRecentLocationResiduals(locationCode, limit);
   const col = await uberReconCol();
   const docs = await col.find(
     { locationCode, residualAmount: { $ne: null }, status: { $in: ['approved', 'refused'] } },
@@ -193,10 +206,39 @@ export async function getRecentLocationResiduals(
 
 // ─── Read helpers ───────────────────────────────────────────────────────────
 
+export interface UberReconSearchFilter {
+  location?:       string;   // substring, case-insensitive
+  status?:         string;
+  payPeriodStart?: string;
+  dateFrom?:       string;   // ISO — matched against startedAt
+  dateTo?:         string;
+  limit?:          number;
+}
+
+/** Backend-aware search over the Uber recon audit log. Replaces the raw
+ *  collection query in the search_uber_reconciliations agent tool. */
+export async function searchUberRecon(f: UberReconSearchFilter): Promise<UberReconEventDoc[]> {
+  if (useLance()) return L.searchUberRecon(f);
+  const col = await uberReconCol();
+  const filter: Record<string, unknown> = {};
+  if (f.location) filter.locationCode = { $regex: f.location.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+  if (f.status)         filter.status         = f.status;
+  if (f.payPeriodStart) filter.payPeriodStart = f.payPeriodStart;
+  if (f.dateFrom || f.dateTo) {
+    const startedAt: Record<string, Date> = {};
+    if (f.dateFrom) startedAt.$gte = new Date(f.dateFrom);
+    if (f.dateTo)   startedAt.$lte = new Date(f.dateTo);
+    filter.startedAt = startedAt;
+  }
+  const limit = Math.min(Math.max(f.limit ?? 50, 1), 500);
+  return col.find(filter, { sort: { startedAt: -1 }, limit }).toArray();
+}
+
 export async function getUberReconHistory(
   locationCode:   string,
   payPeriodStart: string,
 ): Promise<UberReconEventDoc[]> {
+  if (useLance()) return L.getUberReconHistory(locationCode, payPeriodStart);
   const col = await uberReconCol();
   return col
     .find({ locationCode, payPeriodStart })
@@ -205,6 +247,7 @@ export async function getUberReconHistory(
 }
 
 export async function listRecentUberRecon(limit = 50): Promise<UberReconEventDoc[]> {
+  if (useLance()) return L.listRecentUberRecon(limit);
   const col = await uberReconCol();
   return col.find({}).sort({ startedAt: -1 }).limit(limit).toArray();
 }
@@ -215,6 +258,7 @@ export async function listRecentUberRecon(limit = 50): Promise<UberReconEventDoc
 export async function uberDiffDistributionByLocation(
   sinceIso: string,
 ): Promise<Array<{ locationCode: string; n: number; mean: number; max: number }>> {
+  if (useLance()) return L.uberDiffDistributionByLocation(sinceIso);
   const col = await uberReconCol();
   return col.aggregate<{ locationCode: string; n: number; mean: number; max: number }>([
     { $match: { status: 'approved', startedAt: { $gte: new Date(sinceIso) }, 'plan.diffAmount': { $exists: true } } },

@@ -15,6 +15,8 @@
 import type { Collection } from 'mongodb';
 import { getDb } from '../db/mongo.js';
 import { eachBakeryLocation, locationSlug } from './labor_store.js';
+import { useLance } from '../db/lance.js';
+import * as L from './r365_store.lance.js';
 
 // Mirrors the row shape produced by R365DailySalesResult['rows']. We keep
 // this in sync with what the scraper emits — any new R365 column added to
@@ -59,6 +61,7 @@ export async function r365Col(location: string): Promise<Collection<R365DayDoc>>
 }
 
 export async function ensureR365Indexes(): Promise<void> {
+  if (useLance()) { await L.ensureTable(); return; }
   const db = await getDb();
   for (const b of eachBakeryLocation()) {
     const c = db.collection<R365DayDoc>(r365CollectionName(b.name));
@@ -90,6 +93,8 @@ export async function upsertR365Rows(rows: any[]): Promise<{
     if (!prev || (r.netSales ?? 0) > (prev.netSales ?? 0)) best.set(key, r);
   }
   const deduped = [...best.values()];
+
+  if (useLance()) return L.upsertRows(deduped);
 
   // Group by location → bulkWrite per collection.
   const byLocation: Record<string, any[]> = {};
@@ -132,6 +137,7 @@ export async function upsertR365Rows(rows: any[]): Promise<{
  *  to one round-trip-time of latency since all 17 connections in the driver
  *  pool can fire in parallel. */
 export async function getR365InRange(startDate: string, endDate: string): Promise<R365DayDoc[]> {
+  if (useLance()) return L.getInRange(startDate, endDate);
   const db = await getDb();
   const filter = { date: { $gte: startDate, $lte: endDate } };
   const perLocation = await Promise.all(
@@ -154,8 +160,29 @@ export async function getR365ForLocation(
   startDate: string,
   endDate: string,
 ): Promise<R365DayDoc[]> {
+  if (useLance()) return L.getForLocation(location, startDate, endDate);
   const col = await r365Col(location);
   return col.find({ date: { $gte: startDate, $lte: endDate } }).sort({ date: -1 }).toArray();
+}
+
+/** Read-modify-write patch of one (location, date) R365 row. Used by the DSS
+ *  commit graph's best-effort "mirror Approved" write. No-op if absent. */
+export async function patchR365Row(location: string, date: string, patch: Record<string, any>): Promise<void> {
+  if (useLance()) return L.patchRow(location, date, patch);
+  const col = await r365Col(location);
+  await col.updateOne({ _id: `${location}__${date}` }, { $set: { ...patch, updatedAt: new Date() } });
+}
+
+/** Rows whose status is not "Approved", across all locations. Replaces the
+ *  freshness fan-in over per-bakery collections. */
+export async function listR365NotApproved(): Promise<R365DayDoc[]> {
+  if (useLance()) return L.listNotApproved();
+  const db = await getDb();
+  const perLocation = await Promise.all(
+    eachBakeryLocation().map(b =>
+      db.collection<R365DayDoc>(r365CollectionName(b.name)).find({ status: { $ne: 'Approved' } }).toArray()),
+  );
+  return perLocation.flat();
 }
 
 // ─── One-shot migration from legacy global `r365_rows` ──────────────────────
@@ -165,6 +192,11 @@ export async function getR365ForLocation(
  *  empty (any non-zero per-bakery total → assume already migrated, skip).
  *  Safe to call on every boot. */
 export async function migrateFromGlobalR365(): Promise<{ migrated: number; skipped: boolean; reason?: string }> {
+  if (useLance()) {
+    // Legacy Mongo→per-bakery migration is a no-op in Lance mode; the one-shot
+    // Mongo→Lance backfill is scripts/migrate-recon-to-lance.ts.
+    return { migrated: 0, skipped: true, reason: 'lance backend — use scripts/migrate-recon-to-lance.ts' };
+  }
   const db = await getDb();
 
   // Skip when already migrated — sample by checking the largest known store.

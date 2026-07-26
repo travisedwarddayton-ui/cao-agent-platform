@@ -16,6 +16,8 @@ import type { Collection } from 'mongodb';
 
 import { getDb } from '../db/mongo.js';
 import type { StoreTriple } from './uber-commit-types.js';
+import { useLance } from '../db/lance.js';
+import * as L from './uber-store-mapping.lance.js';
 
 const COLLECTION = 'cao_store_mapping';
 
@@ -25,7 +27,7 @@ const COLLECTION = 'cao_store_mapping';
  *  to refresh. Lowered via env when a store rotates accounts mid-quarter. */
 export const STORE_MAPPING_MAX_AGE_DAYS_DEFAULT = 90;
 
-interface StoreMappingDoc extends StoreTriple {
+export interface StoreMappingDoc extends StoreTriple {
   /** R365 location code, the key the rest of the platform uses. */
   locationCode: string;
 }
@@ -34,11 +36,48 @@ export async function storeMappingCol(): Promise<Collection<StoreMappingDoc>> {
   return (await getDb()).collection<StoreMappingDoc>(COLLECTION);
 }
 
+// ─── Backend-dispatched persistence primitives ───────────────────────────────
+async function loadMapping(locationCode: string): Promise<StoreMappingDoc | null> {
+  if (useLance()) return L.getMapping(locationCode);
+  return (await storeMappingCol()).findOne({ locationCode });
+}
+async function persistMapping(doc: StoreMappingDoc): Promise<void> {
+  if (useLance()) return L.upsertMapping(doc);
+  await (await storeMappingCol()).updateOne(
+    { locationCode: doc.locationCode },
+    { $set: {
+      locationCode:        doc.locationCode,
+      uemStoreId:          doc.uemStoreId,
+      uemStoreName:        doc.uemStoreName,
+      r365Location:        doc.r365Location,
+      r365CheckingAccount: doc.r365CheckingAccount,
+      lastVerifiedAt:      doc.lastVerifiedAt,
+    } },
+    { upsert: true },
+  );
+}
+
 export async function ensureStoreMappingIndexes(): Promise<void> {
+  if (useLance()) { await L.ensureTable(); return; }
   const col = await storeMappingCol();
   await col.createIndex({ locationCode: 1 }, { unique: true });
   await col.createIndex({ uemStoreId:   1 });
   console.log(`[store-mapping] Indexes ensured on ${COLLECTION}`);
+}
+
+/** All mapping rows — replaces external `storeMappingCol().find({})` uses. */
+export async function listStoreMappings(): Promise<StoreMappingDoc[]> {
+  if (useLance()) return L.listMappings();
+  return (await storeMappingCol()).find({}).toArray();
+}
+
+/** Admin purge — delete every mapping row. Returns the count removed. */
+export async function purgeStoreMappings(): Promise<number> {
+  if (useLance()) return L.purgeMappings();
+  const col = await storeMappingCol();
+  const n = await col.countDocuments({});
+  await col.deleteMany({});
+  return n;
 }
 
 /** Returns the triple for a locationCode if present and fresh, else null.
@@ -48,8 +87,7 @@ export async function ensureStoreMappingIndexes(): Promise<void> {
 export async function lookupStoreTriple(
   locationCode: string,
 ): Promise<{ triple: StoreTriple; status: 'fresh' } | { triple: null; status: 'missing' | 'stale' }> {
-  const col = await storeMappingCol();
-  const doc = await col.findOne({ locationCode });
+  const doc = await loadMapping(locationCode);
   if (!doc) return { triple: null, status: 'missing' };
 
   const maxAgeDays = parseFloatEnv('STORE_MAPPING_MAX_AGE_DAYS', STORE_MAPPING_MAX_AGE_DAYS_DEFAULT);
@@ -75,21 +113,14 @@ export interface UpsertTripleInput extends StoreTriple {
 /** Operator-driven upsert (called from the admin route). Bumps
  *  `lastVerifiedAt` to now whether the doc existed or not. */
 export async function upsertStoreTriple(input: UpsertTripleInput): Promise<void> {
-  const col = await storeMappingCol();
-  await col.updateOne(
-    { locationCode: input.locationCode },
-    {
-      $set: {
-        locationCode:        input.locationCode,
-        uemStoreId:          input.uemStoreId,
-        uemStoreName:        input.uemStoreName,
-        r365Location:        input.r365Location,
-        r365CheckingAccount: input.r365CheckingAccount,
-        lastVerifiedAt:      new Date(),
-      },
-    },
-    { upsert: true },
-  );
+  await persistMapping({
+    locationCode:        input.locationCode,
+    uemStoreId:          input.uemStoreId,
+    uemStoreName:        input.uemStoreName,
+    r365Location:        input.r365Location,
+    r365CheckingAccount: input.r365CheckingAccount,
+    lastVerifiedAt:      new Date(),
+  });
 }
 
 function parseFloatEnv(name: string, fallback: number): number {
@@ -102,6 +133,7 @@ function parseFloatEnv(name: string, fallback: number): number {
 /** Number of mapping rows currently in the collection. Used by the auto-seed
  *  guard on the post-login flow. */
 export async function getStoreMappingCount(): Promise<number> {
+  if (useLance()) return L.countMappings();
   const col = await storeMappingCol();
   return col.countDocuments({});
 }
@@ -241,6 +273,7 @@ export interface RepairResult {
 }
 
 export async function repairPlaceholderMappings(): Promise<RepairResult> {
+  if (useLance()) return L.repairPlaceholderMappings();
   const mapCol = await storeMappingCol();
   // Late-import to avoid a circular ledger ↔ mapping dependency at module load.
   const { uberLedgerCol } = await import('./uber-ledger.js');

@@ -1,10 +1,14 @@
-// R365 Playwright storage-state Mongo store.
+// R365 Playwright storage-state store.
 //
 // Parallel to uber-uem-state-store.ts. On Cloud Run the filesystem is
 // ephemeral — uploading a storage-state file via the UI and dropping it
 // on disk would not survive a revision. Instead the upload route persists
-// the JSON into Mongo (one document, _id='current'), and
-// `loadR365StorageState()` reads from here when the env vars aren't set.
+// the JSON (one document, _id='current'), and `loadR365StorageState()`
+// reads from here when the env vars aren't set.
+//
+// Storage backend: LanceDB (CAO/bakery_reconciliation_uber_r365_state) by
+// default, or MongoDB when RECON_STORE=mongo. All validation/business logic
+// lives here; the LanceDB read/write/delete adapter is uber-r365-state-store.lance.ts.
 //
 // Single-document collection because we have exactly one R365 session at
 // a time. If/when we need per-operator sessions we'd switch to
@@ -14,17 +18,19 @@
 //
 // Security note: this stores a session cookie which is functionally
 // equivalent to a logged-in browser. Treat the document the same way
-// you'd treat the raw secret — Mongo access is the security boundary.
+// you'd treat the raw secret — store access is the security boundary.
 
 import type { Collection } from 'mongodb';
 import { getDb } from '../db/mongo.js';
 import type { R365StorageState } from './r365-login.js';
 import { R365StorageStateError } from './r365-login.js';
+import { useLance } from '../db/lance.js';
+import * as L from './uber-r365-state-store.lance.js';
 
 const COLLECTION = 'uber_r365_storage_state';
 const SINGLE_DOC_ID = 'current';
 
-interface R365StorageStateDoc {
+export interface R365StorageStateDoc {
   _id:         string;
   json:        R365StorageState;
   cookieCount: number;
@@ -42,6 +48,30 @@ async function col(): Promise<Collection<R365StorageStateDoc>> {
   return (await getDb()).collection<R365StorageStateDoc>(COLLECTION);
 }
 
+// ─── Backend-dispatched persistence primitives ───────────────────────────────
+async function loadDoc(): Promise<R365StorageStateDoc | null> {
+  if (useLance()) return L.readDoc();
+  return (await col()).findOne({ _id: SINGLE_DOC_ID });
+}
+async function persistDoc(doc: R365StorageStateDoc): Promise<void> {
+  if (useLance()) return L.writeDoc(doc);
+  await (await col()).updateOne(
+    { _id: SINGLE_DOC_ID },
+    { $set: {
+      json:           doc.json,
+      cookieCount:    doc.cookieCount,
+      savedAt:        doc.savedAt,
+      earliestExpiry: doc.earliestExpiry,
+      domains:        doc.domains,
+    } },
+    { upsert: true },
+  );
+}
+async function removeDoc(): Promise<void> {
+  if (useLance()) return L.deleteDoc();
+  await (await col()).deleteOne({ _id: SINGLE_DOC_ID });
+}
+
 export interface R365StorageStateStatus {
   configured:     boolean;
   cookieCount:    number | null;
@@ -56,7 +86,7 @@ export interface R365StorageStateStatus {
   domains:        string[];
 }
 
-/** Look at Mongo + env and report current storage-state availability. The
+/** Look at the store + env and report current storage-state availability. The
  *  result is what the setup screen renders against — "configured" is true
  *  whenever ANY source can satisfy `loadR365StorageState()`. */
 export async function getR365StorageStateStatus(): Promise<R365StorageStateStatus> {
@@ -66,7 +96,7 @@ export async function getR365StorageStateStatus(): Promise<R365StorageStateStatu
   let earliestExpiry: string | null = null;
   let source: 'mongo' | 'env' | 'none' = 'none';
 
-  const doc = await (await col()).findOne({ _id: SINGLE_DOC_ID });
+  const doc = await loadDoc();
   if (doc) {
     source         = 'mongo';
     cookieCount    = doc.cookieCount;
@@ -123,19 +153,14 @@ export async function saveR365StorageState(json: unknown): Promise<R365StorageSt
   const domains = [...new Set(state.cookies.map(c => c.domain))];
 
   const savedAt = new Date().toISOString();
-  await (await col()).updateOne(
-    { _id: SINGLE_DOC_ID },
-    {
-      $set: {
-        json:           state,
-        cookieCount:    state.cookies.length,
-        savedAt,
-        earliestExpiry,
-        domains,
-      },
-    },
-    { upsert: true },
-  );
+  await persistDoc({
+    _id:            SINGLE_DOC_ID,
+    json:           state,
+    cookieCount:    state.cookies.length,
+    savedAt,
+    earliestExpiry,
+    domains,
+  });
 
   return {
     configured:     true,
@@ -148,10 +173,11 @@ export async function saveR365StorageState(json: unknown): Promise<R365StorageSt
   };
 }
 
-/** Internal — used by `loadR365StorageState()` to read from Mongo first.
- *  Returns null if no document exists, so the caller can fall back to env. */
+/** Internal — used by `loadR365StorageState()` to read the persisted state
+ *  first. Returns null if no document exists, so the caller can fall back
+ *  to env. (Name kept for call-site stability across the Mongo→Lance move.) */
 export async function readR365StorageStateFromMongo(): Promise<R365StorageState | null> {
-  const doc = await (await col()).findOne({ _id: SINGLE_DOC_ID });
+  const doc = await loadDoc();
   return doc?.json ?? null;
 }
 
@@ -159,5 +185,5 @@ export async function readR365StorageStateFromMongo(): Promise<R365StorageState 
  *  "disconnect" button. Subsequent reads fall back to env vars (if set)
  *  or fail closed. */
 export async function deleteR365StorageState(): Promise<void> {
-  await (await col()).deleteOne({ _id: SINGLE_DOC_ID });
+  await removeDoc();
 }

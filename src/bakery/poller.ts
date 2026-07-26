@@ -68,6 +68,12 @@ const _r365:          PollerState = { running: false, lastStart: null, lastEnd: 
 let _toastDeltaTimer:    NodeJS.Timeout | null = null;
 let _toastBackfillTimer: NodeJS.Timeout | null = null;
 let _r365Timer:          NodeJS.Timeout | null = null;
+let _previewSweepTimer:  NodeJS.Timeout | null = null;
+
+// Reclaim expired DSS preview bundles. LanceDB has no server-side TTL index
+// (Mongo did), so in Lance mode this loop is what enforces preview expiry;
+// in Mongo mode sweepExpiredPreviews() is a no-op and this just ticks idle.
+const PREVIEW_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 
 export function getBakeryPollerStatus() {
   return {
@@ -264,10 +270,23 @@ export function startBakeryPoller(): void {
   _r365Timer = setInterval(() => {
     runR365SyncOnce().catch(err => console.error(`[bakery-poller] r365 tick: ${err.message}`));
   }, R365_INTERVAL_MS);
+
+  _previewSweepTimer = setInterval(() => {
+    void (async () => {
+      try {
+        const { sweepExpiredPreviews } = await import('../reconciliation/preview_store.js');
+        const n = await sweepExpiredPreviews();
+        if (n > 0) console.log(`[bakery-poller] swept ${n} expired preview bundle(s)`);
+      } catch (err: any) {
+        console.error(`[bakery-poller] preview-sweep tick: ${err?.message ?? err}`);
+      }
+    })();
+  }, PREVIEW_SWEEP_INTERVAL_MS);
 }
 
 export function stopBakeryPoller(): void {
   if (_toastDeltaTimer)    { clearInterval(_toastDeltaTimer);    _toastDeltaTimer    = null; }
   if (_toastBackfillTimer) { clearInterval(_toastBackfillTimer); _toastBackfillTimer = null; }
   if (_r365Timer)          { clearInterval(_r365Timer);          _r365Timer          = null; }
+  if (_previewSweepTimer)  { clearInterval(_previewSweepTimer);  _previewSweepTimer  = null; }
 }

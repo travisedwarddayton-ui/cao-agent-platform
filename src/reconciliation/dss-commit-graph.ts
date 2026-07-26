@@ -84,7 +84,7 @@ import {
   completeApprovalAttempt,
   type DSSApprovalSource,
 } from './audit_store.js';
-import { r365Col } from '../bakery/r365_store.js';
+import { patchR365Row } from '../bakery/r365_store.js';
 
 // ─── Public types ───────────────────────────────────────────────────────────
 
@@ -615,24 +615,15 @@ async function autoUnapprove(s: State): Promise<Partial<State>> {
 async function mirrorApprovedToBakeryR365(s: State): Promise<void> {
   if (!s.postGridState) return;
   try {
-    const col = await r365Col(s.location);
-    const _id = `${s.location}__${s.date}`;
-    const res = await col.updateOne(
-      { _id },
-      {
-        $set: {
-          status:        'Approved',           // dashboard filter reads this
-          totalDeposit:  s.postGridState.totalDeposit ?? 0,
-          overShort:     s.postGridState.overShort    ?? 0,
-          updatedAt:     new Date(),
-        },
-      },
-    );
-    if (res.matchedCount === 0) {
-      console.warn(`[commit-graph] ${s.location} ${s.date}: mirror miss (no doc with _id=${_id} — poller probably hasn't seen this row yet)`);
-    } else {
-      console.log(`[commit-graph] ${s.location} ${s.date}: mirrored Approved/totalDeposit=$${(s.postGridState.totalDeposit ?? 0).toFixed(2)}/overShort=$${(s.postGridState.overShort ?? 0).toFixed(2)} into bakery_${s.location.toLowerCase().replace(/\s+/g, '_')}_r365`);
-    }
+    // Best-effort read-modify-write of the R365 daily row; no-op if the row
+    // isn't present yet (poller hasn't seen it). patchR365Row dispatches to the
+    // configured backend (Lance r365_daily table or per-bakery Mongo).
+    await patchR365Row(s.location, s.date, {
+      status:       'Approved',                 // dashboard filter reads this
+      totalDeposit: s.postGridState.totalDeposit ?? 0,
+      overShort:    s.postGridState.overShort    ?? 0,
+    });
+    console.log(`[commit-graph] ${s.location} ${s.date}: mirrored Approved/totalDeposit=$${(s.postGridState.totalDeposit ?? 0).toFixed(2)}/overShort=$${(s.postGridState.overShort ?? 0).toFixed(2)} into R365 daily snapshot`);
   } catch (err: any) {
     console.warn(`[commit-graph] ${s.location} ${s.date}: bakery-r365 mirror failed (audit is canonical, this is a UX-only write): ${err?.message ?? err}`);
   }

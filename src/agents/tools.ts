@@ -517,7 +517,7 @@ export const UBER_TOOLS: Tool[] = [
   },
   {
     name: 'search_uber_reconciliations',
-    description: 'PRIMARY tool for Uber-payout questions. Reads the uber_reconciliation_events Mongo collection — one row per reconciliation attempt. Returns: locationCode, payPeriodStart, payPeriodEnd, status (pending|approved|refused|escalated), outcome, reasonCode, uberTransactionId, uberPayout.totalPayout, mappedLinesTotal, residualAmount (= /Diff), residualAccountId, attemptNumber, r365Bd.bdNumber, startedAt, completedAt, reason. Use for "what happened to last week\'s Uber run at Quail Roost", "show me all escalations in May", "which locations have not been reconciled yet this week", "why did Hollywood refuse", "/Diff distribution by location". Filter by locationCode, payPeriodStart, status, or date range.',
+    description: 'PRIMARY tool for Uber-payout questions. Reads the Uber reconciliation audit log (uber_reconciliation_events) — one row per reconciliation attempt. Returns: locationCode, payPeriodStart, payPeriodEnd, status (pending|approved|refused|escalated), outcome, reasonCode, uberTransactionId, uberPayout.totalPayout, mappedLinesTotal, residualAmount (= /Diff), residualAccountId, attemptNumber, r365Bd.bdNumber, startedAt, completedAt, reason. Use for "what happened to last week\'s Uber run at Quail Roost", "show me all escalations in May", "which locations have not been reconciled yet this week", "why did Hollywood refuse", "/Diff distribution by location". Filter by locationCode, payPeriodStart, status, or date range.',
     input_schema: {
       type: 'object' as const,
       properties: {
@@ -1143,39 +1143,16 @@ export async function executeTool(
     }
 
     case 'search_uber_reconciliations': {
-      const { uberReconCol } = await import('../reconciliation/uber-audit-store.js');
-      const col = await uberReconCol();
-      const filter: Record<string, unknown> = {};
-      if (typeof input.location === 'string' && input.location) {
-        // Substring match — operator natural language might say "Quail Roost"
-        // while the canonical locationCode is "21 - Quail Roost".
-        filter.locationCode = { $regex: input.location.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
-      }
-      if (typeof input.status === 'string' && input.status) {
-        filter.status = input.status;
-      }
-      if (typeof input.payPeriodStart === 'string' && input.payPeriodStart) {
-        filter.payPeriodStart = input.payPeriodStart;
-      }
-      if (typeof input.dateFrom === 'string' || typeof input.dateTo === 'string') {
-        const startedAt: Record<string, Date> = {};
-        if (typeof input.dateFrom === 'string') startedAt.$gte = new Date(input.dateFrom);
-        if (typeof input.dateTo   === 'string') startedAt.$lte = new Date(input.dateTo);
-        filter.startedAt = startedAt;
-      }
-      const limit = Math.min(Math.max(Number(input.limit) || 50, 1), 500);
-      const docs = await col.find(filter, {
-        projection: {
-          _id: 1, locationCode: 1, payPeriodStart: 1, payPeriodEnd: 1,
-          status: 1, outcome: 1, reasonCode: 1, reason: 1, attemptNumber: 1,
-          uberTransactionId: 1, mappedLinesTotal: 1, residualAmount: 1, residualAccountId: 1,
-          'r365Bd.bdNumber': 1, 'r365Bd.status': 1,
-          'uberPayout.totalPayout': 1, 'uberPayout.settlementDate': 1,
-          startedAt: 1, completedAt: 1, source: 1,
-        },
-        sort: { startedAt: -1 },
-        limit,
-      }).toArray();
+      const { searchUberRecon } = await import('../reconciliation/uber-audit-store.js');
+      const filter = {
+        location:       typeof input.location === 'string' ? input.location : undefined,
+        status:         typeof input.status === 'string' ? input.status : undefined,
+        payPeriodStart: typeof input.payPeriodStart === 'string' ? input.payPeriodStart : undefined,
+        dateFrom:       typeof input.dateFrom === 'string' ? input.dateFrom : undefined,
+        dateTo:         typeof input.dateTo === 'string' ? input.dateTo : undefined,
+        limit:          Math.min(Math.max(Number(input.limit) || 50, 1), 500),
+      };
+      const docs = await searchUberRecon(filter);
       return {
         count: docs.length,
         filter,
@@ -1204,20 +1181,24 @@ export async function executeTool(
     }
 
     case 'get_uber_location_mapping': {
-      const { storeMappingCol } = await import('../reconciliation/uber-store-mapping.js');
-      const col = await storeMappingCol();
-      const filter: Record<string, unknown> = {};
+      const { listStoreMappings } = await import('../reconciliation/uber-store-mapping.js');
+      let mappings = await listStoreMappings();
       if (typeof input.location === 'string' && input.location) {
-        filter.locationCode = { $regex: input.location.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+        const needle = input.location.toLowerCase();
+        mappings = mappings.filter(m => m.locationCode.toLowerCase().includes(needle));
       }
-      const docs = await col.find(filter, {
-        projection: { _id: 0, locationCode: 1, uemStoreName: 1, r365Location: 1, r365CheckingAccount: 1, lastVerifiedAt: 1 },
-      }).toArray();
+      const results = mappings.map(m => ({
+        locationCode:        m.locationCode,
+        uemStoreName:        m.uemStoreName,
+        r365Location:        m.r365Location,
+        r365CheckingAccount: m.r365CheckingAccount,
+        lastVerifiedAt:      m.lastVerifiedAt,
+      }));
       return {
-        count:   docs.length,
-        results: docs,
-        note:    docs.length === 0
-          ? 'No store mappings configured. An operator must seed cao_store_mapping before any Uber reconciliation can run (R-UBER-1).'
+        count:   results.length,
+        results,
+        note:    results.length === 0
+          ? 'No store mappings configured. An operator must seed the store mapping before any Uber reconciliation can run (R-UBER-1).'
           : undefined,
       };
     }

@@ -9,7 +9,7 @@
 // don't get auto-created — if an operator needs to reconcile a pay
 // period beyond the lookback window, they create the row directly.
 
-import { storeMappingCol } from './uber-store-mapping.js';
+import { listStoreMappings } from './uber-store-mapping.js';
 import {
   ensureLedgerRow,
   promoteExpiredToReady,
@@ -38,12 +38,11 @@ export async function populateUberLedger(opts: PopulateLedgerOptions = {}): Prom
   const asOf = opts.asOf ?? new Date();
   const lookback = Math.max(1, Math.min(opts.lookbackWeeks ?? 4, 26));
 
-  // 1. Discover configured locations from cao_store_mapping.
-  const mapCol = await storeMappingCol();
-  const filter: Record<string, unknown> = {};
-  if (opts.onlyLocation) filter.locationCode = opts.onlyLocation;
-  const mappings = await mapCol.find(filter, { projection: { locationCode: 1 } }).toArray();
-  const locations = mappings.map(m => m.locationCode);
+  // 1. Discover configured locations from the store mapping.
+  const allMappings = await listStoreMappings();
+  const locations = allMappings
+    .filter(m => !opts.onlyLocation || m.locationCode === opts.onlyLocation)
+    .map(m => m.locationCode);
 
   // 2. Compute the last `lookback` completed Mon→Sun periods (including
   //    the just-closed one). The seeder includes the JUST-COMPLETED week

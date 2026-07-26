@@ -134,11 +134,11 @@ describe('populateUberLedger', () => {
       lookbackWeeks: 1,
       onlyLocation:  '21 - Quail Roost',
     });
-    expect(result.locations).toEqual(['21 - Quail Roost', '01 - Hollywood']);
-    // But only one was ensured (1 location × 1 period = 1 row).
-    // Wait — populate uses the full mapping list; onlyLocation passes through
-    // the filter on the find call. In our mock the filter is ignored. Let's
-    // assert the row count instead.
-    expect(result.rowsEnsured).toBeLessThanOrEqual(2);
+    // onlyLocation scopes discovery to the single requested location (this is
+    // the real Mongo behavior — the old assertion tested the mock ignoring the
+    // filter; the Lance refactor applies the scope in JS on both backends).
+    expect(result.locations).toEqual(['21 - Quail Roost']);
+    // 1 location × 1 period (lookbackWeeks:1) = 1 row ensured.
+    expect(result.rowsEnsured).toBe(1);
   });
 });

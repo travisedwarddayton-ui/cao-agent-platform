@@ -16,7 +16,6 @@
 
 import { getDb } from '../db/mongo.js';
 import { query as cypherRead } from '../graph/driver.js';
-import { dssApprovalsCol } from '../reconciliation/audit_store.js';
 import { accountsCol } from '../db/mongo.js';
 import { todayBusinessDate } from '../toast/ingest.js';
 
@@ -108,22 +107,13 @@ async function probeR365(): Promise<R365Freshness> {
   const latestDate    = latestDoc?.reportDate ?? null;
   const latestSavedAt = latestDoc?.savedAt ? new Date(latestDoc.savedAt).toISOString() : null;
 
-  // Pending rows in last 7 days — fan in across per-bakery collections.
+  // Pending rows in last 7 days — status != Approved. Backend-aware (single
+  // Lance table or per-bakery Mongo collections) via the R365 store.
   const cutoff = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
-  const perBakery = await db.listCollections({ name: { $regex: /^bakery_.*_r365$/ } as any }).toArray();
-  let pendingCount = 0;
-  const sample: Array<{ location: string; date: string; status: string }> = [];
-  await Promise.all(perBakery.map(async ci => {
-    const c = db.collection(ci.name);
-    const rows = await c.find<any>(
-      { date: { $gte: cutoff }, status: { $ne: 'Approved' } },
-      { projection: { location: 1, date: 1, status: 1 }, limit: 50 },
-    ).toArray();
-    pendingCount += rows.length;
-    for (const r of rows) {
-      if (sample.length < 10) sample.push({ location: r.location, date: r.date, status: r.status });
-    }
-  }));
+  const { listR365NotApproved } = await import('../bakery/r365_store.js');
+  const pending = (await listR365NotApproved()).filter(r => r.date >= cutoff);
+  const pendingCount = pending.length;
+  const sample = pending.slice(0, 10).map(r => ({ location: r.location, date: r.date, status: r.status }));
 
   return {
     latest_business_date: latestDate,
@@ -134,16 +124,13 @@ async function probeR365(): Promise<R365Freshness> {
 }
 
 async function probeReconciliation(): Promise<ReconciliationFreshness> {
-  const col = await dssApprovalsCol();
-  const last = await col.findOne<any>({}, { sort: { startedAt: -1 } });
-  const pendingCount = await col.countDocuments({ status: 'pending' });
-  const since24h = new Date(Date.now() - 24 * 3600_000);
-  const failed24h = await col.countDocuments({ status: 'failed', startedAt: { $gte: since24h } });
+  const { getApprovalFreshness } = await import('../reconciliation/audit_store.js');
+  const f = await getApprovalFreshness();
   return {
-    last_run_at: last?.startedAt ? new Date(last.startedAt).toISOString() : null,
-    last_run_status: last?.status ?? null,
-    pending_count: pendingCount,
-    failed_24h: failed24h,
+    last_run_at: f.lastRunAt,
+    last_run_status: f.lastRunStatus,
+    pending_count: f.pendingCount,
+    failed_24h: f.failed24h,
   };
 }
 

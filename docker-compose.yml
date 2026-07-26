@@ -65,6 +65,16 @@ services:
       # go-ahead flows the other way via tokens_data (shared with the host
       # winin-reconnect.path unit); the app never gets docker access.
       - /var/lib/winin-worker/monitor:/monitor:ro
+      # Reconciliation subsystem's LanceDB store lives in the shared
+      # Deathstar-Lakehouse (CAO database). Mounted read-write so the Node app
+      # reads/writes the bakery_reconciliation_* tables directly. Only this
+      # container writes those tables; the Python query sidecar (host) reads
+      # them under LanceDB snapshot isolation. Files are created by the container
+      # user — default (root) so token/volume writes are unaffected; root-created
+      # lance files are world-readable, so the sidecar (uid 1000) can read them.
+      # If uniform uid-1000 ownership is required, add `user: "1000:1000"` AND
+      # first make /app/tokens + image paths writable by 1000.
+      - /mnt/projects/Deathstar-Lakehouse:/lakehouse
     env_file:
       - .env
     environment:
@@ -75,6 +85,11 @@ services:
       - PORT=3100
       - NODE_OPTIONS=--max-old-space-size=4096
       - TZ=America/New_York
+      # Reconciliation subsystem storage backend. `lance` (default) reads/writes
+      # the CAO LanceDB under the mounted lakehouse; `mongo` rolls back to the
+      # (still-present) Mongo collections.
+      - RECON_STORE=${RECON_STORE:-lance}
+      - LAKEHOUSE_LANCE_DIR=/lakehouse/lance/CAO
     deploy:
       resources:
         limits:

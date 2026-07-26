@@ -28,6 +28,8 @@
 import type { Collection } from 'mongodb';
 import { randomUUID } from 'crypto';
 import { getDb } from '../db/mongo.js';
+import { useLance } from '../db/lance.js';
+import * as L from './audit_store.lance.js';
 
 export type DSSApprovalStatus = 'pending' | 'saved' | 'failed';
 export type DSSApprovalSource = 'bulk' | 'per-row';
@@ -82,6 +84,7 @@ export async function dssApprovalsCol(): Promise<Collection<DSSApprovalEventDoc>
 }
 
 export async function ensureDSSApprovalsIndexes(): Promise<void> {
+  if (useLance()) { await L.ensureTable(); return; }
   const col = await dssApprovalsCol();
   // Per-(date, location) repeat counts + idempotency lookups.
   await col.createIndex({ date: 1, location: 1, startedAt: 1 });
@@ -113,8 +116,6 @@ export interface RecordAttemptInput {
  *  prior attempts regardless of status, which is what the user wants:
  *  "if it was done twice, we know." */
 export async function recordApprovalAttempt(input: RecordAttemptInput): Promise<string> {
-  const col = await dssApprovalsCol();
-  const priorCount = await col.countDocuments({ date: input.date, location: input.location });
   const doc: DSSApprovalEventDoc = {
     _id:              randomUUID(),
     date:             input.date,
@@ -128,11 +129,21 @@ export async function recordApprovalAttempt(input: RecordAttemptInput): Promise<
     bulkBatchId:      input.bulkBatchId,
     bulkBatchSize:    input.bulkBatchSize,
     depositAmount:    input.depositAmount,
-    attemptNumber:    priorCount + 1,
+    attemptNumber:    0,   // set atomically by the backend from the prior count
     status:           'pending',
     reasonCode:       null,
     errorMessage:     null,
   };
+  return appendAttempt(doc);
+}
+
+/** Backend-dispatched: atomically set attemptNumber = 1 + prior count for the
+ *  (date, location) and insert the pending row. */
+async function appendAttempt(doc: DSSApprovalEventDoc): Promise<string> {
+  if (useLance()) return L.appendAttempt(doc);
+  const col = await dssApprovalsCol();
+  const priorCount = await col.countDocuments({ date: doc.date, location: doc.location });
+  doc.attemptNumber = priorCount + 1;
   await col.insertOne(doc);
   return doc._id;
 }
@@ -143,6 +154,7 @@ export async function completeApprovalAttempt(
   reasonCode:   string | null,
   errorMessage: string | null,
 ): Promise<void> {
+  if (useLance()) return L.completeAttempt(eventId, { status, reasonCode, errorMessage, completedAt: new Date() });
   const col = await dssApprovalsCol();
   await col.updateOne(
     { _id: eventId },
@@ -150,16 +162,41 @@ export async function completeApprovalAttempt(
   );
 }
 
+export interface ApprovalFreshness {
+  lastRunAt:     string | null;
+  lastRunStatus: string | null;
+  pendingCount:  number;
+  failed24h:     number;
+}
+
+/** Dashboard freshness stats for the DSS approval log. */
+export async function getApprovalFreshness(): Promise<ApprovalFreshness> {
+  if (useLance()) return L.getFreshness();
+  const col = await dssApprovalsCol();
+  const last = await col.findOne<DSSApprovalEventDoc>({}, { sort: { startedAt: -1 } });
+  const pendingCount = await col.countDocuments({ status: 'pending' });
+  const since24h = new Date(Date.now() - 24 * 3600_000);
+  const failed24h = await col.countDocuments({ status: 'failed', startedAt: { $gte: since24h } });
+  return {
+    lastRunAt:     last?.startedAt ? new Date(last.startedAt).toISOString() : null,
+    lastRunStatus: last?.status ?? null,
+    pendingCount,
+    failed24h,
+  };
+}
+
 // ─── Read helpers (used by future audit views / agent tools) ────────────────
 
 /** Return the full attempt history for a single (date, location), oldest first. */
 export async function getApprovalHistory(date: string, location: string): Promise<DSSApprovalEventDoc[]> {
+  if (useLance()) return L.getHistory(date, location);
   const col = await dssApprovalsCol();
   return col.find({ date, location }).sort({ startedAt: 1 }).toArray();
 }
 
 /** Recent approval activity across the chain — for an audit view or agent. */
 export async function listRecentApprovals(limit = 50): Promise<DSSApprovalEventDoc[]> {
+  if (useLance()) return L.listRecent(limit);
   const col = await dssApprovalsCol();
   return col.find({}).sort({ startedAt: -1 }).limit(limit).toArray();
 }
@@ -167,6 +204,7 @@ export async function listRecentApprovals(limit = 50): Promise<DSSApprovalEventD
 /** Repeat-approval finder: any (date, location) with > 1 attempt — surfaces
  *  the cases the user explicitly cares about ("done twice"). */
 export async function findRepeatApprovals(): Promise<Array<{ date: string; location: string; attempts: number }>> {
+  if (useLance()) return L.findRepeats();
   const col = await dssApprovalsCol();
   return col.aggregate<{ date: string; location: string; attempts: number }>([
     { $group: { _id: { date: '$date', location: '$location' }, attempts: { $sum: 1 } } },

@@ -1,8 +1,13 @@
 // Uber-reconciliation work ledger.
 //
-// One Mongo collection: `uber_reconciliation_ledger`. One row per UNIT OF
+// One work ledger: `uber_reconciliation_ledger`. One row per UNIT OF
 // WORK = (locationCode, payPeriodStart). MUTABLE state machine — distinct
 // from the immutable `uber_reconciliation_events` audit log.
+//
+// Storage backend: LanceDB (CAO/bakery_reconciliation_uber_ledger) by default,
+// or MongoDB when RECON_STORE=mongo. The state-machine logic (legal
+// transitions, optimistic concurrency) lives here; the LanceDB persistence
+// adapter (compare-and-set via withRowLock) is uber-ledger.lance.ts.
 //
 // Why a separate collection from events:
 //   - events is APPEND-ONLY (one row per attempt). N attempts at the same
@@ -36,6 +41,8 @@
 import type { Collection } from 'mongodb';
 
 import { getDb } from '../db/mongo.js';
+import { useLance, eq } from '../db/lance.js';
+import * as L from './uber-ledger.lance.js';
 
 const COLLECTION = 'uber_reconciliation_ledger';
 
@@ -89,7 +96,7 @@ export interface UberLedgerRow {
   /** Sum of the 7 (or fewer) UberEats undeposited rows in-period. Gross-of-tax. */
   previewToastInPeriodTotal: number | null;
   /** The 5-row adjustment plan (4 mapped + 1 /Diff). Stored as a denormalised
-   *  array because Mongo plays nicely with it and the UI just iterates. */
+   *  array because the store plays nicely with it and the UI just iterates. */
   previewAdjustments:     Array<{ glAccount: string; amount: number; sourceLine: string }> | null;
   /** Projected Deposit Total = previewToastInPeriodTotal + Σ(previewAdjustments).
    *  Stored explicitly so the UI doesn't recompute and the strict-zero check
@@ -116,6 +123,7 @@ export async function uberLedgerCol(): Promise<Collection<UberLedgerRow>> {
 }
 
 export async function ensureUberLedgerIndexes(): Promise<void> {
+  if (useLance()) { await L.ensureTable(); return; }
   const col = await uberLedgerCol();
   // Unique on (locationCode, payPeriodStart) — both via _id and via field
   // index for clarity in queries.
@@ -146,10 +154,7 @@ export interface UpsertLedgerRowInput {
  *  this is a no-op (returns existing row). If not, creates a row in
  *  `expected` state. NEVER overwrites state of an existing row. */
 export async function ensureLedgerRow(input: UpsertLedgerRowInput): Promise<UberLedgerRow> {
-  const col = await uberLedgerCol();
   const _id = ledgerId(input.locationCode, input.payPeriodStart);
-  const existing = await col.findOne({ _id });
-  if (existing) return existing;
   const now = new Date();
   const doc: UberLedgerRow = {
     _id,
@@ -181,6 +186,10 @@ export async function ensureLedgerRow(input: UpsertLedgerRowInput): Promise<Uber
     createdAt:              now,
     updatedAt:              now,
   };
+  if (useLance()) return L.insertIfAbsent(doc);
+  const col = await uberLedgerCol();
+  const existing = await col.findOne({ _id });
+  if (existing) return existing;
   try {
     await col.insertOne(doc);
     return doc;
@@ -230,10 +239,10 @@ export interface TransitionResult {
   reason?:   'illegal_transition' | 'stale_from_state' | 'row_not_found';
 }
 
-/** Move a ledger row from `fromState` to `toState`. Filter includes both
- *  the _id AND the current state, so a concurrent transition that already
- *  advanced past `fromState` causes our update to find nothing — we read
- *  the row and report a stale_from_state. Idempotent retries are safe. */
+/** Move a ledger row from `fromState` to `toState`. The update is guarded by
+ *  both the id AND the current state, so a concurrent transition that already
+ *  advanced past `fromState` causes our update to find nothing — we read the
+ *  row and report a stale_from_state. Idempotent retries are safe. */
 export async function transitionLedger(args: {
   locationCode:   string;
   payPeriodStart: string;
@@ -245,7 +254,6 @@ export async function transitionLedger(args: {
   if (!legal || !legal.has(args.toState)) {
     return { ok: false, row: null, reason: 'illegal_transition' };
   }
-  const col = await uberLedgerCol();
   const _id = ledgerId(args.locationCode, args.payPeriodStart);
 
   const now = new Date();
@@ -265,6 +273,18 @@ export async function transitionLedger(args: {
   if (fields.residualAccountId  !== undefined) $set.residualAccountId  = fields.residualAccountId;
   if (fields.operatorNote       !== undefined) $set.operatorNote       = fields.operatorNote;
 
+  if (useLance()) {
+    const updated = await L.casApply(_id, eq('state', args.fromState), doc => {
+      Object.assign(doc, $set);
+      if (fields.bumpAttempt) doc.attemptCount += 1;
+    });
+    if (updated) return { ok: true, row: updated };
+    const current = await L.getRow(_id);
+    if (!current) return { ok: false, row: null, reason: 'row_not_found' };
+    return { ok: false, row: current, reason: 'stale_from_state' };
+  }
+
+  const col = await uberLedgerCol();
   const update: Record<string, unknown> = { $set };
   if (fields.bumpAttempt) update.$inc = { attemptCount: 1 };
 
@@ -289,8 +309,9 @@ export async function transitionLedger(args: {
  *  Idempotent. Runs from the seeder cron + the admin populate-ledger route.
  *  Returns the count of rows moved. */
 export async function promoteExpiredToReady(asOf: Date = new Date()): Promise<number> {
-  const col = await uberLedgerCol();
   const today = asOf.toISOString().slice(0, 10);
+  if (useLance()) return L.promoteExpired(today, asOf);
+  const col = await uberLedgerCol();
   const res = await col.updateMany(
     { state: 'expected', expectedSettlementDate: { $lte: today } },
     { $set: { state: 'ready', updatedAt: asOf } },
@@ -309,6 +330,7 @@ export interface LedgerFilter {
 }
 
 export async function listLedger(filter: LedgerFilter = {}): Promise<UberLedgerRow[]> {
+  if (useLance()) return L.listLedger(filter);
   const col = await uberLedgerCol();
   const q: Record<string, unknown> = {};
   if (filter.state) {
@@ -333,6 +355,7 @@ export async function getLedgerBoard(): Promise<Record<UberLedgerState, UberLedg
 
 /** Find one row by canonical key. */
 export async function getLedgerRow(locationCode: string, payPeriodStart: string): Promise<UberLedgerRow | null> {
+  if (useLance()) return L.getRow(ledgerId(locationCode, payPeriodStart));
   const col = await uberLedgerCol();
   return col.findOne({ _id: ledgerId(locationCode, payPeriodStart) });
 }
@@ -363,29 +386,29 @@ export interface SaveLedgerPreviewInput {
 }
 
 export async function saveLedgerPreview(input: SaveLedgerPreviewInput): Promise<UberLedgerRow | null> {
-  const col = await uberLedgerCol();
   const _id = ledgerId(input.locationCode, input.payPeriodStart);
+  const patch: Partial<UberLedgerRow> = {
+    previewedAt:               input.previewedAt,
+    previewUberTotalPayout:    input.uberTotalPayout,
+    previewSettlementDate:     input.settlementDate,
+    previewToastInPeriodTotal: input.toastInPeriodTotal,
+    previewAdjustments:        input.adjustments,
+    previewDepositTotal:       input.depositTotal,
+    previewOutcome:            input.outcome,
+    previewReasonCode:         input.reasonCode,
+    previewReason:             input.reason,
+    updatedAt:                 new Date(),
+  };
+  // Capture the raw UberPayout when it's provided (CSV-ingest path). Skip when
+  // the caller didn't pass it so the UEM-driven preview-all-ready path doesn't
+  // clobber a previously-captured CSV payload with null.
+  if (input.uberPayoutRaw !== undefined) patch.previewUberPayoutRaw = input.uberPayoutRaw;
+
+  if (useLance()) return L.patchRow(_id, patch);
+  const col = await uberLedgerCol();
   const result = await col.findOneAndUpdate(
     { _id },
-    {
-      $set: {
-        previewedAt:               input.previewedAt,
-        previewUberTotalPayout:    input.uberTotalPayout,
-        previewSettlementDate:     input.settlementDate,
-        previewToastInPeriodTotal: input.toastInPeriodTotal,
-        previewAdjustments:        input.adjustments,
-        previewDepositTotal:       input.depositTotal,
-        previewOutcome:            input.outcome,
-        previewReasonCode:         input.reasonCode,
-        previewReason:             input.reason,
-        // Capture the raw UberPayout when it's provided (CSV-ingest path).
-        // Use `undefined` to skip the set when the caller didn't pass it,
-        // so the existing UEM-driven preview-all-ready path doesn't clobber
-        // a previously-captured CSV payload with null.
-        ...(input.uberPayoutRaw !== undefined ? { previewUberPayoutRaw: input.uberPayoutRaw } : {}),
-        updatedAt:                 new Date(),
-      },
-    },
+    { $set: patch },
     { returnDocument: 'after' },
   );
   return (result as any)?.value ?? (result as UberLedgerRow | null);
@@ -435,6 +458,19 @@ export async function operatorReject(args: {
   }
   // failed → failed: same terminal state, just refresh the note + reason.
   if (row.state === 'failed') {
+    if (useLance()) {
+      const updated = await L.casApply(row._id, eq('state', 'failed'), doc => {
+        Object.assign(doc, {
+          operatorNote:   args.operatorNote,
+          lastReasonCode: 'operator_rejected',
+          lastReason:     args.operatorNote,
+          updatedAt:      new Date(),
+        });
+      });
+      return updated
+        ? { ok: true, row: updated }
+        : { ok: false, row, reason: 'stale_from_state' };
+    }
     const col = await uberLedgerCol();
     const now = new Date();
     const result = await col.findOneAndUpdate(
@@ -479,8 +515,23 @@ export async function operatorMarkApproved(args: {
   const row = await getLedgerRow(args.locationCode, args.payPeriodStart);
   if (!row) return { ok: false, row: null, reason: 'row_not_found' };
   if (row.state === 'approved') return { ok: true, row };
-  // Allow from any non-terminal state. Implemented as a raw update since
-  // multiple from-states are valid.
+  // Allow from any non-terminal state. Implemented as a compare-and-set since
+  // multiple from-states are valid (guard: not already approved).
+  if (useLance()) {
+    const updated = await L.casApply(row._id, "state <> 'approved'", doc => {
+      Object.assign(doc, {
+        state:                'approved' as UberLedgerState,
+        bdNumber:             args.bdNumber,
+        operatorNote:         args.operatorNote,
+        needsOperatorReview:  false,
+        lastRunCompletedAt:   new Date(),
+        updatedAt:            new Date(),
+      });
+    });
+    return updated
+      ? { ok: true, row: updated }
+      : { ok: false, row, reason: 'stale_from_state' };
+  }
   const col = await uberLedgerCol();
   const now = new Date();
   const result = await col.findOneAndUpdate(
@@ -501,4 +552,52 @@ export async function operatorMarkApproved(args: {
   return updated && '_id' in updated
     ? { ok: true, row: updated as UberLedgerRow }
     : { ok: false, row, reason: 'stale_from_state' };
+}
+
+// ─── Admin / maintenance ───────────────────────────────────────────────────
+
+/** Delete every ledger row. Returns the count removed. */
+export async function purgeLedger(): Promise<number> {
+  if (useLance()) return L.purge();
+  const col = await uberLedgerCol();
+  const n = await col.countDocuments({});
+  await col.deleteMany({});
+  return n;
+}
+
+/** Total ledger row count. */
+export async function countLedger(): Promise<number> {
+  if (useLance()) return (await listLedger({ limit: 5000 })).length;
+  const col = await uberLedgerCol();
+  return col.countDocuments({});
+}
+
+/** Null out the preview fields on rows whose preview was refused with
+ *  `driver_not_configured` (the bogus previews the reset-bad-previews admin
+ *  route clears). Returns the count cleared. */
+export async function clearDriverNotConfiguredPreviews(): Promise<number> {
+  const cleared: Partial<UberLedgerRow> = {
+    previewedAt:                null,
+    previewUberTotalPayout:     null,
+    previewSettlementDate:      null,
+    previewToastInPeriodTotal:  null,
+    previewAdjustments:         null,
+    previewDepositTotal:        null,
+    previewOutcome:             null,
+    previewReasonCode:          null,
+    previewReason:              null,
+    updatedAt:                  new Date(),
+  };
+  if (useLance()) {
+    const targets = (await listLedger({ limit: 5000 }))
+      .filter(r => r.previewOutcome === 'refused' && r.previewReasonCode === 'driver_not_configured');
+    for (const r of targets) await L.patchRow(r._id, cleared);
+    return targets.length;
+  }
+  const col = await uberLedgerCol();
+  const res = await col.updateMany(
+    { previewOutcome: 'refused', previewReasonCode: 'driver_not_configured' },
+    { $set: cleared },
+  );
+  return res.modifiedCount;
 }

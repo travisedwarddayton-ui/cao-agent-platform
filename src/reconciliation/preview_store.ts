@@ -18,6 +18,8 @@
 import type { Collection } from 'mongodb';
 import { randomUUID } from 'crypto';
 import { getDb } from '../db/mongo.js';
+import { useLance } from '../db/lance.js';
+import * as L from './preview_store.lance.js';
 import type { VisionStep, VisionApproveStatus } from './vision-approve-agent.js';
 import type { AccountingDiagnostics, GateReasonCode } from './approval-gates.js';
 
@@ -65,6 +67,7 @@ export async function previewBundlesCol(): Promise<Collection<PreviewBundleDoc>>
 }
 
 export async function ensurePreviewBundlesIndexes(): Promise<void> {
+  if (useLance()) { await L.ensureTable(); return; }
   const col = await previewBundlesCol();
   // TTL-style cleanup: Mongo will delete docs whose ttlAt has passed.
   await col.createIndex({ ttlAt: 1 }, { expireAfterSeconds: 0 });
@@ -73,6 +76,14 @@ export async function ensurePreviewBundlesIndexes(): Promise<void> {
   // Per-user (auditor view: "what previews did Carlos generate this week").
   await col.createIndex({ generatedBy: 1, generatedAt: -1 });
   console.log(`[dss-preview] Indexes ensured on ${COLLECTION}`);
+}
+
+/** Delete expired preview bundles. In Lance mode there is no server-side TTL,
+ *  so the poller calls this on a cadence; in Mongo mode the TTL index handles
+ *  it and this is a no-op. */
+export async function sweepExpiredPreviews(): Promise<number> {
+  if (!useLance()) return 0;
+  return L.sweepExpired(new Date().toISOString());
 }
 
 // ─── Writes ─────────────────────────────────────────────────────────────────
@@ -87,7 +98,6 @@ export interface CreatePreviewInput {
 }
 
 export async function createPreview(input: CreatePreviewInput): Promise<string> {
-  const col = await previewBundlesCol();
   const previewId = randomUUID();
   const now = new Date();
   const ttlAt = new Date(now.getTime() + input.ttlMinutes * 60_000);
@@ -105,13 +115,15 @@ export async function createPreview(input: CreatePreviewInput): Promise<string> 
     consumedBy:       null,
     locations:        input.locations,
   };
-  await col.insertOne(doc);
+  if (useLance()) await L.create(doc);
+  else await (await previewBundlesCol()).insertOne(doc);
   return previewId;
 }
 
 /** Mark a preview consumed. Atomic — returns false if it was already consumed
  *  or has expired. The caller MUST check the return value before commit. */
 export async function consumePreview(previewId: string, consumedBy: string): Promise<boolean> {
+  if (useLance()) return L.consume(previewId, consumedBy);
   const col = await previewBundlesCol();
   const result = await col.updateOne(
     {
@@ -133,11 +145,13 @@ export async function consumePreview(previewId: string, consumedBy: string): Pro
 // ─── Reads ──────────────────────────────────────────────────────────────────
 
 export async function getPreview(previewId: string): Promise<PreviewBundleDoc | null> {
+  if (useLance()) return L.get(previewId);
   const col = await previewBundlesCol();
   return col.findOne({ _id: previewId });
 }
 
 export async function listRecentPreviews(limit = 25): Promise<PreviewBundleDoc[]> {
+  if (useLance()) return L.listRecent(limit);
   const col = await previewBundlesCol();
   return col.find({}).sort({ generatedAt: -1 }).limit(limit).toArray();
 }
