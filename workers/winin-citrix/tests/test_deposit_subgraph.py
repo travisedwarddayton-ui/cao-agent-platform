@@ -583,6 +583,7 @@ class _FakeDupStore:
     def __init__(self):
         self.rows = []        # arithmetic-clean same-amount credits
         self.uncertain = []   # non-clean (quarantined/unverifiable) credits — G2
+        self.ext_refs = []    # our own references already on a ledger row
 
     def add_credit(self, phone, amount_cents):
         self.rows.append({"phone": phone, "amount_cents": amount_cents,
@@ -592,8 +593,11 @@ class _FakeDupStore:
         self.uncertain.append({"phone": phone, "amount_cents": amount_cents,
                                "transaction_id": 888})
 
+    def add_ext_reference(self, ext):
+        self.ext_refs.append(ext)
+
     def find_by_ext_reference(self, ext):
-        return []
+        return [{"transaction_id": 777}] if ext in self.ext_refs else []
 
     def find_matching_deposit(self, *, phone, amount_cents, since_days=3,
                               not_before=None, ath_clock=None, time_tolerance_min=None):
@@ -659,6 +663,70 @@ def test_assert_ready_to_post_rejects_amount_readback_mismatch():
                     _amount_readback=50.00)          # typed != intended 5.00
     out = deposit_subgraph.assert_ready_to_post(st)
     assert out.get("error") and "amount not verified" in out["error"]
+
+
+# ─── pre-click duplicate RE-CHECK (co-located with the click) ─────────────────
+
+def _ready_state(**over):
+    """A state that PASSES every cheap assert_ready_to_post invariant, so a test
+    isolates the pre-click duplicate re-check (fail stays None → re-check runs).
+    Base phone digits = 9392438366, amount 5.00 → 500 cents."""
+    st = _base_state(
+        coords={"amount_input": (600, 400), "adjust_account_button": (700, 500)},
+        amount=5.00, external_ref="ext-abc",
+        note="ATH Movil 7/22/2026 9:25 AM Devo", balance_before=0.0,
+        _tx_class_verified=deposit_subgraph.TRANSACTION_CLASS,
+        _tx_type_verified=deposit_subgraph.TRANSACTION_TYPE,
+        _amount_readback=5.00,
+    )
+    st.update(over)
+    return st
+
+
+def test_assert_ready_to_post_passes_when_not_a_duplicate():
+    out = deposit_subgraph.assert_ready_to_post(_ready_state(_dup_store=_FakeDupStore()))
+    assert not out.get("error")
+
+
+def test_assert_ready_to_post_refuses_late_appearing_duplicate():
+    # A same-amount credit that entered the mirror AFTER the entry dup gate but
+    # before the click — caught here, at the last gate before the money moves.
+    store = _FakeDupStore(); store.add_credit("9392438366", 500)
+    out = deposit_subgraph.assert_ready_to_post(_ready_state(_dup_store=store))
+    assert out.get("error") and "duplicate" in out["error"].lower()
+    assert "pre-click" in out["error"].lower()
+
+
+def test_assert_ready_to_post_refuses_when_our_reference_already_posted():
+    store = _FakeDupStore(); store.add_ext_reference("ext-abc")
+    out = deposit_subgraph.assert_ready_to_post(_ready_state(_dup_store=store))
+    assert out.get("error") and "reference" in out["error"].lower()
+
+
+def test_assert_ready_to_post_holds_on_uncertain_duplicate():
+    store = _FakeDupStore(); store.add_uncertain_credit("9392438366", 500)
+    out = deposit_subgraph.assert_ready_to_post(_ready_state(_dup_store=store))
+    assert out.get("error") and "FAILED arithmetic verification" in out["error"]
+    assert out.get("needs_review") is True
+
+
+def test_assert_ready_to_post_fails_closed_when_mirror_errors():
+    class _RaisingStore:
+        def find_by_ext_reference(self, ext): raise RuntimeError("mirror down")
+        def find_matching_deposit(self, **k): raise RuntimeError("mirror down")
+        def find_uncertain_deposit(self, **k): raise RuntimeError("mirror down")
+    out = deposit_subgraph.assert_ready_to_post(_ready_state(_dup_store=_RaisingStore()))
+    assert out.get("error") and "re-check" in out["error"].lower()
+
+
+def test_assert_ready_to_post_skips_dup_recheck_on_dry_run():
+    class _BoomStore:
+        def find_by_ext_reference(self, ext): raise AssertionError("must not query on a dry run")
+        def find_matching_deposit(self, **k): raise AssertionError("must not query on a dry run")
+        def find_uncertain_deposit(self, **k): raise AssertionError("must not query on a dry run")
+    out = deposit_subgraph.assert_ready_to_post(
+        _ready_state(observe_only=True, _dup_store=_BoomStore()))
+    assert not out.get("error")
 
 
 def test_pre_post_sync_off_by_default_passes_through(monkeypatch):

@@ -646,6 +646,75 @@ def verify_parse_layer(state: DepositState) -> DepositState:
     return state
 
 
+def _open_dup_store(state: DepositState):
+    """The duplicate-check store: the test-injected one, else the live lakehouse
+    (CAO) ledger mirror. Raises if unavailable so EVERY caller fails CLOSED —
+    we never clear a deposit as non-duplicate against a store we can't reach."""
+    store = state.get("_dup_store")   # test injection
+    if store is not None:
+        return store
+    from .iwcs_ledger_store import get_store
+    return get_store()
+
+
+def _duplicate_hit(state: DepositState, store) -> Optional[tuple]:
+    """Detect whether THIS deposit already exists in the ledger mirror. Returns
+    ``(reason, needs_review)`` on a dup / uncertain-credit hit, else ``None``.
+
+    Pure detection over the store + env kill-switches — NO state mutation. Shared
+    by check_no_duplicate (graph entry) and assert_ready_to_post (pre-click
+    re-assert) so both gates reason over IDENTICAL logic and can never drift."""
+    import re as _re
+    phone = "".join(ch for ch in str(state.get("phone", "")) if ch.isdigit())
+    amount_cents = int(round(float(state.get("amount") or 0) * 100))
+    ext = (state.get("external_ref") or state.get("idempotency_key") or "").strip()
+
+    # This deposit's date from the idempotency key (WININ-YYYYMMDD-...); a credit
+    # dated before it cannot be its duplicate (see find_matching_deposit).
+    not_before = None
+    _m = _re.search(r"(\d{4})(\d{2})(\d{2})", state.get("idempotency_key") or "")
+    if _m:
+        not_before = f"{_m.group(2)}/{_m.group(3)}/{_m.group(1)}"   # MM/DD/YYYY
+
+    # (1) OUR own re-post: we write the idempotency key as the IWCS external ref.
+    if ext and store.find_by_ext_reference(ext):
+        return (f"a ledger row already carries our reference {ext!r} — this "
+                f"deposit was already posted", False)
+
+    # ATH payment time from the bot's own note; only when exactly one unambiguous
+    # time (never risk excluding a real duplicate on a shaky parse). WININ-001.
+    ath_clock = None
+    if os.environ.get("WININ_DUP_TIME_MATCH", "on").strip().lower() != "off":
+        from .iwcs_ledger_store import parse_clock_positions
+        _clocks = parse_clock_positions(state.get("note") or "")
+        ath_clock = next(iter(_clocks)) if len(_clocks) == 1 else None
+
+    window = int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3"))
+
+    # (2) a manual / out-of-band same-amount credit in the recent window.
+    matches = store.find_matching_deposit(phone=phone, amount_cents=amount_cents,
+                                          since_days=window, not_before=not_before,
+                                          ath_clock=ath_clock)
+    if matches:
+        tids = ", ".join(str(m.get("transaction_id")) for m in matches[:3])
+        return (f"{len(matches)} matching ${amount_cents/100:.2f} credit(s) to "
+                f"{phone} in the recent ledger (txn {tids}) — possible "
+                f"double-post", False)
+
+    # (3) G2: a same-amount credit that FAILED arithmetic verification — not a
+    # proven duplicate, but cannot be cleared as non-duplicate either.
+    if os.environ.get("WININ_DUP_UNCERTAIN_HOLD", "on").strip().lower() != "off":
+        uncertain = store.find_uncertain_deposit(phone=phone, amount_cents=amount_cents,
+                                                 since_days=window, not_before=not_before,
+                                                 ath_clock=ath_clock)
+        if uncertain:
+            tids = ", ".join(str(m.get("transaction_id")) for m in uncertain[:3])
+            return (f"{len(uncertain)} same-${amount_cents/100:.2f} credit(s) to "
+                    f"{phone} that FAILED arithmetic verification (txn {tids}) — "
+                    f"cannot clear as non-duplicate", True)
+    return None
+
+
 def assert_ready_to_post(state: DepositState) -> DepositState:
     """PRE-COMMIT MONEY GATE — a living graph node, sits IMMEDIATELY before the
     one irreversible click. The single consolidated checkpoint that re-asserts
@@ -655,8 +724,9 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
 
     Division of labour: this gate BOUNDS THE INTENT (right button calibrated,
     class+type verified this run, amount positive & under the hard cap, keyed,
-    balance captured); strict_zero_check VERIFIES THE EFFECT afterwards
-    (delta == amount). Together they bracket the click."""
+    balance captured, AND still not a duplicate — re-checked here against the
+    mirror, co-located with the click); strict_zero_check VERIFIES THE EFFECT
+    afterwards (delta == amount). Together they bracket the click."""
     if state.get("error"):
         return state
 
@@ -685,6 +755,26 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
                 f"(read back {float(state.get('_amount_readback')):.2f})")     # type: ignore[typeddict-item]
     elif state.get("balance_before") is None:
         fail = "balance_before not read — strict-zero could not verify the effect post-commit"
+
+    # Final, most expensive invariant — re-assert non-duplicate against the ledger
+    # mirror HERE, co-located with the click, not only at the graph-entry dup gate.
+    # A credit that appeared in the mirror during the ~13-node navigation/fill
+    # window between check_no_duplicate and this point would otherwise slip
+    # through unseen. Read-only query; run last (after the cheap checks pass) and
+    # skipped on dry runs, which never post and carry no store. Fail CLOSED if the
+    # mirror can't be reached — an unconfirmable non-duplicate is not a green light.
+    if not fail and not state.get("observe_only"):
+        try:
+            hit = _duplicate_hit(state, _open_dup_store(state))
+        except Exception as err:
+            fail = (f"ledger mirror re-check unavailable ({err}) — cannot "
+                    f"re-confirm non-duplicate at click time")
+        else:
+            if hit:
+                reason, needs_review = hit
+                if needs_review:
+                    state["needs_review"] = True
+                fail = f"pre-click duplicate re-check: {reason}"
 
     if fail:
         state["error"] = f"assert_ready_to_post (money gate): {fail}"
@@ -797,79 +887,25 @@ def check_no_duplicate(state: DepositState) -> DepositState:
     if state.get("observe_only"):
         return state   # dry run never posts; skip the guard's store dependency
     try:
-        store = state.get("_dup_store")   # test injection
-        if store is None:
-            from .iwcs_ledger_store import get_store
-            store = get_store()
+        store = _open_dup_store(state)
     except Exception as err:
         # Mirror unavailable → cannot clear the deposit as non-duplicate. Fail
         # closed: better to refuse and let a human check than risk a double-post.
         state["error"] = f"duplicate-check: ledger mirror unavailable ({err}) — refusing"
         return state
 
-    phone = "".join(ch for ch in str(state.get("phone", "")) if ch.isdigit())
-    amount_cents = int(round(float(state.get("amount") or 0) * 100))
-    ext = (state.get("external_ref") or state.get("idempotency_key") or "").strip()
-    # Derive THIS deposit's date from the idempotency key (WININ-YYYYMMDD-...);
-    # a credit dated before it cannot be its duplicate (see find_matching_deposit).
-    not_before = None
-    import re as _re
-    _m = _re.search(r"(\d{4})(\d{2})(\d{2})", state.get("idempotency_key") or "")
-    if _m:
-        not_before = f"{_m.group(2)}/{_m.group(3)}/{_m.group(1)}"   # MM/DD/YYYY
-
     try:
-        if ext and store.find_by_ext_reference(ext):
-            state["error"] = (
-                f"duplicate-check: a ledger row already carries our reference "
-                f"{ext!r} — this deposit was already posted. Refusing.")
-            return state
-        # Parse THIS deposit's ATH payment time from the bot's own note (the
-        # clean side, e.g. "ATH Movil 7/22/2026 9:25 AM Devo") so the mirror gate
-        # can drop same-amount candidates whose note references a different ATH
-        # time. Only pass it when the note yields exactly ONE unambiguous time —
-        # otherwise fall back to the time-agnostic behavior (never risk excluding
-        # a real duplicate on a shaky parse). WININ-001.
-        # Off-switch for live-window rollback: this filter can, under severe OCR
-        # corruption of an employee note, drop a genuine duplicate — so keep a
-        # one-env-var kill switch. Default ON.
-        ath_clock = None
-        if os.environ.get("WININ_DUP_TIME_MATCH", "on").strip().lower() != "off":
-            from .iwcs_ledger_store import parse_clock_positions
-            _note_clocks = parse_clock_positions(state.get("note") or "")
-            ath_clock = next(iter(_note_clocks)) if len(_note_clocks) == 1 else None
-
-        matches = store.find_matching_deposit(phone=phone, amount_cents=amount_cents,
-                                              since_days=int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3")),
-                                              not_before=not_before,
-                                              ath_clock=ath_clock)
-        if matches:
-            tids = ", ".join(str(m.get("transaction_id")) for m in matches[:3])
-            state["error"] = (
-                f"duplicate-check: {len(matches)} matching ${amount_cents/100:.2f} "
-                f"credit(s) to {phone} in the recent ledger (txn {tids}). "
-                f"Possible double-post — refusing, needs human review.")
-            return state
-        # G2 (WININ-001): a same-amount credit that FAILED arithmetic verification
-        # (quarantined_math / unverifiable) is not a proven duplicate, but it also
-        # cannot be cleared as non-duplicate. A money gate fails CLOSED on
-        # uncertainty rather than post over an unverifiable same-amount credit —
-        # hold for human review. Kill switch: WININ_DUP_UNCERTAIN_HOLD=off.
-        if os.environ.get("WININ_DUP_UNCERTAIN_HOLD", "on").strip().lower() != "off":
-            uncertain = store.find_uncertain_deposit(
-                phone=phone, amount_cents=amount_cents,
-                since_days=int(os.environ.get("WININ_DUP_WINDOW_DAYS", "3")),
-                not_before=not_before, ath_clock=ath_clock)
-            if uncertain:
-                tids = ", ".join(str(m.get("transaction_id")) for m in uncertain[:3])
-                state["error"] = (
-                    f"duplicate-check: {len(uncertain)} same-${amount_cents/100:.2f} "
-                    f"credit(s) to {phone} that FAILED arithmetic verification "
-                    f"(txn {tids}) — cannot clear as non-duplicate. Needs human review.")
-                state["needs_review"] = True
-                return state
+        hit = _duplicate_hit(state, store)
     except Exception as err:
         state["error"] = f"duplicate-check: mirror query failed ({err}) — refusing"
+        return state
+
+    if hit:
+        reason, needs_review = hit
+        state["error"] = (f"duplicate-check: {reason}. "
+                          f"{'Needs human review.' if needs_review else 'Refusing.'}")
+        if needs_review:
+            state["needs_review"] = True
     return state
 
 
