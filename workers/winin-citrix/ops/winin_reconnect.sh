@@ -33,15 +33,19 @@ consume
 
 cd "$REPO" || { printf '{"state":"error","at":%s,"log":"repo missing"}\n' "$(now)" > "$RES"; exit 0; }
 
-# The one engineered command: bring the VPN sidecar + worker up, one attempt.
+# The one engineered command: bring the VPN tunnel up, one attempt.
 # COMPOSE_BAKE=false: this host has no buildx/bake; the legacy builder is used
 # for the (cached) images so a recreate never fails on a missing bake plugin.
-OUT="$(sudo env COMPOSE_BAKE=false docker compose --profile winin up -d --force-recreate winin-vpn winin-worker 2>&1)"
+#
+# ONLY winin-vpn. The winin-worker container is a phantom — it has no Dockerfile
+# (never committed; an incomplete Phase-2 stub), so including it here made `up`
+# fail on the build and ABORT the whole reconnect, taking winin-vpn down with it.
+# First exposed 2026-07-26 — the first flag-triggered reconnect; every prior
+# bring-up was manual, so the bug (introduced 50cbde1, 2026-07-22) stayed latent.
+# The host :99 reconcile drives IWCS through this tunnel and does not need the
+# container. This matches the script's documented intent ("up -d winin-vpn").
+OUT="$(sudo env COMPOSE_BAKE=false docker compose --profile winin up -d --force-recreate winin-vpn 2>&1)"
 RC=$?
-
-# A prior hand-launched host worker (orphan) would shadow the container worker;
-# retire it so the engineered winin-worker container is the single server.
-sudo pkill -f 'uvicorn winin_worker.http_server' 2>/dev/null || true
 
 LOGJSON="$(printf '%s' "$OUT" | tail -c 500 | python3 -c 'import sys,json;print(json.dumps(sys.stdin.read()))')"
 printf '{"state":"done","rc":%s,"at":%s,"log":%s}\n' "$RC" "$(now)" "$LOGJSON" > "$RES"
