@@ -182,6 +182,63 @@ def ledger_view(limit: int = 500) -> dict:
                         "customers": customers, "last_scrape_at": last}, "rows": rows}
 
 
+def ingest_emails(rows: list) -> dict:
+    """Insert new deposit emails into the sportsbook_emails ledger (the gmail
+    ledger). INSERT-ONLY on message_id — an existing row (which may already be
+    reconciled) is left untouched, so a re-run never clobbers reconciliation
+    state. This is the lakehouse write behind the Gmail->ledger 3-min sync; the
+    email content is immutable once received, so there is nothing to update.
+
+    Each input row (from the TS fetcher): message_id, received_at, from_addr,
+    to_addr, subject, source, customer_name, phone, amount_usd, parse_ok, reason.
+    We derive amount_cents + stamp reconciled=false / ingested_at."""
+    import pyarrow as pa
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db = lancedb.connect(LAKE)
+    tbl = db.open_table("sportsbook_emails")
+    schema = tbl.schema
+
+    norm = []
+    for r in rows or []:
+        mid = r.get("message_id")
+        if not mid:
+            continue
+        amt = r.get("amount_usd")
+        try:
+            amt = float(amt) if amt is not None else None
+        except (TypeError, ValueError):
+            amt = None
+        cents = int(round(amt * 100)) if amt is not None else None
+        ph = r.get("phone")
+        norm.append({
+            "message_id": str(mid),
+            "received_at": _s(r.get("received_at")) or None,
+            "from_addr": _s(r.get("from_addr")) or None,
+            "to_addr": _s(r.get("to_addr")) or None,
+            "subject": _s(r.get("subject")) or None,
+            "source": _s(r.get("source")) or None,
+            "customer_name": _s(r.get("customer_name")) or None,
+            "phone": (str(ph) if ph is not None and str(ph) != "" else None),
+            "amount_usd": amt,
+            "amount_cents": cents,
+            "parse_ok": bool(r.get("parse_ok")),
+            "reason": _s(r.get("reason")) or None,
+            "reconciled": False,
+            "reconciled_at": None,
+            "reconciled_ref": None,
+            "ingested_at": now,
+        })
+    if not norm:
+        return {"received": 0, "inserted": 0, "total": tbl.count_rows()}
+
+    before = tbl.count_rows()
+    data = pa.Table.from_pylist(norm).cast(schema)   # conform to the ledger schema
+    tbl.merge_insert("message_id").when_not_matched_insert_all().execute(data)
+    after = tbl.count_rows()
+    return {"received": len(norm), "inserted": int(after - before), "total": int(after)}
+
+
 def finance_today() -> dict:
     """Finance ledger view = the gmail QUEUE (today's PR deposit requests) LEFT
     JOINed to the IWCS state. Base = today's gmail deposits (so unfinalized ones

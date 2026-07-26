@@ -152,6 +152,23 @@ class H(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found"})
 
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path == "/ingest-emails":
+            if not self._authed():
+                return
+            try:
+                n = int(self.headers.get("Content-Length", "0") or "0")
+                body = self.rfile.read(n) if n > 0 else b"{}"
+                payload = json.loads(body.decode() or "{}")
+                rows = payload.get("rows", payload if isinstance(payload, list) else [])
+                self._json(200, analytics.ingest_emails(rows))
+            except Exception as e:
+                sys.stderr.write(traceback.format_exc())
+                self._json(500, {"error": str(e)})
+            return
+        self._json(404, {"error": "not found"})
+
 
 if __name__ == "__main__":
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
