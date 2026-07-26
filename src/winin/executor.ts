@@ -13,6 +13,10 @@
 import { wininCustomersCol } from './customer-store.js';
 import { runDepositGraphForProposal, preflightCheck } from './approve-and-execute.js';
 import type { WininDepositDoc } from './store.js';
+import {
+  classifyOutcome, evaluateAutoPause, autoPauseConfigFromEnv, buildPauseFlag,
+  type TickResult, type AutoPauseState, type TickOutcome,
+} from './executor-safety.js';
 
 const INTERVAL_MS = Number(process.env.WININ_EXECUTOR_INTERVAL_MS) || 60_000;
 const FIRST_RUN_DELAY_MS = 25_000;   // let the ingest poller + session settle first
@@ -24,11 +28,35 @@ const EXECUTOR_ACTOR = {
   email:  'winin-executor@system.local',
 };
 
+const PAUSE_FLAG = '/monitor/executor.paused';
+
 let _timer: NodeJS.Timeout | null = null;
 let _inFlight = false;
 let _last: {
-  at: string; found: number; posted: number; failed: number; skipped: number; notes: string[];
+  at: string; found: number; posted: number; held: number; failed: number; skipped: number; notes: string[];
 } | null = null;
+// E2 safety net: carried across ticks so a RUN of failing ticks can latch the
+// pause even when no single tick trips the per-tick threshold.
+let _pauseState: AutoPauseState = { consecFailTicks: 0 };
+// If we ever cannot write the flag file, fail closed IN-PROCESS so this executor
+// stops posting even without the shared /monitor mount.
+let _softPaused = false;
+// Live deposit metrics (E2 "structured counter"): cumulative since process start.
+const _metrics = {
+  ticks: 0, found: 0, posted: 0, held: 0, failed: 0, skipped: 0,
+  autoPauses: 0, lastAutoPauseAt: null as string | null, lastAutoPauseReason: null as string | null,
+};
+
+/** Latch the shared pause flag on an anomaly; fail closed in-process if unwritable. */
+async function writePauseFlag(at: string, reason: string, result: TickResult): Promise<void> {
+  try {
+    const { writeFileSync } = await import('fs');
+    writeFileSync(PAUSE_FLAG, JSON.stringify(buildPauseFlag(at, reason, result), null, 2));
+  } catch (err: any) {
+    _softPaused = true;
+    console.error(`[winin-executor] could not write pause flag (${err?.message ?? err}) — soft-pausing in-process`);
+  }
+}
 
 async function approvedDocs(): Promise<WininDepositDoc[]> {
   const col = await wininCustomersCol();
@@ -46,19 +74,28 @@ async function approvedDocs(): Promise<WininDepositDoc[]> {
 
 async function tick(): Promise<void> {
   if (_inFlight) return;
-  // Operator pause switch (no restart needed): a flag file on the shared
-  // /monitor mount lets an engineer freeze autonomous posting while
-  // calibrating/testing the deposit write path, then resume by deleting it.
+  const cfg = autoPauseConfigFromEnv();
+  // Pause switch — MANUAL (an engineer touches the flag while calibrating) OR a
+  // latched AUTO-pause from a prior anomalous tick. Either freezes posting until a
+  // human clears the flag. _softPaused covers the case where the flag mount is
+  // unwritable but this process still must not post.
   try {
-    const { existsSync } = await import('fs');
-    if (existsSync('/monitor/executor.paused')) {
-      console.log('[winin-executor] paused (/monitor/executor.paused present) — skipping tick');
+    const { existsSync, readFileSync } = await import('fs');
+    if (_softPaused || existsSync(PAUSE_FLAG)) {
+      let why = _softPaused ? 'soft in-process pause' : PAUSE_FLAG;
+      if (!_softPaused) {
+        try {
+          const f = JSON.parse(readFileSync(PAUSE_FLAG, 'utf8'));
+          if (f?.reason) why = `${PAUSE_FLAG}: ${f.reason}`;
+        } catch { /* plain (manual) flag, no reason payload */ }
+      }
+      console.log(`[winin-executor] paused (${why}) — skipping tick`);
       return;
     }
   } catch { /* fs unavailable — proceed */ }
   _inFlight = true;
   const at = new Date().toISOString();
-  let posted = 0, failed = 0, skipped = 0;
+  let posted = 0, held = 0, failed = 0, skipped = 0, consecInTick = 0;
   const notes: string[] = [];
   try {
     const docs = await approvedDocs();
@@ -66,27 +103,52 @@ async function tick(): Promise<void> {
       // Same preflight the /execute endpoint runs — refuse before burning a graph run.
       const pre = preflightCheck(doc);
       if (!pre.ok) { skipped++; notes.push(`${doc._id}: preflight ${pre.reasonCode}`); continue; }
+      let cls: TickOutcome = 'failed';
       try {
         const r: any = await runDepositGraphForProposal(doc, EXECUTOR_ACTOR);
-        if (r?.outcome === 'saved') {
+        cls = classifyOutcome(r, { note: r?.reasonCode ?? r?.outcome });
+        if (cls === 'saved') {
           posted++;
           console.log(`[winin-executor] POSTED ${doc._id} $${doc.extracted?.amount} → ledgerRef=${r?.ledgerRef ?? '?'}`);
+        } else if (cls === 'held') {
+          held++;
+          notes.push(`${doc._id}: HELD ${r?.reasonCode ?? r?.outcome ?? 'safety hold'}`);
         } else {
           failed++;
           notes.push(`${doc._id}: ${r?.reasonCode ?? r?.outcome ?? 'unknown'}`);
         }
       } catch (err: any) {
+        cls = 'failed';
         failed++;
         notes.push(`${doc._id}: threw ${err?.message ?? err}`);
       }
+      // Mid-tick breaker: stop churning the instant failures run away, before the
+      // whole approved queue is burned. The after-tick evaluate latches the pause.
+      consecInTick = cls === 'failed' ? consecInTick + 1 : 0;
+      if (consecInTick >= cfg.maxFailsPerTick) {
+        notes.push(`halting tick early after ${consecInTick} consecutive failures`);
+        break;
+      }
     }
+    const result: TickResult = { found: docs.length, posted, held, failed, skipped };
+    const decision = evaluateAutoPause(result, _pauseState, cfg);
+    _pauseState = decision.state;
+    if (decision.pause && decision.reason) {
+      await writePauseFlag(at, decision.reason, result);
+      _metrics.autoPauses++;
+      _metrics.lastAutoPauseAt = at;
+      _metrics.lastAutoPauseReason = decision.reason;
+      console.error(`[winin-executor] AUTO-PAUSED: ${decision.reason} — clear ${PAUSE_FLAG} to resume`);
+    }
+    _metrics.ticks++; _metrics.found += docs.length; _metrics.posted += posted;
+    _metrics.held += held; _metrics.failed += failed; _metrics.skipped += skipped;
     if (docs.length) {
-      console.log(`[winin-executor] tick: found=${docs.length} posted=${posted} failed=${failed} skipped=${skipped}`);
+      console.log(`[winin-executor] tick: found=${docs.length} posted=${posted} held=${held} failed=${failed} skipped=${skipped}`);
     }
-    _last = { at, found: docs.length, posted, failed, skipped, notes: notes.slice(0, 12) };
+    _last = { at, found: docs.length, posted, held, failed, skipped, notes: notes.slice(0, 12) };
   } catch (err: any) {
     console.error('[winin-executor] tick error:', err?.message ?? err);
-    _last = { at, found: 0, posted, failed, skipped, notes: [`tick error: ${err?.message ?? err}`] };
+    _last = { at, found: 0, posted, held, failed, skipped, notes: [`tick error: ${err?.message ?? err}`] };
   } finally {
     _inFlight = false;
   }
@@ -100,4 +162,10 @@ export function startExecutor(): void {
   _timer = setInterval(() => { void tick(); }, INTERVAL_MS);
 }
 
-export function getExecutorStatus() { return _last; }
+export function getExecutorStatus() {
+  // Backward-compatible: all prior _last fields stay top-level; add live metrics
+  // + the auto-pause state so the operator console can surface WHY it halted.
+  return _last
+    ? { ..._last, metrics: { ..._metrics }, softPaused: _softPaused, consecFailTicks: _pauseState.consecFailTicks }
+    : null;
+}

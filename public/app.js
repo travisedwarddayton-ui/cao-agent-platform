@@ -1606,7 +1606,7 @@ function openEmailModal(emailData) {
                 `From: ${msg.fromName || msg.from} <${msg.from}>  →  To: ${msg.to}`;
             if (msg.receivedAt) {
                 document.getElementById('modal-date').textContent =
-                    new Date(msg.receivedAt).toLocaleString();
+                    formatWininTimestamp(msg.receivedAt);   // PR-local (WININ-005)
             }
         })
         .catch(() => {
@@ -3978,7 +3978,7 @@ async function previewWininInbox() {
             const sourceBadge = x.source
                 ? `<span style="background:rgba(0,184,148,0.15);color:#00b894;border:1px solid rgba(0,184,148,0.3);border-radius:5px;padding:1px 8px;font-size:0.66rem;font-weight:700">${escapeHtml(x.source)}</span>`
                 : `<span style="background:rgba(240,165,0,0.12);color:#f0a500;border:1px solid rgba(240,165,0,0.3);border-radius:5px;padding:1px 8px;font-size:0.66rem;font-weight:700">${escapeHtml(x.quarantine || 'quarantine')}</span>`;
-            const when = x.receivedAt ? new Date(x.receivedAt).toLocaleString() : '';
+            const when = formatWininTimestamp(x.receivedAt);   // PR-local (WININ-005)
             const processedCell = _renderProcessedCell(x.processed);
             return `<tr style="border-top:1px solid var(--w-04)">
                 <td style="padding:6px 10px">${sourceBadge}</td>
@@ -4742,11 +4742,17 @@ function formatMoney(n) {
     return '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+// WININ-005 (C5): every operator-facing transaction timestamp renders in Puerto
+// Rico local time and says so, regardless of the viewer's browser timezone —
+// the deposit ledger is Carlos's book and must read in his clock, not ours.
+const WININ_TZ = 'America/Puerto_Rico';
 function formatWininTimestamp(ts) {
     if (!ts) return '';
     const d = new Date(ts);
     if (Number.isNaN(d.getTime())) return escapeHtml(String(ts));
-    return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return d.toLocaleString('en-US', {
+        timeZone: WININ_TZ, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }) + ' PR';
 }
 
 // (escapeHtml is defined earlier at line 500 — reuse it)
