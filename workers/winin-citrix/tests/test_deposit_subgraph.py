@@ -113,11 +113,26 @@ def vision_reads():
         "tx_class":         TRANSACTION_CLASS,
         "tx_type":          TRANSACTION_TYPE,
         "amount_empty":     True,
+        "amount_value":     5.00,        # read-back for the pre-click amount verify
         "balance_after":    5.0,
         "confirmation":     "Deposit posted successfully",
         "ledger_ref":       "JO-86021",
         "error_text":       None,
     }
+
+    # Track what actually got typed into the amount field so the form read-back
+    # mirrors the real form (type X → the field shows X). This lets the pre-click
+    # amount verify pass on a clean type, while the gate tests (over-cap, etc.)
+    # still exercise THEIR gate rather than being short-circuited by a mismatch.
+    typed = {"amount": None}
+    orig_type = deposit_subgraph._type
+
+    def _capturing_type(text):
+        try:
+            typed["amount"] = float(str(text).replace(",", ""))
+        except (TypeError, ValueError):
+            pass                                  # class/type/note literals — not a money value
+        return orig_type(text)                    # still issues the real xdotool `type` (captured by stub)
 
     def _fake_read(page, kind, *, goal, schema, max_steps):
         # Stub the BACKEND-AGNOSTIC read boundary (_read), keyed on the explicit
@@ -127,6 +142,7 @@ def vision_reads():
         if kind == "balance":
             return {"balance": canned["balance_before"], "customer_name": "Suso Santana"}
         if kind == "form":
+            av = typed["amount"] if typed["amount"] is not None else canned["amount_value"]
             return {
                 "form_visible":            canned["form_visible"],
                 "page_title":              canned["page_title"],
@@ -134,6 +150,7 @@ def vision_reads():
                 "transaction_class_value": canned["tx_class"],
                 "transaction_type_value":  canned["tx_type"],
                 "amount_field_empty":      canned["amount_empty"],
+                "amount_value":            av,
             }
         if kind == "confirmation":
             return {
@@ -144,7 +161,8 @@ def vision_reads():
             }
         raise AssertionError(f"unexpected read kind in test: {kind!r}")
 
-    with patch.object(deposit_subgraph, "_read", side_effect=_fake_read):
+    with patch.object(deposit_subgraph, "_read", side_effect=_fake_read), \
+         patch.object(deposit_subgraph, "_type", _capturing_type):
         yield canned
 
 
@@ -593,6 +611,54 @@ def _base_state(**over):
           "idempotency_key": "WININ-20260722-dba1ac", "page": MagicMock()}
     st.update(over)
     return st
+
+
+# ─── pre-click amount verify (think-act-observe with self-correcting retry) ───
+
+def _amt_state(**over):
+    st = _base_state(amount=5.00, coords={"amount_input": (600, 400),
+                                          "adjust_account_button": (700, 500)})
+    st.update(over)
+    return st
+
+
+def test_type_amount_verifies_readback_and_passes():
+    st = _amt_state()
+    with patch.object(deposit_subgraph, "_read", return_value={"amount_value": 5.00}):
+        out = deposit_subgraph.type_amount(st)
+    assert not out.get("error") and out.get("_amount_readback") == 5.00
+
+
+def test_type_amount_retries_then_self_corrects():
+    st = _amt_state()
+    reads = [{"amount_value": 50.00}, {"amount_value": 5.00}]   # mistyped, then corrected
+    with patch.object(deposit_subgraph, "_read", side_effect=reads):
+        out = deposit_subgraph.type_amount(st)
+    assert not out.get("error") and out.get("_amount_readback") == 5.00
+
+
+def test_type_amount_fails_closed_on_persistent_mismatch():
+    st = _amt_state()
+    with patch.object(deposit_subgraph, "_read", return_value={"amount_value": 50.00}):
+        out = deposit_subgraph.type_amount(st)
+    assert out.get("error") and "amount" in out["error"].lower()
+    assert out.get("_amount_readback") is None       # never claimed verified
+
+
+def test_type_amount_fails_closed_when_unreadable():
+    st = _amt_state()
+    with patch.object(deposit_subgraph, "_read", return_value={"amount_value": None}):
+        out = deposit_subgraph.type_amount(st)
+    assert out.get("error")
+
+
+def test_assert_ready_to_post_rejects_amount_readback_mismatch():
+    st = _amt_state(idempotency_key="WININ-x", balance_before=0.0,
+                    _tx_class_verified=deposit_subgraph.TRANSACTION_CLASS,
+                    _tx_type_verified=deposit_subgraph.TRANSACTION_TYPE,
+                    _amount_readback=50.00)          # typed != intended 5.00
+    out = deposit_subgraph.assert_ready_to_post(st)
+    assert out.get("error") and "amount not verified" in out["error"]
 
 
 def test_pre_post_sync_off_by_default_passes_through(monkeypatch):

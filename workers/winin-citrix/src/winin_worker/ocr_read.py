@@ -449,6 +449,22 @@ def submit_button_label(tokens: Sequence[Token]) -> Optional[str]:
     return None
 
 
+def _amount_value_near_label(tokens: Sequence[Token]) -> Optional[float]:
+    """The value typed in the 'Amount to be credited' input: the money token on the
+    label's row, just right of it. None if not readably present (caller fails
+    closed). This is the pre-click read-back that lets the graph confirm the TYPED
+    amount matches intent before the irreversible Adjust-account click."""
+    lab = _find_label(tokens, "Amount to be credited") or _find_label(tokens, "Cheque amount")
+    if lab is None:
+        return None
+    cands = [(t.cx, parse_money(t.text)) for t in tokens
+             if abs(t.cy - lab.cy) <= 18 and t.cx > lab.cx and parse_money(t.text) is not None]
+    if not cands:
+        return None
+    cands.sort(key=lambda c: c[0])   # leftmost money right of the label = the input value
+    return cands[0][1]
+
+
 def read_form_state_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
     """Build the _FORM_VISIBLE_SCHEMA dict from tokens. Mirrors the vision
     node's output so deposit_subgraph.verify_form_visible is backend-agnostic."""
@@ -486,6 +502,8 @@ def read_form_state_from_tokens(tokens: Sequence[Token]) -> dict[str, Any]:
         # Presence of the label without a nearby money token ⇒ empty. Best-effort;
         # only advisory (the money gate is strict_zero_check, not this flag).
         "amount_field_empty": has_amount_label,
+        # The TYPED amount value, read back for the pre-click verify loop.
+        "amount_value": _amount_value_near_label(tokens),
     }
 
 

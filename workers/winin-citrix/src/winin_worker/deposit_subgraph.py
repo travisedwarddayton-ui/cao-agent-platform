@@ -319,6 +319,10 @@ _FORM_VISIBLE_SCHEMA = {
             "type": "boolean",
             "description": "True if an 'Amount to be credited' input is present AND empty. False if the input is missing OR pre-filled.",
         },
+        "amount_value": {
+            "type": ["number", "null"],
+            "description": "The numeric value currently shown in the 'Amount to be credited' input (read back to verify the typed amount before posting). Null if unreadable.",
+        },
     },
     "required": [
         "form_visible",
@@ -675,6 +679,10 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
     elif state.get("_tx_type_verified") != TRANSACTION_TYPE:      # type: ignore[typeddict-item]
         fail = (f"transaction type not verified == {TRANSACTION_TYPE!r} "
                 f"(got {state.get('_tx_type_verified')!r})")       # type: ignore[typeddict-item]
+    elif state.get("_amount_readback") is not None and \
+            abs(float(state.get("_amount_readback")) - float(amt)) >= 0.005:   # type: ignore[typeddict-item]
+        fail = (f"typed amount not verified == {float(amt):.2f} "
+                f"(read back {float(state.get('_amount_readback')):.2f})")     # type: ignore[typeddict-item]
     elif state.get("balance_before") is None:
         fail = "balance_before not read — strict-zero could not verify the effect post-commit"
 
@@ -1173,15 +1181,56 @@ def select_transaction_type(state: DepositState) -> DepositState:
 
 
 def type_amount(state: DepositState) -> DepositState:
-    """Click into the amount field and type the deposit amount. Deterministic."""
+    """Type the deposit amount into the field, then OBSERVE it read-back and
+    self-CORRECT before the irreversible click — a think-act-observe loop mirroring
+    _select_and_verify. The amount is the single most money-critical field: a
+    mistype (stuck key / AJAX reflow) would move the WRONG money, and strict_zero
+    _check only catches that AFTER the post. So we close the loop here:
+
+      act (select-all + type) -> observe (OCR the input value) -> decide (matches
+      intent to the cent? done. else clear + retype). Up to WININ_AMOUNT_ATTEMPTS.
+
+    Fail CLOSED if it can't be confirmed — set state['error'] so assert_ready_to
+    _post/click_adjust_account skip. Never posts an unverified amount."""
     if state.get("error"):
         return state
+    intended = state.get("amount")
+    if isinstance(intended, bool) or not isinstance(intended, (int, float)) or intended <= 0:
+        state["error"] = f"type_amount: intended amount {intended!r} is not a positive number"
+        return state
     x, y = state["coords"]["amount_input"]
-    _activate_iwcs_window()              # keystrokes must land in the page
-    _click(x, y)
-    # Belt-and-suspenders: select-all then type, in case the field has a default.
-    _xdotool("key", "ctrl+a", sleep_after=0.1)
-    _type(f"{state['amount']:.2f}")
+    attempts = int(_os.environ.get("WININ_AMOUNT_ATTEMPTS", "3"))
+    last = "amount: not attempted"
+    for i in range(attempts):
+        _activate_iwcs_window()              # keystrokes must land in the page
+        _click(x, y)
+        _xdotool("key", "ctrl+a", sleep_after=0.1)   # clear (default OR a bad prior try)
+        _type(f"{float(intended):.2f}")
+        time.sleep(_AJAX_SETTLE)             # let the input settle / reformat
+        try:
+            out = _read(
+                state["page"], "form",
+                goal=(f"Read the numeric value currently shown in the 'Amount to be "
+                      f"credited' input on the IWCS Adjust Balance form. Expected "
+                      f"exactly {float(intended):.2f}."),
+                schema=_FORM_VISIBLE_SCHEMA, max_steps=10,
+            )
+        except DepositReadError as err:
+            last = f"amount: could not re-read the input ({err})"
+            time.sleep(0.5)
+            continue
+        got = out.get("amount_value")
+        if got is not None and abs(float(got) - float(intended)) < 0.005:
+            if i:
+                log.info("amount: confirmed %.2f on attempt %d/%d", float(intended), i + 1, attempts)
+            state["_amount_readback"] = float(got)   # type: ignore[typeddict-unknown-key]
+            return state
+        last = f"amount reads {got!r}, expected {float(intended):.2f}"
+        log.warning("amount attempt %d/%d: %s — clearing + retyping", i + 1, attempts, last)
+        time.sleep(0.5)
+    state["error"] = (
+        f"pre-click amount check: {last} after {attempts} attempts — refusing to "
+        f"post (an unverified amount would move the wrong money).")
     return state
 
 

@@ -147,6 +147,21 @@ def test_read_form_state_recognises_adjust_balance():
     assert out["transaction_type_value"] == "MFCM: Top up of credit account - manual"
 
 
+def test_read_form_state_reads_typed_amount_value():
+    """Pre-click amount verify: read back the money token typed into the
+    'Amount to be credited' input (immediately right of the label, same row)."""
+    toks = _adjust_balance_form_tokens() + [_t("500.00", 320, 170)]
+    out = read_form_state_from_tokens(toks)
+    assert out["amount_value"] == 500.00
+
+
+def test_read_form_state_amount_value_none_when_field_blank():
+    """Blank amount input → no money token near the label → amount_value is None.
+    type_amount treats None as unreadable and fails closed — never as a match."""
+    out = read_form_state_from_tokens(_adjust_balance_form_tokens())
+    assert out["amount_value"] is None
+
+
 def test_read_form_state_rejects_lookalike_transactions_search():
     # Same dropdown labels, but title is 'Transactions search', button 'Search',
     # no Amount field → must NOT be marked form_visible.
