@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Session-guarded reconcile cron. Runs the unified deposit pipeline over today's
+# outstanding queue ONLY when the IWCS session infra is up (monitor GREEN + tunnel),
+# else SKIPS — no VPN poke, no error storm. Shares the single-session lock with
+# run_ledger_sync so two drivers never touch the Citrix :99 display at once.
+#
+# MODE is self-selected INSIDE the pipeline: sync by day, write at night IF armed.
+# This cron leaves WININ_EXECUTE_ENABLED UNSET -> SYNC-ONLY by default. To arm night
+# writes, add `WININ_EXECUTE_ENABLED=true` to the crontab line (a deliberate edit).
+#
+# Idempotent (guard_idempotency + posting_ledger + reconciled flags), so a crash or
+# reboot mid-run resumes safely on the next tick — nothing double-posts.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"     # .../ops
+ROOT="$(dirname "$HERE")"                                 # .../winin-citrix
+VENV="$ROOT/.venv/bin/python"
+MONITOR="/var/lib/winin-worker/monitor/latest.json"
+SESSION_LOCK="/var/lib/winin-worker/ledger/.sync.lock"    # SHARED with run_ledger_sync
+STATE="${WININ_RECON_STATE:-$HOME/.local/state/winin-reconcile}"
+HEARTBEAT="$STATE/heartbeat.json"
+LOG="$STATE/reconcile.log"
+LIMIT="${WININ_RECON_LIMIT:-25}"
+mkdir -p "$STATE"
+stamp(){ date '+%Y-%m-%dT%H:%M:%S%z'; }
+hb(){ printf '{"at":"%s","ran":%s,"detail":%s}\n' "$(stamp)" "$1" "$2" > "$HEARTBEAT"; }
+
+# no-overlap: skip this tick if a prior reconcile is still running
+exec 9>/tmp/winin-reconcile.lock
+flock -n 9 || exit 0
+
+# 1) session-warmth guard — monitor GREEN + tunnel up. No monitor => treat as down.
+warm="$(sudo -n cat "$MONITOR" 2>/dev/null | "$VENV" -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("no"); raise SystemExit
+print("yes" if (d.get("tunnel_up") and d.get("overall") == "GREEN") else "no")' 2>/dev/null || echo no)"
+if [ "$warm" != "yes" ]; then
+    echo "$(stamp) SKIP: session not warm (monitor not GREEN / tunnel down)" >> "$LOG"
+    hb false '"session_not_warm"'
+    exit 0
+fi
+
+# 2) run under the SHARED single-session lock; -n so we skip (never queue) if the
+#    ledger sync (or a prior driver) holds it. Pipeline self-selects sync/write.
+cd "$ROOT"
+OUT="$(flock -n "$SESSION_LOCK" env \
+        WININ_DISPLAY=:99 WININ_READ_BACKEND=ocr WININ_PROCESS_LEDGER=on \
+        WININ_LAKEHOUSE_CAO="${WININ_LAKEHOUSE_CAO:-/mnt/projects/Deathstar-Lakehouse/lance/CAO}" \
+        "$VENV" ops/deposit_pipeline_run.py "$LIMIT" 2>>"$LOG")"; RC=$?
+
+if ! printf '%s' "$OUT" | grep -q 'SUMMARY'; then
+    echo "$(stamp) SKIP/err: session lock busy or run produced no summary (rc=$RC)" >> "$LOG"
+    hb false '"lock_busy_or_error"'
+    exit 0
+fi
+SUM="$(printf '%s' "$OUT" | grep -o 'SUMMARY .*' | tail -1)"; SUM="${SUM#SUMMARY }"
+echo "$(stamp) ran rc=$RC $SUM" >> "$LOG"
+hb true "$SUM"
+exit 0
