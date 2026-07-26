@@ -16,6 +16,7 @@ label, not fixed coords, because the action-button row shifts with customer data
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import tempfile
@@ -64,6 +65,30 @@ def _shot(page) -> str:
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
         fh.write(b)
         return fh.name
+
+
+def _log_scrape_page(state: dict, page_num: int, png: bytes, rows: list) -> None:
+    """Persist a Balance-history PAGE screenshot to the process ledger — the
+    critical evidence for parse troubleshooting. NEVER deleted. No-op when the
+    ledger is disabled; never fails the scrape if logging hiccups."""
+    try:
+        from . import process_ledger
+        if not process_ledger._ledger_enabled():
+            return
+        rid = state.get("_run_id")
+        if not rid:
+            return
+        cbu = sum(1 for r in rows if getattr(r, "created_by_user", None))
+        process_ledger.log_step(
+            run_id=rid, seq=900 + page_num, graph="ledger_scrape",
+            node=f"scrape_page_{page_num}",
+            state_out={"phone": state.get("phone"), "page": page_num,
+                       "rows_parsed": len(rows), "with_created_by_user": cbu},
+            expectations=f"balance-history results page {page_num}",
+            artifacts=[{"bytes": png, "kind": "balance_history_page",
+                        "source": f"page_{page_num}"}])
+    except Exception as err:  # never fail the scrape because logging hiccuped
+        log.warning("ledger.scrape_pages: process-ledger page write failed: %s", err)
 
 
 def normalize_layout(state: LedgerScrapeState) -> LedgerScrapeState:
@@ -202,12 +227,14 @@ def scrape_pages(state: LedgerScrapeState) -> LedgerScrapeState:
     walked = 0
     last_ids: Optional[tuple] = None
     target_page = 2   # after parsing page 1 we try to click "2", then "3", ...
-    for _ in range(max_pages):
-        path = _shot(page)
+    for _pg in range(max_pages):
+        png = page.screenshot()                       # bytes — persisted, never deleted
         try:
-            rows = parse_ledger_table(Image.open(path))
-        finally:
-            _rm(path)
+            rows = parse_ledger_table(Image.open(io.BytesIO(png)))
+        except Exception as _err:
+            log.warning("ledger.scrape_pages: parse failed on page %d: %s", _pg + 1, _err)
+            rows = []
+        _log_scrape_page(state, _pg + 1, png, rows)   # evidence -> winin_process_ledger
         walked += 1
         page_ids = tuple(r.transaction_id for r in rows)
         if not rows or page_ids == last_ids:
