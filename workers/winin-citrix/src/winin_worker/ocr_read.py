@@ -810,9 +810,65 @@ class OCRReader:
         tv = TRANSACTION_TYPE if ("mfcm" in ttxt and "top up" in ttxt) else None
         return cv, tv
 
+    def _balance_from_region(self, page: Any) -> Optional[float]:
+        """The post-submit balance from its CALIBRATED RECTANGLE, not a page scan.
+
+        parse_balance() anchors on the word "Balance" and takes the first
+        money-parseable token to its right. On the Customer-details banner that is
+        unambiguous. On the ADJUST-BALANCE page — the page read_confirmation
+        actually runs against — it is not: that page carries seven 'balance'
+        labels (banner Trading/Promo/Credit limit, panel Trading/Promo/Unused
+        deposits/Withdrawal), and the tokens near them include the account number
+        and the URL. Measured on the real 1920x1080 frame (2026-07-27,
+        assert_ready_to_post, account juanchy10, true Trading balance 0.00 USD):
+
+            parse_balance(full-page tokens) -> 10.0     <- WRONG
+            read_region_cropped(balance rect) -> '0.00 USD' @0.96
+
+        The 10.0 is the ACCOUNT NUMBER: parse_money('juanchy10') is 10.0, and
+        parse_money('10.101.114.34:8080') is 10.1, so a page scan can return an
+        account id or an IP address as a wallet balance. strict_zero_check
+        compares balance_after - balance_before against the amount, so feeding it
+        a number scraped off the wrong element is precisely how a post gets
+        certified against arithmetic that never happened.
+
+        Region-first, page-scan only as fallback. Returns None when uncalibrated
+        or unreadable, which leaves the existing behaviour untouched.
+        """
+        try:
+            from .field_locator import read_region_cropped
+            from .rpa_read import load_regions
+        except Exception:
+            return None
+        regions = load_regions() or {}
+        rect = regions.get("balance_after_region") or regions.get("balance_region")
+        if not rect or len(rect) != 4:
+            return None
+        import tempfile
+        try:
+            shot = page.screenshot()
+        except Exception:
+            return None
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+            fh.write(shot)
+            path = fh.name
+        try:
+            txt, _conf, _why = read_region_cropped(tuple(rect), path, min_conf=0.0)
+            return parse_money(txt) if txt else None
+        except Exception:
+            return None
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def read_confirmation(self, page: Any) -> OCRRead:
         toks = self._tokens(page)
         fields = read_confirmation_from_tokens(toks)
+        region_ba = self._balance_from_region(page)
+        if region_ba is not None:
+            fields["balance_after"] = region_ba
         ba = fields["balance_after"]
         if fields["error_text"]:
             # An error banner is itself a valid, trustworthy read (no money moved).
