@@ -149,3 +149,30 @@ class TestEnsurePage:
         with pytest.raises(PageStateError) as e:
             ensure_page(page, "details", tokens_fn=page.tokens)
         assert "search" in str(e.value)
+
+
+class TestDiscoveredShapes:
+    """Every shape harvested from CAO.winin_process_ledger (89 frames / 53 situations).
+
+    adjust_balance and transactions_search were OBSERVED live yet previously
+    unclassifiable — the money form itself read as `unknown`.
+    """
+
+    @pytest.mark.parametrize("heading,want", [
+        ("Customer details Quick find", "details"),
+        ("Customer search", "search"),
+        ("Balance history Quick find (s)", "balance_history"),
+        ("Balance history Quick find", "balance_history"),
+        ("Adjust balance Quick find", "adjust_balance"),
+        ("Customer detai Transactions search Quick find", "transactions_search"),
+    ])
+    def test_every_observed_heading_classifies(self, heading: str, want: str) -> None:
+        toks = [Tok(w, 60 + i * 40, 144) for i, w in enumerate(heading.split())]
+        assert observe_page(None, tokens_fn=lambda _p: toks).screen == want
+
+    def test_transitional_frame_prefers_the_page_being_entered(self) -> None:
+        """A mid-navigation frame carries TWO headings; the more specific must win
+        so we do not act on the page we are leaving."""
+        h = "Customer detai Transactions search Quick find"
+        toks = [Tok(w, 60 + i * 40, 144) for i, w in enumerate(h.split())]
+        assert observe_page(None, tokens_fn=lambda _p: toks).screen == "transactions_search"

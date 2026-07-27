@@ -57,11 +57,22 @@ ACTION_BAND = (256, 286)      # y range holding the details-page action buttons
 
 # Heading text -> canonical screen id. Matched on a normalized, lowercased join
 # of the heading band, so OCR noise around the words does not defeat it.
+# Ordered MOST SPECIFIC FIRST: a frame caught mid-navigation can carry two headings
+# ("Customer detai Transactions search Quick find" was observed live), so the
+# transitional match must win over the page it is leaving.
+#
+# Harvested from 89 frames / 53 situations in CAO.winin_process_ledger. "adjust
+# balance" (9 frames) and "transactions search" were both OBSERVED yet previously
+# unclassifiable, which meant the money form itself read as `unknown`.
+# "customer detai" is a real OCR truncation of "customer details", not a typo.
 _HEADINGS: tuple[tuple[str, str], ...] = (
+    ("transactions search", "transactions_search"),
+    ("adjust balance", "adjust_balance"),
     ("customer details", "details"),
+    ("customer detai", "details"),      # observed truncation
     ("balance history", "balance_history"),
     ("customer search", "search"),
-    ("bet history", "bet_history"),
+    ("bet history", "bet_history"),     # UNOBSERVED: inferred from the action row
 )
 
 # The login page has no heading in that band; it is recognised by its own marks.
