@@ -90,16 +90,111 @@ frames. Treat it as unverified: if you land there, `back_to_search()`.
 
 ---
 
+## GOLDEN STATES, AND WHERE THE PROCESS ACTUALLY BREAKS **[NEW 2026-07-27]**
+
+From 12,435 node executions in `CAO.winin_process_ledger`. This tells you which steps you can
+trust and which ones you must expect to fight. It is measured, not assumed.
+
+**Golden — 100% success, and enough runs to mean it.** These are the states to recognise as
+known-good; if you are in one, proceed without second-guessing:
+
+| node | runs | ok |
+|---|---|---|
+| `scrape_page_1` … `scrape_page_4` | 88 / 86 / 82 / 82 | **100%** |
+| `scrape_page_5` … `scrape_page_7` | 20 / 19 / 19 | **100%** |
+
+Pagination is the one part of this process with a perfect record, across 8 distinct page depths.
+That is the fix from 2026-07-27 holding: **read the page number back before trusting the click.**
+
+**Reliable — treat a failure here as a real anomaly, not routine:**
+
+| node | ok rate |
+|---|---|
+| `normalize_layout` | 97.9% |
+| `open_balance_history`, `run_search`, `scrape_pages`, `verify_and_store` | 97.2% |
+| `assert_on_search_page`, `classify_landing`, `enter_phone` | 95.1–95.5% |
+| `init_search`, `verify_result_set`, `retry_on_home_phone`, `classify_after_retry` | 94.6–96.7% |
+
+**The two states that actually break. Expect them:**
+
+| node | ok rate | errors |
+|---|---|---|
+| **`verify_match`** | **60.8%** | **365** |
+| **`open_result_if_list`** | **73.0%** | **252** |
+
+Together they are 60% of all failures in the system. Both sit at the same place: *deciding
+whether the customer in front of you is the right one.* When you are in either, slow down —
+re-observe before you decide, and prefer `hold_for_review` over a guess.
+
+**The exact failures, in their own words** (top error text, 1,021 errors total):
+
+```
+ 310  search.normalize_layout: window not at census resolution (IWCS window not found) — refusing
+  96  search: customer-name read is empty (None) — cannot verify identity; possible name-region drift
+  80  search: could not reach the Customer search page (visible screen is None) even after clicking
+  66  search: phone 7875647969 did not resolve to a customer (landed on 'search') — failing closed
+  36  ledger: 'Balance history' button not found on the details page
+  20  ledger: page_state: on None (heading 'quick find'), need 'balance_history', and no route
+```
+
+Read what those are telling you: the top three failures are all **the page was not what we
+thought it was**. Not a bad match, not a bad amount — a misread screen. That is why the first
+step of every task is `read_page()`, and why `unknown` means *unread*, never *lost*.
+
+The `did not resolve to a customer` family is the system working correctly: a phone that finds
+nobody fails closed rather than reconciling against whoever happened to be on screen.
+
+**NOT golden, despite reading 100%.** Every money-path node — `assert_ready_to_post`,
+`check_no_duplicate`, `pre_post_sync`, `click_adjust_balance`, `type_amount`,
+`select_transaction_type`, `read_balance_before` — shows 1 run, 1 ok. **n=1 is not evidence.**
+The read path has thousands of observations behind it; the write path has one. Treat every
+posting step as unproven and hold on the slightest doubt.
+
+---
+
 ## MATCHING RULES
 
 ### 1. **[NEW] The credit must be a DEPOSIT. This rule outranks all others.**
 IWCS credits the wallet for several reasons, and only one of them is a deposit:
 
-| tx_type as OCR reads it | credits money? | is it a deposit? |
+| tx_type as OCR reads it | rows | is it a deposit? |
 |---|---|---|
-| `Account movil`, `Account MOVIL DEPOSIT`, `Account MOVIL`, `Account Movil`, `Account top-up`, `Account`, `MOVIL DEPOSIT`, `MOVIL`, `movil`, `top-up` | yes | **YES** |
-| `Return` | **yes** | **NO — a bet payout** |
-| `Stake` | no (debit) | no |
+| `Account movil` (237), `Account MOVIL DEPOSIT` (154), `Account MOVIL` (45), `Account Movil` (5), `MOVIL DEPOSIT` (3), `MOVIL` (2), `movil` (8) | 454 | **YES** |
+| `Account` (345), `Account top-up` (29), `top-up` (30), `Dp` (1), `Nuvei ACH rept` (1) | 406 | **YES** |
+| `up` (2) — a truncation of `top-up` that OCR ate | 2 | **NO — unclassifiable, hold** |
+| `Return` | 359 | **NO — a bet payout** |
+| `Stake`, `Stake 07/19/2026` | 2,282 | no |
+| **`Account down`, `down Account`** | 1 | **NO — a REVERSAL** |
+| **`Account return`, `Account Return`, `Account movil return`** | 7 | **NO — an account-level return** |
+| `payment`, `Wd`, `Shop Wd`, `Nuvei ACH payment` | 22 | no |
+| `Reg Vou Spent`, `Vou Spent`, `Spent`, `Granted`, `Granted Reg Vou`, `Granted Vou` | 8 | no |
+
+**[NEW 2026-07-27] Word ORDER is not a signal, and neither is direction.** `down Account` is a
+real row in the mirror: it is `Account down`, a reversal, read backwards by OCR. Because the
+rule "a bare `Account` is a deposit" matched it, the money path classified a reversal as a
+deposit. It was the single disagreement found when both classifiers were compared across all
+3,759 rows. Match on the WORD SET, not the string: if the words include `down`, or include both
+`account` and `return`, it is not a deposit no matter what order they arrive in.
+
+**[NEW 2026-07-27] Never infer direction from `tx_type`. Read `credit_cents` / `debit_cents`.**
+The vocabulary lies about direction, measured across all 3,759 rows:
+
+| tx_type | what the words say | what the money did |
+|---|---|---|
+| `Account deposit` (3) | a deposit | **all 3 are DEBITS** — money went OUT |
+| `Wd` (1) | a withdrawal | **it is a CREDIT** — money came IN |
+| `Account return` (5) | a return | debits, $125.00 |
+| `Account movil return` (1) | the same words | **a CREDIT**, $25.00 |
+| `Account` (345) | a deposit | 339 credits, but **4 debits** |
+| `Stake` (2,279) | a bet placed | 2,219 debits, but **3 credits** |
+
+**A truncation you cannot resolve is not a deposit.** `up` appears twice and is almost certainly
+`top-up` with the front eaten by OCR — but "almost certainly" does not move money. Both rows
+carry zero credit AND zero debit, which is what OCR debris looks like. The classifier rejects
+`up` deliberately: an unresolvable token fails closed. Do not "helpfully" complete it.
+
+So the class check and the direction check are two separate gates and you must pass both. A row
+is a claimable deposit only if the word set says deposit **and** `credit_cents > 0`.
 
 There are **352 `Return` rows that credit money**. A $17.14 Return and a $17.14 deposit are
 indistinguishable on amount alone, so matching on amount + time without checking the class
@@ -116,8 +211,8 @@ bare `Account`. **Ten spellings observed live.** A deposit also carries an ATH t
 you cannot classify the row, it is not a deposit.
 
 ### 2. **[NEW] Only `trust == "clean"` rows are authoritative.**
-Rows come back tagged `clean` (3,334), `quarantined_math` (183), `quarantined_parse`, or
-`unverifiable` (199). A non-clean row failed the running-balance arithmetic or a field-shape
+Rows come back tagged `clean` (3,388), `quarantined_math` (177), `quarantined_parse`, or
+`unverifiable` (194) — 371 of 3,759, **9.9%**, refreshed 2026-07-27. A non-clean row failed the running-balance arithmetic or a field-shape
 check. **Never reconcile against one.** If the only candidate is non-clean →
 `hold_for_review("only candidate is a quarantined row")`.
 
