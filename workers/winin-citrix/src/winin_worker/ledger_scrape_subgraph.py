@@ -34,12 +34,220 @@ _SETTLE_MS = int(os.environ.get("WININ_LEDGER_SETTLE_MS", "2500"))
 PAGE_X_BASE = int(os.environ.get("WININ_LEDGER_PAGE_X_BASE", "71"))
 PAGE_PITCH = int(os.environ.get("WININ_LEDGER_PAGE_PITCH", "18"))
 PAGE_Y = int(os.environ.get("WININ_LEDGER_PAGE_Y", "680"))
+# Tokens within this many px of PAGE_Y, and left of this x, are the pager strip.
+PAGER_BAND_H = int(os.environ.get("WININ_LEDGER_PAGER_BAND_H", "16"))
+PAGER_X_MAX = int(os.environ.get("WININ_LEDGER_PAGER_X_MAX", "600"))
 
 
 def _page_click_xy(page_num: int) -> tuple[int, int]:
-    # Pages 1..10 render left-to-right at a fixed pitch; beyond 10 the window
-    # scrolls (handled by the caller falling back / stopping).
+    # LAST-RESORT fallback only (see _pager_targets): assumed base+pitch, which
+    # is exactly the assumption that silently capped every scrape at 3 pages.
     return (PAGE_X_BASE + (page_num - 1) * PAGE_PITCH, PAGE_Y)
+
+
+def _digit_runs(tokens) -> list[tuple[str, int, int, float]]:
+    """Every consecutive-digit run in the pager strip as
+    ``(digits, centre_x, y, per_char_width)``, ordered left to right.
+
+    A run's geometry comes from its own token box: tesseract renders the pager as
+    ragged tokens ("(2)", "3,", "(78)", "10)"), so a character's centre is
+    interpolated across the token width. That is measured geometry, not an
+    assumed pitch.
+    """
+    runs: list[tuple[str, int, int, float]] = []
+    for t in tokens:
+        if abs(t.cy - PAGE_Y) > PAGER_BAND_H or t.cx > PAGER_X_MAX:
+            continue
+        txt = (t.text or "").strip()
+        if not txt or not any(ch.isdigit() for ch in txt):
+            continue
+        step = t.w / len(txt)
+        i = 0
+        while i < len(txt):
+            if not txt[i].isdigit():
+                i += 1
+                continue
+            j = i
+            while j < len(txt) and txt[j].isdigit():
+                j += 1
+            centre = int(t.x + step * (i + j) / 2.0)
+            runs.append((txt[i:j], centre, int(t.cy), step))
+            i = j
+    runs.sort(key=lambda r: r[1])
+    return runs
+
+
+# Horizontal nudges tried against a page link, in order, until one advances.
+# The link's hit box is the DIGIT glyph, narrower than the OCR token that carries
+# it: tesseract reads the link as "(2)" spanning 17px, but "(" and ")" are far
+# narrower than "2", so interpolating the digit centre across equal-width
+# characters lands ~2px left of the real target. Measured live 2026-07-27 on
+# customer 7872259578: x=87 (the interpolated centre) never advanced across three
+# runs and an 8s wait, while x=89 advanced every time. Rather than hard-code +2
+# from a single customer's glyph metrics, the offset is DISCOVERED per session
+# and then reused, so the walk self-calibrates to whatever the layout renders.
+_PAGER_DX = (0, 2, 4, -2, 6)
+
+
+def _next_arrow_candidates(page) -> list[tuple[int, int]]:
+    """Click candidates for the pager's NEXT control, right-to-left.
+
+    The next arrow beats page numbers as an advance mechanism because it means
+    "one page forward" regardless of which page is current, and it does not move
+    as the current-page marker shifts. Page-number targeting broke exactly there
+    (live 2026-07-27): on page 1 the strip reads "1 2 3 ... 10" and resolves
+    cleanly, but on page 2 the current-page "1" and the link "3" OCR as a single
+    token "13", which shifts every resolved number and made page 3 unreachable —
+    the walk stopped at 20 rows believing it had reached the last page.
+
+    Candidates are the non-digit glyphs to the RIGHT of the last page number,
+    which is where the next/last controls sit. Rightmost first would hit "last
+    page", so they are returned nearest-first: the arrow closest to the numbers
+    is "next".
+    """
+    from .field_locator import _tokens_from_screenshot
+    path = _shot(page)
+    try:
+        toks = _tokens_from_screenshot(path)
+    finally:
+        _rm(path)
+    strip = [t for t in toks
+             if abs(t.cy - PAGE_Y) <= PAGER_BAND_H and t.cx <= PAGER_X_MAX]
+    if not strip:
+        return []
+    digits_x = [t.cx for t in strip if any(c.isdigit() for c in (t.text or ""))]
+    right_of = max(digits_x) if digits_x else 0
+    arrows = sorted([t for t in strip if t.cx > right_of], key=lambda t: t.cx)
+    return [(int(t.cx), int(t.cy)) for t in arrows]
+
+
+def _click_page_link(page, cx: int, cy: int, before_ids: tuple,
+                     learned_dx: Optional[int]) -> tuple[bool, Optional[int]]:
+    """Click a pager link and CONFIRM the page actually changed.
+
+    Returns ``(advanced, learned_dx)``. A click is only believed when the parsed
+    transaction ids change — the same ground truth the walk already uses — so a
+    swallowed or off-target click can never be mistaken for "last page". Once an
+    offset works it is reused for the rest of the walk, costing one probe per
+    session instead of one per page.
+
+    Focus is re-asserted first: normalize_layout runs once at graph entry, but
+    focus drifts during balance-history navigation and an unfocused window
+    silently swallows the click (proven live 2026-07-27 — the identical
+    coordinate was a no-op unfocused and advanced immediately after normalize).
+    """
+    import io as _io
+    from PIL import Image as _Image
+    from .ledger_parse import parse_ledger_table
+
+    def _ids() -> tuple:
+        try:
+            return tuple(r.transaction_id for r in
+                         parse_ledger_table(_Image.open(_io.BytesIO(page.screenshot()))))
+        except Exception:
+            return ()
+
+    offsets = [learned_dx] if learned_dx is not None else list(_PAGER_DX)
+    for dx in offsets:
+        try:
+            from .normalize_window import normalize
+            normalize(os.environ.get("WININ_DISPLAY", ":99"))
+        except Exception as err:   # focus is best-effort; the advance check still gates
+            log.warning("ledger.pager: normalize before click failed: %s", err)
+        page.mouse.click(cx + dx, cy)
+        page.wait_for_timeout(_SETTLE_MS)
+        if _ids() != tuple(before_ids):
+            log.info("ledger.pager: advanced with dx=%+d (x=%d)", dx, cx + dx)
+            return True, dx
+        log.info("ledger.pager: no advance at dx=%+d (x=%d)", dx, cx + dx)
+    return False, learned_dx
+
+
+def _pager_targets(page) -> dict[int, tuple[int, int]]:
+    """``{page_number: (x, y)}`` click targets read from the pager's OWN geometry.
+
+    WHY (2026-07-27): the fixed base+pitch above was calibrated on pages 2 and 3
+    and silently stopped working at page 4. Measured over 582 recorded scrapes,
+    318 ended at exactly rows_seen=30 / pages=4 and 42 of 92 customers held
+    exactly 30 rows: three real pages parsed, then a fourth click that landed
+    off-target, and the repeat-guard read "did not advance" as "last page". So
+    the mirror truncated every customer at ~30 transactions while reporting
+    success.
+
+    Live capture 2026-07-27 (customer 7872259578) shows why the pitch model was
+    doomed: real link centres run 87, 107, 119, 131, 143, ~161, ~168, 184, 199 —
+    deltas of 20/12/12/12/18/7/16/15, NOT a constant 18. Link spacing follows
+    glyph width, so a fixed pitch drifts further off with every page. That same
+    capture showed this customer has TEN pages, i.e. the mirror was holding 30 of
+    ~100 transactions.
+
+    Values are reconciled against the ascending page sequence, which resolves the
+    two OCR ambiguities that make a naive read wrong:
+      * "10)" is ONE page (10), not digits 1 and 0;
+      * "(78)" is tesseract merging the ADJACENT links 7 and 8, not page 78.
+    A run is accepted whole when it equals the next expected page, else split per
+    digit when that continues the sequence, else skipped. Anything that cannot be
+    fitted to the sequence yields no target rather than a guessed coordinate, so
+    an unreadable pager fails closed instead of misclicking.
+    """
+    from .field_locator import _tokens_from_screenshot
+    path = _shot(page)
+    try:
+        toks = _tokens_from_screenshot(path)
+    finally:
+        _rm(path)
+
+    targets = _resolve_pages(_digit_runs(toks))
+    log.info("ledger.pager: %d link(s) resolved: %s", len(targets),
+             sorted(targets.items())[:12])
+    return targets
+
+
+def _chain_from(runs: list, start: int) -> dict[int, tuple[int, int]]:
+    """Greedily extend an ascending page chain from ``runs[start]``, consuming a
+    run whole when it is the next page and splitting it per digit when its digits
+    continue the sequence."""
+    first = runs[start][0]
+    if len(first) > 2:                     # 3+ digits is never a page link here
+        return {}
+    out: dict[int, tuple[int, int]] = {}
+    expect = int(first)
+    if expect < 1:
+        return {}
+    for digits, centre, cy, step in runs[start:]:
+        if int(digits) == expect:                       # whole run: "2", "10"
+            out[expect] = (centre, cy)
+            expect += 1
+        elif len(digits) > 1 and all(int(d) == expect + k
+                                     for k, d in enumerate(digits)):
+            # merged ADJACENT links ("78" == pages 7 then 8, not page 78)
+            left = centre - step * len(digits) / 2.0
+            for k in range(len(digits)):
+                out[expect] = (int(left + step * (k + 0.5)), cy)
+                expect += 1
+        else:
+            break
+    return out
+
+
+def _resolve_pages(runs: list) -> dict[int, tuple[int, int]]:
+    """Map digit runs to ``{page: (x, y)}`` via the LONGEST ascending chain.
+
+    The chain cannot simply be anchored at page 1: the pager's first/prev arrow
+    glyphs OCR as junk digits ("\\44)" -> run "44") and the CURRENT page is plain
+    text rather than a link, so the readable sequence starts at 2 with noise to
+    its left. Live capture 2026-07-27 read runs [44, 4, 2, 3, 4, 5, 6, 78, 9, 10]
+    where only the tail 2..10 is real. Taking the longest consecutive chain
+    discards the leading noise without hard-coding where the links begin.
+    A chain shorter than 2 is not evidence of a pager, so it yields nothing and
+    the caller records the read as unreadable rather than clicking a guess.
+    """
+    best: dict[int, tuple[int, int]] = {}
+    for i in range(len(runs)):
+        chain = _chain_from(runs, i)
+        if len(chain) > len(best):
+            best = chain
+    return best if len(best) >= 2 else {}
 
 
 class LedgerScrapeState(TypedDict, total=False):
@@ -53,6 +261,11 @@ class LedgerScrapeState(TypedDict, total=False):
     max_pages: int
     rows: list                # RawLedgerRow accumulator
     pages_walked: int
+    # WHY the walk ended: last_page | no_advance_after_click | empty_page |
+    # pager_unreadable | max_pages. LangGraph drops keys not declared here, so
+    # these must stay in the TypedDict to survive to verify_and_store.
+    stop_reason: Optional[str]
+    pager_links_seen: int
     stored: int
     clean: int
     quarantined: int
@@ -227,6 +440,10 @@ def scrape_pages(state: LedgerScrapeState) -> LedgerScrapeState:
     walked = 0
     last_ids: Optional[tuple] = None
     target_page = 2   # after parsing page 1 we try to click "2", then "3", ...
+    stop_reason = "max_pages"
+    pager_seen = 0
+    learned_dx: Optional[int] = None     # click offset, discovered once per walk
+    learned_click: Optional[tuple] = None  # the exact control that advances, reused
     for _pg in range(max_pages):
         png = page.screenshot()                       # bytes — persisted, never deleted
         try:
@@ -237,33 +454,88 @@ def scrape_pages(state: LedgerScrapeState) -> LedgerScrapeState:
         _log_scrape_page(state, _pg + 1, png, rows)   # evidence -> winin_process_ledger
         walked += 1
         page_ids = tuple(r.transaction_id for r in rows)
-        if not rows or page_ids == last_ids:
-            break   # empty page, or Next didn't advance → last page reached
+        if not rows:
+            stop_reason = "empty_page"
+            break
+        if page_ids == last_ids:
+            # The click did not advance. That is NOT proof of "last page" — it is
+            # exactly how the old fixed-pitch pager failed from page 4 on. Record
+            # it as its own reason so a truncated scrape is visible in the run
+            # ledger instead of looking like a complete one.
+            stop_reason = "no_advance_after_click"
+            break
         last_ids = page_ids
         for r in rows:
             seen.setdefault(r.transaction_id, r)
-        # Advance by clicking page target_page at its calibrated fixed position
-        # (digits+arrows OCR unreliably; positions are stable). The row-change
-        # guard on the next iteration detects the last page. Pages beyond 10
-        # need the window to scroll — stop there (10 pages = 100 txns is plenty
-        # for the recent-window scrape; a wider need is a separate concern).
-        if target_page > 10:
+
+        # Advance using the pager's OWN measured geometry; fall back to the
+        # assumed pitch only when the pager cannot be seen at all.
+        targets = _pager_targets(page)
+        pager_seen = max(pager_seen, len(targets))
+
+        # Advance candidates in priority order. The NEXT ARROW is preferred: it
+        # means "one page forward" whatever the current page is, so it survives
+        # the current-page marker shifting the number layout. The resolved page
+        # number is the fallback, and the assumed pitch the last resort. Every
+        # candidate is confirmed by an actual change in transaction ids, so a
+        # wrong guess costs a click, never a silent truncation.
+        candidates: list[tuple[int, int]] = []
+        if learned_click is not None:
+            candidates.append(learned_click)
+        else:
+            candidates.extend(_next_arrow_candidates(page))
+            if target_page in targets:
+                candidates.append(targets[target_page])
+            if not candidates:
+                candidates.append(_page_click_xy(target_page))
+
+        advanced = False
+        for cand in candidates:
+            advanced, dx = _click_page_link(page, cand[0], cand[1], page_ids,
+                                            learned_dx)
+            if advanced:
+                learned_dx = dx
+                learned_click = (cand[0] + (dx or 0), cand[1])
+                break
+        if not advanced:
+            # Exhausted every candidate. Either the history genuinely ends here or
+            # the pager changed shape; both are recorded, never assumed complete.
+            stop_reason = "last_page" if targets else "pager_unreadable"
             break
-        page.mouse.click(*_page_click_xy(target_page))
-        page.wait_for_timeout(_SETTLE_MS)
         target_page += 1
 
     state["rows"] = list(seen.values())
     state["pages_walked"] = walked
-    log.info("ledger.scrape_pages: %d unique rows across %d page(s)", len(seen), walked)
+    state["stop_reason"] = stop_reason
+    state["pager_links_seen"] = pager_seen
+    log.info("ledger.scrape_pages: %d unique rows across %d page(s), stop=%s, "
+             "pager_links=%d", len(seen), walked, stop_reason, pager_seen)
     return state
 
 
 def verify_and_store(state: LedgerScrapeState) -> LedgerScrapeState:
-    if state.get("error"):
-        return state
     from .iwcs_ledger_store import LedgerRow, get_store
-    from .ledger_parse import verify_running_balance, _money_to_cents
+    from .ledger_parse import verify_running_balance, _money_to_cents, row_shape_ok
+
+    # Every node upstream early-returns on error but the EDGE still fires, so
+    # this node is reached on every run — which makes it the right place to
+    # guarantee a scrape record exists either way. Before 2026-07-27 a failed
+    # scrape wrote nothing at all, so `iwcs_ledger_scrapes.ok` was 1 on all 582
+    # rows and there was no denominator to compute a success rate from: a
+    # customer that never synced was indistinguishable from one that synced
+    # perfectly. Now a failure is recorded as ok=0 with its reason.
+    if state.get("error"):
+        try:
+            get_store().record_scrape(
+                customer_account=state.get("account") or state.get("phone"),
+                customer_phone=state.get("phone"), at=_now(),
+                rows_seen=len(state.get("rows") or []), rows_clean=0,
+                rows_quarantined=0, pages=state.get("pages_walked", 0),
+                ok=False, note=f"error={state['error']}")
+        except Exception as err:      # never mask the real error with a log error
+            log.warning("ledger.verify_and_store: failed-scrape record failed: %s", err)
+        return state
+
     try:
         from .posting_ledger import get_ledger
         posting_ledger = get_ledger()
@@ -273,6 +545,15 @@ def verify_and_store(state: LedgerScrapeState) -> LedgerScrapeState:
     rows = state.get("rows") or []
     if not rows:
         state["stored"] = 0
+        try:
+            get_store().record_scrape(
+                customer_account=state.get("account") or state.get("phone"),
+                customer_phone=state.get("phone"), at=_now(), rows_seen=0,
+                rows_clean=0, rows_quarantined=0,
+                pages=state.get("pages_walked", 0), ok=False,
+                note=f"no rows parsed; stop={state.get('stop_reason')}")
+        except Exception as err:
+            log.warning("ledger.verify_and_store: empty-scrape record failed: %s", err)
         return state
     # IWCS lists newest-first; verify oldest-first so the arithmetic runs forward.
     oldest_first = list(reversed(rows))
@@ -285,9 +566,21 @@ def verify_and_store(state: LedgerScrapeState) -> LedgerScrapeState:
     ledger_rows = []
     clean = quarantined = 0
     for r, verdict in zip(oldest_first, verdicts):
+        # SHAPE before arithmetic. verify_running_balance only checks the money
+        # columns, so a row whose tx_type bled into value_date ("07/18/2026
+        # Account", "Stake 07/21/2026" — seen live on 7872062807) could be stored
+        # 'clean' while carrying a corrupt date. Dates drive the ATH +/-15min
+        # match, so that is the one path to a confidently WRONG reconciliation
+        # rather than an honest refusal. A misshapen row is quarantined, never
+        # trusted, and never silently dropped.
+        ok_shape, shape_why = row_shape_ok(r)
+        if not ok_shape:
+            log.warning("ledger.verify: row %s failed shape check (%s) — quarantining",
+                        r.transaction_id, shape_why)
+            verdict = "quarantined_parse"
         if verdict == "clean":
             clean += 1
-        elif verdict == "quarantined_math":
+        else:
             quarantined += 1
         # is_ours: did WE post this? Match the IWCS row's Reference (the journal
         # ref IWCS assigned) against a committed entry in OUR posting ledger.
@@ -313,10 +606,15 @@ def verify_and_store(state: LedgerScrapeState) -> LedgerScrapeState:
             reconciled=verdict, is_ours=is_ours, scraped_at=now,
         ))
     stored = store.upsert_rows(ledger_rows)
+    # The note carries WHY the walk ended and how many page links the pager
+    # actually showed, so a truncated scrape is auditable from the run ledger
+    # alone — that is what made the 30-row ceiling invisible for 582 runs.
     store.record_scrape(customer_account=account or phone, customer_phone=phone,
                         at=now, rows_seen=len(ledger_rows), rows_clean=clean,
                         rows_quarantined=quarantined, pages=state.get("pages_walked", 0),
-                        ok=True)
+                        ok=True,
+                        note=f"stop={state.get('stop_reason')} "
+                             f"pager_links={state.get('pager_links_seen', 0)}")
     state["stored"] = stored
     state["clean"] = clean
     state["quarantined"] = quarantined

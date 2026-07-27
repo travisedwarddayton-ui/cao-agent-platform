@@ -57,6 +57,11 @@ STOREFRONT_PORT     = 80          # 443 is down on this StoreFront; 80 verified
 TUNNEL_TIMEOUT      = 150.0       # s to wait for route+TCP after connect (no retry)
 RENDER_TIMEOUT      = 40.0        # s to wait for wfica to paint the session
 EULA_TIMEOUT        = 25.0        # s to probe for the one-time Citrix EULA dialog
+# s to wait for the IWCS login window AFTER the session paints. The render gate
+# counts windows, which the "Connecting <ip>..." splash already satisfies, so the
+# published app may still be negotiating. Waiting is free; a false "absent" costs
+# a whole launch. Override with WININ_LOGIN_PAGE_TIMEOUT.
+LOGIN_PAGE_TIMEOUT  = float(os.environ.get("WININ_LOGIN_PAGE_TIMEOUT", "90"))
 LOGIN_TITLE_SUBSTR  = "integrated wallet :: login"   # the IWCS login page
 WALLET_TITLE_SUBSTR = "wallet"    # any IWCS window carries this
 _LOGIN_WORD         = "login"     # a wallet title WITHOUT this == past the login page
@@ -289,8 +294,18 @@ def locate_fields(state: AccessState) -> AccessState:
     if state.get("error"):
         return state
     ops = state["ops"]
-    if not ops.on_login_page():
-        state["error"] = "access: IWCS login window absent — not on the login page"
+    # The >=2-window render gate is satisfied by the Citrix CONNECTING splash, so
+    # reaching here does NOT mean the published app has finished connecting.
+    # Proven live 2026-07-27: warm_session failed "login window absent" while the
+    # captured frame read "Connecting 10.101.116.43..." — the probe raced the HDX
+    # connect and the run was thrown away with the tunnel healthy. So wait for the
+    # login window itself, bounded. This only ever WAITS: it types nothing and
+    # consumes no login attempt, so the single-submission rule is untouched.
+    timeout = float(state.get("login_page_timeout", LOGIN_PAGE_TIMEOUT))
+    if not _wait_for(ops.on_login_page, timeout, 2.0, _sleep_of(state)):
+        state["error"] = (
+            f"access: IWCS login window absent after {timeout:.0f}s — not on the "
+            f"login page (windows: {list(ops.window_titles())[:6]})")
         return state
     shot = os.path.join(state.get("work_dir", "/tmp"), "iwcs_loginpage.png")
     try:

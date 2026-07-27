@@ -431,6 +431,37 @@ def parse_ledger_table(image, *, row_tolerance: int = 6,
     return out
 
 
+_RE_VALUE_DATE = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
+
+
+def row_shape_ok(row: RawLedgerRow) -> tuple[bool, str]:
+    """Is each field the SHAPE its column promises? Returns (ok, reason).
+
+    The running-balance check validates arithmetic across the money columns and
+    nothing else, so a column-assignment slip in the text columns passes it
+    silently. Live evidence (customer 7872062807, 2026-07-27): value_date held
+    "07/18/2026 Account" and "Stake 07/21/2026" — tx_type tokens landed in the
+    date band — on rows that were stored 'clean'. Because value_date feeds the
+    ATH +/-15min proximity match, such a row can produce a confidently WRONG
+    reconciliation, which is worse than a refusal. Shape-checking makes that
+    class of OCR error fail closed like every other untrusted read.
+
+    Deliberately narrow: only fields with a machine-checkable form are asserted,
+    and an EMPTY optional field is not a defect (Returns legitimately carry no
+    description). This must not quarantine rows for being sparse.
+    """
+    tid = (row.transaction_id or "").strip()
+    if not tid or not tid.isdigit():
+        return False, f"transaction_id not numeric: {tid!r}"
+    vd = (row.value_date or "").strip()
+    if vd and not _RE_VALUE_DATE.match(vd):
+        return False, f"value_date not MM/DD/YYYY: {vd!r}"
+    ccy = (row.ccy or "").strip()
+    if ccy and (len(ccy) > 5 or not ccy.isalpha()):
+        return False, f"ccy not a currency code: {ccy!r}"
+    return True, ""
+
+
 def verify_running_balance(rows_oldest_first: list[RawLedgerRow]) -> list[str]:
     """Return a per-row reconciliation verdict, checking the running balance:
     current_balance[i] == current_balance[i-1] + credit[i] - debit[i].

@@ -1,0 +1,272 @@
+# Gap analysis: IWCS → `CAO.iwcs_ledger` sync
+
+**Date:** 2026-07-27 · **Scope:** the read-only sync that drives the Citrix RPA, reads the
+Balance-history grid by OCR, and lands rows in the lakehouse `iwcs_ledger` table.
+**Why this capability:** `iwcs_ledger` is the *output* of the RPA+OCR process. A correct,
+complete, current mirror is the single artifact that proves navigation (RPA) and perception
+(OCR) work together, and it is the substrate every downstream gate stands on: the double-post
+detector, the D2 reconciliation join, and the Finance ledger view.
+
+Everything below is measured from the live box and the on-disk code, not from memory.
+
+---
+
+## 1. As-built chain
+
+| Step | Component | Evidence |
+|---|---|---|
+| Trigger | `*/5 * * * *` cron | `ops/run_ledger_sync.sh`, crontab |
+| Session guard | `flock -n` on shared `.sync.lock`, netns-enter into the VPN container | `run_ledger_sync.sh:19-23` |
+| Customer list | Mongo `winin_customers` via `docker exec` into the agents container | `ops/ledger_sync_cron.py:41-60` |
+| Per customer | `POST /ledger/sync` | `ops/ledger_sync_cron.py:88` |
+| RPA: locate | `build_search_graph()` → customer details page | `http_server.py:3196` |
+| RPA: navigate | `open_balance_history` (fixed click `(716,269)`, OCR fallback) → `run_search` (tick Show balances, Search) | `ledger_scrape_subgraph.py:106-190` |
+| OCR: perceive | `parse_ledger_table` — `image_to_data` tokens assigned to header-anchored column bands | `ledger_parse.py:1-40` |
+| Trust gate | `verify_running_balance` (current == prev + credit − debit) → `clean` / `quarantined_math` | `ledger_scrape_subgraph.py:250` |
+| Persist | `merge_insert` on `account:transaction_id` into `CAO.iwcs_ledger` (+ `iwcs_ledger_scrapes` run record) | `iwcs_ledger_store.py` |
+| Evidence | every results page screenshot → `CAO.winin_process_ledger`, never deleted | `ledger_scrape_subgraph.py:66-90` |
+
+## 2. Measured current state
+
+| Metric | Value | Source |
+|---|---|---|
+| `iwcs_ledger` rows | 3,312 | lakehouse |
+| Distinct customers mirrored | **92** | lakehouse |
+| Distinct phones in the deposit queue | **1,077** (1,072 with outstanding) | `sportsbook_emails` |
+| Coverage | **8.5%** of queue phones | derived |
+| Clean / quarantined / unverifiable | 2,935 (88.6%) / 182 (5.5%) / 195 (5.9%) | lakehouse |
+| Credit rows mirrored | 1,112 (979 clean) | lakehouse |
+| Rows per customer (median / mode) | 30 / **exactly 30 for 42 of 92** | lakehouse |
+| Scrape runs recorded | 582, **`ok=1` on all 582** | `iwcs_ledger_scrapes` |
+| Dominant scrape fingerprint | `rows_seen=30, pages=4` on 318 of 582 | `iwcs_ledger_scrapes` |
+| Last successful scrape | 2026-07-26 21:55 UTC | lakehouse |
+| Emails reconciled | 789 of 20,743 (3.8%); $817,683 outstanding | `sportsbook_emails` |
+| Sync liveness | 46 consecutive `SKIP: session not warm` | `~/.local/state/winin-reconcile/reconcile.log` |
+
+---
+
+## 3. Gap register
+
+Severity = impact on proving RPA+OCR, and on the D2 reconciliation that depends on this table.
+
+| ID | Gap | Severity | Status |
+|---|---|---|---|
+| G-01 | Customer list caps coverage at 90 accounts | **Critical** | Open |
+| G-02 | Pagination truncates every scrape at ~30 rows / 3 real pages | **Critical** | Open |
+| G-03 | No incremental sync / high-water mark; every tick re-reads the same 30 rows | High | Open |
+| G-04 | Sync entry point runs the un-fixed search graph; the fix is uncommitted | High | Fix written, not committed |
+| G-05 | OCR column bleed corrupts `value_date` without tripping the trust gate | Medium | Open |
+| G-06 | 11.4% of rows permanently untrusted, with no re-read policy | Medium | Open |
+| G-07 | `tx_type` free-text, 8+ spellings of one deposit class | Medium | Open |
+| G-08 | No live session: VPN sidecar exited, monitor DEGRADED | High (external) | Blocked on go-ahead |
+| G-09 | No pass/fail acceptance harness for the sync; `ok` is always 1 | High | Open |
+| G-10 | Containerised worker has no lakehouse mount, writes fail silently | Medium | Open |
+
+---
+
+## 4. The gaps in detail
+
+### G-01 · The customer list is the coverage ceiling (Critical)
+
+`ledger_sync_cron.customers()` reads Mongo `winin_customers` and caps at `.limit(500)`.
+That collection holds **90 documents**. The mirror holds **92 phones**. The two numbers are
+the same number: the sync is not slow at reaching the other customers, it is *architecturally
+unable* to reach them.
+
+Meanwhile the queue this mirror exists to reconcile lives in the lakehouse:
+`sportsbook_emails`, **1,077 distinct phones, 1,072 of them with outstanding deposits worth
+$817,683**. Only 87 of those 1,072 have any mirror coverage at all.
+
+This is also a split-brain across stores: the work list is Mongo, the work product is the
+lakehouse. It contradicts the direction the rest of the LOB has already moved (`b580975`
+migrated reconciliation off Mongo).
+
+**Close it by** sourcing the list from `sportsbook_emails` (distinct phone where
+`reconciled == false`), ordered by outstanding value or recency, with the Mongo path kept only
+as an override. Removes both the 90-account ceiling and the `docker exec` dependency.
+
+### G-02 · Pagination truncates every scrape at three pages (Critical)
+
+`scrape_pages` advances by clicking page N at `x = 71 + (N-1)*18, y = 680`
+(`ledger_scrape_subgraph.py:33-40`). The loop parses a page, clicks the next page number, and
+breaks when the parsed transaction ids do not change.
+
+The data says that break fires on the fourth iteration, every time:
+
+- 318 of 582 scrapes report exactly `rows_seen=30, pages=4`
+- 42 of 92 customers hold exactly 30 rows
+- next most common: `29/4`, `28/4`, `27/4` — same shape, minus rows the parse dropped
+
+Read that as: pages 1, 2, 3 parse at 10 rows each; the click intended for page 4 does not
+advance; the guard correctly detects the repeat and stops with `walked=4`. So
+`WININ_LEDGER_MAX_PAGES=80` is dead configuration and the true ceiling is **3 pages / 30
+transactions per customer**.
+
+The consequence is depth, and depth is binding. Per-customer `value_date` spans in the mirror
+run roughly 5 to 12 days; for stake-heavy accounts 30 transactions is a couple of days. The
+outstanding email queue reaches back to **2026-01-01**. Even at 100% customer coverage, a
+30-row window cannot reconcile a January deposit. Coverage and depth multiply, and today both
+are small.
+
+**Close it by** treating the pager as a real affordance instead of a fixed pitch: read the
+pager row by OCR, or use the "next" control, and assert page advance by a monotonic
+transaction-id boundary rather than inequality alone. Add a per-page row-count assertion so a
+short page is a recorded fault, not a silent stop.
+
+### G-03 · No incremental sync (High)
+
+`run_search` deliberately leaves the "Value date from" field alone and takes IWCS's default
+recent window (`ledger_scrape_subgraph.py:137-146`) — a sound choice for a 5-minute cron, but
+nothing anywhere tracks a per-customer high-water mark. Rows carry `first_seen` / `last_seen`,
+yet no read path consumes them to decide *where to resume*. So 582 scrape runs produced 3,312
+rows: each tick re-reads the same recent page-set of an already-mirrored customer while 985
+customers have never been read once.
+
+**Close it by** splitting two modes on the same graph: **backfill** (widen `date_from` via the
+existing calendar-aware `_set_date_range`, walk to exhaustion, run once per new customer) and
+**tail** (default window, only for customers with a recent deposit email). Drive selection off
+the outstanding queue so effort follows money.
+
+### G-04 · The sync runs the search graph that has the known batch defect (High)
+
+`/ledger/sync` calls `build_search_graph()` before scraping (`http_server.py:3196`). Two
+defects in that graph are exactly the batch failure mode:
+
+1. a stale `First name` value ANDs into the JSF query and returns "No records found" for a
+   customer who exists;
+2. no clean reset from balance-history back to a canonical search page between customers.
+
+Both are fixed in the working tree (`search_subgraph.py`: always write/blank First name; try
+the ✕ close-customer affordance `(1894,176)` before the Search nav) and **both are
+uncommitted**. Serial drains of 1,000 customers are precisely where they bite, and a
+`git checkout` would lose the fix.
+
+**Close it by** committing that change with its test, and confirming the running worker
+carries it before any wide drain.
+
+### G-05 · OCR column bleed corrupts dates without tripping the trust gate (Medium)
+
+Customer `7872062807` has `value_date` values of `"07/18/2026 Account"` and
+`"Stake 07/21/2026"`: `tx_type` tokens landed in the date band. `verify_running_balance` only
+checks the money columns, so a row with a mangled date can still be stored `clean`.
+
+That matters because the ATH ±15 min proximity match is a date/time comparison. A corrupt date
+on a clean-labelled row is the one way this mirror can produce a confidently wrong
+reconciliation rather than an honest refusal.
+
+**Close it by** adding a per-field shape assertion at parse time (date matches `MM/DD/YYYY`,
+`ccy` in a known set, `transaction_id` all digits) and downgrading a row that fails to
+`quarantined_parse`. The trust gate should cover shape, not only arithmetic.
+
+### G-06 · 11.4% of rows are permanently untrusted (Medium)
+
+182 `quarantined_math` + 195 `unverifiable` = 377 rows the double-post gate must ignore. The
+88.6% clean rate clears B2's ≥85% bar, and failing closed is right. The gap is that nothing
+ever revisits them: no re-read, no escalation, no ageing. A quarantined credit is invisible to
+reconciliation forever, which shows up downstream as a false "outstanding".
+
+**Close it by** recording quarantine reason codes and re-reading quarantined rows on the next
+visit to that customer, promoting when a second independent read agrees.
+
+### G-07 · `tx_type` is unnormalised free text (Medium)
+
+One deposit class arrives as at least eight spellings: `Account`, `Account movil`,
+`Account MOVIL DEPOSIT`, `Account MOVIL`, `Account top-up`, `top-up`, `payment`, `movil`.
+Classification currently lives downstream in `sportsbook-analytics/analytics.py`, so every
+consumer re-implements it and they will drift.
+
+**Close it by** writing a normalised `tx_class` (STAKE / RETURN / DEPOSIT / WITHDRAWAL /
+VOUCHER) at store time, keeping the raw string alongside it.
+
+### G-08 · No live session (High, external)
+
+VPN sidecar `cao-agent-platform-winin-vpn-1` exited code 1 at 2026-07-26 22:35 UTC. Monitor
+reads `DEGRADED`, `tunnel_up: false`, action `NEEDS_GO_AHEAD`. The reconcile cron has skipped
+46 consecutive ticks; the ledger sync is equally dark. Everything else in this document is
+work that can be *written* now but only *proven* in a live window, and reconnect is one
+attempt on explicit go-ahead.
+
+### G-09 · No acceptance harness; every scrape reports success (High)
+
+`iwcs_ledger_scrapes.ok` is `1` on all 582 rows. `record_scrape` is only reached on the success
+path, so a failed scrape writes nothing at all: a customer who never synced and a customer who
+synced perfectly are indistinguishable in the run ledger, and there is no denominator for a
+success rate.
+
+There is also no test that asserts the thing this capability exists to prove. The pipeline and
+reconcile suites are green, but none of them answers "did RPA+OCR read this customer's ledger
+correctly".
+
+**Close it by** (a) recording failed scrapes with `ok=0` and a reason, and (b) adding an
+acceptance run that asserts the criteria in §5 and fails loudly.
+
+### G-10 · Container writes fail silently (Medium)
+
+The `winin-worker` service has no bind mount for `WININ_LAKEHOUSE_CAO`, so a containerised run
+logs an error and continues while the row is lost. The host-nsenter path used today has FS
+access, so this is latent, not active. It becomes critical the moment prod moves into the
+container.
+
+---
+
+## 5. Acceptance criteria: what "RPA and OCR work together" should mean
+
+The sync is proven when a single run reports, and a harness asserts:
+
+| # | Criterion | Today |
+|---|---|---|
+| A1 | ≥95% of attempted customers return ≥1 parsed row (search lands, balance history opens) | unmeasurable, `ok` always 1 |
+| A2 | Clean rate ≥85% of stored rows | **88.6% ✓** |
+| A3 | Depth: pages walked to exhaustion, or an explicit window with a recorded high-water mark | ~3 pages, silent truncation |
+| A4 | Coverage: every phone with an outstanding deposit has a mirror entry | 87 of 1,072 |
+| A5 | Every parsed page has a screenshot in `winin_process_ledger` | ✓ implemented |
+| A6 | Zero silent failures: every attempt writes a scrape record, pass or fail | ✗ |
+| A7 | Re-run is idempotent: second run adds 0 new rows for an unchanged customer | ✓ by `merge_insert` |
+
+A2, A5 and A7 already hold. The proof is blocked on A1, A3, A4, A6, all of which are
+instrumentation and control-flow gaps rather than perception gaps.
+
+## 6. What is already proven, and should not be re-litigated
+
+- Grid calibration (`balance_history_list_region`) reads the table reliably: B1 `done`.
+- The running-balance trust gate works and fails closed; the digit-rescue in `_normalize_money`
+  is conservative and backstopped by that arithmetic.
+- Evidence capture is real: every results page is persisted as a blob, never deleted.
+- Idempotency by `account:transaction_id` holds across 582 runs.
+- Single-session discipline holds: `flock -n` shared between ledger sync and reconcile means
+  two drivers never touch `:99` at once.
+- The targeted `check_deposit_posted` filter path exists and does not depend on pagination,
+  which is why C1 is independent of G-02.
+
+## 7. Closure sequence
+
+Ordered so that each step is provable by the next, and so the offline work lands before the
+live window opens.
+
+**Offline, now (no session needed):**
+1. G-04 commit the search-graph re-entrancy fix with its test.
+2. G-01 repoint the customer list at `sportsbook_emails` outstanding phones.
+3. G-09 record failed scrapes; add the §5 acceptance harness.
+4. G-05 / G-07 parse-shape assertions and `tx_class` at store time.
+5. G-03 add backfill vs tail modes with a per-customer high-water mark.
+
+**Live window, on go-ahead (read-only, no money):**
+6. G-08 one VPN reconnect attempt, re-warm the session.
+7. G-02 calibrate real pagination against a customer known to exceed 30 transactions, and
+   confirm page 4+ advances.
+8. Run the acceptance harness over a 20-customer sample; publish A1/A2/A3 numbers.
+9. Widen to the full outstanding queue in backfill mode.
+
+**Then, and only then:** D0/D2 have a corpus deep enough to reconcile against, and C1's live
+validation has a mirror it can trust.
+
+---
+
+## 8. Bearing on the ReAct agent
+
+The ReAct reconciliation agent (`reconcile_agent_prompt_v1.md`, designed, not yet built) reads
+this same mirror through `get_synced_credits(phone)` and `read_ledger_rows()`. G-02 and G-01
+are therefore upstream of it: an agent reasoning over a 30-row, 8.5%-covered mirror will
+correctly and confidently answer `outstanding` for deposits that were in fact credited months
+ago. The agent does not need to be built first, and building it first would produce
+well-reasoned wrong answers. Fix the substrate, then let the agent reason over it.

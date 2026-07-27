@@ -34,12 +34,71 @@ def _get(path):
         return json.loads(r.read())
 
 
+def lakehouse_customers(limit: int) -> list[dict]:
+    """[{phone, name}] for the customers with OUTSTANDING deposits, coverage-first.
+
+    This is the work list that matters: an unreconciled deposit email is a
+    customer whose IWCS wallet we need mirrored. Ordering is deliberate —
+    NEVER-SCRAPED customers come first, then least-recently-scraped — because the
+    binding problem is blind spots, not staleness.
+
+    Replaces the Mongo `winin_customers` source (2026-07-27). That collection
+    holds 90 documents and the mirror held exactly 92 phones: the list WAS the
+    ceiling. The real queue is 1,077 phones / 1,072 outstanding / $817,683, so
+    the sync could never reach 92% of the customers it exists to serve. Reading
+    the queue directly also removes the `docker exec` into the agents container
+    and the Mongo/lakehouse split-brain.
+    """
+    import lancedb
+    lake = os.environ.get("WININ_LAKEHOUSE_CAO",
+                          "/mnt/projects/Deathstar-Lakehouse/lance/CAO")
+    db = lancedb.connect(lake)
+
+    rows = (db.open_table("sportsbook_emails").search()
+            .where("reconciled = false").limit(100_000).to_list())
+    # newest first, so a tie between two never-scraped customers favours the one
+    # with the freshest outstanding deposit
+    rows.sort(key=lambda r: str(r.get("received_at") or ""), reverse=True)
+
+    last_scrape: dict = {}
+    try:
+        for s in (db.open_table("iwcs_ledger_scrapes").search()
+                  .limit(100_000).to_list()):
+            ph = str(s.get("customer_phone") or "")
+            at = float(s.get("at") or 0)
+            if ph and at > last_scrape.get(ph, 0):
+                last_scrape[ph] = at
+    except Exception as e:                      # no scrape history yet -> all new
+        print(f"scrape-history read failed ({e}); treating every customer as unscraped",
+              file=sys.stderr)
+
+    seen: dict = {}
+    for r in rows:
+        ph = "".join(ch for ch in str(r.get("phone") or "") if ch.isdigit())
+        if len(ph) < 7 or ph in seen:
+            continue
+        seen[ph] = {"phone": ph, "name": r.get("customer_name"),
+                    "_last": last_scrape.get(ph, 0.0)}
+    ordered = sorted(seen.values(), key=lambda c: c["_last"])   # never-scraped (0) first
+    never = sum(1 for c in ordered if not c["_last"])
+    print(f"ledger-sync: {len(ordered)} outstanding customer(s), {never} never scraped; "
+          f"taking {min(limit, len(ordered))}")
+    return [{"phone": c["phone"], "name": c["name"]} for c in ordered[:limit]]
+
+
 def customers() -> list[dict]:
-    """[{phone, name}] from winin deposit records. Overridable via a JSON file
-    at WININ_CUSTOMER_LIST (list of {phone,name}) for the on-login targeted sync."""
+    """[{phone, name}] for the sync, from the lakehouse outstanding queue.
+    Overridable via a JSON file at WININ_CUSTOMER_LIST (list of {phone,name}) for
+    the on-login targeted sync; falls back to Mongo only if the lakehouse read
+    fails, so a lakehouse hiccup degrades instead of stopping the sync."""
     override = os.environ.get("WININ_CUSTOMER_LIST")
     if override and os.path.exists(override):
         return json.load(open(override))
+    try:
+        return lakehouse_customers(int(os.environ.get("WININ_LEDGER_SYNC_MAX", "40")))
+    except Exception as e:
+        print(f"lakehouse customer-list failed ({e}); falling back to Mongo",
+              file=sys.stderr)
     # Pull from the CAO agents container (holds the Mongo winin_customers).
     js = r'''const {MongoClient}=require("mongodb");(async()=>{const c=await MongoClient.connect(process.env.MONGO_URI);const d=c.db();const r=await d.collection("winin_customers").find({},{projection:{_id:0,phone:"$identity.phone",name:"$identity.canonicalName"}}).limit(500).toArray();console.log(JSON.stringify(r));await c.close();})().catch(e=>{console.error(e.message);process.exit(1)})'''
     try:
