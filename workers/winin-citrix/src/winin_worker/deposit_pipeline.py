@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, TypedDict
 
 from .reconcile_subgraph import (
@@ -216,6 +216,38 @@ def route_after_select(state: PipelineState) -> str:
     return "post_deposit"                       # armed + in-window + not-there -> WRITE
 
 
+def _expected_same_day_cents(state: PipelineState) -> Optional[int]:
+    """Total ATH deposits this customer REQUESTED on this deposit's PR day.
+
+    The post-commit net check compares that against what IWCS actually credited
+    them that day across ALL actors. net > expected means someone else credited
+    the same deposit too. Returns None when it cannot be computed, which restores
+    the previous behaviour (gate skipped) rather than blocking a post on a
+    bookkeeping read.
+    """
+    es = state.get("email_store")
+    day = _pr_date(state.get("received_at"))
+    phone = "".join(c for c in str(state.get("phone") or "") if c.isdigit())
+    if es is None or day is None or not phone:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        start = datetime(day.year, day.month, day.day, tzinfo=ZoneInfo("America/Puerto_Rico"))
+        end = start + timedelta(days=1)
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        rows = es.list_for_phone(
+            phone,
+            since_iso=start.astimezone(timezone.utc).strftime(fmt),
+            until_iso=end.astimezone(timezone.utc).strftime(fmt)) or []
+        total = sum(int(r.get("amount_cents") or 0) for r in rows)
+        log.info("pipeline: expected same-day net for %s on %s = %d cent(s) from %d email(s)",
+                 phone, day, total, len(rows))
+        return total or None
+    except Exception as err:
+        log.warning("pipeline: expected-net computation failed (%s) — gate will skip", err)
+        return None
+
+
 def post_deposit(state: PipelineState) -> PipelineState:
     """Invoke the deposit_subgraph (its own pre_post_sync + check_no_duplicate +
     single click + OCR journal verify inside), BRACKETED by durable executor
@@ -277,6 +309,15 @@ def post_deposit(state: PipelineState) -> PipelineState:
         "external_ref": mid or idem,
         "expected_name": state.get("expected_name"),
         "page": state.get("page"),
+        # WININ-001 BACKSTOP, previously dead on this route. confirm_net_reconciled
+        # returns immediately unless expected_net_cents is present, and only the
+        # HTTP /deposit endpoint ever supplied it -- so the actor-agnostic
+        # over-credit catch never ran in the reconcile pipeline, which is the path
+        # that actually posts. That gate is the durable fix for the very bug Carlos
+        # found on 2026-07-22: an EMPLOYEE crediting the same deposit under a
+        # different journal ref, which validate_posted_once and strict_zero_check
+        # cannot see because both only prove OUR post was individually correct.
+        "expected_net_cents": _expected_same_day_cents(state),
     }
     try:
         r = dg.invoke(dep_state) or {}

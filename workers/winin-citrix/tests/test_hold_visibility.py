@@ -201,3 +201,54 @@ class _AlwaysProceed:
     def promote(self, k, ledger_ref=None): return None
     def release_pending(self, k): return None
     def find_by_ledger_ref(self, ref): return None
+
+
+class TestOverCreditBackstopIsSupplied:
+    """WININ-001's backstop was dead code on the path that actually posts.
+
+    confirm_net_reconciled returns immediately unless expected_net_cents is
+    present, and only the HTTP /deposit endpoint ever supplied it. The reconcile
+    pipeline -- the route that will post tonight -- never did, so the
+    actor-agnostic over-credit catch never ran. That gate is the durable fix for
+    the exact bug found on 2026-07-22: an EMPLOYEE crediting the same deposit
+    under a different journal ref, which validate_posted_once and
+    strict_zero_check cannot see because both only prove OUR post was correct.
+    """
+
+    class _Emails:
+        def __init__(self, rows): self.rows = rows; self.calls = []
+        def list_for_phone(self, phone, since_iso=None, until_iso=None, limit=500):
+            self.calls.append((phone, since_iso, until_iso))
+            return self.rows
+
+    def test_expected_total_sums_the_day(self) -> None:
+        from winin_worker.deposit_pipeline import _expected_same_day_cents
+        es = self._Emails([{"amount_cents": 500}, {"amount_cents": 1000}])
+        got = _expected_same_day_cents({
+            "phone": "787-955-6328", "received_at": "2026-07-27T12:00:00Z",
+            "email_store": es})
+        assert got == 1500
+        assert es.calls[0][0] == "7879556328", "phone must be normalised"
+
+    def test_reconciled_deposits_still_count(self) -> None:
+        """Excluding them would shrink the expected side and make every second
+        deposit of the day look like an over-credit."""
+        from winin_worker.deposit_pipeline import _expected_same_day_cents
+        es = self._Emails([{"amount_cents": 500, "reconciled": True},
+                           {"amount_cents": 700, "reconciled": False}])
+        assert _expected_same_day_cents({
+            "phone": "7879556328", "received_at": "2026-07-27T12:00:00Z",
+            "email_store": es}) == 1200
+
+    def test_unknown_inputs_return_None_and_skip_the_gate(self) -> None:
+        """Never block a post on a bookkeeping read."""
+        from winin_worker.deposit_pipeline import _expected_same_day_cents
+        assert _expected_same_day_cents({"phone": "", "received_at": None}) is None
+
+    def test_store_failure_returns_None(self) -> None:
+        from winin_worker.deposit_pipeline import _expected_same_day_cents
+        class Boom:
+            def list_for_phone(self, *a, **k): raise RuntimeError("lakehouse down")
+        assert _expected_same_day_cents({
+            "phone": "7879556328", "received_at": "2026-07-27T12:00:00Z",
+            "email_store": Boom()}) is None

@@ -49,6 +49,30 @@ class SportsbookEmailStore:
     def _tbl(self):
         return self._db.open_table(EMAILS_TABLE)
 
+    def list_for_phone(self, phone, since_iso=None, until_iso=None, limit: int = 500):
+        """Every deposit email for ONE customer in a time window, reconciled or not.
+
+        Used by the post-commit over-credit check, which must compare what the
+        customer REQUESTED that day against what IWCS credited them across all
+        actors. Reconciled ones count: a deposit already posted is still part of
+        the day's expected total, and excluding them would make the expected side
+        too small and every second deposit look like an over-credit.
+        """
+        import re as _re
+        digits = _re.sub(r"\D", "", str(phone or ""))
+        if not digits:
+            return []
+        where = [f"phone = '{_san(digits)}'", "parse_ok = true"]
+        if since_iso:
+            where.append(f"received_at >= '{_san(since_iso)}'")
+        if until_iso:
+            where.append(f"received_at < '{_san(until_iso)}'")
+        try:
+            return self._tbl().search().where(" AND ".join(where)).limit(limit).to_list()
+        except Exception as err:
+            log.warning("email_store.list_for_phone failed for %s: %s", digits, err)
+            return []
+
     def list_outstanding(self, limit: Optional[int] = None,
                          since_iso: Optional[str] = None,
                          until_iso: Optional[str] = None) -> list[dict]:
