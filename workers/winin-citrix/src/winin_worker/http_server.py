@@ -45,6 +45,7 @@ or mismatched token; never log the token value.
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import queue
@@ -67,7 +68,31 @@ from .citrix_client import (
 from .config import Config, ConfigError
 from . import secrets_store
 from .vision_agent import VisionAgent, VisionAgentError, MaxStepsExceeded
+from .display_lock import DisplayBusy, display_lock
 from .xvfb_page import XvfbPage, XvfbInputError
+
+
+def _serialised_display(fn):
+    """Hold the single-display lock for this endpoint's whole body.
+
+    Applied to the endpoints that drive the ONE Citrix session. Without it the
+    cron drivers and the agents container interleave on the same screen: measured
+    2026-07-27, a ledger sync and an app-driven /verify ran node-by-node ~0.5s
+    apart and the scrape read a third customer's page. Reads that land on the
+    wrong customer are recoverable; click_adjust_account landing there is not.
+
+    Busy -> HTTP 503 with the reason. A caller that cannot get the display must
+    not drive it anyway, so this refuses rather than queues indefinitely.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            with display_lock(owner=fn.__name__):
+                return fn(*args, **kwargs)
+        except DisplayBusy as err:
+            raise HTTPException(status_code=503, detail=str(err))
+    return wrapper
+
 
 log = logging.getLogger(__name__)
 
@@ -524,6 +549,7 @@ def _get_search_graph():
 
 
 @app.post("/verify", response_model=WalletResponse)
+@_serialised_display
 def verify(
     req: VerifyRequest,
     authorization: Optional[str] = Header(default=None),
@@ -891,6 +917,7 @@ def _mirror_our_post(*, phone_digits: str, amount: float, ledger_ref,
 
 
 @app.post("/deposit", response_model=DepositResponse)
+@_serialised_display
 def deposit(
     req: DepositRequest,
     authorization: Optional[str] = Header(default=None),
@@ -916,6 +943,28 @@ def deposit(
             balance_before=None, balance_after=None,
             ledger_ref=None, evidence_path=None,
             error="execute disabled — WININ_EXECUTE_ENABLED is false on the sidecar",
+        )
+
+    # The 8PM-6AM PR write window is a rule about WHEN money may move, and it
+    # lived only in deposit_pipeline (the cron path). This endpoint checked
+    # execute_enabled and nothing else, so once the kill switch was armed a direct
+    # call posted at any hour -- including from the agents container, which runs on
+    # its own schedule and has no idea the window exists. The window is the
+    # operator's protection against colliding with real customers and with Carlos
+    # on a live money system; a gate only some callers pass through is not a gate.
+    #
+    # Same helper the pipeline uses, so the two cannot drift apart. Overridable
+    # by WININ_WRITE_WINDOW_START/_END exactly as the pipeline is -- widening it
+    # stays a deliberate, visible act rather than an accident of which door you
+    # came in through.
+    from .deposit_pipeline import _in_write_window
+    if not _in_write_window():
+        return DepositResponse(
+            phone=req.phone, amount=req.amount,
+            balance_before=None, balance_after=None,
+            ledger_ref=None, evidence_path=None,
+            error=("outside the write window — money moves only 8PM-6AM Puerto Rico "
+                   "(WININ_WRITE_WINDOW_START/_END); refusing to post"),
         )
 
     max_amount = req.max_amount if req.max_amount is not None else cfg.max_deposit_amount
@@ -1139,6 +1188,7 @@ def list_pending(authorization: Optional[str] = Header(default=None)) -> ListPen
 
 
 @app.post("/voucher", response_model=VoucherResponse)
+@_serialised_display
 def voucher(
     req: VoucherRequest,
     authorization: Optional[str] = Header(default=None),
@@ -3176,6 +3226,7 @@ def ledger_view(
 
 
 @app.post("/ledger/sync")
+@_serialised_display
 def ledger_sync(
     req: VerifyRequest,
     authorization: Optional[str] = Header(default=None),

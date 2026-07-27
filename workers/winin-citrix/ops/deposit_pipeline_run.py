@@ -93,7 +93,18 @@ def main() -> int:
                  "execute_enabled": execute}
         if _stale_deposit(item.get("received_at")):
             state["write_mode"] = False
-        return run_pipeline_once(state)
+        # Hold the display for THIS item only. The cron wrappers' .sync.lock
+        # serialises the crons against each other but not against the agents
+        # container, which calls the sidecar on its own schedule -- measured
+        # 2026-07-27, that produced two drivers interleaving on one screen ~0.5s
+        # apart and a scrape reading a third customer's page.
+        #
+        # Per-item, not per-run: a full drain is many customers at ~65s each, and
+        # holding the display across all of them would starve the sidecar for
+        # minutes. Between items is a safe place to yield; mid-item is not.
+        from winin_worker.display_lock import display_lock
+        with display_lock(owner="reconcile_pipeline"):
+            return run_pipeline_once(state)
 
     def on_result(item, out):
         oc = out.get("outcome") or "error"
