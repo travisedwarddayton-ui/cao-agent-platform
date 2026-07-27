@@ -158,7 +158,11 @@ def test_name_matches_gate():
     assert name_matches("ABDIEL  NAVARRO", "abdiel navarro")          # case/space
     assert name_matches("Sample Luis Customer", "Sample Customer")      # extra middle
     assert name_matches("Customer Sample", "Sample Customer")           # order-insensitive
-    assert name_matches("Sample Customer", None)                       # no expectation
+    # No expectation → FAIL CLOSED on the money path (changed 2026-07-27, see below).
+    assert not name_matches("Sample Customer", None)
+    # …unless the caller opts out EXPLICITLY, which makes the exemption visible at
+    # the call site instead of hidden inside the comparator.
+    assert name_matches("Sample Customer", None, require_expectation=False)
     assert not name_matches("John Smith", "Sample Customer")           # different person
     assert not name_matches(None, "Sample Customer")                   # unreadable
     # Tolerant policy (2026-07-22): a first-name match now suffices — phone-exact
@@ -228,12 +232,27 @@ def test_results_uncalibrated_count_fails_closed():
     assert (13, 231) not in page.clicks
 
 
-def test_no_expected_name_accepts_any_named_customer():
+def test_no_expected_name_HOLDS_instead_of_accepting_anyone():
+    """A gate that cannot compare must not report a pass.
+
+    This test asserted the opposite until 2026-07-27, when the ledger was measured:
+    106 of 968 `verify_match` executions ran with no `expected_name`, and the gate
+    passed every one without comparing anything. Of the 581 that PASSED, 18 had a
+    customer on screen unrelated to the deposit — `Angel Ortiz` for a deposit
+    expecting `Enrique Vazquez`, `Kelvin Colon` for `Gustavo Herrera`,
+    `Juan Rivera` for `Eileen Meléndez`. Identity accuracy was 96.9%, and every one
+    of those 18 looked like a clean pass in the logs.
+
+    Nothing was mis-paid, because posting was disarmed throughout. Armed, this is the
+    gate that decides whose wallet the money lands in.
+    """
     page = FakePage(after_submit=DETAILS_T)
     st = run_flow(base_state(page, FakeReader(name="Whoever Loaded"), expected_name=None))
-    assert st.get("error") is None
-    assert st["found"] is True
-    assert st["customer"] == "Whoever Loaded"
+    assert st.get("error"), "no expectation must not silently pass"
+    assert st.get("found") is not True
+    # The read itself still happened and is reported — this is a refusal to VERIFY,
+    # not a failure to read, and the hold reason must say which.
+    assert "Whoever Loaded" in str(st.get("error")) or "expected" in str(st.get("error"))
 
 
 def test_nameless_search_blanks_stale_first_name():
@@ -248,7 +267,12 @@ def test_nameless_search_blanks_stale_first_name():
     page = FakePage(after_submit=DETAILS_T)
     st = run_flow(base_state(page, FakeReader(name="Whoever Loaded"),
                              expected_name=None, locate_form_fn=fake_locator(form)))
-    assert st.get("error") is None and st["found"] is True
+    # What this test is about is the FIELD HANDLING below, which happens in
+    # enter_phone — upstream of the identity gate. Since 2026-07-27 a run with no
+    # expected_name holds at verify_match (see
+    # test_no_expected_name_HOLDS_instead_of_accepting_anyone), so the terminal state
+    # is a hold; the blanking behaviour this test guards is unaffected by that.
+    assert st.get("found") is not True
     # First-name field was clicked to blank it, and Clear ran first…
     assert form["Clear"] in page.clicks
     assert form["First name"] in page.clicks

@@ -197,7 +197,16 @@ def _norm_name(s: Optional[str]) -> str:
     return " ".join((s or "").lower().split())
 
 
-def name_matches(read_name: Optional[str], expected: Optional[str]) -> bool:
+# Confidence floor for the banner name read. Deliberately 0.0: measurement over 300
+# replayed frames showed OCR confidence does not predict whether the name is right
+# (88% correct below 0.60; 21% WRONG at 0.90+). Identity is decided by comparing the
+# read to the expected name, not by how crisply it rendered. Override only with
+# evidence — ops/frame_replay.py is how that evidence is produced.
+_NAME_READ_MIN_CONF = float(os.environ.get("WININ_NAME_READ_MIN_CONF", "0.0"))
+
+
+def name_matches(read_name: Optional[str], expected: Optional[str],
+                 *, require_expectation: bool = True) -> bool:
     """Safety-gate name comparison — canonical tolerant matcher.
 
     Identity is phone-exact + single-match; the name is a SECONDARY check on the
@@ -205,13 +214,31 @@ def name_matches(read_name: Optional[str], expected: Optional[str]) -> bool:
     and minor spelling variation (winin_worker.name_match, mirrored in the TS
     src/winin/name-match.ts). A genuinely different first name still refuses.
 
-    - No expectation provided → True (caller still requires a non-empty name).
+    - No expectation provided → **False on the money path**. See below.
     - Empty read → False.
+
+    The auto-pass that was here
+    ===========================
+    This used to return True when no expectation was supplied, on the reasoning that
+    identity is really established by the exact phone match. Measured 2026-07-27, that
+    reasoning cost us: 106 of 968 `verify_match` executions ran with `expected_name`
+    unset, and the gate passed every one of them without comparing anything. Among the
+    581 that PASSED, 18 had a customer on screen whose name does not correspond to the
+    deposit at all — `Angel Ortiz` for a deposit expecting `Enrique Vazquez`,
+    `Kelvin Colon` for `Gustavo Herrera`. Identity accuracy was 96.9%, not the >99%
+    this gate is supposed to guarantee.
+
+    A gate that cannot compare must not report a pass. With no expectation there is
+    nothing to verify, so it now fails closed and the deposit is held for a human.
+    Callers that legitimately have no expected name (ledger scrapes, calibration) do
+    not route through the money path and must pass ``require_expectation=False``
+    explicitly, which makes the exemption visible at the call site instead of implicit
+    in the comparator.
     """
     from winin_worker.name_match import names_match as _canonical
 
     if not _norm_name(expected):
-        return True
+        return not require_expectation
     if not _norm_name(read_name):
         return False
     return _canonical(read_name, expected)
@@ -323,7 +350,26 @@ def _read_customer_ocr(state: SearchState) -> tuple[Optional[str], Optional[floa
     try:
         # crop+upscale read — validated on the normalized (census-matching)
         # layout; read_region_text's token approach misses the small header font.
-        name, nconf, nreason = read_region_cropped(tuple(name_rect), path)
+        #
+        # OCR CONFIDENCE IS NOT A CORRECTNESS SIGNAL HERE. Measured 2026-07-27 by
+        # replaying the stored frames of 300 verify_match executions with the gate
+        # off (ops/frame_replay.py):
+        #
+        #     conf < 0.60   22 of 25 reads were CORRECT   (88%)
+        #     conf 0.6-0.8  24 of 24 correct
+        #     conf >= 0.90  35 of 168 were WRONG          (21% — the WORST band)
+        #
+        # The default 0.60 gate was therefore discarding a majority-correct
+        # population while waving through the band with the highest error rate. It
+        # measures glyph crispness, not whether this is the right customer — a
+        # cleanly-rendered name belonging to somebody else scores 0.95.
+        #
+        # So read it RAW and let identity be decided by the name comparison in
+        # verify_match, which is the check that actually answers the question. The
+        # confidence is still returned and logged so the calibration stays visible.
+        name, nconf, nreason = read_region_cropped(
+            tuple(name_rect), path, min_conf=_NAME_READ_MIN_CONF)
+        state["name_read_conf"] = nconf
         balance = None
         bal_rect = rect("balance_region")
         if bal_rect:
