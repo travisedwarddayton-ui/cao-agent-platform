@@ -7551,7 +7551,20 @@ async function renderIwcsLedger() {
     let data;
     try {
         const r = await fetch('/api/sportsbook/ledger?limit=500');
+        // CHECK THE STATUS. Without this, a 401/502 body has no .rows, so the
+        // render below falls through to "No ledger rows yet" — a signed-out or
+        // broken-sidecar session looked EXACTLY like an empty mirror, which is
+        // how "the ledger is not loading" presents with 3,352 rows sitting in
+        // the table. Say which failure it is.
+        if (r.status === 401) {
+            thread.innerHTML = '<div class="msg msg-agent"><div class="msg-avatar">📒</div>'
+                + '<div class="msg-body"><span class="msg-sender">Ledger</span>'
+                + '<p>Session expired. Refresh the page to sign in again.</p></div></div>';
+            return;
+        }
+        if (!r.ok) throw new Error(`ledger ${r.status}`);
         data = await r.json();
+        if (data.error) throw new Error(data.error);
     } catch (e) {
         thread.innerHTML = `<div class="msg msg-agent"><div class="msg-body">`
             + `<p>Could not load the ledger: ${e.message}</p></div></div>`;
