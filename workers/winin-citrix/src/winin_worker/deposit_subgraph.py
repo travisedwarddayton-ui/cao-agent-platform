@@ -102,6 +102,9 @@ class DepositState(TypedDict, total=False):
     window_normalized: Optional[bool]
     observed:        Optional[bool]   # set when an observe-mode run completed the fill
     _dup_store:      Any             # test injection for the double-post gate
+    # identity gate for the pre-post sync search. LangGraph drops undeclared
+    # keys, so without this the name would silently arrive as None again.
+    expected_name:   Optional[str]
     _sync_fn:        Any             # test injection for the P3.1 live pre-post sync
     _net_store:      Any             # test injection for the net-reconciliation gate
     expected_net_cents: Optional[int] # same-day expected ATH-deposit net (from TS)
@@ -977,7 +980,8 @@ def _prepost_sync_enabled() -> bool:
     return True
 
 
-def _live_customer_ledger_sync(phone: str, page: Any) -> None:
+def _live_customer_ledger_sync(phone: str, page: Any,
+                               expected_name: Optional[str] = None) -> None:
     """Refresh THIS customer's mirror rows from LIVE IWCS, in-process on the warm
     deposit page. Drives the same read-only search + ledger-scrape subgraphs as
     POST /ledger/sync (http_server.ledger_sync). Money never moves here. Raises
@@ -988,8 +992,16 @@ def _live_customer_ledger_sync(phone: str, page: Any) -> None:
     disrupt the deposit form flow."""
     from .search_subgraph import build_search_graph
     from .ledger_scrape_subgraph import build_ledger_scrape_graph
+    # PASS THE NAME. This was hardcoded None, so the pre-post sync navigated to a
+    # customer with the identity gate disabled -- and since pre_post_sync became
+    # default-ON earlier today, that path now runs before EVERY armed post.
+    #
+    # The consequence is not a bad post directly: it is a bad MIRROR. This helper
+    # scrapes whatever customer it lands on and verify_and_store files those rows
+    # under the REQUESTED phone. check_no_duplicate then reasons over another
+    # customer's history to decide whether this deposit is already paid.
     s = build_search_graph().invoke(
-        {"phone": phone, "expected_name": None, "page": page})
+        {"phone": phone, "expected_name": expected_name, "page": page})
     if not s.get("found"):
         raise RuntimeError(
             f"customer {phone} not found for pre-post sync ({s.get('error')})")
@@ -1037,9 +1049,11 @@ def pre_post_sync(state: DepositState) -> DepositState:
     sync_fn = state.get("_sync_fn")   # test injection
     try:
         if sync_fn is not None:
-            sync_fn(phone, state.get("page"))
+            sync_fn(phone, state.get("page"),
+                    expected_name=state.get("expected_name"))
         else:
-            _live_customer_ledger_sync(phone, state.get("page"))
+            _live_customer_ledger_sync(phone, state.get("page"),
+                                   state.get("expected_name"))
         log.info("pre_post_sync: refreshed live mirror for %s before dup gate", phone)
     except Exception as err:
         state["error"] = (

@@ -63,7 +63,7 @@ class TestFailsClosed:
         monkeypatch.delenv("WININ_PREPOST_SYNC", raising=False)
         calls = []
         out = pre_post_sync({"phone": "787-123-4567", "page": object(),
-                             "_sync_fn": lambda p, _pg: calls.append(p)})
+                             "_sync_fn": lambda p, _pg, expected_name=None: calls.append(p)})
         assert not out.get("error")
         assert calls == ["7871234567"], "phone must be normalised to digits"
 
@@ -83,3 +83,34 @@ class TestNonPostingPathsUnaffected:
         out = pre_post_sync({"phone": "7871234567", "error": "earlier gate failed",
                              "page": object(), "_sync_fn": lambda *a: None})
         assert out["error"] == "earlier gate failed"
+
+
+class TestPrePostSyncIdentityGate:
+    """The pre-post sync must navigate WITH the name gate.
+
+    The search call had `expected_name: None` hardcoded, so this helper navigated
+    to a customer with identity checking disabled — and since pre_post_sync became
+    default-ON earlier today, that path now runs before EVERY armed post.
+
+    The damage is not a bad post directly, it is a bad MIRROR: the helper scrapes
+    whatever customer it lands on, verify_and_store files those rows under the
+    REQUESTED phone, and check_no_duplicate then reasons over another customer's
+    history to decide whether this deposit is already paid.
+    """
+
+    def test_the_name_reaches_the_sync(self) -> None:
+        seen = {}
+
+        def fake_sync(phone, page, expected_name=None):
+            seen["phone"], seen["name"] = phone, expected_name
+
+        pre_post_sync({"phone": "7879556328", "expected_name": "pedro velazquez",
+                       "page": object(), "_sync_fn": fake_sync})
+        assert seen["name"] == "pedro velazquez", \
+            "the identity gate must not be disabled on the pre-post navigation"
+
+    def test_absent_name_still_works(self) -> None:
+        """Not every deposit email carries a name; the sync must still run."""
+        out = pre_post_sync({"phone": "7879556328", "page": object(),
+                             "_sync_fn": lambda p, pg, expected_name=None: None})
+        assert not out.get("error")

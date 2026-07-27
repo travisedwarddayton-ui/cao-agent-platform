@@ -40,20 +40,20 @@ def test_build_state_dates_and_note():
 def test_evaluate_refuses_when_clean_match_exists():
     store = _FakeStore(clean=[("7875550100", 1016)])
     r = evaluate_gate(_item("m1", "7875550100", 1016), dup_store=store,
-                      sync_fn=lambda p, pg: None)
+                      sync_fn=lambda p, pg, expected_name=None: None)
     assert r["verdict"] == "refuse" and "double-post" in r["reason"]
 
 
 def test_evaluate_passes_when_no_match():
     r = evaluate_gate(_item("m2", "7875550100", 339), dup_store=_FakeStore(),
-                      sync_fn=lambda p, pg: None)
+                      sync_fn=lambda p, pg, expected_name=None: None)
     assert r["verdict"] == "pass" and not r["reason"]
 
 
 def test_evaluate_holds_on_uncertain_match():
     store = _FakeStore(uncertain=[("7875550100", 2000)])
     r = evaluate_gate(_item("m3", "7875550100", 2000), dup_store=store,
-                      sync_fn=lambda p, pg: None)
+                      sync_fn=lambda p, pg, expected_name=None: None)
     assert r["verdict"] == "refuse" and r["needs_review"] is True
 
 
@@ -72,7 +72,7 @@ def test_run_validation_scores_against_oracle():
         _item("a", "7875550100", 2000, expected="refuse"),  # matches → refuse (correct)
         _item("b", "7875550100", 339, expected="pass"),     # no match → pass (correct)
     ]
-    summary, results = run_validation(items, dup_store=store, sync_fn=lambda p, pg: None)
+    summary, results = run_validation(items, dup_store=store, sync_fn=lambda p, pg, expected_name=None: None)
     assert summary["total"] == 2 and summary["correct"] == 2 and summary["wrong"] == 0
     assert summary["refuse"] == 1 and summary["pass"] == 1
     assert all(r["ok"] for r in results)
@@ -88,5 +88,5 @@ def test_pr_day_window_for_a_given_pr_day():
 def test_run_validation_flags_a_wrong_verdict():
     # oracle says already-posted (refuse) but the mirror has no match → gate passes → WRONG
     items = [_item("c", "7875550100", 2000, expected="refuse")]
-    summary, results = run_validation(items, dup_store=_FakeStore(), sync_fn=lambda p, pg: None)
+    summary, results = run_validation(items, dup_store=_FakeStore(), sync_fn=lambda p, pg, expected_name=None: None)
     assert summary["wrong"] == 1 and results[0]["ok"] is False

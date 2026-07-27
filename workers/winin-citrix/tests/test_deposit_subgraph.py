@@ -624,8 +624,12 @@ class _RecordingSync:
         self.raises = raises
         self.on_call = on_call
 
-    def __call__(self, phone, page):
+    def __call__(self, phone, page, expected_name=None):
+        # expected_name added 2026-07-27: the pre-post sync must navigate WITH the
+        # identity gate, so the fake has to accept what production now passes.
         self.calls.append(phone)
+        self.names = getattr(self, "names", [])
+        self.names.append(expected_name)
         if self.on_call:
             self.on_call(phone, page)
         if self.raises:
