@@ -58,14 +58,20 @@ class IwcsDepositReader:
         # 1. targeted search — land on THIS customer (fail-closed name gate inside).
         s = self._search.invoke({"phone": phone, "expected_name": expected_name, "page": self._page})
         if not s.get("found"):
-            # customer not resolvable / not enrolled -> no IWCS state for them yet.
-            return {"found": False, "candidates": []}
+            # CARRY THE REASON. Dropping it here is why every hold on this path
+            # read "could not confirm this deposit against IWCS" -- true, useless,
+            # and identical whether the customer does not exist, the session died,
+            # or the page never rendered. Those need different responses from an
+            # operator, and the search graph already knows which one it was.
+            return {"found": False, "candidates": [],
+                    "reason": s.get("error") or "customer did not resolve in IWCS",
+                    "landing": s.get("landing")}
         # 2. scrape their Balance history -> upserts into iwcs_ledger (is_reconciled
         #    defaults 'false'; a re-scrape preserves in_progress/finished).
         self._scrape.invoke({"phone": phone, "account": phone, "page": self._page,
                              "date_from": self._date_from, "max_pages": self._max_pages})
         # 3. return the customer's still-outstanding DEPOSIT rows as candidates.
-        return {"found": True, "candidates": self._read_candidates(phone)}
+        return {"found": True, "candidates": self._read_candidates(phone), "reason": None}
 
     def read_deposits(self, phone: str, expected_name: Optional[str] = None) -> list[dict]:
         """Back-compat: just the candidates (the reconcile subgraph's contract)."""

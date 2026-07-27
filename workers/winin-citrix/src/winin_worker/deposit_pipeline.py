@@ -131,6 +131,7 @@ class PipelineState(TypedDict, total=False):
     hold_store:    Any                # refusal ledger (injectable for tests)
     refund_store:  Any                # ATH refund ledger (injectable for tests)
     hold_reason:   Optional[str]      # why we refused, when no error string exists
+    not_found_reason: Optional[str]   # WHY the search failed, carried from the reader
     page:          Any
     received_at:   Optional[str]      # email timestamp — dates the stable idempotency key
     # derived
@@ -159,6 +160,8 @@ def pipeline_read(state: PipelineState) -> PipelineState:
         r = reader.read_customer(state["phone"], state.get("expected_name"))
         state["customer_found"] = bool(r.get("found"))
         state["candidates"] = list(r.get("candidates") or [])
+        if not state["customer_found"]:
+            state["not_found_reason"] = str(r.get("reason") or "")[:400]
     except Exception as err:
         state["error"] = f"pipeline.read: {err}"
     return state
@@ -203,6 +206,10 @@ def route_after_select(state: PipelineState) -> str:
     if _refund_hit(state):
         return "hold_for_review"               # money was returned -> never post
     if not state.get("customer_found"):
+        why = (state.get("not_found_reason") or "").strip()
+        state["hold_reason"] = (
+            f"CUSTOMER NOT RESOLVED for {state.get('phone')}: "
+            f"{why or 'the targeted search did not land on a customer'}")
         return "hold_for_review"               # no IWCS account -> never post
     if not _should_write(state):
         return "mark_outstanding"              # not armed OR outside PR window -> SYNC only

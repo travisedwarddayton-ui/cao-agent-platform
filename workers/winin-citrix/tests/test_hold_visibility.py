@@ -102,3 +102,45 @@ class _FakeLedger:
 class _FakeEmails:
     def mark_reconciled(self, mid, ref):
         return 1
+
+
+class TestHoldReasonsAreActionable:
+    """A reason nobody can act on is barely better than no reason.
+
+    Every hold on the not-found path used to read "could not confirm this deposit
+    against IWCS" — true, useless, and identical whether the customer does not
+    exist, the session died, or the page never rendered. Those need different
+    responses from an operator, and the search graph already knew which it was;
+    read_customer was throwing it away.
+    """
+
+    def _run(self, reason):
+        class R:
+            def read_customer(self, phone, expected_name=None):
+                return {"found": False, "candidates": [], "reason": reason}
+        hs = FakeHoldStore()
+        state = {"message_id": "m1", "phone": "7871234567", "amount_cents": 2500,
+                 "reader": R(), "store": _FakeLedger(), "email_store": _FakeEmails(),
+                 "hold_store": hs, "write_mode": False}
+        out = run_pipeline_once(state)
+        return out, hs
+
+    def test_the_specific_failure_reaches_the_hold(self) -> None:
+        out, hs = self._run("search: could not reach the Customer search page "
+                            "(visible screen is None)")
+        assert out["outcome"] == "needs_review"
+        rec = hs.records[0]["reason"]
+        assert "CUSTOMER NOT RESOLVED" in rec
+        assert "7871234567" in rec, "an operator needs to know WHICH customer"
+        assert "Customer search page" in rec, "the actual failure must survive"
+
+    def test_distinct_failures_produce_distinct_reasons(self) -> None:
+        """The whole point: two different faults must not look the same."""
+        a, hsa = self._run("search: no records found for phone")
+        b, hsb = self._run("search: window not at census resolution")
+        assert hsa.records[0]["reason"] != hsb.records[0]["reason"]
+
+    def test_a_reasonless_failure_still_says_something_useful(self) -> None:
+        out, hs = self._run("")
+        assert "CUSTOMER NOT RESOLVED" in hs.records[0]["reason"]
+        assert "did not land" in hs.records[0]["reason"]
