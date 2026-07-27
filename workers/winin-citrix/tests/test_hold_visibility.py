@@ -144,3 +144,60 @@ class TestHoldReasonsAreActionable:
         out, hs = self._run("")
         assert "CUSTOMER NOT RESOLVED" in hs.records[0]["reason"]
         assert "did not land" in hs.records[0]["reason"]
+
+
+class TestMoneyLegRefusalsAreVisible:
+    """The refusals that matter MOST were the least visible.
+
+    post_deposit sets outcome=needs_review and returns straight to finalize,
+    bypassing hold_for_review — so money-leg refusals never reached the holds
+    table and never appeared on the Finance view. "The click landed and we could
+    not verify it" is the worst state this system can reach; it was invisible.
+    """
+
+    def _post(self, graph_result):
+        class G:
+            def invoke(self, st): return graph_result
+        hs = FakeHoldStore()
+        state = {
+            "message_id": "m9", "phone": "7871234567", "amount_cents": 5000,
+            "idempotency_key": "WININ-20260727-m9", "received_at": "2026-07-27T12:00:00Z",
+            "deposit_graph": G(), "hold_store": hs,
+            "posting_ledger": _AlwaysProceed(),
+        }
+        from winin_worker.deposit_pipeline import finalize, post_deposit
+        out = finalize(post_deposit(state))
+        return out, hs
+
+    def test_landed_but_unverified_is_recorded_and_shouts(self) -> None:
+        """Submitted with no journal ref — money may have moved."""
+        out, hs = self._post({"submitted": True, "ledger_ref": None, "error": None})
+        assert out["outcome"] == "needs_review"
+        assert hs.records, "a money-leg refusal MUST reach the holds table"
+        r = hs.records[0]["reason"]
+        assert "SUBMITTED BUT UNVERIFIED" in r
+        assert "MONEY MAY HAVE MOVED" in r
+        assert "never auto-retry" in r
+
+    def test_posted_but_flagged_is_recorded(self) -> None:
+        out, hs = self._post({"submitted": True, "ledger_ref": "JO-123",
+                              "needs_review": True, "error": "over-credit suspected"})
+        assert out["outcome"] == "needs_review"
+        assert "POSTED, NEEDS REVIEW" in hs.records[0]["reason"]
+        assert "JO-123" in hs.records[0]["reason"]
+
+    def test_a_reason_exists_even_with_no_error_string(self) -> None:
+        """The branch used to attach a reason only when `err` was non-empty."""
+        out, hs = self._post({"submitted": True, "ledger_ref": None, "error": None})
+        assert hs.records[0]["reason"].strip()
+
+
+class _AlwaysProceed:
+    """Posting-ledger stub implementing the interface deposit_idempotency.claim
+    actually uses (find_by_key / record / promote / release_pending) — no prior
+    claim exists, so the caller is cleared to execute."""
+    def find_by_key(self, k): return None
+    def record(self, entry): return True          # won the claim
+    def promote(self, k, ledger_ref=None): return None
+    def release_pending(self, k): return None
+    def find_by_ledger_ref(self, ref): return None

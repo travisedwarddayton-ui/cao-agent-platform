@@ -302,9 +302,28 @@ def post_deposit(state: PipelineState) -> PipelineState:
     if needs_review or ref or r.get("submitted"):
         # Money may have moved but something needs review (e.g. over-credit), OR a
         # hold: do NOT flip the email clean — the claim stays PENDING for a human.
+        #
+        # ALWAYS name the situation. This branch previously set a reason only when
+        # `err` happened to be non-empty, so the single most consequential refusal
+        # in the system -- the click landed and we could not verify it -- could
+        # reach a human with nothing attached at all.
         state["outcome"] = "needs_review"
         if err:
             state["error"] = err
+        if ref:
+            state["hold_reason"] = (
+                f"POSTED, NEEDS REVIEW: money moved (journal ref {ref}) but a check "
+                f"flagged it{': ' + err if err else ''}. Verify the customer's balance "
+                f"before any retry — the idempotency claim stays PENDING.")
+        elif r.get("submitted"):
+            state["hold_reason"] = (
+                f"SUBMITTED BUT UNVERIFIED: the Adjust-account click LANDED and no "
+                f"journal ref was read back{': ' + err if err else ''}. MONEY MAY HAVE "
+                f"MOVED. Check IWCS by hand; never auto-retry this key.")
+        else:
+            state["hold_reason"] = (
+                f"deposit graph held this for review{': ' + err if err else ''} — "
+                f"nothing was submitted, no money moved.")
         return state
     state["error"] = (f"pipeline.post: no journal ref — refusing to claim posted "
                       f"({err or 'unknown'})")
@@ -369,8 +388,13 @@ def hold_for_review(state: PipelineState) -> PipelineState:
     call: "These were just rejected. Why were they rejected? Where can I see that?"
     """
     state.setdefault("outcome", "needs_review")
-    reason = (state.get("error")
-              or state.get("hold_reason")
+    # hold_reason WINS over error. hold_reason is the composed, human-facing
+    # explanation and already embeds the raw error where one exists; error alone is
+    # a fragment ("over-credit suspected") with no indication of what it means for
+    # the money or what the operator should do. Precedence was the other way round,
+    # so every carefully-written reason was being overwritten by its own excerpt.
+    reason = (state.get("hold_reason")
+              or state.get("error")
               or "held: could not confirm this deposit against IWCS")
     try:
         _hold_store(state).record(
@@ -390,6 +414,18 @@ def finalize(state: PipelineState) -> PipelineState:
     if state.get("error") and not state.get("outcome"):
         state["outcome"] = "error"
     state.setdefault("outcome", "outstanding")
+    # RECORD HOLDS FROM EVERY PATH, not just the router's.
+    #
+    # post_deposit sets outcome=needs_review and returns straight here, bypassing
+    # hold_for_review entirely — so money-leg refusals never reached the holds
+    # table and were invisible on the Finance view. Those are the refusals that
+    # matter MOST: "the click landed and we could not verify it" is the single
+    # worst state this system can reach, and it was the least visible.
+    if state.get("outcome") == "needs_review":
+        try:
+            hold_for_review(state)
+        except Exception as err:
+            log.warning("pipeline.finalize: recording hold failed (%s)", err)
     return state
 
 
