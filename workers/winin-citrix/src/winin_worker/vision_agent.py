@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import logging
 import time
 from dataclasses import dataclass
@@ -172,6 +173,32 @@ class VisionAgent:
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
+        # Refuse HERE when there is no credential, instead of letting
+        # anthropic.Anthropic() construct happily and blow up deep inside the SDK
+        # at request time. That failure surfaced as
+        #     TypeError: Could not resolve authentication method
+        # raised from _validate_headers -- a TypeError, which none of the five
+        # call sites in http_server.py catch (they all catch VisionAgentError),
+        # so it escaped as an unhandled 500. The agents container has been getting
+        # that 500 from /list-recent-deposits all day.
+        #
+        # This deployment is deterministic RPA + LOCAL OCR by hard requirement, and
+        # ops/run_worker.py deliberately strips ANTHROPIC_* from the sidecar's env
+        # so the vision path CANNOT run even if some code path reaches for it.
+        # Reaching for it is therefore a configuration fact to report, not a crash:
+        # raising VisionAgentError lets each endpoint answer with its own structured
+        # "vision unavailable" body, which a degraded caller can actually read.
+        #
+        # An injected client bypasses this — tests supply a fake, and that is the
+        # only supported way to run this agent on this box.
+        if client is None and not (os.environ.get("ANTHROPIC_API_KEY")
+                                   or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+            raise VisionAgentError(
+                "vision agent unavailable: no ANTHROPIC_API_KEY/AUTH_TOKEN in this "
+                "process. This deployment runs deterministic RPA with local OCR and "
+                "strips those vars on purpose; recent-deposit and balance data come "
+                "from the CAO.iwcs_ledger mirror (GET /ledger?phone=...), not vision."
+            )
         self.client = client or anthropic.Anthropic()
         self.model  = model
         self.max_steps = max_steps
