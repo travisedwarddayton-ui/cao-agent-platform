@@ -122,9 +122,40 @@ def dedupe_ledger_rows(rows: Iterable[dict]) -> list[dict]:
 
 
 def _is_deposit_credit(row: dict) -> bool:
-    """An ATH deposit posts as an 'Account top-up' credit."""
-    tx = (row.get("tx_type") or "").strip().lower()
-    return "top-up" in tx or "top up" in tx
+    """Is this credit row an ATH deposit?
+
+    This used to match ONLY tx_type containing "top-up", on the belief that an ATH
+    deposit always posts as 'Account top-up'. Measured against the live mirror on
+    2026-07-27, that belief covers 29 of ~790 deposit rows. The real vocabulary,
+    as OCR reads it:
+
+        Account 337 · Account movil 219 · Account MOVIL DEPOSIT 145 ·
+        Account MOVIL 45 · Account top-up 25 · movil 8 · top-up 4 ·
+        Account Movil 4 · MOVIL DEPOSIT 3 · MOVIL 2
+
+    So net_iwcs_deposits_cents was under-counting by roughly 25x, the discrepancy
+    was always negative, and confirm_net_reconciled could never report an
+    over-credit. That gate was wired up this session precisely to catch a second
+    actor crediting the same deposit; with this predicate it would have gone live
+    and still caught nothing.
+
+    Now delegates to the ONE deposit classifier (reconcile_reader._is_deposit),
+    which the candidate matcher already uses. Two predicates for one money concept
+    is how they drift apart.
+
+    A reversal must NEVER count here. The shared classifier matches a bare
+    "account", which also matches "Account down" -- the reversal tx_type -- and
+    net_iwcs_deposits_cents tests this predicate FIRST, so a down row would be
+    counted as a credit instead of subtracted. The Carlos regression cases
+    (hector / manuel / juan / ivan, the 2026-07-22 doubles) caught exactly that.
+    A deposit credit also has to actually credit something.
+    """
+    from .reconcile_reader import _is_deposit
+    if _is_deposit_reversal(row):
+        return False
+    if int(row.get("credit_cents") or 0) <= 0:
+        return False
+    return _is_deposit(row.get("tx_type"))
 
 
 def _is_deposit_reversal(row: dict) -> bool:
