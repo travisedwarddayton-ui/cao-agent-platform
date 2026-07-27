@@ -1,0 +1,736 @@
+{
+  "_meta": {
+    "app": "IGT PlaySports Integrated Wallet (IWCS)",
+    "version": "23.21.2.1",
+    "base_url": "http://10.101.114.34:8080/iwcs/",
+    "viewport": [
+      1920,
+      1080
+    ],
+    "display": ":99",
+    "surface": "Citrix HDX published Chrome, maximized",
+    "calibrated": "2026-07-05",
+    "coord_convention": "click-center (x,y) at page default (unscrolled) load position",
+    "read_backend_note": "coords resolved here at calibration; prod drives blind (no OCR/vision) via WININ_READ_BACKEND=rpa_clipboard",
+    "deploy_to": "/etc/winin-worker/iwcs-coords.json",
+    "safety": "NEVER click any element with \"mutating\": true during atlas/calibration"
+  },
+  "chrome": {
+    "url_bar": [
+      490,
+      62
+    ],
+    "reload": [
+      95,
+      62
+    ],
+    "back": [
+      22,
+      62
+    ],
+    "tab_title": [
+      150,
+      20
+    ]
+  },
+  "context_tabs": {
+    "customer_services": [
+      1667,
+      106
+    ],
+    "admin": [
+      1755,
+      106
+    ],
+    "aml_view": [
+      1818,
+      106
+    ],
+    "logout": [
+      1881,
+      106
+    ],
+    "logged_in_label": [
+      1846,
+      125
+    ]
+  },
+  "nav": {
+    "search": [
+      48,
+      128
+    ],
+    "profile": [
+      113,
+      128
+    ],
+    "wallet": [
+      174,
+      128
+    ],
+    "products": [
+      243,
+      128
+    ],
+    "logs": [
+      308,
+      128
+    ],
+    "_idiom": "hover the nav label to OPEN its dropdown (a click TOGGLES it), then glide onto the item and click"
+  },
+  "screens": {
+    "login": {
+      "url": "/iwcs/login.faces",
+      "title": "Integrated Wallet :: Login",
+      "fields": {
+        "language": {
+          "type": "dropdown",
+          "xy": [
+            128,
+            130
+          ],
+          "default": "English"
+        },
+        "username": {
+          "type": "text",
+          "xy": [
+            396,
+            248
+          ]
+        },
+        "password": {
+          "type": "password",
+          "xy": [
+            396,
+            283
+          ],
+          "focus_via": "Tab-from-username"
+        },
+        "login": {
+          "type": "button",
+          "xy": [
+            442,
+            311
+          ],
+          "mutating": false,
+          "note": "single submit only; shared account, lockout after 2"
+        }
+      },
+      "procedure": "click username; ctrl+a+Delete; type user; Tab; wait>=1.2s; ctrl+a+Delete; type pass (delay>=60ms); verify mask len; click login once"
+    },
+    "customer_search": {
+      "url": "/iwcs/jsps/cs/search/search.faces",
+      "title": "Integrated Wallet :: Customer search",
+      "fields": {
+        "quick_account_or_username": {
+          "type": "text",
+          "xy": [
+            168,
+            317
+          ],
+          "note": "primary RPA lookup by phone/account"
+        },
+        "username": {
+          "type": "text",
+          "xy": [
+            525,
+            195
+          ]
+        },
+        "first_name": {
+          "type": "text",
+          "xy": [
+            525,
+            218
+          ]
+        },
+        "last_name": {
+          "type": "text",
+          "xy": [
+            525,
+            241
+          ]
+        },
+        "email": {
+          "type": "text",
+          "xy": [
+            525,
+            264
+          ]
+        },
+        "date_of_birth": {
+          "type": "date",
+          "xy": [
+            462,
+            289
+          ],
+          "calendar": [
+            519,
+            289
+          ],
+          "format": "MM/dd/yyyy"
+        },
+        "home_phone": {
+          "type": "text",
+          "xy": [
+            525,
+            313
+          ]
+        },
+        "mobile_phone": {
+          "type": "text",
+          "xy": [
+            525,
+            336
+          ]
+        },
+        "dupi": {
+          "type": "text",
+          "xy": [
+            560,
+            359
+          ]
+        },
+        "hash": {
+          "type": "text",
+          "xy": [
+            560,
+            382
+          ]
+        },
+        "display_ip_addresses": {
+          "type": "checkbox",
+          "xy": [
+            395,
+            405
+          ]
+        },
+        "include_terminal_accounts": {
+          "type": "checkbox",
+          "xy": [
+            395,
+            428
+          ]
+        },
+        "search": {
+          "type": "button",
+          "xy": [
+            433,
+            453
+          ],
+          "mutating": false
+        },
+        "clear": {
+          "type": "button",
+          "xy": [
+            479,
+            453
+          ],
+          "mutating": false
+        }
+      },
+      "collapsibles": {
+        "advanced_search_options": [
+          37,
+          492
+        ],
+        "partner_or_location": [
+          37,
+          521
+        ],
+        "join_closing_suspension_verification": [
+          37,
+          549
+        ],
+        "transaction_period_currency": [
+          37,
+          581
+        ],
+        "credit_card_or_bank": [
+          37,
+          609
+        ],
+        "tax_or_passport": [
+          37,
+          637
+        ],
+        "ip_address": [
+          37,
+          665
+        ]
+      },
+      "advanced_fields_post_expand": {
+        "partner": {
+          "type": "dropdown",
+          "xy": [
+            415,
+            549
+          ]
+        },
+        "country": {
+          "type": "dropdown",
+          "xy": [
+            485,
+            576
+          ]
+        },
+        "address": {
+          "type": "text",
+          "xy": [
+            437,
+            602
+          ]
+        },
+        "city_town": {
+          "type": "text",
+          "xy": [
+            437,
+            627
+          ]
+        },
+        "post_zip": {
+          "type": "text",
+          "xy": [
+            437,
+            652
+          ]
+        },
+        "join_from": {
+          "type": "date",
+          "xy": [
+            378,
+            710
+          ]
+        },
+        "join_to": {
+          "type": "date",
+          "xy": [
+            378,
+            738
+          ]
+        },
+        "closed_from": {
+          "type": "date",
+          "xy": [
+            378,
+            766
+          ]
+        },
+        "closed_to": {
+          "type": "date",
+          "xy": [
+            378,
+            794
+          ]
+        },
+        "account_suspension": {
+          "type": "dropdown",
+          "xy": [
+            460,
+            821
+          ]
+        },
+        "customer_state": {
+          "type": "dropdown",
+          "xy": [
+            397,
+            848
+          ]
+        },
+        "verification_state": {
+          "type": "dropdown",
+          "xy": [
+            465,
+            875
+          ]
+        },
+        "transaction_type": {
+          "type": "dropdown",
+          "xy": [
+            447,
+            937
+          ]
+        },
+        "txn_from": {
+          "type": "date",
+          "xy": [
+            378,
+            965
+          ]
+        },
+        "txn_to": {
+          "type": "date",
+          "xy": [
+            378,
+            993
+          ]
+        },
+        "currency": {
+          "type": "dropdown",
+          "xy": [
+            400,
+            1020
+          ]
+        }
+      }
+    },
+    "search_results": {
+      "url": "/iwcs/jsps/cs/search/results.faces",
+      "title": "Integrated Wallet :: Customer search results",
+      "row_open_icon": {
+        "xy_first_row": [
+          13,
+          231
+        ],
+        "row_pitch": 19,
+        "note": "RPA expects a unique match => open row 1"
+      },
+      "columns_x": {
+        "account_number": 83,
+        "username": 221,
+        "email": 411,
+        "full_name": 645,
+        "balance": 790,
+        "secret_question": 1049,
+        "secret_answer": 1335,
+        "join_date": 1449,
+        "last_login": 1583,
+        "home_phone": 1729,
+        "date_of_birth": 1851
+      },
+      "refine_search": {
+        "type": "button",
+        "xy": [
+          1862,
+          643
+        ],
+        "mutating": false
+      }
+    },
+    "customer_profile": {
+      "url": "/iwcs/jsps/cs/profile/details.faces",
+      "title": "Integrated Wallet :: Customer details",
+      "quick_find": {
+        "input": [
+          1770,
+          153
+        ],
+        "search_icon": [
+          1884,
+          153
+        ]
+      },
+      "actions": {
+        "back_to_search": {
+          "xy": [
+            272,
+            269
+          ],
+          "mutating": false
+        },
+        "back_to_results": {
+          "xy": [
+            398,
+            269
+          ],
+          "mutating": false
+        },
+        "next_customer": {
+          "xy": [
+            459,
+            269
+          ],
+          "mutating": false
+        },
+        "balance_history": {
+          "xy": [
+            819,
+            269
+          ],
+          "mutating": false
+        },
+        "bet_history": {
+          "xy": [
+            903,
+            269
+          ],
+          "mutating": false
+        },
+        "manage_vouchers": {
+          "xy": [
+            994,
+            269
+          ],
+          "mutating": false,
+          "note": "voucher flow entry"
+        },
+        "reset_password": {
+          "xy": [
+            1097,
+            269
+          ],
+          "mutating": true
+        }
+      },
+      "note": "section Edit buttons are all mutating; do not click"
+    },
+    "adjust_balance": {
+      "url": "/iwcs/jsps/cs/wallet/adjustaccount.faces",
+      "title": "Integrated Wallet :: Adjust balance",
+      "reached_via": "Wallet menu (hover 174,128) -> Adjust balance (215,204)",
+      "fields": {
+        "transaction_class": {
+          "type": "dropdown",
+          "xy": [
+            405,
+            275
+          ],
+          "options": [
+            "Payment",
+            "Financial adjustment"
+          ],
+          "ajax_reloads_type": true
+        },
+        "transaction_type": {
+          "type": "dropdown",
+          "xy": [
+            422,
+            300
+          ],
+          "options_by_class": {
+            "Payment": [
+              "MPCM: Cheque withdrawal"
+            ],
+            "Financial adjustment": [
+              "MDCB: Failed clawback write-off",
+              "MFCM: Top up of credit account - manual",
+              "MFDM: Down of credit account - manual"
+            ]
+          }
+        },
+        "bank_account": {
+          "type": "dropdown",
+          "xy": [
+            403,
+            325
+          ],
+          "note": "only for Payment class; e.g. 1/USD (IGT's bank)"
+        },
+        "amount": {
+          "type": "text",
+          "xy": [
+            433,
+            349
+          ],
+          "note": "label varies by type (Cheque amount / Amount written off / ...)"
+        },
+        "value_date": {
+          "type": "date",
+          "xy": [
+            383,
+            374
+          ],
+          "calendar": [
+            446,
+            374
+          ],
+          "default": "today",
+          "format": "MM/dd/yyyy"
+        },
+        "external_reference": {
+          "type": "textarea",
+          "xy": [
+            463,
+            405
+          ]
+        },
+        "reason": {
+          "type": "textarea",
+          "xy": [
+            463,
+            473
+          ]
+        },
+        "adjust_account": {
+          "type": "button",
+          "xy": [
+            382,
+            541
+          ],
+          "mutating": true,
+          "note": "MOVES MONEY - confirm"
+        },
+        "clear": {
+          "type": "button",
+          "xy": [
+            450,
+            541
+          ],
+          "mutating": false
+        }
+      },
+      "deposit_recipe": {
+        "transaction_class": "Financial adjustment",
+        "transaction_type": "MFCM: Top up of credit account - manual",
+        "then": "amount=<deposit>; value_date=today; external_reference=<ATH ref>; reason=<note>; click adjust_account (confirm; expect follow-on confirmation dialog)"
+      },
+      "deposit_layout": {
+        "_note": "Financial-adjustment class DROPS the bank_account row; every field below it sits ~25px higher than `fields` (which is the Payment/bank-present layout). THESE are the coords the RPA deposit path drives — verified vs 13-finadj-form.png (Amount label y~321, External y~376, (Adjust account) button y~513) and locked by test_coords_contract.py.",
+        "transaction_class": [
+          405,
+          275
+        ],
+        "transaction_type": [
+          422,
+          300
+        ],
+        "amount": [
+          433,
+          324
+        ],
+        "value_date": [
+          383,
+          349
+        ],
+        "external_reference": [
+          463,
+          380
+        ],
+        "reason": [
+          463,
+          448
+        ],
+        "adjust_account": [
+          382,
+          516
+        ],
+        "clear": [
+          450,
+          516
+        ]
+      }
+    },
+    "manage_vouchers": {
+      "url": "/iwcs/jsps/cs/wallet/vouchers.faces",
+      "title": "Integrated Wallet :: Manage vouchers",
+      "filter": {
+        "date_from": {
+          "type": "date",
+          "xy": [
+            383,
+            274
+          ],
+          "calendar": [
+            445,
+            274
+          ]
+        },
+        "date_to": {
+          "type": "date",
+          "xy": [
+            383,
+            300
+          ],
+          "calendar": [
+            445,
+            300
+          ]
+        },
+        "show_active_only": {
+          "type": "checkbox",
+          "xy": [
+            343,
+            324
+          ],
+          "default": true
+        },
+        "search": {
+          "type": "button",
+          "xy": [
+            358,
+            349
+          ],
+          "mutating": false
+        },
+        "add_new": {
+          "type": "button",
+          "xy": [
+            413,
+            349
+          ],
+          "mutating": false,
+          "note": "reveals inline issue-voucher form"
+        }
+      },
+      "issue_form": {
+        "voucher_type": {
+          "type": "dropdown",
+          "xy": [
+            556,
+            388
+          ],
+          "options": [
+            "$100.00 No-Sweat Welcome Free-Be",
+            "$15 Birthday Bonus Bet",
+            "Bet & Get Bonus Bet",
+            "Customer Service Voucher",
+            "First Time Deposit Match - $350",
+            "First Time Deposit Match 2026",
+            "First Time Deposit Match - $250",
+            "Gana Con tus Panas $50 Bonus Bet"
+          ]
+        },
+        "original_amount": {
+          "type": "text",
+          "xy": [
+            414,
+            412
+          ]
+        },
+        "description": {
+          "type": "text",
+          "xy": [
+            623,
+            435
+          ],
+          "note": "auto-filled from type; editable"
+        },
+        "expiry_date": {
+          "type": "date",
+          "xy": [
+            383,
+            460
+          ],
+          "calendar": [
+            445,
+            460
+          ]
+        },
+        "reason": {
+          "type": "textarea",
+          "xy": [
+            585,
+            516
+          ]
+        },
+        "save": {
+          "type": "button",
+          "xy": [
+            352,
+            574
+          ],
+          "mutating": true,
+          "note": "ISSUES the voucher"
+        },
+        "cancel": {
+          "type": "button",
+          "xy": [
+            397,
+            574
+          ],
+          "mutating": false
+        }
+      }
+    }
+  }
+}

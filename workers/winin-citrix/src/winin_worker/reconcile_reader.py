@@ -40,8 +40,27 @@ def _row_shape_from_mirror(r: dict):
 
 
 def _is_deposit(tx_type: Optional[str]) -> bool:
+    """Is this tx_type an ATH deposit class?
+
+    THE single deposit classifier — reconcile._is_deposit_credit delegates here so
+    one money concept has one definition. It must therefore be correct on its own,
+    not merely correct in the two places that happen to also check credit/debit
+    direction.
+
+    Reversal vocabulary is excluded explicitly. Bare "account" matches the deposit
+    pattern, so 'Account down' and its OCR transposition 'down Account' (a real row
+    in the mirror) came back True. Both current callers survive that by requiring
+    credit_cents > 0, but a classifier that calls a reversal a deposit is a trap
+    for the next caller who reasonably trusts it. Compared against the analytics
+    categoriser over all 3,759 mirror rows, this was the ONLY disagreement.
+    """
     t = (tx_type or "").lower()
     if t.startswith("stake"):
+        return False
+    words = set(re.findall(r"[a-z]+", t))
+    if "down" in words:                     # a reversal, whatever the word order
+        return False
+    if "account" in words and "return" in words:
         return False
     return bool(re.search(r"movil|deposit|top-?up|account|\bdp\b|rept", t))
 

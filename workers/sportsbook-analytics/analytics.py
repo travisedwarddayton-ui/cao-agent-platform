@@ -26,7 +26,12 @@ def _cat(t) -> str:
     t = (t if isinstance(t, str) else "").lower()
     if t.startswith("stake"):  return "STAKE"
     if t.startswith("return"): return "RETURN"
-    if re.search(r"\b(wd|payment|shop|nuvei ach payment|down)\b", t): return "WITHDRAWAL"
+    # "return" here means an ACCOUNT-level return (money back out), e.g.
+    # 'Account return' / 'Account movil return'. A bare 'Return' is a BET PAYOUT
+    # and is already caught by the startswith above, so this cannot swallow one.
+    # Without it these fell through to DEPOSIT and disagreed with the worker's
+    # single deposit classifier on 7 rows.
+    if re.search(r"\b(wd|payment|shop|nuvei ach payment|down|return)\b", t): return "WITHDRAWAL"
     if "vou" in t or "grant" in t: return "VOUCHER"
     if re.search(r"movil|deposit|top-?up|account|\bdp\b|rept", t): return "DEPOSIT"
     return "OTHER"

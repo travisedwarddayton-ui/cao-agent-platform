@@ -16,8 +16,8 @@ drift) and `ops/replay_verify.py 400 5000`.
 
 | Check | Result |
 |---|---|
-| `ops/golden_check.sh` | **10 / 10 pass** |
-| Test suite (`--ignore=tests/test_http_server.py`) | **690 passed, 1 skipped** |
+| `ops/golden_check.sh` | **12 / 12 pass** |
+| Test suite (`--ignore=tests/test_http_server.py`) | **780 passed, 1 skipped** |
 | `ops/replay_verify.py` — 757 historical reconciliations | **99.74% rule-correct (755/757)** |
 | Live reconcile, today's queue | **3 of 4 settled** (1 genuinely uncredited in IWCS) |
 | Gmail coverage | **625 of 636 matched; all 11 excluded are non-deposits** |
@@ -55,7 +55,7 @@ Still open, and NONE of it is a build — it is judgement:
 - SLA: detection is ~3 min, but nothing can PAY. A deposit at 10:00 AM PR sat 18 minutes
   against Carlos's stated "5, 10 minutes max" because posting is disarmed and out of window.
 
-## The nine invariants, and the failure each one remembers
+## The twelve invariants, and the failure each one remembers
 
 1. **No uncommitted production code** — an uncommitted edit turned reconciliation mirror-only
    and returned 0 for 11 hours.
@@ -76,6 +76,30 @@ Still open, and NONE of it is a build — it is judgement:
     container ONLY IF MISSING, so repo edits never deployed and a stale version ran
     indefinitely. Check 1 catches uncommitted code on disk; it structurally cannot see code
     that is committed but never shipped.
+11. **Host egress path is reported** — the winin tunnel died twice after 143 and 325
+    minutes; the cause was Proton VPN flapping *underneath* it, which pppd can only
+    report as a dead link. A drop should have a visible correlate, not cost hours.
+12. **Both deposit classifiers agree** — the money path (`_is_deposit`) and the LOB
+    dashboard (`analytics._cat`) had drifted to disagree on `down Account`, an OCR
+    transposition of a REVERSAL that the money path was calling a deposit. The test
+    pins today's vocabulary; this check re-derives agreement over the live lake,
+    because IWCS keeps inventing spellings and a new one would sail past a green suite.
+
+### G-07 closed, and the fix that was deliberately NOT made
+
+The obvious repair was a stored `tx_class` column written at scrape time. Rejected: a
+derived value frozen at write time never applies to rows already in the lake, so every
+later correction silently splits the table into pre-fix and post-fix halves. That exact
+anti-pattern was corrected three separate times on 2026-07-27 (refunds parse on read,
+the mirror shape check runs on read, the account map resolves on read). Classification
+stays derived; check 12 and `tests/test_shared_deposit_class.py` keep the two
+derivations honest instead.
+
+Also found while closing it: `tx_type` does not tell you which way money moved.
+`Account return` is a $125 DEBIT across 5 rows, `Account movil return` a $25 CREDIT.
+Same word, both directions — so neither classifier may be trusted alone to decide that
+money moved. Both consumers gate on the credit/debit columns; the test says so out loud
+to stop a future caller from assuming otherwise.
 
 ## Restoring this state
 

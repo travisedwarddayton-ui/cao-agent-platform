@@ -179,6 +179,41 @@ else
     info "proton0 ABSENT — egress is $(ip route get 8.8.8.8 2>/dev/null | grep -oP 'dev \K\S+' | head -1). If the winin tunnel just died, this is why."
 fi
 
+# ── 12. The two deposit classifiers still agree on the LIVE vocabulary ──────
+# G-07. `reconcile_reader._is_deposit` decides which IWCS credits may be claimed
+# against a customer's ATH email; `analytics._cat` buckets the same rows on Carlos's
+# dashboard. They were written months apart from different examples and had drifted
+# to disagree on 'down Account' -- an OCR transposition of a REVERSAL that the money
+# path was calling a deposit.
+#
+# tests/test_shared_deposit_class.py pins the vocabulary observed on 2026-07-27. This
+# check does the part a fixture structurally cannot: IWCS keeps inventing tx_type
+# spellings, and a NEW one the two classify differently would sail past a green suite.
+echo "[12] deposit classifiers agree across every tx_type in the lake"
+CLS="$(/mnt/projects/Deathstar-Lakehouse/.venv/bin/python - <<'PYEOF'
+import ast, re, sys
+sys.path.insert(0, "/mnt/projects/dev/cao-agent-platform/workers/winin-citrix/src")
+from winin_worker.reconcile_reader import _is_deposit
+A = "/mnt/projects/dev/cao-agent-platform/workers/sportsbook-analytics/analytics.py"
+node = next(n for n in ast.parse(open(A).read()).body
+            if isinstance(n, ast.FunctionDef) and n.name == "_cat")
+ns = {"re": re}; exec(compile(ast.Module(body=[node], type_ignores=[]), A, "exec"), ns)
+import lancedb
+rows = lancedb.connect("/mnt/projects/Deathstar-Lakehouse/lance/CAO").open_table(
+    "iwcs_ledger").search().limit(500000).to_list()
+bad = sorted({str(r.get("tx_type")) for r in rows
+              if (ns["_cat"](r.get("tx_type")) == "DEPOSIT") != bool(_is_deposit(r.get("tx_type")))})
+print(f"{len(rows)}|{'; '.join(bad)}")
+PYEOF
+)"
+if [ -z "$CLS" ]; then
+    info "lakehouse not readable from here — agreement unverified (suite still pins the known vocabulary)"
+elif [ "${CLS#*|}" = "" ]; then
+    pass "both classifiers agree on all ${CLS%%|*} ledger rows"
+else
+    fail "classifiers DISAGREE on: ${CLS#*|} — the dashboard and the money path mean different things by 'deposit'"
+fi
+
 echo
 if [ "$FAILED" = "0" ]; then
     echo "GOLDEN: all checks pass."
