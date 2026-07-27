@@ -56,6 +56,27 @@ def lakehouse_customers(limit: int) -> list[dict]:
 
     rows = (db.open_table("sportsbook_emails").search()
             .where("reconciled = false").limit(100_000).to_list())
+
+    # DEFAULT SCOPE IS TODAY IN PUERTO-RICO TIME — the same window the Finance
+    # ledger and the reconcile queue use (sportsbook_email_store._pr_today_utc_window,
+    # whose docstring names it THE default scope). Reusing that one helper is what
+    # keeps the three views agreeing; a second date calculation here would drift.
+    #
+    # Without this the work list was every unreconciled email ever: 1,072 phones /
+    # 985 never scraped. At ~65 s per customer and 40 per tick that is a ~43-minute
+    # batch holding the shared Citrix session lock, which starves the reconciler of
+    # the very customers it needs TODAY. Today's queue is a handful, so a tick is
+    # short and the session stays available. Set WININ_LEDGER_SYNC_SCOPE=all for a
+    # deliberate historical backfill — that is an explicit decision, not the default.
+    if os.environ.get("WININ_LEDGER_SYNC_SCOPE", "today").lower() != "all":
+        from winin_worker.sportsbook_email_store import _pr_today_utc_window
+        since_iso, until_iso = _pr_today_utc_window()
+        rows = [r for r in rows
+                if since_iso <= str(r.get("received_at") or "") < until_iso]
+        print(f"ledger-sync: scope=today(PR) {since_iso} .. {until_iso}")
+    else:
+        print("ledger-sync: scope=ALL (explicit WININ_LEDGER_SYNC_SCOPE=all)")
+
     # newest first, so a tie between two never-scraped customers favours the one
     # with the freshest outstanding deposit
     rows.sort(key=lambda r: str(r.get("received_at") or ""), reverse=True)
