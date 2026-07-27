@@ -62,6 +62,7 @@ Severity = impact on proving RPA+OCR, and on the D2 reconciliation that depends 
 | G-09 | Silent failures: `ok` always 1; no acceptance harness | High | **CLOSED** — failed and empty scrapes record `ok=False`, and `ops/replay_verify.py` is the acceptance harness: it re-decides 757 historical reconciliations against the current rules and scores rule COMPLIANCE (not equality with history). Currently **99.74% (755/757)**; the 2 disagreements are genuine late human posts, 35h and 18h after the ATH email. |
 | G-10 | Containerised worker has no lakehouse mount, writes fail silently | Medium | **CLOSED** — `docker-compose.yml` binds `/mnt/projects/Deathstar-Lakehouse:/lakehouse` into `winin-worker` and sets `WININ_LAKEHOUSE_CAO=/lakehouse/lance/CAO`. PII stays on a host bind mount, never a network share. |
 | G-11 | Warm session races the HDX connect and discards a healthy launch | High | **CLOSED** `f2a3c4e`, live-proven |
+| G-12 | The ReAct supervisor prompt is a DOCUMENT, not a running agent | High | **OPEN — needs a decision, not a fix** |
 
 ---
 
@@ -335,3 +336,44 @@ one, which is the point of the change.
   generalise, but it has been proven on N=1 and needs the batch run to earn that
   claim.
 - G-03, G-06, G-07, G-10 and the G-09 harness remain open.
+
+
+---
+
+## G-12 — the supervisor prompt is not wired to anything
+
+Found 2026-07-27 while closing G-07, by asking the question that catches this whole
+failure family: *does anything actually READ this?*
+
+```
+$ grep -rl "reconcile_agent_prompt" --include=*.py --include=*.sh --include=*.yml .
+docs/IWCS_SYNC_GAP_ANALYSIS_20260727.md      # a mention in prose. That is all.
+```
+
+`docs/reconcile_agent_prompt_v2.md` was rewritten from lakehouse evidence — the
+deposit-class rule (352 `Return` rows credit money), the trust rule, the corrected
+±5 minute clock, the three description shapes (563/130/94), eight page shapes with
+frame counts, worked examples from real runs. It is accurate and it is well grounded.
+**No code loads it.** There is no ReAct loop in `src/winin_worker/`; the pipeline is
+deterministic LangGraph end to end. `vision_agent.py` is the legacy Claude-vision
+loop, retained but disabled by the local-OCR-only rule (`WININ_READ_BACKEND=ocr`).
+
+So the prompt currently improves the *specification* of correct behaviour, and the
+deterministic pipeline is what enforces it. That is not nothing — the replay harness
+scores those same rules at 99.74%. But it is not a supervisor, and it must not be
+described as one.
+
+**Why this is a decision and not a task.** The supervisor's purpose is to catch what
+the rules do not anticipate. Building it means putting an LLM in the loop beside the
+money path, which is an architectural addition with real constraints:
+
+- it must call the local Qwen at `:8000`, never a Claude API (both the winin
+  no-vision rule and the no-self-call rule apply);
+- it must be strictly advisory at first — able to HOLD a deposit, never to release
+  or post one — or it becomes a way around every fail-closed gate now in place;
+- it can be validated before it ever sees a live session, by replaying the same 757
+  historical reconciliations and measuring where it disagrees with the deterministic
+  verdict. Disagreements are the candidate catches; that is the acceptance test.
+
+None of that is blocked. It is simply larger than a gap closure and changes the shape
+of the money path, so it is the owner's call to start it.
