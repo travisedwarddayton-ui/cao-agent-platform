@@ -87,3 +87,44 @@ class TestGateSkipsSafely:
         out = confirm_net_reconciled(st)
         assert not out.get("over_credited")
         assert "deferred" in out.get("confirm_note", "")
+
+
+class TestReversalVocabulary:
+    """OCR does not respect word order, and the old rule was a substring match.
+
+    Measured on the live mirror 2026-07-27: only 3 of 2,295 debit rows matched
+    "account down" or a "duplicate" description — including a real row that OCR
+    read as `down Account`. A reversal we fail to subtract leaves the IWCS net too
+    HIGH, so an already-corrected duplicate still reads as an over-credit and a
+    human is sent to investigate nothing.
+    """
+
+    from winin_worker.reconcile import _is_deposit_reversal as _rev
+
+    def _row(self, tx, credit=0, debit=0, desc=""):
+        return {"tx_type": tx, "credit_cents": credit, "debit_cents": debit,
+                "description": desc}
+
+    def test_the_transposed_form_is_matched(self) -> None:
+        """`down Account` is a REAL row in the mirror."""
+        assert TestReversalVocabulary._rev(self._row("down Account", debit=2312))
+        assert TestReversalVocabulary._rev(self._row("Account down", debit=2312))
+
+    def test_account_return_debits_are_reversals(self) -> None:
+        assert TestReversalVocabulary._rev(self._row("Account return", debit=500))
+        assert TestReversalVocabulary._rev(self._row("Account Return", debit=500))
+
+    def test_a_bet_Return_is_NOT_a_reversal(self) -> None:
+        """352 bet Returns CREDIT the wallet. Counting one as a deposit reversal
+        would subtract a payout from the deposit net and manufacture a shortfall."""
+        assert not TestReversalVocabulary._rev(self._row("Return", credit=700))
+
+    def test_a_stake_is_not_a_reversal(self) -> None:
+        assert not TestReversalVocabulary._rev(self._row("Stake", debit=200))
+
+    def test_a_deposit_credit_is_not_a_reversal(self) -> None:
+        assert not TestReversalVocabulary._rev(self._row("Account movil", credit=500))
+
+    def test_duplicate_in_the_description_still_wins(self) -> None:
+        assert TestReversalVocabulary._rev(
+            self._row("Account", debit=100, desc="Duplicate deposit"))

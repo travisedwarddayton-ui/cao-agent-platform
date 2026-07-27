@@ -159,11 +159,37 @@ def _is_deposit_credit(row: dict) -> bool:
 
 
 def _is_deposit_reversal(row: dict) -> bool:
-    """A reversed duplicate posts as an 'Account down' debit, typically described
-    'Duplicate deposit' (the c.saavedra corrections observed 2026-07-22)."""
+    """Did this row take a deposit back out?
+
+    A reversed duplicate posts as an 'Account down' debit, typically described
+    'Duplicate deposit' (the c.saavedra corrections observed 2026-07-22). The
+    original rule matched the literal substring "account down", which is
+    word-order dependent -- and OCR does not respect word order. Measured on the
+    live mirror 2026-07-27, the reversal vocabulary on DEBIT rows is:
+
+        down Account 1  <-- the transposition the substring rule misses
+        Account return 5 · Account Return 1 · Account 4 · Account deposit 3
+
+    Only 3 of 2,295 debit rows matched. A reversal we fail to subtract leaves the
+    IWCS net too HIGH, so a duplicate that was already corrected still reads as an
+    over-credit and the deposit is held for a human who finds nothing wrong. Safe
+    direction, but it is noise on a gate whose whole value is that people trust it.
+
+    Matching is now word-set based, so order does not matter, and requires an
+    actual DEBIT. That last condition is what keeps a bet `Return` -- which is a
+    CREDIT, 352 of them -- from ever being read as a deposit reversal.
+    """
+    if int(row.get("debit_cents") or 0) <= 0:
+        return False
+    import re as _re
     tx = (row.get("tx_type") or "").strip().lower()
     desc = (row.get("description") or "").strip().lower()
-    return "account down" in tx or "duplicate" in desc
+    if "duplicate" in desc:
+        return True
+    words = set(_re.findall(r"[a-z]+", tx))
+    if "account" in words and ("down" in words or "return" in words):
+        return True
+    return False
 
 
 def net_iwcs_deposits_cents(rows: Iterable[dict]) -> int:
