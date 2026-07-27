@@ -99,7 +99,20 @@ class IwcsDepositReader:
         no account to credit, so it must HOLD rather than post. Read-only re money."""
         self._lazy_graphs()
         # 1. targeted search — land on THIS customer (fail-closed name gate inside).
-        s = self._search.invoke({"phone": phone, "expected_name": expected_name, "page": self._page})
+        # require_expectation=False — this leg READS, it does not post. Many
+        # ATH-Móvil emails carry no customer name ("null null"), and the strict
+        # money-path rule (nothing to compare against -> refuse) then blocks the
+        # mirror refresh for those customers, so their deposits can never
+        # reconcile at all. Measured 2026-07-27: after the name-vs-lookup fix,
+        # EVERY remaining verify_match failure on this path was this one mode --
+        # "customer on screen is 'Pedro Alamo' / 'Hector Luis F' but the email
+        # expected None" -- and the cron re-ran the identical refusal every tick.
+        # Identity here is phone-exact + single result, which is what a ledger
+        # read needs. A name that IS present and DIFFERENT still refuses, in
+        # both modes. The strict rule belongs to the leg that posts money
+        # (deposit_subgraph, which keeps the default), not to the legs that read.
+        s = self._search.invoke({"phone": phone, "expected_name": expected_name,
+                                 "require_expectation": False, "page": self._page})
         if not s.get("found"):
             # CARRY THE REASON. Dropping it here is why every hold on this path
             # read "could not confirm this deposit against IWCS" -- true, useless,
