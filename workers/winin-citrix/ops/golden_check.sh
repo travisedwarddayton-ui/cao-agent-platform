@@ -136,6 +136,30 @@ WIN_OVERRIDE="$(crontab -l 2>/dev/null | grep run_reconcile.sh | grep -c 'WININ_
     && pass "no window override on the reconcile cron" \
     || fail "the reconcile cron overrides WININ_WRITE_WINDOW — the bot can post outside 8PM-6AM PR"
 
+# ── 10. Deployed artifacts match the repo ───────────────────────────────────
+# Found 2026-07-27: run_gmail_ledger_sync.sh copied the fetcher into the agents
+# container ONLY IF MISSING, so editing the repo never deployed. The container ran
+# a stale version indefinitely with no signal, and a drop-accounting change ran
+# with zero effect until someone checked. Check [1] catches uncommitted code on
+# disk; it cannot see code that is committed but never shipped. This closes that.
+echo "[10] the container is running the repo's fetcher, not a stale copy"
+MJS="$REPO/workers/sportsbook-analytics/gmail_ledger_sync.mjs"
+if [ ! -f "$MJS" ]; then
+    fail "fetcher missing from the repo: $MJS"
+elif ! sudo -n docker inspect -f '{{.State.Running}}' cao-agent-platform-agents-1 2>/dev/null | grep -q true; then
+    info "agents container not running — cannot compare (sync would be skipping anyway)"
+else
+    SRC="$(md5sum < "$MJS" | cut -d' ' -f1)"
+    DST="$(sudo -n docker exec cao-agent-platform-agents-1 md5sum /app/tokens/gmail_ledger_sync.mjs 2>/dev/null | cut -d' ' -f1)"
+    if [ -z "$DST" ]; then
+        info "fetcher not yet in the container — next sync tick deploys it"
+    elif [ "$SRC" = "$DST" ]; then
+        pass "container fetcher matches the repo ($SRC)"
+    else
+        fail "container fetcher is STALE ($DST != $SRC) — repo edits are not deployed"
+    fi
+fi
+
 echo
 if [ "$FAILED" = "0" ]; then
     echo "GOLDEN: all checks pass."
