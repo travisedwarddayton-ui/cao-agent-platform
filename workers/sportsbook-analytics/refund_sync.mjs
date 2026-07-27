@@ -56,3 +56,10 @@ const resp = await fetch(`${SIDECAR}/ingest-refunds`, {
 });
 const out = await resp.json().catch(() => ({ error: 'non-json response' }));
 console.log(JSON.stringify({ listed: ids.length, built: rows.length, dropped, ...out }));
+// EXIT EXPLICITLY. googleapis/fetch leave keep-alive sockets open, so node does
+// not exit on its own after the last await. Writing to a file that looks like
+// success -- the JSON is printed -- while `OUT="$( )"` in the wrapper blocks
+// forever waiting for the process to end. Verified 2026-07-27: the identical
+// docker exec "succeeded" with a file redirect and timed out at 600s through the
+// wrapper, twice, until this line existed.
+process.exit(0);
