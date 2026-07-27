@@ -393,16 +393,42 @@ def _clicked_coord(stub, coord):
 
 
 def test_over_cap_amount_aborts_before_the_click(initial_state, calibrated_coords, vision_reads, stub_xdotool):
-    """The pre-commit gate refuses an amount over WININ_MAX_DEPOSIT — the single
-    Adjust-account click never fires, so no money moves (even though the amount
-    was typed into the form, the form is abandoned unsubmitted)."""
-    initial_state["amount"] = 10_000.00        # way over the 500 default cap
-    with patch.object(deposit_subgraph, "_CALIBRATED_COORDS", calibrated_coords):
-        final = DEPOSIT_GRAPH.invoke(initial_state)
+    """WHEN A CAP IS SET, the pre-commit gate refuses an amount above it — the
+    single Adjust-account click never fires, so no money moves (the amount is
+    typed into the form, but the form is abandoned unsubmitted).
+
+    The cap is UNSET by default since 2026-07-27 (owner decision), so this test
+    sets one explicitly. It is kept because the circuit-breaker must still work
+    for any tenant that configures it — and because the thing it guards against,
+    a mis-parsed amount reaching the irreversible click, did not stop being
+    possible when the default changed.
+    """
+    with patch.object(deposit_subgraph, "WININ_MAX_DEPOSIT", 500.0):
+        initial_state["amount"] = 10_000.00        # far above the configured cap
+        with patch.object(deposit_subgraph, "_CALIBRATED_COORDS", calibrated_coords):
+            final = DEPOSIT_GRAPH.invoke(initial_state)
     assert final["submitted"] is False
     assert "cap" in (final.get("error") or "").lower()
     assert not _clicked_coord(stub_xdotool, calibrated_coords["adjust_account_button"]), \
         "the irreversible Adjust-account click must NOT fire over-cap"
+
+
+def test_no_cap_by_default_lets_a_large_amount_through(monkeypatch):
+    """DEFAULT IS NO CAP (owner decision 2026-07-27).
+
+    Pinned so the change is explicit rather than incidental: nothing in the money
+    gate now bounds how large a single deposit may be. Both variable names
+    resolve through one place, ending the era where config.py read
+    WININ_MAX_DEPOSIT_AMOUNT while the gate read WININ_MAX_DEPOSIT.
+    """
+    for var in ("WININ_MAX_DEPOSIT", "WININ_MAX_DEPOSIT_AMOUNT"):
+        monkeypatch.delenv(var, raising=False)
+    assert deposit_subgraph._deposit_cap() == float("inf")
+
+    monkeypatch.setenv("WININ_MAX_DEPOSIT_AMOUNT", "5000")
+    assert deposit_subgraph._deposit_cap() == 5000.0, "a configured cap must still bind"
+    monkeypatch.setenv("WININ_MAX_DEPOSIT_AMOUNT", "0")
+    assert deposit_subgraph._deposit_cap() == float("inf"), "0 means no cap"
 
 
 def test_missing_idempotency_key_aborts_before_the_click(initial_state, calibrated_coords, vision_reads, stub_xdotool):

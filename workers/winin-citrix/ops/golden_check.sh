@@ -108,22 +108,33 @@ case "$PP" in
     *)              pass "pre-post sync active (default ON; .env does not disable it)" ;;
 esac
 
-# ── 8. One deposit cap, not two ─────────────────────────────────────────────
-# config.py reads WININ_MAX_DEPOSIT_AMOUNT; the gate that actually blocks the
-# click reads WININ_MAX_DEPOSIT. When they differ, the configured number is
-# decorative and the enforced one is invisible.
-echo "[8] the configured deposit cap is the ENFORCED deposit cap"
-CFG_CAP="$(grep -E '^WININ_MAX_DEPOSIT_AMOUNT=' "$ROOT/.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')"
-ENV_CAP="$(grep -E '^WININ_MAX_DEPOSIT=' "$ROOT/.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')"
-CODE_CAP="$(grep -oE 'WININ_MAX_DEPOSIT", "[0-9.]+' "$ROOT/src/winin_worker/deposit_subgraph.py" \
-            | grep -oE '[0-9.]+$' | head -1)"
-EFF_CAP="${ENV_CAP:-$CODE_CAP}"
-if [ -n "$CFG_CAP" ] && [ -n "$EFF_CAP" ] \
-   && [ "$(printf '%.0f' "$CFG_CAP" 2>/dev/null)" != "$(printf '%.0f' "$EFF_CAP" 2>/dev/null)" ]; then
-    fail "configured cap WININ_MAX_DEPOSIT_AMOUNT=$CFG_CAP but the click gate enforces \$$EFF_CAP — pick ONE"
-else
-    pass "deposit cap agrees: \$${EFF_CAP:-unset}"
-fi
+# ── 8. Deposit cap is coherent (ONE name) ───────────────────────────────────
+# config.py read WININ_MAX_DEPOSIT_AMOUNT while the click gate read
+# WININ_MAX_DEPOSIT, so the configured number was decorative and the enforced one
+# invisible. One resolver now. NO CAP is a valid owner choice (2026-07-27); this
+# check exists so the state is never a surprise.
+echo "[8] deposit cap is coherent and stated"
+CAP="$("$ROOT/.venv/bin/python" -c "
+import sys; sys.path.insert(0,'$ROOT/src')
+from winin_worker.deposit_subgraph import _deposit_cap
+c=_deposit_cap(); print('none' if c==float('inf') else f'{c:.2f}')" 2>/dev/null)"
+case "$CAP" in
+    none) pass "no per-deposit cap (owner decision) — a mis-parsed amount is NOT circuit-broken" ;;
+    "")   fail "could not resolve the deposit cap" ;;
+    *)    pass "per-deposit cap enforced: \$$CAP" ;;
+esac
+
+# ── 9. The write window is enforced ─────────────────────────────────────────
+# This is a CUSTOMER COMMITMENT, not an internal convention. On the 2026-07-22
+# call Carlos asked for it directly: "just have the bot stop at six" and "can we
+# set it on a time frame versus running 24 hours". It was silently removed on
+# 2026-07-26 by adding window tokens to the cron line, then restored. Removing it
+# again breaks a promise, so it is checked, not remembered.
+echo "[9] the 8PM-6AM PR write window is enforced (Carlos asked for this)"
+WIN_OVERRIDE="$(crontab -l 2>/dev/null | grep run_reconcile.sh | grep -c 'WININ_WRITE_WINDOW' || true)"
+[ "$WIN_OVERRIDE" = "0" ] \
+    && pass "no window override on the reconcile cron" \
+    || fail "the reconcile cron overrides WININ_WRITE_WINDOW — the bot can post outside 8PM-6AM PR"
 
 echo
 if [ "$FAILED" = "0" ]; then

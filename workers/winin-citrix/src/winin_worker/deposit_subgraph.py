@@ -213,11 +213,34 @@ TRANSACTION_TYPE  = "MFCM: Top up of credit account - manual"
 # ~180ms-RTT Winin link plus server render before we re-read the new value.
 _AJAX_SETTLE = float(os.environ.get("WININ_DEPOSIT_AJAX_SETTLE", "2.0"))
 
-# Hard per-deposit ceiling — a circuit-breaker in the pre-commit money gate
-# (assert_ready_to_post) against a bad amount reaching the irreversible click
-# (e.g. a mis-parsed email). Walkthrough deposits were $5–$130; the default 500
-# is generous. Override per tenant with WININ_MAX_DEPOSIT.
-WININ_MAX_DEPOSIT = float(os.environ.get("WININ_MAX_DEPOSIT", "500.0"))
+# Per-deposit ceiling in the pre-commit money gate (assert_ready_to_post).
+#
+# NO CAP by default (owner decision, 2026-07-27). Previously 500.0, while
+# config.py read a DIFFERENT variable (WININ_MAX_DEPOSIT_AMOUNT=5000) that this
+# gate never consulted — so the configured number was decorative and the enforced
+# one was invisible. One name now, and it is unset unless a tenant sets it.
+#
+# What this gate no longer catches: a mis-parsed email amount reaching the one
+# irreversible click. $5.00 read as $500.00 is a single OCR/parse slip away, and
+# the walkthrough deposits were $5-$130. The remaining defences are the live
+# duplicate scan, the pre-click amount verify, ground_on_live_state, and the
+# post-commit strict_zero_check — all of which check that the amount we INTENDED
+# was posted, none of which question whether the intent itself was sane.
+# Set WININ_MAX_DEPOSIT (or WININ_MAX_DEPOSIT_AMOUNT) to a positive number to
+# restore the circuit-breaker.
+def _deposit_cap() -> float:
+    raw = (os.environ.get("WININ_MAX_DEPOSIT")
+           or os.environ.get("WININ_MAX_DEPOSIT_AMOUNT") or "").strip()
+    if not raw or raw.lower() in ("0", "none", "off", "unlimited"):
+        return float("inf")
+    try:
+        v = float(raw)
+    except ValueError:
+        return float("inf")
+    return v if v > 0 else float("inf")
+
+
+WININ_MAX_DEPOSIT = _deposit_cap()
 
 
 # ─── xdotool helpers ────────────────────────────────────────────────────────
