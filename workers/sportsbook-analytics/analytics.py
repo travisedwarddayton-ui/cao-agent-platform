@@ -14,7 +14,7 @@ Inputs (Deathstar-Lakehouse / CAO):
                        tagged so the partial ledger never reads as complete.
 """
 from __future__ import annotations
-import json, re, os
+import json, re, os, sys
 from datetime import datetime, timezone
 import lancedb, pandas as pd
 
@@ -275,7 +275,32 @@ def finance_today() -> dict:
             "status": "done" if done else "outstanding",
             "iwcs_ref": (r.get("reconciled_ref") or None) if done else None,
             "posted_by": None,
+            "hold_reason": None,
         })
+
+    # THIRD STATUS: needs_review. Until now this view derived status from ONE
+    # boolean, so a deposit the bot REFUSED rendered identically to one that
+    # simply had not been posted yet -- the status demanding attention looked the
+    # most routine. Two consecutive cron ticks reported needs_review:2 then
+    # outstanding:2 for the same deposits and the screen showed no difference.
+    # Carlos asked for exactly this on the 2026-07-22 call: "These were just
+    # rejected. Why were they rejected? Where can I see that?"
+    try:
+        db2 = lancedb.connect(LAKE)
+        holds = {}
+        try:
+            for h in (db2.open_table("winin_deposit_holds").search()
+                      .where("cleared_at = ''").limit(50000).to_list()):
+                holds[str(h.get("message_id"))] = h
+        except Exception:
+            holds = {}          # table not created yet -> no holds, not an error
+        for row in rows:
+            h = holds.get(str(row.get("message_id")))
+            if h and row["status"] != "done":
+                row["status"] = "needs_review"
+                row["hold_reason"] = h.get("reason")
+    except Exception as err:      # visibility must never break the ledger view
+        sys.stderr.write(f"finance_today: hold join failed: {err}\n")
 
     # Who posted each reconciled deposit — the IWCS "Created by user", joined from
     # iwcs_ledger by the matched transaction id (reconciled_ref = "phone:txn" or "txn").
@@ -294,17 +319,27 @@ def finance_today() -> dict:
             pass
 
     rows.sort(key=lambda x: str(x.get("received_at") or ""), reverse=True)   # newest first
-    rows.sort(key=lambda x: 0 if x["status"] == "outstanding" else 1)         # outstanding on top
+    # needs_review FIRST: a refusal is the only status that requires a human, so it
+    # must not sit below routine unpaid rows.
+    _ORDER = {"needs_review": 0, "outstanding": 1, "done": 2}
+    rows.sort(key=lambda x: _ORDER.get(x["status"], 3))
 
     n = len(rows)
     done = sum(1 for x in rows if x["status"] == "done")
+    review = sum(1 for x in rows if x["status"] == "needs_review")
     done_usd = round(sum(x["amount_usd"] for x in rows if x["status"] == "done"), 2)
+    review_usd = round(sum(x["amount_usd"] for x in rows if x["status"] == "needs_review"), 2)
     total_usd = round(sum(x["amount_usd"] for x in rows), 2)
     return {
         "date_pr": today.strftime("%m/%d/%Y"),
-        "summary": {"total": n, "done": done, "outstanding": n - done,
+        # needs_review is counted SEPARATELY, not folded into outstanding. Folding
+        # them is what hid every refusal: the operator saw one number and could not
+        # tell "not posted yet" from "the bot stopped because something is wrong".
+        "summary": {"total": n, "done": done, "needs_review": review,
+                    "outstanding": n - done - review,
                     "total_usd": total_usd, "done_usd": done_usd,
-                    "outstanding_usd": round(total_usd - done_usd, 2)},
+                    "needs_review_usd": review_usd,
+                    "outstanding_usd": round(total_usd - done_usd - review_usd, 2)},
         "rows": rows,
     }
 
