@@ -129,6 +129,7 @@ class PipelineState(TypedDict, total=False):
     deposit_graph: Any
     posting_ledger: Any               # durable executor idempotency store (claim/settle)
     hold_store:    Any                # refusal ledger (injectable for tests)
+    refund_store:  Any                # ATH refund ledger (injectable for tests)
     hold_reason:   Optional[str]      # why we refused, when no error string exists
     page:          Any
     received_at:   Optional[str]      # email timestamp — dates the stable idempotency key
@@ -163,6 +164,27 @@ def pipeline_read(state: PipelineState) -> PipelineState:
     return state
 
 
+def _refund_hit(state: PipelineState) -> bool:
+    """True when an ATH refund voids this deposit. Never raises into the router:
+    a refund lookup that fails must not block reconciliation, it just cannot
+    protect this one deposit."""
+    try:
+        from .refund_guard import find_refund
+        r = find_refund(state.get("phone"), int(state.get("amount_cents") or 0),
+                        state.get("ath_clock"), store=state.get("refund_store"))
+    except Exception as err:
+        log.warning("pipeline: refund lookup failed (%s) — not blocking", err)
+        return False
+    if r:
+        state["hold_reason"] = (
+            f"REFUNDED: ATH returned ${int(r.get('amount_cents') or 0)/100:.2f} to this "
+            f"customer (refund msg {r.get('message_id')}, original txn "
+            f"#{r.get('original_txn')}) — refusing to credit money that was sent back")
+        log.warning("pipeline: %s", state["hold_reason"])
+        return True
+    return False
+
+
 def route_after_select(state: PipelineState) -> str:
     """The safety core. A write ('post_deposit') is reachable ONLY on a clean,
     found, no-match live read with execute enabled — everything else terminates
@@ -171,6 +193,15 @@ def route_after_select(state: PipelineState) -> str:
         return "finalize"                      # scrape error, or 'already' from guard
     if state.get("matched"):
         return "mark_reconciled"               # already posted -> sync only
+    # REFUNDED? Every other gate asks "has this been paid?"; this one asks
+    # "should it still be paid?". A customer sends $50 by ATH, ATH refunds it, and
+    # the deposit email is still in our queue looking payable -- with no matching
+    # credit in IWCS, precisely because the money went back. Every other gate
+    # passes. Measured 2026-07-27: 24 refunds in 90 days, ingested by nothing.
+    # Checked BEFORE customer_found so a refund is reported as a refund rather
+    # than as a lookup failure.
+    if _refund_hit(state):
+        return "hold_for_review"               # money was returned -> never post
     if not state.get("customer_found"):
         return "hold_for_review"               # no IWCS account -> never post
     if not _should_write(state):
