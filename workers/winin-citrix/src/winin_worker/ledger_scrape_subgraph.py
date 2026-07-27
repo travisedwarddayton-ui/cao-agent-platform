@@ -268,6 +268,7 @@ class LedgerScrapeState(TypedDict, total=False):
     pager_links_seen: int
     # IWCS account read off the banner — audit trail for a mislabelled scrape
     observed_account: Optional[str]
+    expected_account: Optional[str]   # IWCS account we must be looking at
     stored: int
     clean: int
     quarantined: int
@@ -349,8 +350,25 @@ def open_balance_history(state: LedgerScrapeState) -> LedgerScrapeState:
     # routes one step at a time toward the page this node needs, and fails closed
     # naming the screen it actually saw.
     from .page_state import PageStateError, ensure_page
+
+    # WRONG-CUSTOMER GUARD, now armed. ensure_page has always accepted an
+    # expected_account and refused on mismatch, but nothing could supply the value,
+    # so it never fired. The map is LEARNED from previous visits, so this is silent
+    # for a customer we have not seen and strict for one we have.
+    #
+    # Why it matters here specifically: verify_and_store files every scraped row
+    # under the REQUESTED phone, not the customer on screen. Land on the wrong
+    # customer and one person's transactions are written under another's account
+    # with ok=1 and no trace.
+    expected = state.get("expected_account")
+    if not expected:
+        try:
+            from .account_map import get_account_map
+            expected = get_account_map().account_for(state.get("phone"))
+        except Exception as err:
+            log.warning("ledger: account lookup failed for %s: %s", state.get("phone"), err)
     try:
-        obs = ensure_page(page, "balance_history")
+        obs = ensure_page(page, "balance_history", expected_account=expected)
     except PageStateError as err:
         state["error"] = f"ledger: {err}"
         return state

@@ -234,3 +234,59 @@ class TestMoneyFormIdentity:
         }
         out = ds.assert_ready_to_post(state)
         assert "page identity" not in (out.get("error") or "")
+
+
+class TestWrongCustomerGuardIsArmed:
+    """The guard is only real if a mismatch actually stops the scrape.
+
+    verify_and_store files every row under the REQUESTED phone, not the customer
+    on screen, so landing on the wrong customer writes one person's transactions
+    under another's account with ok=1 and no trace. ensure_page has always
+    accepted expected_account; until the account map existed, nothing could
+    supply it and the check never ran.
+    """
+
+    def test_mismatch_stops_the_scrape_before_any_row_is_stored(self) -> None:
+        from winin_worker.ledger_scrape_subgraph import open_balance_history
+
+        class P:
+            def __init__(self): self.mouse = self
+            def click(self, *a): pass
+            def wait_for_timeout(self, *a): pass
+            def screenshot(self): return b""
+            def list_windows(self): return []
+
+        # on screen: account 999999999 — not the customer we asked for
+        import winin_worker.page_state as ps
+        orig = ps.observe_page
+        ps.observe_page = lambda _p, **kw: ps.PageObservation(
+            screen="balance_history", account="999999999")
+        try:
+            st = open_balance_history({"page": P(), "phone": "7879556328",
+                                       "expected_account": "217718322"})
+        finally:
+            ps.observe_page = orig
+        assert st.get("error"), "a wrong-customer page must stop the scrape"
+        assert "WRONG CUSTOMER" in st["error"]
+
+    def test_unknown_customer_does_not_block(self) -> None:
+        """No mapping yet -> behave exactly as before. An unseen customer must
+        not become un-processable."""
+        from winin_worker.ledger_scrape_subgraph import open_balance_history
+
+        class P:
+            def __init__(self): self.mouse = self
+            def click(self, *a): pass
+            def wait_for_timeout(self, *a): pass
+            def screenshot(self): return b""
+            def list_windows(self): return []
+
+        import winin_worker.page_state as ps
+        orig = ps.observe_page
+        ps.observe_page = lambda _p, **kw: ps.PageObservation(
+            screen="balance_history", account="123456789")
+        try:
+            st = open_balance_history({"page": P(), "phone": "7870000000"})
+        finally:
+            ps.observe_page = orig
+        assert not st.get("error")
