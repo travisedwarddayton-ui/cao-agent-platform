@@ -144,6 +144,17 @@ _SETTLE_MS = int(os.environ.get("WININ_SEARCH_SETTLE_MS", "2500"))
 # "No records found" for a customer who is plainly there.
 _TYPE_SETTLE_MS = int(os.environ.get("WININ_TYPE_SETTLE_MS", "800"))
 
+# Fixed affordances on the normalized 1920x1080 IWCS layout (proven live
+# 2026-07-23). These are stable page furniture, not the drift-prone form fields:
+#   _CLOSE_CUSTOMER — the ✕ at the top-right of a loaded-customer banner. Clicking
+#     it closes the customer context and drops to a CLEAN, canonical Customer
+#     search page (no result-banner shift) from details / balance-history /
+#     profile / wallet. This is the reliable "return to default" reset.
+#   _SEARCH_NAV — the persistent 'Search' item in the top menu bar (fallback when
+#     no customer banner is present, e.g. a bare results page).
+_CLOSE_CUSTOMER = (1894, 176)
+_SEARCH_NAV = (50, 128)
+
 # OCR-ONLY default: IWCS blocks server→client clipboard, so clipboard reads can't
 # work here — OCR is the only viable reader (proven live 2026-07-23). See
 # winin_clipboard_server_blocked.
@@ -439,19 +450,30 @@ def assert_on_search_page(state: SearchState) -> SearchState:
     screen = classify_screen(_windows(state))
     log.info("search.assert_on_search_page: visible screen=%r (gate requires 'search')", screen)
     if screen != "search":
-        # Self-navigate: click the 'Search' nav item (fixed on the normalized
-        # page) to return to Customer search from wherever we are, then re-check.
-        # This makes the graph re-entrant for the cron/on-login sync, which
-        # starts from an arbitrary screen (Balance history, details, ...).
+        # Self-navigate back to a CLEAN Customer search page, then re-check. This
+        # makes the graph re-entrant for the cron/on-login sync and for BATCH runs
+        # (a prior verify leaves the session on the customer's details / balance-
+        # history page — screen 'details' or an unrecognized page). Proven live
+        # 2026-07-23: the ✕ on the loaded-customer banner reliably closes the
+        # customer and drops to a canonical search page from Balance history /
+        # details; the persistent 'Search' top-nav is the fallback when there is
+        # no customer banner to close. Try the ✕ first (it also clears the loaded-
+        # customer context and guarantees the unshifted form), then the top-nav.
         page = state.get("page")
         if page is not None and not (state.get("reader") or state.get("locate_form_fn")):
-            try:
-                page.mouse.click(50, 128)   # 'Search' nav, normalized layout
-                page.wait_for_timeout(_SETTLE_MS)
-                screen = classify_screen(_windows(state))
-                log.info("search.assert_on_search_page: after Search-nav click, screen=%r", screen)
-            except Exception as err:
-                log.warning("search.assert_on_search_page: nav click failed (%s)", err)
+            for label, (cx, cy) in (("close-customer", _CLOSE_CUSTOMER),
+                                    ("Search-nav", _SEARCH_NAV)):
+                try:
+                    page.mouse.click(cx, cy)
+                    page.wait_for_timeout(_SETTLE_MS)
+                    screen = classify_screen(_windows(state))
+                    log.info("search.assert_on_search_page: after %s click, screen=%r",
+                             label, screen)
+                except Exception as err:
+                    log.warning("search.assert_on_search_page: %s click failed (%s)",
+                                label, err)
+                if screen == "search":
+                    break
     if screen != "search":
         state["error"] = (
             f"search: could not reach the Customer search page (visible screen "
@@ -564,7 +586,15 @@ def enter_phone(state: SearchState) -> SearchState:
         page.keyboard.press("Escape")
         page.wait_for_timeout(_TYPE_SETTLE_MS)
 
-    if first_name and form.get("First name"):
+    # ALWAYS write the First-name field, even when we have no name to set (blank
+    # it). A stale value there — 'Antonio' from a prior lookup, or a Chrome
+    # autofill that re-populated it after Clear — ANDs into the query and returns
+    # "No records found" for a customer who exists. This is the 2026-07-23
+    # intermittent 'landed on search' miss under batch runs: verifies WITH a name
+    # cleared the field and passed; the next name-less verify (a "null null"
+    # deposit) left the stale name in place and missed. _fill select-all+Deletes
+    # before typing, so an empty value leaves the field genuinely empty.
+    if form.get("First name"):
         _fill(form["First name"][0], form["First name"][1], first_name)
     _fill(fx, fy, state["digits"])
 

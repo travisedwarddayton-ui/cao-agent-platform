@@ -236,6 +236,26 @@ def test_no_expected_name_accepts_any_named_customer():
     assert st["customer"] == "Whoever Loaded"
 
 
+def test_nameless_search_blanks_stale_first_name():
+    """Regression (2026-07-23 live): a name-less verify MUST still clear the
+    First-name field. IWCS ANDs every populated criterion, so a stale value left
+    there by a prior lookup (e.g. 'Antonio') returns "No records found" for a
+    customer who plainly exists — the intermittent 'landed on search' miss that
+    made a batch re-verify sweep resolve 0/25. enter_phone now writes the
+    First-name field even with no name to type (blanks it) instead of skipping it.
+    """
+    form = {**FORM, "First name": (481, 371), "Clear": (498, 608)}
+    page = FakePage(after_submit=DETAILS_T)
+    st = run_flow(base_state(page, FakeReader(name="Whoever Loaded"),
+                             expected_name=None, locate_form_fn=fake_locator(form)))
+    assert st.get("error") is None and st["found"] is True
+    # First-name field was clicked to blank it, and Clear ran first…
+    assert form["Clear"] in page.clicks
+    assert form["First name"] in page.clicks
+    # …but no first name was actually typed — only the phone digits.
+    assert [t for t in page.typed if t] == ["5555550199"]
+
+
 # ─── flow: fail-closed paths ────────────────────────────────────────────────
 
 
