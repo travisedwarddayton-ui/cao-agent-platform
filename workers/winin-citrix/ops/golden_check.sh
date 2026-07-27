@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# GOLDEN PROCESS preflight for the sportsbook reconcile.
+#
+# Every drift that has bitten this project shared one property: it left no
+# evidence. Production behaviour changed with no commit, a scrape truncated while
+# reporting success, a second writer claimed credits nobody could see. This script
+# turns each of those into a loud, checkable fact BEFORE a run, so drift is caught
+# by a machine instead of by Travis noticing the UI looks wrong.
+#
+#   ops/golden_check.sh          # report, exit 1 on any FAIL
+#   ops/golden_check.sh --warn   # report, always exit 0 (for cron logging)
+#
+# Add a check here whenever a new class of drift is found. Never delete one to
+# make the output green.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(dirname "$HERE")"                 # workers/winin-citrix
+REPO="$(cd "$ROOT/../.." && pwd)"
+WARN_ONLY=0; [ "${1:-}" = "--warn" ] && WARN_ONLY=1
+FAILED=0
+
+pass() { printf '  \033[32mPASS\033[0m  %s\n' "$1"; }
+fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; FAILED=1; }
+info() { printf '  ....  %s\n' "$1"; }
+
+echo "GOLDEN PROCESS CHECK  $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+echo "repo: $REPO"
+echo
+
+# ── 1. Production code must be committed ────────────────────────────────────
+# The mirror-only regression (2026-07-26 23:04) changed what the cron did, from
+# an uncommitted working-tree edit. No commit, no diff, no review, no way to see
+# it. Reconciliation returned 0 for 11 hours.
+echo "[1] production code is committed"
+DIRTY="$(cd "$REPO" && git status --porcelain -- \
+    workers/winin-citrix/src workers/winin-citrix/ops \
+    workers/sportsbook-analytics 2>/dev/null | grep -v '^??' || true)"
+if [ -z "$DIRTY" ]; then
+    pass "no uncommitted changes in code the cron executes"
+else
+    fail "UNCOMMITTED production code — this is exactly how the last regression hid:"
+    echo "$DIRTY" | sed 's/^/          /'
+fi
+
+# ── 2. Work is landed on main ───────────────────────────────────────────────
+# main sat 119 commits / 2 months behind while all real work lived on a feature
+# branch, so there was no shared baseline to diff a regression against.
+echo "[2] work is landed on origin/main"
+(cd "$REPO" && git fetch --quiet origin 2>/dev/null || true)
+AHEAD="$(cd "$REPO" && git rev-list --count origin/main..HEAD 2>/dev/null || echo '?')"
+BEHIND="$(cd "$REPO" && git rev-list --count HEAD..origin/main 2>/dev/null || echo '?')"
+if [ "$AHEAD" = "0" ]; then
+    pass "HEAD is on origin/main (nothing unlanded)"
+else
+    fail "$AHEAD commit(s) not on origin/main — land them"
+fi
+[ "$BEHIND" != "0" ] && fail "HEAD is $BEHIND behind origin/main — you are building on a stale base"
+
+# ── 3. Exactly ONE reconciler ───────────────────────────────────────────────
+# Two writers wrote the deposit<->credit relationship in two key formats
+# (phone:txn vs bare txn). 332 credits ended up claimed on the email side but
+# unclaimed in the ledger, so the matcher still offers them and a second deposit
+# can take a credit that is already spoken for.
+echo "[3] exactly one reconcile process is scheduled"
+N_RECON="$(crontab -l 2>/dev/null | grep -c 'run_reconcile.sh' || true)"
+N_ROGUE="$(crontab -l 2>/dev/null | grep -c 'sportsbook-analytics/reconcile' || true)"
+[ "$N_RECON" = "1" ] && pass "run_reconcile.sh scheduled exactly once" \
+                     || fail "expected 1 run_reconcile.sh cron entry, found $N_RECON"
+[ "$N_ROGUE" = "0" ] && pass "no second reconciler scheduled" \
+                     || fail "a second reconciler is scheduled — one owner only"
+
+# ── 4. The money kill-switch is where you think it is ───────────────────────
+# Memory claimed ARMED while .env said false, and claimed disarmed while .env
+# said true. Read the file, never the memory.
+echo "[4] money kill-switch state (read from disk, never assumed)"
+EXEC_FLAG="$(grep -E '^WININ_EXECUTE_ENABLED=' "$ROOT/.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')"
+case "$EXEC_FLAG" in
+    false) pass "WININ_EXECUTE_ENABLED=false — read-only, nothing posts" ;;
+    true)  info "WININ_EXECUTE_ENABLED=true — ARMED. Deliberate? Money can move." ;;
+    *)     fail "WININ_EXECUTE_ENABLED unreadable ('$EXEC_FLAG')" ;;
+esac
+
+# ── 5. Scrapes must record failures ─────────────────────────────────────────
+# iwcs_ledger_scrapes.ok was 1 on all 582 rows because record_scrape was only
+# reached on success: a customer that never synced was indistinguishable from one
+# that synced perfectly, and there was no denominator for a success rate.
+echo "[5] scrape failures are recorded (a success rate has a denominator)"
+grep -q 'ok=False' "$ROOT/src/winin_worker/ledger_scrape_subgraph.py" \
+    && pass "verify_and_store records failed scrapes with ok=0" \
+    || fail "failed scrapes are not recorded — silent failure has returned"
+
+# ── 6. Page advance is verified, never assumed ──────────────────────────────
+# A fixed base+pitch pager click drifted off target from page 4 and capped every
+# scrape at ~30 rows while reporting success. 318 of 582 scrapes were identical.
+echo "[6] pagination confirms advance instead of assuming geometry"
+grep -q '_click_page_link' "$ROOT/src/winin_worker/ledger_scrape_subgraph.py" \
+    && pass "page advance is confirmed by transaction ids changing" \
+    || fail "advance-verification is gone — silent truncation risk"
+
+
+# ── 7. The live pre-post duplicate sync is active ───────────────────────────
+# With it off, check_no_duplicate reasons over a mirror up to 5 minutes stale.
+# That is the exact mechanism of the 2026-07-22 double-deposits.
+echo "[7] live pre-post duplicate sync is active"
+PP="$(grep -E '^WININ_PREPOST_SYNC=' "$ROOT/.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]' | tr 'A-Z' 'a-z')"
+case "$PP" in
+    off|0|false|no) fail "WININ_PREPOST_SYNC=$PP — the duplicate gate is reading a STALE mirror" ;;
+    *)              pass "pre-post sync active (default ON; .env does not disable it)" ;;
+esac
+
+# ── 8. One deposit cap, not two ─────────────────────────────────────────────
+# config.py reads WININ_MAX_DEPOSIT_AMOUNT; the gate that actually blocks the
+# click reads WININ_MAX_DEPOSIT. When they differ, the configured number is
+# decorative and the enforced one is invisible.
+echo "[8] the configured deposit cap is the ENFORCED deposit cap"
+CFG_CAP="$(grep -E '^WININ_MAX_DEPOSIT_AMOUNT=' "$ROOT/.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')"
+ENV_CAP="$(grep -E '^WININ_MAX_DEPOSIT=' "$ROOT/.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')"
+CODE_CAP="$(grep -oE 'WININ_MAX_DEPOSIT", "[0-9.]+' "$ROOT/src/winin_worker/deposit_subgraph.py" \
+            | grep -oE '[0-9.]+$' | head -1)"
+EFF_CAP="${ENV_CAP:-$CODE_CAP}"
+if [ -n "$CFG_CAP" ] && [ -n "$EFF_CAP" ] \
+   && [ "$(printf '%.0f' "$CFG_CAP" 2>/dev/null)" != "$(printf '%.0f' "$EFF_CAP" 2>/dev/null)" ]; then
+    fail "configured cap WININ_MAX_DEPOSIT_AMOUNT=$CFG_CAP but the click gate enforces \$$EFF_CAP — pick ONE"
+else
+    pass "deposit cap agrees: \$${EFF_CAP:-unset}"
+fi
+
+echo
+if [ "$FAILED" = "0" ]; then
+    echo "GOLDEN: all checks pass."
+else
+    echo "DRIFT DETECTED — fix before running, or you are repeating a known failure."
+fi
+[ "$WARN_ONLY" = "1" ] && exit 0
+exit "$FAILED"

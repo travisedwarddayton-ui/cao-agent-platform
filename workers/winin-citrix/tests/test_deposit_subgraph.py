@@ -23,7 +23,28 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from winin_worker import deposit_subgraph
-from winin_worker.deposit_subgraph import (
+
+
+@pytest.fixture(autouse=True)
+def _no_live_prepost_sync(monkeypatch, request):
+    """Neutralise the live pre-post sync for the graph-level tests in this module.
+
+    Since 2026-07-27 the sync defaults ON, so driving the full graph against a
+    MagicMock page makes pre_post_sync attempt a real IWCS search, fail, and
+    correctly fail closed — stopping every test at that gate instead of the gate
+    it is actually about. These tests predate the sync and exercise the nodes
+    DOWNSTREAM of it.
+
+    The default-ON contract and its fail-closed behaviour are pinned
+    independently in tests/test_prepost_sync_default.py, so switching it off here
+    cannot hide a regression in it. Tests whose own name is about the sync opt
+    out and drive the flag themselves.
+    """
+    if "pre_post_sync" not in request.node.name:
+        monkeypatch.setenv("WININ_PREPOST_SYNC", "off")
+
+
+from winin_worker.deposit_subgraph import (  # noqa: E402 (fixture defined above)
     DEPOSIT_GRAPH,
     DEFAULT_COORDS,
     DepositState,
@@ -820,12 +841,29 @@ def test_ground_node_sits_between_ext_ref_and_the_gate():
     assert {e.source for e in g.edges if e.target == "ground_on_live_state"} == {"type_external_ref"}
 
 
-def test_pre_post_sync_off_by_default_passes_through(monkeypatch):
+def test_pre_post_sync_on_by_default_syncs(monkeypatch):
+    """DEFAULT FLIPPED 2026-07-27: unset now means ON.
+
+    This test previously asserted the opposite (unset -> pass through). That
+    default WAS the 2026-07-22 double-deposit: with no live sync,
+    check_no_duplicate reasoned over a mirror up to 5 minutes stale, an
+    employee's manual credit was invisible, and the bot credited on top. The
+    unconfigured state must be the safe one, so absence of config now syncs.
+    Rollback lives in the next test."""
     monkeypatch.delenv("WININ_PREPOST_SYNC", raising=False)
     sync = _RecordingSync()
     out = deposit_subgraph.pre_post_sync(_base_state(_sync_fn=sync))
     assert not out.get("error")
-    assert sync.calls == []          # OFF → never touches live IWCS
+    assert sync.calls == ["9392438366"], "unset must SYNC, not pass through"
+
+
+def test_pre_post_sync_explicit_off_is_the_rollback(monkeypatch):
+    """The escape hatch still works, so a bad sync can be disabled in one env var."""
+    monkeypatch.setenv("WININ_PREPOST_SYNC", "off")
+    sync = _RecordingSync()
+    out = deposit_subgraph.pre_post_sync(_base_state(_sync_fn=sync))
+    assert not out.get("error")
+    assert sync.calls == []
 
 
 def test_pre_post_sync_runs_when_enabled(monkeypatch):

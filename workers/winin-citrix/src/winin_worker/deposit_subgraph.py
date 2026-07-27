@@ -908,9 +908,28 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
 
 
 def _prepost_sync_enabled() -> bool:
-    """Staged-activation flag for the P3.1 live pre-post sync (default OFF)."""
-    return os.environ.get("WININ_PREPOST_SYNC", "").strip().lower() in (
-        "1", "true", "yes", "on")
+    """Is the P3.1 live pre-post sync active? DEFAULT ON since 2026-07-27.
+
+    It was staged OFF while the balance-history scrape was unreliable, on the
+    reasoning that a flaky live read would fail closed and block good posts. That
+    trade is now inverted, for two measured reasons:
+
+    1. OFF is not neutral, it is the 2026-07-22 double-deposit. With the sync off,
+       check_no_duplicate reasons over a mirror up to 5 minutes stale, which is
+       exactly how an employee's manual credit stayed invisible and the bot
+       credited on top (Hector / Manuel / Luis, gap G5 / WININ-001).
+    2. The scrape it depends on was repaired the same day: pagination now confirms
+       each advance instead of assuming a pitch (30 rows -> 70 on the validation
+       customer) and focus is re-asserted before every pager click.
+
+    So the default is the safe direction: prove non-duplicate against CURRENT
+    state, and fail closed if that cannot be proven. `WININ_PREPOST_SYNC=off`
+    (or 0/false/no) remains an explicit escape hatch for a rollback.
+    """
+    raw = os.environ.get("WININ_PREPOST_SYNC", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
 
 
 def _live_customer_ledger_sync(phone: str, page: Any) -> None:

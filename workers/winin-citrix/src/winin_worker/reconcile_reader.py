@@ -71,19 +71,64 @@ class IwcsDepositReader:
         """Back-compat: just the candidates (the reconcile subgraph's contract)."""
         return self.read_customer(phone, expected_name)["candidates"]
 
+    @staticmethod
+    def _claimed_refs(db, digits: str) -> set:
+        """Every `reconciled_ref` already claimed by a reconciled deposit email.
+
+        Both key shapes are returned — `row_key` ("phone:txn") written by this
+        pipeline, and the bare `transaction_id` written by the 2026-07-25 batch —
+        so the caller can match a credit on either. Scoped to this customer's
+        phone, so it stays a small read on the money path.
+        """
+        rows = (db.open_table("sportsbook_emails").search()
+                .where(f"reconciled = true AND phone = '{digits}'")
+                .limit(5000).to_list())
+        return {str(r.get("reconciled_ref")) for r in rows if r.get("reconciled_ref")}
+
     def _read_candidates(self, phone: str) -> list[dict]:
         if self._candidate_source is not None:
             return list(self._candidate_source(phone))
         digits = re.sub(r"\D", "", str(phone or ""))
         try:
             import lancedb
-            tbl = lancedb.connect(self._uri).open_table(_LEDGER_TABLE)
+            db = lancedb.connect(self._uri)
+            tbl = db.open_table(_LEDGER_TABLE)
             rows = tbl.search().where(
                 f"customer_phone = '{digits}' AND is_reconciled != 'finished'"
             ).limit(500).to_list()
         except Exception as err:
             log.warning("reconcile_reader: candidate read failed for %s (%s)", digits, err)
             return []
+
+        # DEFENCE IN DEPTH: drop any credit ALREADY REFERENCED by a reconciled
+        # email, even when its is_reconciled flag says otherwise.
+        #
+        # `is_reconciled='finished'` is set by this pipeline. A one-off batch run of
+        # sportsbook-analytics/reconcile.py on 2026-07-25 flipped 332 emails to
+        # reconciled while marking nothing on the ledger, so those credits stayed
+        # on offer here and a SECOND deposit could match a credit that was already
+        # spoken for. That is not a double post — the write leg is unreachable on a
+        # match — it is a false "already done": the second deposit is flipped clean
+        # and its real money is never posted.
+        #
+        # The backfill repaired the 332, but a single flag is a single point of
+        # failure for a money invariant. Cross-checking the emails means a future
+        # desync degrades to "we skip a credit" (safe: the deposit stays
+        # outstanding) rather than "we hand out a credit twice".
+        try:
+            claimed = self._claimed_refs(db, digits)
+        except Exception as err:      # cross-check unavailable -> keep the flag-only behaviour
+            log.warning("reconcile_reader: claimed-ref cross-check failed for %s (%s)",
+                        digits, err)
+            claimed = set()
+        if claimed:
+            before = len(rows)
+            rows = [r for r in rows
+                    if str(r.get("row_key")) not in claimed
+                    and str(r.get("transaction_id")) not in claimed]
+            if len(rows) != before:
+                log.info("reconcile_reader: %s — dropped %d credit(s) already claimed "
+                         "by a reconciled email", digits, before - len(rows))
         out = []
         for r in rows:
             if not _is_deposit(r.get("tx_type")) or int(r.get("credit_cents") or 0) <= 0:
