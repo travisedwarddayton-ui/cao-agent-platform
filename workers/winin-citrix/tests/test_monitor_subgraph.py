@@ -70,11 +70,20 @@ def test_no_node_can_connect_or_restart():
 
 def test_graph_contains_only_readonly_nodes():
     """The compiled graph is exactly the probe/classify/record set. Any node
-    added later that could remediate has to break this test first."""
+    added later that could remediate has to break this test first.
+
+    `probe_iwcs_window` was added 2026-07-27 and reviewed against that bar: it
+    calls normalize_window._window_id, which runs `xdotool search --name` and
+    nothing else. It does not activate, move, resize or close the window, and it
+    cannot reach the tunnel or any container. Note the contrast with
+    normalize_window.normalize() itself, which DOES mutate (windowactivate,
+    windowmove, windowsize) and therefore must never be called from here.
+    """
     nodes = set(ms.build_graph().get_graph().nodes) - {"__start__", "__end__"}
     assert nodes == {
         "probe_app", "probe_vpn_container", "probe_tunnel",
-        "probe_session_budget", "probe_storefront", "classify", "record",
+        "probe_session_budget", "probe_storefront", "probe_iwcs_window",
+        "classify", "record",
     }
 
 

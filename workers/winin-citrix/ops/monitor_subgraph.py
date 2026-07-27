@@ -37,6 +37,7 @@ testable offline with no docker, no network and no VPN.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 import subprocess
@@ -49,6 +50,8 @@ except ImportError:  # pragma: no cover
     from typing_extensions import TypedDict
 
 from langgraph.graph import END, StateGraph
+
+log = logging.getLogger(__name__)
 
 
 class MonitorState(TypedDict, total=False):
@@ -68,6 +71,7 @@ class MonitorState(TypedDict, total=False):
     tunnel_budget_remaining_s: Optional[int]
     expiry_imminent: bool
     storefront_reachable: Optional[bool]
+    iwcs_window_present: Optional[bool]   # None = not probed / probe broken
     overall: str
     action: str
     row: Dict[str, Any]
@@ -85,6 +89,10 @@ STOREFRONT_IP = os.environ.get("WININ_STOREFRONT_IP", "10.101.116.41")
 # agree on what "StoreFront is answering" means.
 STOREFRONT_URL = os.environ.get(
     "WININ_STOREFRONT_URL", f"http://{STOREFRONT_IP}/Citrix/PR-STWeb/")
+
+# The Xvfb display the published Citrix/Chrome IWCS window is rendered on. Same
+# default as the RPA (WININ_DISPLAY), so monitor and driver look at one screen.
+IWCS_DISPLAY = os.environ.get("WININ_DISPLAY", ":99")
 
 STATE_DIR = pathlib.Path(os.environ.get("WININ_MONITOR_DIR", "/var/lib/winin-worker/monitor"))
 LEDGER = STATE_DIR / "state.jsonl"
@@ -248,6 +256,40 @@ def probe_storefront(state: Dict[str, Any]) -> Dict[str, Any]:
     return {"storefront_reachable": ops.storefront_ok_in(VPN_CONTAINER, STOREFRONT_URL, 8.0)}
 
 
+def probe_iwcs_window(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Is the IWCS window actually THERE on :99 — the thing the RPA drives.
+
+    Every other probe here checks the plumbing TO IWCS (container, tunnel,
+    StoreFront). None of them checks IWCS itself, so `overall: GREEN` meant "the
+    network path is healthy", while `run_reconcile.sh` reads it as "the RPA can
+    work". Measured over winin_process_ledger, those are not the same thing: 43
+    search runs died with "IWCS window not found" in 5 bursts, and the monitor
+    read GREEN through them. The 2026-07-27 17:57 burst followed a tunnel flap
+    (17:50 DEGRADED -> 17:55 GREEN, tunnel_age_s=78) that the published Chrome
+    session did not survive; the 10:17 burst had a healthy tunnel the whole way.
+    Different causes, same consequence: the driver kept launching runs into a
+    session that could not serve them, ~12 in a row, each holding the shared
+    Citrix lock.
+
+    Uses the PRODUCTION locator (`normalize_window._window_id`, the same call
+    `normalize_layout` makes) rather than its own xdotool invocation — a probe
+    that looks for the window differently than the RPA does can disagree with it,
+    which is the whole failure this is meant to prevent.
+
+    Fail-OPEN on probe error (None, not False): the RPA already fails closed on a
+    missing window, so a broken probe must not be able to halt reconciliation on
+    its own. Only an affirmative absence degrades.
+    """
+    if not state.get("tunnel_up"):
+        return {"iwcs_window_present": None}
+    try:
+        from winin_worker.normalize_window import _window_id
+        return {"iwcs_window_present": bool(_window_id(IWCS_DISPLAY))}
+    except Exception as err:                      # probe broken != session down
+        log.warning("monitor: IWCS window probe failed (%s) — not degrading", err)
+        return {"iwcs_window_present": None}
+
+
 def classify(state: Dict[str, Any]) -> Dict[str, Any]:
     """Collapse the layers into one verdict plus the action a HUMAN should take.
     `action` is advisory text written to the ledger; nothing consumes it to
@@ -256,6 +298,7 @@ def classify(state: Dict[str, Any]) -> Dict[str, Any]:
     tunnel = state.get("tunnel_up")
     unknown = state.get("tunnel_unknown")
     sf = state.get("storefront_reachable")
+    window = state.get("iwcs_window_present")
 
     if not app:
         overall, action = "DOWN", "APP_DOWN: CAO agents container is not running. Inbox polling is stopped."
@@ -269,6 +312,12 @@ def classify(state: Dict[str, Any]) -> Dict[str, Any]:
         )
     elif sf is False:
         overall, action = "DEGRADED", "TUNNEL_UP_STOREFRONT_UNREACHABLE: tunnel healthy, StoreFront not answering. Do NOT cycle the tunnel."
+    elif window is False:
+        overall, action = "DEGRADED", (
+            "SESSION_UP_IWCS_WINDOW_GONE: the network path is healthy but the IWCS "
+            "window is not on :99, so the RPA cannot drive anything. Re-warm the "
+            "session (ops/warm_session.py); do NOT cycle the tunnel, it is fine."
+        )
     elif state.get("expiry_imminent"):
         mins = round((state.get("tunnel_budget_remaining_s") or 0) / 60)
         overall, action = "GREEN", f"EXPIRY_WARNING: FortiGate will force-drop this session in ~{mins} min (8h auth-timeout). Schedule a deliberate reconnect."
@@ -297,6 +346,10 @@ def record(state: Dict[str, Any]) -> Dict[str, Any]:
         "tunnel_budget_remaining_s": state.get("tunnel_budget_remaining_s"),
         "expiry_imminent": state.get("expiry_imminent"),
         "storefront_reachable": state.get("storefront_reachable"),
+        # The layer the RPA actually drives. Recorded as its own column, not
+        # folded into `overall`, so a later "why did the driver stop" question is
+        # answerable from the ledger instead of from correlation guesswork.
+        "iwcs_window_present": state.get("iwcs_window_present"),
     }
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -319,6 +372,7 @@ def build_graph():
     g.add_node("probe_tunnel", probe_tunnel)
     g.add_node("probe_session_budget", probe_session_budget)
     g.add_node("probe_storefront", probe_storefront)
+    g.add_node("probe_iwcs_window", probe_iwcs_window)
     g.add_node("classify", classify)
     g.add_node("record", record)
 
@@ -327,7 +381,8 @@ def build_graph():
     g.add_edge("probe_vpn_container", "probe_tunnel")
     g.add_edge("probe_tunnel", "probe_session_budget")
     g.add_edge("probe_session_budget", "probe_storefront")
-    g.add_edge("probe_storefront", "classify")
+    g.add_edge("probe_storefront", "probe_iwcs_window")
+    g.add_edge("probe_iwcs_window", "classify")
     g.add_edge("classify", "record")
     g.add_edge("record", END)
     # No remediation node, and no edge out of classify that reaches an effect.
