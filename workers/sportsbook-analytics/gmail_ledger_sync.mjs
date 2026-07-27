@@ -86,6 +86,23 @@ for (let i = 0; i < ids.length; i += BATCH) {
   for (const m of msgs) rows.push(row(m));
   await sleep(PACE);
 }
+
+// SILENT DROPS, MADE LOUD. Gmail returned these ids but they never became rows.
+// Two paths lose messages with no record:
+//   1. batchGet's `.filter(m => m && m.payload)` discards a message whose part
+//      failed to parse;
+//   2. worse — if all 6 retries of a chunk fail, `msgs` stays [] and the WHOLE
+//      25-message chunk is skipped. The only trace is one stderr line, and the
+//      summary just shows a lower `built`, which reads like "less mail today".
+// A deposit lost here is invisible everywhere downstream: no row, so no queue
+// entry, so no hold, so nothing on the operator's screen. Diffing what we asked
+// for against what we built catches both paths at once.
+const seen = new Set(rows.map(r => r.message_id));
+const dropped = ids.filter(id => !seen.has(id));
+if (dropped.length) {
+  process.stderr.write(`[gmail-ledger-sync] DROPPED ${dropped.length} listed message(s), `
+    + `never built into rows: ${dropped.slice(0, 20).join(',')}\n`);
+}
 process.stderr.write(`[gmail-ledger-sync] built ${rows.length} rows, posting to ${SIDECAR}/ingest-emails\n`);
 const resp = await fetch(`${SIDECAR}/ingest-emails`, {
   method: 'POST',
@@ -93,5 +110,6 @@ const resp = await fetch(`${SIDECAR}/ingest-emails`, {
   body: JSON.stringify({ rows }),
 });
 const out = await resp.json().catch(() => ({ error: 'non-json response' }));
-console.log(JSON.stringify({ listed: ids.length, built: rows.length, ...out }));
+console.log(JSON.stringify({ listed: ids.length, built: rows.length,
+  dropped: dropped.length, dropped_ids: dropped.slice(0, 20), ...out }));
 process.exit(resp.ok ? 0 : 1);

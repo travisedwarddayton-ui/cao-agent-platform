@@ -34,10 +34,28 @@ if ! $DOCKER inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null | grep -q 
   exit 1
 fi
 
-# 2. self-repair the in-container sync script if the volume lost it
+# 2. keep the in-container sync script IDENTICAL to the repo.
+#
+# This used to copy only when the file was MISSING, which meant editing the repo
+# never deployed: the container kept running whatever version it happened to have,
+# indefinitely, with no signal. Found 2026-07-27 when a drop-accounting change was
+# committed, ran, and had no effect -- the same "running code is not the committed
+# code" failure the golden check exists to catch, in a path the golden check does
+# not see. Compare content, not presence.
+NEED_COPY=0
 if ! $DOCKER exec "$CONTAINER" test -f "$MJS_DST" 2>/dev/null; then
+  NEED_COPY=1
   echo "$(stamp) $MJS_DST missing in container — restoring from repo" >> "$LOG"
-  $DOCKER cp "$MJS_SRC" "$CONTAINER:$MJS_DST" 2>>"$LOG" || { hb false '"mjs_restore_failed"'; exit 1; }
+else
+  SRC_SUM="$(md5sum < "$MJS_SRC" | cut -d' ' -f1)"
+  DST_SUM="$($DOCKER exec "$CONTAINER" md5sum < /dev/null "$MJS_DST" 2>/dev/null | cut -d' ' -f1)"
+  if [ "$SRC_SUM" != "$DST_SUM" ]; then
+    NEED_COPY=1
+    echo "$(stamp) $MJS_DST differs from repo ($DST_SUM != $SRC_SUM) — redeploying" >> "$LOG"
+  fi
+fi
+if [ "$NEED_COPY" = "1" ]; then
+  $DOCKER cp "$MJS_SRC" "$CONTAINER:$MJS_DST" 2>>"$LOG" || { hb false '"mjs_deploy_failed"'; exit 1; }
 fi
 
 # 3. run the sync; stdout = one JSON summary line, stderr -> log
