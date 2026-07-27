@@ -88,6 +88,7 @@ def cmd_name_region(limit: int = 0) -> int:
     from PIL import Image
 
     from winin_worker.field_locator import read_region_cropped
+    from winin_worker.search_subgraph import _NAME_READ_MIN_CONF
 
     rows = _load("customer-name read is empty", limit)
     print(f"replaying {len(rows)} 'name read empty' failures against stored frames\n")
@@ -106,7 +107,20 @@ def cmd_name_region(limit: int = 0) -> int:
         try:
             name = None
             if rect:
-                name, _c, _why = read_region_cropped(tuple(rect), path)
+                # min_conf MUST be production's floor, not read_region_cropped's
+                # default. _NAME_READ_MIN_CONF is 0.0 (64d448e measured that OCR
+                # confidence does not predict correctness here); the default is
+                # MIN_LABEL_CONF=0.60. Inheriting the default made this harness
+                # apply a gate production had deliberately removed, so every
+                # sub-0.60 read came back None and was misfiled as REGION DRIFT —
+                # 101 of 101 on 2026-07-27, when re-reading at the production floor
+                # actually recovers 91 of 92. That verdict sent a whole iteration
+                # after a coordinate refit for a box that was already correct.
+                # This is exactly the failure this module's docstring warns about:
+                # a harness that measures something other than production measures
+                # the wrong thing, confidently.
+                name, _c, _why = read_region_cropped(
+                    tuple(rect), path, min_conf=_NAME_READ_MIN_CONF)
             if name and name.strip():
                 # The recorded box DOES yield a name now. The live read failed for a
                 # reason that is not the geometry — timing, or a transient overlay.
