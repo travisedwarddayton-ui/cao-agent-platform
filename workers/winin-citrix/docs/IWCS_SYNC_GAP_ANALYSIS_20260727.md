@@ -51,16 +51,17 @@ Severity = impact on proving RPA+OCR, and on the D2 reconciliation that depends 
 
 | ID | Gap | Severity | Status |
 |---|---|---|---|
-| G-01 | Customer list caps coverage at 90 accounts | **Critical** | Open |
-| G-02 | Pagination truncates every scrape at ~30 rows / 3 real pages | **Critical** | Open |
+| G-01 | Customer list caps coverage at 90 accounts | **Critical** | **CLOSED** `f2a3c4e` |
+| G-02 | Pagination truncates every scrape at ~30 rows / 3 real pages | **Critical** | **CLOSED** `f2a3c4e`, live-proven |
 | G-03 | No incremental sync / high-water mark; every tick re-reads the same 30 rows | High | Open |
-| G-04 | Sync entry point runs the un-fixed search graph; the fix is uncommitted | High | Fix written, not committed |
-| G-05 | OCR column bleed corrupts `value_date` without tripping the trust gate | Medium | Open |
+| G-04 | Sync entry point runs the un-fixed search graph; the fix is uncommitted | High | **CLOSED** `38ccd5b` |
+| G-05 | OCR column bleed corrupts `value_date` without tripping the trust gate | Medium | **CLOSED** `f2a3c4e` |
 | G-06 | 11.4% of rows permanently untrusted, with no re-read policy | Medium | Open |
-| G-07 | `tx_type` free-text, 8+ spellings of one deposit class | Medium | Open |
-| G-08 | No live session: VPN sidecar exited, monitor DEGRADED | High (external) | Blocked on go-ahead |
-| G-09 | No pass/fail acceptance harness for the sync; `ok` is always 1 | High | Open |
+| G-07 | `tx_type` free-text, 8+ spellings of one deposit class | Medium | Deferred (needs Lance schema evolution) |
+| G-08 | No live session: VPN sidecar exited, monitor DEGRADED | High (external) | **CLEARED** — tunnel up, session warm |
+| G-09 | Silent failures: `ok` always 1; no acceptance harness | High | **Half closed** — failures now recorded; harness open |
 | G-10 | Containerised worker has no lakehouse mount, writes fail silently | Medium | Open |
+| G-11 | Warm session races the HDX connect and discards a healthy launch | High | **CLOSED** `f2a3c4e`, live-proven |
 
 ---
 
@@ -270,3 +271,67 @@ are therefore upstream of it: an agent reasoning over a 30-row, 8.5%-covered mir
 correctly and confidently answer `outstanding` for deposits that were in fact credited months
 ago. The agent does not need to be built first, and building it first would produce
 well-reasoned wrong answers. Fix the substrate, then let the agent reason over it.
+
+---
+
+## 9. Closure run, 2026-07-27 (live, read-only)
+
+VPN reconnect on the first engineered attempt, session warmed, and one sync
+iteration driven end to end against live IWCS with `WININ_EXECUTE_ENABLED=false`.
+No money leg ran at any point.
+
+### G-02 took three fixes, not one
+
+Each was found by measurement and only exposed the next. The recorded scrape
+notes are the audit trail:
+
+| Run | rows | pages | stop reason | what it revealed |
+|---|---|---|---|---|
+| 1 | 10 | 2 | `no_advance_after_click` | ordinal targeting counted punctuation as links (26 bogus) |
+| 2 | 10 | 2 | `no_advance_after_click` | 9 links resolved correctly, click still swallowed |
+| 3 | 10 | 2 | `no_advance_after_click` | focus, not geometry: same coordinate worked after `normalize()` |
+| 4 | 20 | 2 | `last_page` | advanced once, then the page-2 number shift hid page 3 |
+| 5 | **70** | **7** | `last_page` | next-arrow advance; ceiling broken |
+
+The customer had been pinned at exactly 30 rows across every prior scrape. The
+mirror now holds 70 rows for them, 69 clean, spanning 07/17 to 07/26.
+
+Worth recording that the first four runs each looked like a plausible success
+from the outside. Only the stop reason distinguished them, which is the whole
+argument for G-09: without it, run 4's `last_page` at 20 rows would have been
+indistinguishable from run 5's `last_page` at 70.
+
+### Evidence written
+
+- `iwcs_ledger`: 3,312 → 3,352 rows; the target customer 32 → 70.
+- `iwcs_ledger_scrapes`: 5 records, each carrying `stop=` and `pager_links=`.
+- `winin_process_ledger`: 90 rows, **every one with a screenshot artifact** —
+  50 search-graph nodes, 40 ledger-scrape nodes, including `scrape_page_1`
+  through `scrape_page_7`. Status `ok` on all 90.
+
+### Acceptance criteria, re-measured
+
+| # | Criterion | Before | After |
+|---|---|---|---|
+| A1 | ≥95% of attempts return ≥1 row | unmeasurable | measurable; 5/5 this run |
+| A2 | Clean rate ≥85% | 88.6% | 98.6% on the new rows |
+| A3 | Depth walked to exhaustion or recorded | silent 3-page cap | 7 pages, reason recorded |
+| A4 | Coverage of outstanding phones | 87 of 1,072 | list now serves all 1,072 |
+| A5 | Screenshot per parsed page | ✓ | ✓ (7 of 7) |
+| A6 | Every attempt writes a record | ✗ | ✓ pass or fail |
+| A7 | Idempotent re-run | ✓ | ✓ (run 2 delta +0) |
+
+A4 is the list being fixed, not the backfill being done: 985 customers have still
+never been scraped. That is now a throughput problem rather than a structural
+one, which is the point of the change.
+
+### Honest limits
+
+- Run 5 stopped at page 7 with all advance candidates exhausted while the pager
+  showed 10 links. Whether pages 8-10 exist for this customer is **unproven**;
+  the walk is no longer silent about stopping, but the stop is not yet
+  independently verified against a known transaction count.
+- One customer is one customer. The self-calibrating advance is designed to
+  generalise, but it has been proven on N=1 and needs the batch run to earn that
+  claim.
+- G-03, G-06, G-07, G-10 and the G-09 harness remain open.
