@@ -266,6 +266,8 @@ class LedgerScrapeState(TypedDict, total=False):
     # these must stay in the TypedDict to survive to verify_and_store.
     stop_reason: Optional[str]
     pager_links_seen: int
+    # IWCS account read off the banner — audit trail for a mislabelled scrape
+    observed_account: Optional[str]
     stored: int
     clean: int
     quarantined: int
@@ -332,38 +334,33 @@ def open_balance_history(state: LedgerScrapeState) -> LedgerScrapeState:
     from .normalize_window import _dismiss_save_password_bubble
 
     page = state["page"]
-
-    def _landed() -> bool:
-        return "Balance history" in " ".join(page.list_windows())
-
-    if _landed():
-        return state  # already there
-
     display = os.environ.get("WININ_DISPLAY", ":99")
     _dismiss_save_password_bubble(display)   # clear the click-stealing bubble
 
-    # 1) Fixed coordinate — reliable on the normalized details page.
-    page.mouse.click(*BALANCE_HISTORY_BUTTON)
-    page.wait_for_timeout(_SETTLE_MS)
-    if _landed():
+    # THINK -> ACT -> OBSERVE. The old logic asked "is 'Balance history' in the
+    # window TITLE?" and treated yes as "already there". On 2026-07-27 that was
+    # true while the session sat on Customer search (the title persists across
+    # navigation), so this node clicked at the details-page coordinate, found no
+    # 'balance' token on a page that has none, and reported "button not found on
+    # the details page" — a correct refusal with a misleading diagnosis, because
+    # we were never on the details page at all.
+    #
+    # page_state reads the page from its own CONTENT (heading band y134-156),
+    # routes one step at a time toward the page this node needs, and fails closed
+    # naming the screen it actually saw.
+    from .page_state import PageStateError, ensure_page
+    try:
+        obs = ensure_page(page, "balance_history")
+    except PageStateError as err:
+        state["error"] = f"ledger: {err}"
         return state
 
-    # 2) OCR fallback — locate a 'Balance' token on the action-button row.
-    path = _shot(page)
-    try:
-        toks = _tokens_from_screenshot(path)
-    finally:
-        _rm(path)
-    bal = [t for t in toks
-           if t.text.strip().lower().startswith("balance") and 250 < t.cy < 290]
-    if not bal:
-        state["error"] = "ledger: 'Balance history' button not found on the details page"
-        return state
-    b = bal[0]
-    page.mouse.click(int(b.cx) + 20, int(b.cy))
-    page.wait_for_timeout(_SETTLE_MS)
-    if not _landed():
-        state["error"] = "ledger: click did not land on Balance history"
+    # Record the IWCS account the grid actually belongs to. verify_and_store
+    # labels rows with the REQUESTED phone, so this is the audit trail for
+    # catching a mislabel; asserting it needs a phone->account map we do not have
+    # yet (follow-up), but capturing it costs nothing and lands in the ledger.
+    if obs.account:
+        state["observed_account"] = obs.account
     return state
 
 
