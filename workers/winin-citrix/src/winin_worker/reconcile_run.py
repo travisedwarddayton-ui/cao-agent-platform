@@ -117,6 +117,12 @@ def drain_full_queue(
     results: list = []
     consec_err = 0
     while True:
+        from .pause_switch import paused, reason as pause_reason
+        if paused():
+            log.warning("drain: stopping at item boundary — %s", pause_reason())
+            summary["stopped_early"] = True
+            summary["stop_reason"] = "operator_pause"
+            break
         if max_seconds is not None and (clock() - t0) >= max_seconds:
             summary["stopped_early"] = True
             summary["stop_reason"] = "max_seconds"

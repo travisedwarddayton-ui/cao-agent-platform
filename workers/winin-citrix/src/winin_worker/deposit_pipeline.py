@@ -56,6 +56,14 @@ def _should_write(state: Optional[dict] = None) -> bool:
     Test seam: state['write_mode'] forces the decision deterministically."""
     if state is not None and state.get("write_mode") is not None:
         return bool(state["write_mode"])
+    # OPERATOR BRAKE, checked per deposit. WININ_EXECUTE_ENABLED is read once at
+    # runner start, so editing .env cannot stop a batch already draining; the only
+    # stop was killing the process, which can land between the irreversible click
+    # and the journal read-back and turn a verifiable post into an unverified one.
+    from .pause_switch import writes_blocked, reason
+    if writes_blocked():
+        log.warning("pipeline: write refused — %s", reason())
+        return False
     return _armed(state) and _in_write_window()
 
 

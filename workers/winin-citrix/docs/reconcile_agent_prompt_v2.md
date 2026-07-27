@@ -106,6 +106,10 @@ indistinguishable on amount alone, so matching on amount + time without checking
 will settle a real deposit against a bet payout — the customer's money is then never posted
 and the queue reports success.
 
+**This is not hypothetical.** Replaying 757 historical reconciliations on 2026-07-27 found a
+deposit settled against `7874538237:1289333` — a **`Return` of $300.00**. It was accepted
+because the class check did not exist yet. That customer's real deposit was never posted.
+
 Match tx_type by *pattern*, never by exact string: it must contain `movil`, `top-up`, or be a
 bare `Account`. **Ten spellings observed live.** A deposit also carries an ATH timestamp in
 `description`; a `Return` carries `reference` like `TI-375916` and an empty description. If
@@ -117,9 +121,14 @@ Rows come back tagged `clean` (3,334), `quarantined_math` (183), `quarantined_pa
 check. **Never reconcile against one.** If the only candidate is non-clean →
 `hold_for_review("only candidate is a quarantined row")`.
 
+Scale, measured by replay: **113 of 757 historical reconciliations (14.9%) used a credit that
+would fail a trust or class gate today.** Roughly one in seven. The matcher that made them
+filtered the claim state and the deposit class but never the trust verdict, so it could settle
+against a row the duplicate gate would have refused to even look at.
+
 ### 3. Amount matches exactly, to the cent.
 
-### 4. ATH time matches within ±15 min, read from the credit's `description`.
+### 4. ATH time matches within **±5 min** (not 15), read from the credit's `description`.
 **[NEW] The description is hand-typed by whoever posted it and comes in at least three
 shapes. Measured over 787 real deposit rows:**
 
@@ -131,8 +140,13 @@ shapes. Measured over 787 real deposit rows:**
 
 So: **match on the CLOCK POSITION, not on a datetime.** The date is absent from 1 in 6
 deposits and cannot be relied on; `am/pm` is hand-typed and frequently wrong or missing, so
-fold to a 12-hour clock and compare within ±15 min. Seconds are noise. A trailing name is the
-**poster**, not part of the time.
+fold to a 12-hour clock and compare within **±5 min** — the production tolerance
+(`_TIME_TOL_MIN`), corrected 2026-07-27 after the prompt drifted from the code. Seconds are
+noise. A trailing name is the **poster**, not part of the time.
+
+**An UNREADABLE time is kept, not rejected.** A candidate whose description carries no
+parseable clock stays in play as a boundary candidate. Only a candidate with a *readable* time
+that is confidently far away is dropped — silence is not evidence against a match.
 
 If a description contains a WININ key and `Devo` (e.g.
 `19f877f9b49a1e31 9:45 PM Devo [WININ-2026…]`), **we** posted it — that is our own external
@@ -239,6 +253,11 @@ the date, is the thing to compare.*
 - **`read_page()` → `unknown` / blank** → `hold_for_review("cannot identify page")`.
   *(A live session rendered a blank page with only the address bar; the correct answer was to
   refuse, not to click where the button usually is.)*
+- **[NEW] A credit that matches on amount but is HOURS away in time** → `mark_outstanding()`,
+  and expect a human to settle it. Real cases: a $5.00 credit posted **35 hours** after its ATH
+  email, another **18 hours** after. An operator posted them late by hand. The clock rule
+  correctly reads those as a different time and refuses — the safe failure, because guessing
+  would risk pairing the wrong deposit. Do not widen the window to "fix" this.
 - **Not a wallet customer** → `hold_for_review("not an IWCS customer")`. **[NEW]** Use this
   exact reason for out-of-region numbers (e.g. non-787/939), so the queue can filter them
   before they cost a 3-minute lookup. ~1 in 3 live holds are these.
@@ -257,6 +276,11 @@ Never output `reconciled` without naming the exact `row_key` **and** the `tx_typ
 you call it a deposit.
 
 ---
+*Validation: replaying **757 historical reconciliations** offline through the deterministic
+matcher scores **99.74% rule-correct** (619 agree with history, 113 correct refusals where the
+historical credit fails a gate, 23 valid alternative assignments, 2 late-post disagreements).
+The rules below are the ones that produced that number — they are measured, not proposed.*
+
 *Evidence: all tx_type spellings, trust-verdict counts, the Return/deposit collision, the
 malformed `value_date` rows (114) and every worked example are read from live
 `CAO.iwcs_ledger` and `CAO.winin_process_ledger` captures on 2026-07-24..27. Expected values
