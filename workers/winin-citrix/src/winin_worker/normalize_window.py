@@ -57,9 +57,33 @@ def _xdo(display: str, args: list[str], *, timeout: int = 15) -> str:
     return (r.stdout or "").strip()
 
 
+# Signatures that identify the published IWCS Chrome window, in order of
+# confidence. The title is NOT stable: IWCS pages normally render
+# "Integrated Wallet :: <page>", but when a page does not set a <title> Chrome
+# falls back to the bare URL — observed live 2026-07-27 as
+# "10.101.114.34:8080/iwcs/jsps/cs/profile/details.faces - Google". With only the
+# title signature, _window_id returned None, normalize refused ("IWCS window not
+# found"), and EVERY queue item failed closed to needs_review — a healthy session
+# reading as a dead one. The URL path is the same window by another name.
+_WINDOW_SIGNATURES = (
+    f"{WINDOW_NAME} ::",     # "Integrated Wallet ::" — the normal page title
+    r"/iwcs/jsps/",          # title fell back to the URL
+    r"iwcs/",                # any IWCS URL shape
+)
+
+
 def _window_id(display: str) -> Optional[str]:
-    out = _xdo(display, ["search", "--name", f"{WINDOW_NAME} ::"])
-    return out.splitlines()[0].strip() if out else None
+    """The published IWCS window id, or None. Tries each signature in turn so a
+    title-less page cannot make a live window invisible to the RPA."""
+    for sig in _WINDOW_SIGNATURES:
+        out = _xdo(display, ["search", "--name", sig])
+        if out and out.splitlines():
+            wid = out.splitlines()[0].strip()
+            if sig != _WINDOW_SIGNATURES[0]:
+                log.info("normalize: IWCS window matched by fallback signature %r "
+                         "(title did not carry '%s ::')", sig, WINDOW_NAME)
+            return wid
+    return None
 
 
 def _geometry(display: str, wid: str) -> tuple[int, int]:
