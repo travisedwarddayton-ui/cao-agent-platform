@@ -120,6 +120,8 @@ class PipelineState(TypedDict, total=False):
     email_store:   Any
     deposit_graph: Any
     posting_ledger: Any               # durable executor idempotency store (claim/settle)
+    hold_store:    Any                # refusal ledger (injectable for tests)
+    hold_reason:   Optional[str]      # why we refused, when no error string exists
     page:          Any
     received_at:   Optional[str]      # email timestamp — dates the stable idempotency key
     # derived
@@ -273,6 +275,8 @@ def persist_posted(state: PipelineState) -> PipelineState:
     graph. Only reached with a real journal ref."""
     es = state.get("email_store")
     ref = state.get("posted_ref")
+    if ref:
+        _clear_hold(state)                         # posted -> a prior refusal no longer stands
     if es is not None and ref:
         try:
             es.mark_reconciled(state["message_id"], ref)
@@ -284,13 +288,55 @@ def persist_posted(state: PipelineState) -> PipelineState:
     return state
 
 
+def _hold_store(state: PipelineState):
+    """Injectable for tests; falls back to the lakehouse store."""
+    hs = state.get("hold_store")
+    if hs is not None:
+        return hs
+    from .hold_store import get_hold_store
+    return get_hold_store()
+
+
+def _clear_hold(state: PipelineState) -> None:
+    """A deposit that reconciled or posted is no longer held. Best-effort: a
+    failure here must never turn a successful settlement into an error."""
+    try:
+        _hold_store(state).clear(str(state.get("message_id") or ""))
+    except Exception as err:
+        log.warning("pipeline: clearing hold failed (%s)", err)
+
+
 def mark_outstanding(state: PipelineState) -> PipelineState:
     state["outcome"] = "outstanding"
+    _clear_hold(state)          # not-posted-yet is routine, not a refusal
     return state
 
 
 def hold_for_review(state: PipelineState) -> PipelineState:
+    """RECORD the refusal, don't just remember it.
+
+    Before 2026-07-27 this set an in-memory outcome and nothing else, so the
+    reason died with the run and the UI — which derives status from a single
+    boolean — showed a refusal identically to a deposit that simply had not been
+    posted yet. The operator could not tell "nothing to do" from "the bot stopped
+    because something is wrong". Carlos asked for this directly on the 2026-07-22
+    call: "These were just rejected. Why were they rejected? Where can I see that?"
+    """
     state.setdefault("outcome", "needs_review")
+    reason = (state.get("error")
+              or state.get("hold_reason")
+              or "held: could not confirm this deposit against IWCS")
+    try:
+        _hold_store(state).record(
+            message_id=str(state.get("message_id") or ""),
+            phone=state.get("phone"),
+            amount_cents=int(state.get("amount_cents") or 0),
+            reason=str(reason),
+            run_id=state.get("_run_id"),
+            outcome=str(state.get("outcome")),
+        )
+    except Exception as err:    # visibility must never break the money path
+        log.warning("pipeline: recording hold failed (%s)", err)
     return state
 
 
@@ -312,6 +358,8 @@ def run_pipeline_once(state: PipelineState) -> PipelineState:
     nxt = route_after_select(state)
     if nxt == "mark_reconciled":
         state = reconcile_finalize(state)          # matched: finished + email flip -> 'reconciled'
+        if state.get("outcome") == "reconciled":
+            _clear_hold(state)                     # settled -> a prior refusal no longer stands
     elif nxt == "mark_outstanding":
         state = mark_outstanding(state)
     elif nxt == "hold_for_review":

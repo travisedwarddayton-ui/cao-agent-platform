@@ -1,0 +1,104 @@
+"""A refusal must be RECORDED, and must stop being shown once it is settled.
+
+The gap: `hold_for_review` set an in-memory outcome and nothing else, so the
+reason died with the run. Two consecutive cron ticks reported `needs_review: 2`
+then `outstanding: 2` for the same deposits and the UI rendered both identically,
+because status is derived from one boolean. An operator could not tell "not posted
+yet" (routine) from "the bot refused" (look at this now).
+"""
+from __future__ import annotations
+
+from winin_worker.deposit_pipeline import (
+    hold_for_review, mark_outstanding, run_pipeline_once,
+)
+
+
+class FakeHoldStore:
+    def __init__(self) -> None:
+        self.records: list[dict] = []
+        self.cleared: list[str] = []
+
+    def record(self, **kw):
+        self.records.append(kw)
+        return 1
+
+    def clear(self, message_id):
+        self.cleared.append(message_id)
+        return 1
+
+
+class TestHoldIsRecorded:
+    def test_hold_records_message_phone_amount_and_reason(self) -> None:
+        hs = FakeHoldStore()
+        out = hold_for_review({
+            "message_id": "abc123", "phone": "7871234567", "amount_cents": 5000,
+            "error": "no IWCS account to credit", "hold_store": hs, "_run_id": "r1",
+        })
+        assert out["outcome"] == "needs_review"
+        assert len(hs.records) == 1
+        r = hs.records[0]
+        assert r["message_id"] == "abc123"
+        assert r["phone"] == "7871234567"
+        assert r["amount_cents"] == 5000
+        assert "no IWCS account" in r["reason"], "the REASON is the whole point"
+        assert r["run_id"] == "r1"
+
+    def test_reason_falls_back_when_there_is_no_error_string(self) -> None:
+        """A hold with no error must still carry something an operator can read."""
+        hs = FakeHoldStore()
+        hold_for_review({"message_id": "m2", "phone": "787", "amount_cents": 100,
+                         "hold_store": hs})
+        assert hs.records[0]["reason"].strip(), "a hold must never be reasonless"
+
+    def test_recording_failure_never_breaks_the_run(self) -> None:
+        """Visibility is not allowed to take down the money path."""
+        class Boom:
+            def record(self, **kw):
+                raise RuntimeError("lakehouse down")
+
+        out = hold_for_review({"message_id": "m3", "phone": "787",
+                               "amount_cents": 1, "hold_store": Boom()})
+        assert out["outcome"] == "needs_review", "the outcome must survive a store failure"
+
+
+class TestHoldIsCleared:
+    def test_outstanding_clears_a_prior_hold(self) -> None:
+        """'not posted yet' is routine — it must not keep showing an old refusal."""
+        hs = FakeHoldStore()
+        mark_outstanding({"message_id": "abc123", "hold_store": hs})
+        assert hs.cleared == ["abc123"]
+
+    def test_reconciled_clears_a_prior_hold(self) -> None:
+        """A deposit that settles must stop being reported as held."""
+        hs = FakeHoldStore()
+        state = {
+            "message_id": "abc123", "phone": "7871234567", "amount_cents": 5000,
+            "hold_store": hs,
+            "reader": _FakeReader(found=True, candidates=[
+                {"row_key": "7871234567:1", "credit_cents": 5000, "note": ""}]),
+            "store": _FakeLedger(), "email_store": _FakeEmails(),
+            "write_mode": False,
+        }
+        out = run_pipeline_once(state)
+        assert out["outcome"] == "reconciled"
+        assert "abc123" in hs.cleared, "settling must clear the refusal"
+
+
+# ── minimal fakes: the pipeline is fully injectable, so no IWCS and no money ──
+
+class _FakeReader:
+    def __init__(self, found, candidates):
+        self._f, self._c = found, candidates
+
+    def read_customer(self, phone, expected_name=None):
+        return {"found": self._f, "candidates": self._c}
+
+
+class _FakeLedger:
+    def set_reconciled(self, keys, state):
+        return len(keys)
+
+
+class _FakeEmails:
+    def mark_reconciled(self, mid, ref):
+        return 1
