@@ -24,8 +24,21 @@ mkdir -p "$STATE"
 stamp(){ date '+%Y-%m-%dT%H:%M:%S%z'; }
 hb(){ printf '{"at":"%s","ran":%s,"detail":%s}\n' "$(stamp)" "$1" "$2" > "$HEARTBEAT"; }
 
-# no-overlap: skip this tick if a prior reconcile is still running
-exec 9>/tmp/winin-reconcile.lock
+# SINGLE PROCESS, GUARANTEED. Two guards, both non-blocking so a tick SKIPS
+# rather than queues — at a 3-minute cadence a queue would build an unbounded
+# backlog of drivers all wanting the one Citrix session.
+#
+#   this lock  — no two reconciles at once
+#   SESSION_LOCK (below) — no reconcile while the ledger sync holds the session
+#
+# The lock lives in /var/lib/winin-worker, NOT /tmp: systemd-tmpfiles can clear
+# /tmp under a long-running reconcile, after which a second process would create
+# a fresh lock file and run concurrently with the first. A run can exceed 3
+# minutes easily (a live scrape is ~2.5 min per customer), so overlap is the
+# normal case to defend against, not an edge case.
+LOCKDIR="/var/lib/winin-worker"
+mkdir -p "$LOCKDIR" 2>/dev/null || LOCKDIR=/tmp
+exec 9>"$LOCKDIR/winin-reconcile.lock"
 flock -n 9 || exit 0
 
 # 1) session-warmth guard — monitor GREEN + tunnel up. No monitor => treat as down.
