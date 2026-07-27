@@ -160,6 +160,25 @@ else
     fi
 fi
 
+# ── 11. Host egress path (why the winin tunnel dies) ────────────────────────
+# Diagnosed 2026-07-27. The FortiGate tunnel died twice with "No response to 4
+# echo-requests" after 143 and 325 minutes -- not a session limit. The cause is
+# underneath it: Proton VPN is the host's DEFAULT EGRESS, and when it drops the
+# route changes beneath an already-established tunnel, which pppd can only report
+# as a dead link. Confirmed by proton0 being absent while UFW logs showed traffic
+# on it minutes before the drop.
+#
+# Reported, not enforced: running without Proton may be perfectly fine. The point
+# is that a winin tunnel death should have an IMMEDIATELY visible correlate rather
+# than costing hours to reconstruct -- and that the single permitted reconnect
+# attempt should not be spent while the egress is mid-flap.
+echo "[11] host egress path (correlate with winin tunnel drops)"
+if ip a show proton0 >/dev/null 2>&1; then
+    info "egress via proton0 (Proton VPN up) — a Proton flap will kill the winin tunnel"
+else
+    info "proton0 ABSENT — egress is $(ip route get 8.8.8.8 2>/dev/null | grep -oP 'dev \K\S+' | head -1). If the winin tunnel just died, this is why."
+fi
+
 echo
 if [ "$FAILED" = "0" ]; then
     echo "GOLDEN: all checks pass."
