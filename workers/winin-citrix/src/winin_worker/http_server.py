@@ -3193,8 +3193,15 @@ def ledger_sync(
     page = XvfbPage(display=":99", viewport=(1920, 1080))
     # Land on the customer's details page (search graph normalizes + verifies),
     # then scrape their Balance history.
+    # READ-ONLY caller: require_expectation=False. Many ATH-Móvil deposit emails
+    # carry no customer name ("null null"), and the strict money-path rule — nothing
+    # to compare means refuse — would permanently block the ledger mirror for those
+    # customers, so their deposits could never reconcile. Reading a balance history
+    # moves no money, and identity here is phone-exact + single result. A name that
+    # IS present and differs still refuses (see verify_match).
     s = build_search_graph().invoke({"phone": phone,
-                                     "expected_name": req.expected_name, "page": page})
+                                     "expected_name": req.expected_name,
+                                     "require_expectation": False, "page": page})
     if not s.get("found"):
         raise HTTPException(status_code=404,
                             detail=f"ledger sync: customer {phone} not found ({s.get('error')})")

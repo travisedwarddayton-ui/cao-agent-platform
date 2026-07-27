@@ -465,3 +465,85 @@ def test_normalize_layout_skips_for_injected_test_state():
     out = S.normalize_layout({"reader": object()})
     assert not out.get("error")
     assert "window_normalized" not in out
+
+
+# ─── identity vs. lookup: the name is NEVER a search criterion ──────────────
+
+
+def test_expected_name_is_never_typed_into_the_search_form():
+    """Regression (2026-07-27 live): the email's first name must not narrow the query.
+
+    1c3563a typed it into 'First name' so that phone AND name ANDed to a unique
+    customer. IWCS ANDs every populated criterion, so that only ever matches when
+    the ATH-Móvil sender name equals the REGISTERED name. Both deposits stuck that
+    day were customers who plainly existed:
+
+        email 'Roberto García' → registered robert1422 'Robert Garcia'
+        email 'Omar Landor'    → registered yadiel#12  'Yadiel Landor Torres'
+
+    Each returned "No records found" and was held as CUSTOMER NOT RESOLVED; both
+    resolve on the phone alone. Identity is proven downstream by verify_match, not
+    by narrowing the lookup.
+    """
+    form = {**FORM, "First name": (481, 371), "Clear": (498, 608)}
+    page = FakePage(after_submit=DETAILS_T)
+    run_flow(base_state(page, FakeReader(name="Robert Garcia"),
+                        expected_name="Roberto García",
+                        locate_form_fn=fake_locator(form)))
+    # The First-name field is still visited — to BLANK it, so a stale value cannot
+    # narrow the query either — but nothing is ever typed there.
+    assert form["First name"] in page.clicks
+    assert [t for t in page.typed if t] == ["5555550199"], (
+        "only the phone digits may be typed; the expected name must never be a criterion")
+
+
+def test_real_world_pair_resolves_end_to_end():
+    """The whole point: 'Roberto García' (email) must resolve to 'Robert Garcia' (IWCS).
+
+    Phone-only lookup finds the record, and the tolerant matcher accepts the
+    accent/diminutive difference. Before the fix this deposit sat in needs_review.
+    """
+    page = FakePage(after_submit=DETAILS_T)
+    st = run_flow(base_state(page, FakeReader(name="Robert Garcia"),
+                             expected_name="Roberto García"))
+    assert st["found"] is True
+    assert not st.get("error")
+
+
+def test_read_only_caller_may_proceed_with_no_expected_name():
+    """require_expectation=False — the ledger-scrape path.
+
+    Many ATH-Móvil emails carry no customer name at all. The money-path rule
+    (nothing to compare → refuse) would block the ledger mirror for those customers
+    forever, so their deposits could never reconcile. Reading a balance history moves
+    no money and identity there is phone-exact + single result.
+    """
+    page = FakePage(after_submit=DETAILS_T)
+    st = run_flow(base_state(page, FakeReader(name="Whoever Loaded"),
+                             expected_name=None, require_expectation=False))
+    assert st["found"] is True
+    assert not st.get("error")
+
+
+def test_read_only_caller_STILL_refuses_a_present_but_different_name():
+    """The relaxation covers ONLY 'no name to compare' — never a positive mismatch.
+
+    A mismatch is indistinguishable from having landed on someone else's screen, and
+    that really happens: the agents container drives this same single Citrix display
+    outside the cron lock, and on 2026-07-27 a scrape for one phone read a third
+    customer's details page mid-run. Refusing on mismatch is what caught it; relaxing
+    it would mirror another driver's screen under OUR phone key.
+    """
+    page = FakePage(after_submit=DETAILS_T)
+    st = run_flow(base_state(page, FakeReader(name="Yadiel Landor Torres"),
+                             expected_name="Omar Landor", require_expectation=False))
+    assert st.get("found") is not True
+    assert "refusing to operate on a mismatched customer" in st["error"]
+
+
+def test_money_path_default_is_unchanged_by_the_new_flag():
+    """Omitting require_expectation must keep the strict 64d448e behaviour."""
+    page = FakePage(after_submit=DETAILS_T)
+    st = run_flow(base_state(page, FakeReader(name="Whoever Loaded"), expected_name=None))
+    assert st.get("found") is not True
+    assert st.get("error")

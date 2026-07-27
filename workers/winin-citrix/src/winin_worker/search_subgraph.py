@@ -60,6 +60,11 @@ class SearchState(TypedDict, total=False):
     # ── Inputs ──
     phone:            str
     expected_name:    Optional[str]   # the email's customer name — the match gate
+    require_expectation: bool         # True (default, money path): NO expected_name → refuse.
+                                      # False: read-only callers (ledger scrape) may proceed on
+                                      # phone-exact + single-result when the email carried no
+                                      # name at all. A PRESENT-but-different name still refuses
+                                      # in BOTH modes — see verify_match.
     idempotency_key:  Optional[str]
     page:             Any             # XvfbPage (or a fake in tests)
     coords:           dict[str, tuple[int, int]]
@@ -606,16 +611,32 @@ def enter_phone(state: SearchState) -> SearchState:
         page.mouse.click(clear[0], clear[1])
         page.wait_for_timeout(_TYPE_SETTLE_MS)
 
-    # Carlos's engineered procedure (2026-07-22 call): search by PHONE NUMBER
-    # AND FIRST NAME. Phone numbers are mobile numbers. Filling BOTH criteria
-    # ANDs to a UNIQUE customer, so the lookup can't land on the wrong person
-    # when input is lost/mis-read in the Citrix layer (the 2026-07-23 wrong-
-    # customer bug). Fall back to phone-only when the email carried no usable
-    # name ("null null").
+    # SEARCH BY PHONE ONLY. The email's first name is NEVER a search criterion.
+    #
+    # 1c3563a put it in the query ("phone AND first name ANDs to a UNIQUE
+    # customer") to stop the lookup landing on the wrong person. That narrowing
+    # is now both redundant and harmful:
+    #
+    #   redundant — identity is established by phone-exact + SINGLE result
+    #     (verify_result_set fails closed on >1) and then PROVEN by comparing the
+    #     name IWCS renders against the expectation (verify_match). Since 64d448e
+    #     that comparison fails closed with nothing to compare, so the guard no
+    #     longer leans on the query being narrow.
+    #
+    #   harmful — IWCS ANDs every populated criterion, so the query only matches
+    #     when the ATH-Móvil sender name equals the REGISTERED name. Measured live
+    #     2026-07-27, both stuck deposits were customers who plainly exist:
+    #       email 'Roberto García' → registered robert1422 'Robert Garcia'
+    #       email 'Omar Landor'    → registered yadiel#12  'Yadiel Landor Torres'
+    #     Each returned "No records found" and was held as CUSTOMER NOT RESOLVED.
+    #     Both resolve immediately on the phone alone.
+    #
+    # The two questions the name was being asked to answer are different:
+    #   "did the RPA land on the right screen?"  → phone-exact + single result
+    #   "is the sender the account holder?"      → verify_match, downstream
+    # Only the first one is the search's job. Conflating them let the second
+    # question's answer block the first one's work.
     first_name = ""
-    en = (state.get("expected_name") or "").strip()
-    if en and en.lower().replace(" ", "") not in ("null", "nullnull", "none", ""):
-        first_name = en.split()[0]
 
     def _fill(cx: int, cy: int, value: str) -> None:
         # Robust field entry against the Citrix/Chrome layer: click, dismiss any
@@ -632,14 +653,14 @@ def enter_phone(state: SearchState) -> SearchState:
         page.keyboard.press("Escape")
         page.wait_for_timeout(_TYPE_SETTLE_MS)
 
-    # ALWAYS write the First-name field, even when we have no name to set (blank
-    # it). A stale value there — 'Antonio' from a prior lookup, or a Chrome
-    # autofill that re-populated it after Clear — ANDs into the query and returns
-    # "No records found" for a customer who exists. This is the 2026-07-23
-    # intermittent 'landed on search' miss under batch runs: verifies WITH a name
-    # cleared the field and passed; the next name-less verify (a "null null"
-    # deposit) left the stale name in place and missed. _fill select-all+Deletes
-    # before typing, so an empty value leaves the field genuinely empty.
+    # ALWAYS blank the First-name field. Two reasons, both still load-bearing now
+    # that we never search by name:
+    #   (a) our own expectation must not narrow the query (see above);
+    #   (b) a STALE value must not narrow it either — 'Antonio' left by a prior
+    #       lookup, or a Chrome autofill that re-populated the field after Clear,
+    #       ANDs in exactly the same way. That was the 2026-07-23 intermittent
+    #       'landed on search' miss under batch runs.
+    # _fill select-all+Deletes before typing, so writing "" genuinely empties it.
     if form.get("First name"):
         _fill(form["First name"][0], form["First name"][1], first_name)
     _fill(fx, fy, state["digits"])
@@ -855,7 +876,22 @@ def verify_match(state: SearchState) -> SearchState:
         return state
     state["customer"] = name
     expected = state.get("expected_name")
-    if not name_matches(name, expected):
+    # require_expectation=False lets a READ-ONLY caller (the ledger-scrape sync)
+    # proceed when the deposit email carried NO customer name at all: there identity
+    # is phone-exact + single-result, and refusing to READ a ledger buys nothing
+    # while permanently starving the mirror the reconciler matches against.
+    #
+    # It deliberately does NOT relax a name that is present and DIFFERENT, in either
+    # mode. A positive mismatch is currently indistinguishable from having landed on
+    # someone else's screen — which really happens: the agents container drives this
+    # same single Citrix display outside the cron lock, and on 2026-07-27 a scrape
+    # for one phone read a third customer's details page mid-run. Refusing on
+    # mismatch is what caught it. Relaxing it would let another driver's screen be
+    # mirrored under OUR phone key and corrupt the ledger the reconciler trusts.
+    # To make mismatches safe to proceed on, prove the screen independently first:
+    # read 'Mobile phone' off the details page and compare it to state['digits'].
+    require_expectation = bool(state.get("require_expectation", True))
+    if not name_matches(name, expected, require_expectation=require_expectation):
         state["error"] = (
             f"search: customer on screen is {name!r} but the email expected "
             f"{expected!r} — refusing to operate on a mismatched customer."
