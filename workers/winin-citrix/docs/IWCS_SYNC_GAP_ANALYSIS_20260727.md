@@ -53,14 +53,14 @@ Severity = impact on proving RPA+OCR, and on the D2 reconciliation that depends 
 |---|---|---|---|
 | G-01 | Customer list caps coverage at 90 accounts | **Critical** | **CLOSED** `f2a3c4e` |
 | G-02 | Pagination truncates every scrape at ~30 rows / 3 real pages | **Critical** | **CLOSED** `f2a3c4e`, live-proven |
-| G-03 | No incremental sync / high-water mark; every tick re-reads the same 30 rows | High | Open |
+| G-03 | No incremental sync / high-water mark; every tick re-reads the same 30 rows | High | **Half closed** `f2a3c4e` — the scrape now stops early once a page is older than the target by `WININ_LEDGER_DATE_MARGIN_DAYS`, so it is date-bounded instead of unbounded. There is still no PERSISTENT per-account high-water mark, so each tick re-reads the bounded window. Acceptable at this volume; revisit if a single account's window exceeds one page. |
 | G-04 | Sync entry point runs the un-fixed search graph; the fix is uncommitted | High | **CLOSED** `38ccd5b` |
 | G-05 | OCR column bleed corrupts `value_date` without tripping the trust gate | Medium | **CLOSED** `f2a3c4e` |
-| G-06 | 11.4% of rows permanently untrusted, with no re-read policy | Medium | Open |
-| G-07 | `tx_type` free-text, 8+ spellings of one deposit class | Medium | Deferred (needs Lance schema evolution) |
-| G-08 | No live session: VPN sidecar exited, monitor DEGRADED | High (external) | **CLEARED** — tunnel up, session warm |
-| G-09 | Silent failures: `ok` always 1; no acceptance harness | High | **Half closed** — failures now recorded; harness open |
-| G-10 | Containerised worker has no lakehouse mount, writes fail silently | Medium | Open |
+| G-06 | 11.4% of rows permanently untrusted, with no re-read policy | Medium | **Policy closed, execution blocked** — `ops/rescrape_untrusted.py` (dry-run by default) is the re-read policy; untrusted share is now 9.87% (371 of 3,759: 194 `unverifiable`, 177 `quarantined_math`). Running it needs a warm session, which needs the tunnel. $8,466.54 of deposits sit behind 3 untrusted mirrors. |
+| G-07 | `tx_type` free-text, 8+ spellings of one deposit class | Medium | **CLOSED** `f9e152f` — NOT via a stored `tx_class` column (rejected: a write-time derived value never applies retroactively). Instead the money path and the dashboard were made to agree on every one of the 3,759 rows, pinned by `tests/test_shared_deposit_class.py` and re-derived over the live lake by golden check 12. Found and fixed en route: `down Account`, an OCR transposition of a REVERSAL, was classified as a deposit by the money path. |
+| G-08 | No live session: VPN sidecar exited, monitor DEGRADED | High (external) | **RE-OPENED** — the tunnel dropped again 15:03 UTC (sidecar `exited`, monitor `DEGRADED`). Root cause is under the tunnel, not in it: Proton VPN is the host default egress and a flap re-routes an established link, which pppd can only report as dead. Reconnect is one attempt on explicit human go-ahead; not taken. The reconciler is skipping cleanly (`session_not_warm`) every 3 minutes, not erroring. |
+| G-09 | Silent failures: `ok` always 1; no acceptance harness | High | **CLOSED** — failed and empty scrapes record `ok=False`, and `ops/replay_verify.py` is the acceptance harness: it re-decides 757 historical reconciliations against the current rules and scores rule COMPLIANCE (not equality with history). Currently **99.74% (755/757)**; the 2 disagreements are genuine late human posts, 35h and 18h after the ATH email. |
+| G-10 | Containerised worker has no lakehouse mount, writes fail silently | Medium | **CLOSED** — `docker-compose.yml` binds `/mnt/projects/Deathstar-Lakehouse:/lakehouse` into `winin-worker` and sets `WININ_LAKEHOUSE_CAO=/lakehouse/lance/CAO`. PII stays on a host bind mount, never a network share. |
 | G-11 | Warm session races the HDX connect and discards a healthy launch | High | **CLOSED** `f2a3c4e`, live-proven |
 
 ---
