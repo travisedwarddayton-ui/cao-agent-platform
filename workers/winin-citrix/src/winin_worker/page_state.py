@@ -136,6 +136,30 @@ def observe_page(page, *, tokens_fn: Optional[Callable[[Any], list]] = None) -> 
             screen = sid
             break
     if screen is None:
+        # FALLBACK: identify the details page by its ACTION ROW when the heading
+        # is unreadable. "Customer details" is rendered in the light orange page
+        # style and does not always survive OCR; the action buttons below it are
+        # plain dark text and do. Measured over the frames of 40 consecutive
+        # "no route exists" failures: the heading band read exactly 'quick find'
+        # in 40 of 40 — the heading was simply absent — while the action band read
+        #     '| back to search page| | balance history || bet history '
+        # in 40 of 40. So the page was identifiable the whole time, from a signal
+        # already being captured two bands down.
+        #
+        # This cannot be confused with balance_history, checked on 25 known
+        # balance-history frames: there the same band reads
+        #     'transaction class: | please select ... v'
+        # (the filter form), and that page's heading OCRs reliably anyway (22/25).
+        # Requiring 'back to search page' PLUS one of the customer-page buttons
+        # keeps it specific — a lone 'balance history' token is exactly what the
+        # details page's own button says.
+        action = _join(_band(tokens, *ACTION_BAND)).lower()
+        if "back to search" in action and ("balance history" in action
+                                           or "bet history" in action):
+            screen = "details"
+            log.info("page_state: heading unreadable (%r) — details identified "
+                     "from the action row instead", heading[:40])
+    if screen is None:
         blob = " ".join(t.text for t in tokens).lower()
         if any(m in blob for m in _LOGIN_MARKS) and "customer" not in blob:
             screen = "login"
