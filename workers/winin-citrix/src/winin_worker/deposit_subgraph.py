@@ -99,6 +99,7 @@ class DepositState(TypedDict, total=False):
     # customer with ZERO money risk. No money can move when this is True because
     # the click node is never on the executed path.
     observe_only:    Optional[bool]
+    no_effect:       Optional[bool]   # balance unchanged: the post did NOT take
     window_normalized: Optional[bool]
     observed:        Optional[bool]   # set when an observe-mode run completed the fill
     _dup_store:      Any             # test injection for the double-post gate
@@ -1621,10 +1622,36 @@ def strict_zero_check(state: DepositState) -> DepositState:
         # not submitted → nothing moved; cause (if any) already captured upstream
         return state
     delta = float(ba) - float(bb)
+    # A refusal and a WRONG-AMOUNT post both fail this gate, but they demand
+    # opposite responses from whoever reads the alert, so they must not share a
+    # label. Both used to report "balance drift", which reads as "money moved,
+    # incorrectly" — the alarming case — even when nothing had moved at all.
+    #
+    # This is decided from arithmetic, deliberately NOT from a rejection banner.
+    # Searched all three corpora on 2026-07-28 for what IWCS actually says when it
+    # refuses an adjustment: 306 call frames, 173 walkthrough states, 377
+    # transcript segments. There is no example. The only 'failed' text anywhere is
+    # the benign 'Failed clawbacks (RS/PM): 0/0' banner field (already stripped
+    # before error scanning) and Citrix client errors like 'Cannot connect to
+    # server'; Carlos's "these were just rejected" is about OUR deposit records,
+    # not an IWCS form. So the keyword list in read_confirmation_from_tokens is
+    # ungrounded for this case and cannot be relied on. An unchanged balance is
+    # observable regardless of what the banner says.
+    if abs(delta) <= 0.005 and abs(float(amt)) > 0.005:
+        state["no_effect"] = True
+        state["error"] = (
+            f"NO EFFECT: balance unchanged ({bb} → {ba}) after the Adjust-account "
+            f"click for {amt:.2f}. The post did NOT take — no money moved. This is "
+            f"the SAFE failure: find why it was refused, then re-post deliberately. "
+            f"ledger_ref={state.get('ledger_ref')}"
+        )
+        return state
     if abs(delta - float(amt)) > 0.005:
         state["error"] = (
-            f"balance drift: balance_before={bb} balance_after={ba} "
-            f"delta={delta:.2f} expected={amt:.2f}"
+            f"WRONG AMOUNT MOVED — DO NOT RETRY: balance_before={bb} "
+            f"balance_after={ba} delta={delta:.2f} expected={amt:.2f}. Money moved "
+            f"by an amount we did not ask for; a retry would compound it. Needs a "
+            f"human against the IWCS ledger. ledger_ref={state.get('ledger_ref')}"
         )
         return state
     state["effect_verified"] = True       # positive assertion: money moved by the exact amount
