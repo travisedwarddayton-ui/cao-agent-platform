@@ -451,3 +451,58 @@ if __name__ == "__main__":
     k, c = m["kpis"], m["coverage"]
     print(f"deposits ${k['deposits_usd']:,.0f}/{k['deposit_count']:,}/{k['active_players']}p  "
           f"GGR ${k['ggr_usd']:,.0f} hold {k['hold_pct']}%  ledger {c['ledger_coverage_pct']}%")
+
+
+def ingest_refunds(rows) -> dict:
+    """Store ATH refund emails RAW (subject + body), keyed by message_id.
+
+    Deliberately NOT parsed here. The refund parser lives in
+    winin_worker.refund_guard, is unit-tested against a real captured email, and
+    is the single source of truth for how a refund ties to its deposit. Parsing
+    again in this process -- or in the JS fetcher -- would mean two regex
+    implementations of one money rule, free to drift apart silently. Volume is
+    ~24 per 90 days, so parsing at read time costs nothing.
+    """
+    import lancedb, pyarrow as pa
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    norm = []
+    for r in rows or []:
+        mid = r.get("message_id")
+        if not mid:
+            continue
+        norm.append({
+            "message_id": str(mid),
+            "subject": _s(r.get("subject")) or "",
+            "body": (_s(r.get("body")) or "")[:8000],
+            "received_at": _s(r.get("received_at")) or "",
+            "ingested_at": now,
+        })
+    db = lancedb.connect(LAKE)
+    # DO NOT trust table_names() in this lakehouse. It is manifest-driven and
+    # stale: it has been observed omitting tables that plainly exist (including
+    # sportsbook_emails), which makes "create if not listed" race with reality and
+    # fail as "table already exists". Ask by OPENING instead.
+    def _open_or_none():
+        try:
+            return db.open_table("sportsbook_refunds")
+        except Exception:
+            return None
+    tbl = _open_or_none()
+    if not norm:
+        return {"received": 0, "inserted": 0, "total": tbl.count_rows() if tbl else 0}
+    if tbl is None:
+        try:
+            db.create_table("sportsbook_refunds", data=norm)
+        except Exception:
+            pass                      # lost a create race — fall through and upsert
+        tbl = _open_or_none()
+        if tbl is not None and tbl.count_rows() == len(norm):
+            return {"received": len(norm), "inserted": len(norm), "total": len(norm)}
+    if tbl is None:
+        return {"received": len(norm), "inserted": 0, "error": "table unavailable"}
+    before = tbl.count_rows()
+    (tbl.merge_insert("message_id").when_not_matched_insert_all()
+        .execute(pa.Table.from_pylist(norm).cast(tbl.schema)))
+    after = tbl.count_rows()
+    return {"received": len(norm), "inserted": after - before, "total": after}

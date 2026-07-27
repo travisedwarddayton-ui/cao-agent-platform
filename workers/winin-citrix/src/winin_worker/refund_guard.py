@@ -130,16 +130,23 @@ class RefundStore:
 
     def _table(self):
         db = self._conn()
-        return db.open_table(REFUNDS_TABLE) if REFUNDS_TABLE in set(db.table_names()) else None
+        # DO NOT gate on table_names(): it is manifest-driven in this lakehouse and
+        # has been observed OMITTING tables that plainly exist. Gating on it makes a
+        # store silently report "no table" and return nothing -- which for the refund
+        # guard means it protects nothing while every test still passes. Ask by
+        # OPENING.
+        try:
+            return db.open_table(REFUNDS_TABLE)
+        except Exception:
+            return None
 
-    def record(self, *, message_id: str, phone: str, amount_cents: int,
-               original_ath: Optional[str], original_txn: Optional[str],
-               received_at: Optional[str] = None) -> int:
+    def record(self, *, message_id: str, subject: str = "", body: str = "",
+               received_at: Optional[str] = None, **_legacy) -> int:
+        """Store a refund RAW. Parsing happens at read time via parse_refund, so
+        there is exactly one implementation of how a refund ties to a deposit."""
         rec = [{
-            "message_id": str(message_id), "phone": str(phone or ""),
-            "amount_cents": int(amount_cents or 0),
-            "original_ath": str(original_ath or ""),
-            "original_txn": str(original_txn or ""),
+            "message_id": str(message_id), "subject": str(subject or ""),
+            "body": str(body or "")[:8000],
             "received_at": str(received_at or ""),
             "ingested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }]
@@ -156,16 +163,32 @@ class RefundStore:
             log.warning("refund_store.record failed for %s: %s", message_id, err)
             return 0
 
-    def for_phone(self, phone: str, limit: int = 500) -> list[dict]:
+    def for_phone(self, phone: str, limit: int = 5000) -> list[dict]:
+        """Refunds for this customer, parsed on read.
+
+        A full scan + parse is fine at this volume (~24 per 90 days) and keeps the
+        stored rows raw, so a parser fix applies retroactively to every refund we
+        ever received instead of only to ones ingested after the fix.
+        """
         digits = re.sub(r"\D", "", str(phone or ""))
+        if not digits:
+            return []
         try:
             tbl = self._table()
             if tbl is None:
                 return []
-            return tbl.search().where(f"phone = '{digits}'").limit(limit).to_list()
+            rows = tbl.search().limit(limit).to_list()
         except Exception as err:
             log.warning("refund_store.for_phone failed for %s: %s", digits, err)
             return []
+        out = []
+        for r in rows:
+            p = parse_refund(r.get("subject") or "", r.get("body") or "")
+            if not p.get("ok") or p.get("phone") != digits:
+                continue
+            out.append({**p, "message_id": r.get("message_id"),
+                        "received_at": r.get("received_at")})
+        return out
 
 
 _STORE: Optional[RefundStore] = None

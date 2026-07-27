@@ -145,7 +145,12 @@ class IwcsLedgerStore:
         self.uri = uri
 
     def _table(self, name: str):
-        return self._db.open_table(name) if name in self._db.table_names() else None
+        # See refund_guard: table_names() is manifest-driven here and can omit a
+        # table that exists. Open and let the failure tell us.
+        try:
+            return self._db.open_table(name)
+        except Exception:
+            return None
 
     def upsert_rows(self, rows: list[LedgerRow]) -> int:
         if not rows:

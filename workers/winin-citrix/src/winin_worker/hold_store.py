@@ -62,8 +62,15 @@ class HoldStore:
 
     def _table(self):
         db = self._conn()
-        names = set(db.table_names())
-        return db.open_table(HOLDS_TABLE) if HOLDS_TABLE in names else None
+        # DO NOT gate on table_names(): it is manifest-driven in this lakehouse and
+        # has been observed OMITTING tables that plainly exist. Gating on it makes a
+        # store silently report "no table" and return nothing -- which for the refund
+        # guard means it protects nothing while every test still passes. Ask by
+        # OPENING.
+        try:
+            return db.open_table(HOLDS_TABLE)
+        except Exception:
+            return None
 
     def record(self, *, message_id: str, phone: Optional[str], amount_cents: int,
                reason: str, run_id: Optional[str] = None,
