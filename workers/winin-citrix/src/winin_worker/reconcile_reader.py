@@ -133,6 +133,21 @@ class IwcsDepositReader:
         for r in rows:
             if not _is_deposit(r.get("tx_type")) or int(r.get("credit_cents") or 0) <= 0:
                 continue
+            # TRUST GATE. Only arithmetic-and-shape-clean rows may settle a
+            # deposit. `reconciled` here is the READ verdict (clean /
+            # quarantined_math / quarantined_parse / unverifiable), not the claim
+            # state — a quarantined row failed the running-balance check or a
+            # field-shape check, so its amount or date is not trustworthy.
+            #
+            # Found by replaying history 2026-07-27: check_no_duplicate already
+            # refuses to reason over non-clean rows, but this candidate reader did
+            # not, so the MATCHER could settle a deposit against a row the
+            # duplicate gate would have rejected. 199 unverifiable + 183
+            # quarantined_math rows were in scope.
+            if str(r.get("reconciled")) != "clean":
+                log.info("reconcile_reader: %s — skipping txn %s, trust=%s (not clean)",
+                         digits, r.get("transaction_id"), r.get("reconciled"))
+                continue
             out.append({
                 "row_key": r.get("row_key") or f"{r.get('customer_account')}:{r.get('transaction_id')}",
                 "transaction_id": r.get("transaction_id"),
