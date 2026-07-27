@@ -361,6 +361,14 @@ def open_balance_history(state: LedgerScrapeState) -> LedgerScrapeState:
     # yet (follow-up), but capturing it costs nothing and lands in the ledger.
     if obs.account:
         state["observed_account"] = obs.account
+        # LEARN the identity IWCS itself displays, so the wrong-customer check in
+        # ensure_page finally has something to assert against. Best-effort: never
+        # fail a read-only scrape over a bookkeeping write.
+        try:
+            from .account_map import get_account_map
+            get_account_map().learn(state.get("phone"), obs.account)
+        except Exception as err:
+            log.warning("ledger: learning account for %s failed: %s", state.get("phone"), err)
     return state
 
 
