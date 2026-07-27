@@ -67,6 +67,13 @@ class IwcsDepositReader:
             from .ledger_scrape_subgraph import build_ledger_scrape_graph
             self._scrape = build_ledger_scrape_graph()
 
+    _stop_before = None          # set per item by the pipeline; None = full walk
+
+    def for_deposit_date(self, day):
+        """Scope the next read to a deposit's date. Returns self for chaining."""
+        self._stop_before = day
+        return self
+
     def read_customer(self, phone: str, expected_name: Optional[str] = None) -> dict:
         """{found, candidates}. `found` = the targeted search resolved this customer
         in IWCS. The write pipeline needs this: a customer we could NOT resolve has
@@ -85,8 +92,12 @@ class IwcsDepositReader:
                     "landing": s.get("landing")}
         # 2. scrape their Balance history -> upserts into iwcs_ledger (is_reconciled
         #    defaults 'false'; a re-scrape preserves in_progress/finished).
+        # Bound the walk by the DEPOSIT'S OWN DATE when we know it. IWCS is
+        # newest-first, so once pages are older than the deposit the match cannot
+        # be there. Without a date we fall back to walking the full depth.
         self._scrape.invoke({"phone": phone, "account": phone, "page": self._page,
-                             "date_from": self._date_from, "max_pages": self._max_pages})
+                             "date_from": self._date_from, "max_pages": self._max_pages,
+                             "stop_before_date": self._stop_before})
         # 3. return the customer's still-outstanding DEPOSIT rows as candidates.
         return {"found": True, "candidates": self._read_candidates(phone), "reason": None}
 

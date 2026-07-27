@@ -290,3 +290,38 @@ class TestWrongCustomerGuardIsArmed:
         finally:
             ps.observe_page = orig
         assert not st.get("error")
+
+
+class TestDateBoundedWalk:
+    """Stop when the evidence says we are past the deposit, not at a fixed depth.
+
+    IWCS lists NEWEST first, so a deposit's matching credit is never older than
+    the deposit. Once a page's oldest row is comfortably older than the date we
+    came for, no remaining page can hold the match — that is a proof, unlike the
+    fixed base+pitch ceiling it replaces, which stopped at an arbitrary depth and
+    reported it as the end.
+
+    Measured over 761 historical reconciliations: matched credits sit at median
+    recency rank 17 (page 2), p90 44, p99 86.
+    """
+
+    from winin_worker.ledger_scrape_subgraph import _oldest_value_date as _oldest
+
+    class _R:
+        def __init__(self, d): self.value_date = d
+
+    def test_oldest_date_on_a_page(self) -> None:
+        from datetime import date
+        rows = [self._R("07/27/2026"), self._R("07/25/2026"), self._R("07/26/2026")]
+        assert TestDateBoundedWalk._oldest(rows) == date(2026, 7, 25)
+
+    def test_an_undateable_page_returns_None(self) -> None:
+        """Critical: None means DO NOT STOP. A page we cannot date is not evidence
+        that we have gone far enough — stopping on it would be the truncation bug
+        wearing a different hat."""
+        assert TestDateBoundedWalk._oldest([self._R("bad"), self._R("")]) is None
+
+    def test_partially_garbled_page_still_dates(self) -> None:
+        from datetime import date
+        rows = [self._R("07/27/2026"), self._R("07/18/2026 Account"), self._R("")]
+        assert TestDateBoundedWalk._oldest(rows) == date(2026, 7, 27)

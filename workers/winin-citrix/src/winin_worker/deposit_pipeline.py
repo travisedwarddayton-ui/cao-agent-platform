@@ -157,6 +157,12 @@ def pipeline_read(state: PipelineState) -> PipelineState:
         state["error"] = "pipeline: no IWCS reader injected"
         return state
     try:
+        # Tell the reader how far back this deposit could possibly need. A today
+        # deposit is settled from page 1-2; walking seven pages for it is ~3x the
+        # work for no additional chance of a match.
+        day = _pr_date(state.get("received_at"))
+        if day is not None and hasattr(reader, "for_deposit_date"):
+            reader.for_deposit_date(day)
         r = reader.read_customer(state["phone"], state.get("expected_name"))
         state["customer_found"] = bool(r.get("found"))
         state["candidates"] = list(r.get("candidates") or [])

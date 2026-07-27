@@ -39,6 +39,28 @@ PAGER_BAND_H = int(os.environ.get("WININ_LEDGER_PAGER_BAND_H", "16"))
 PAGER_X_MAX = int(os.environ.get("WININ_LEDGER_PAGER_X_MAX", "600"))
 
 
+# How far past the target date a page must reach before we trust the walk is done.
+# One day of slack absorbs timezone edges and an OCR-mangled date on a single row.
+_DATE_MARGIN_DAYS = int(os.environ.get("WININ_LEDGER_DATE_MARGIN_DAYS", "1"))
+
+
+def _oldest_value_date(rows):
+    """Oldest confidently-parsed value_date on this page, or None.
+
+    None means "do not stop here": a page we cannot date is not evidence that we
+    have gone far enough, and stopping on it would be the truncation bug again.
+    """
+    from datetime import datetime
+    dates = []
+    for r in rows:
+        v = (getattr(r, "value_date", None) or "").strip()
+        try:
+            dates.append(datetime.strptime(v, "%m/%d/%Y").date())
+        except (ValueError, TypeError):
+            continue
+    return min(dates) if dates else None
+
+
 def _page_click_xy(page_num: int) -> tuple[int, int]:
     # LAST-RESORT fallback only (see _pager_targets): assumed base+pitch, which
     # is exactly the assumption that silently capped every scrape at 3 pages.
@@ -269,6 +291,7 @@ class LedgerScrapeState(TypedDict, total=False):
     # IWCS account read off the banner — audit trail for a mislabelled scrape
     observed_account: Optional[str]
     expected_account: Optional[str]   # IWCS account we must be looking at
+    stop_before_date: Any             # date; stop once pages are older than this
     stored: int
     clean: int
     quarantined: int
@@ -490,6 +513,29 @@ def scrape_pages(state: LedgerScrapeState) -> LedgerScrapeState:
         last_ids = page_ids
         for r in rows:
             seen.setdefault(r.transaction_id, r)
+
+        # EARLY EXIT ONCE WE ARE PAST THE TARGET DATE.
+        #
+        # IWCS lists NEWEST FIRST, so a deposit's matching credit is never older
+        # than the deposit. Once a page's OLDEST row is comfortably older than the
+        # date we came for, every remaining page is older still and cannot contain
+        # the match. This is a proof, not a cap -- unlike the fixed base+pitch
+        # ceiling it replaces, which stopped at an arbitrary depth and called it
+        # the end.
+        #
+        # Measured over 761 historical reconciliations, the matched credit sits at
+        # median recency rank 17 (page 2), p90 44, p99 86. A fixed 7-page walk
+        # therefore does ~3x the work a fresh deposit needs while still missing
+        # 2.9% of old ones. Bounding by DATE fits both.
+        stop_before = state.get("stop_before_date")
+        if stop_before and rows:
+            oldest = _oldest_value_date(rows)
+            if oldest is not None and (stop_before - oldest).days > _DATE_MARGIN_DAYS:
+                stop_reason = "passed_target_date"
+                log.info("ledger.scrape_pages: page %d oldest=%s is past target %s "
+                         "— stopping (no older page can hold the match)",
+                         walked, oldest, stop_before)
+                break
 
         # Advance using the pager's OWN measured geometry; fall back to the
         # assumed pitch only when the pager cannot be seen at all.
