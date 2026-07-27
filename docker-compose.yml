@@ -160,12 +160,26 @@ services:
       # (lakehouse). Requires WININ_LAKEHOUSE_CAO to be reachable (host-nsenter run has it;
       # a containerized run needs the lakehouse dir bind-mounted). PII → keep lakehouse LOCAL.
       - WININ_PROCESS_LEDGER=on
+      # LAKEHOUSE PATH INSIDE THE CONTAINER. Without the bind-mount below this
+      # resolves to a host path that does not exist here, and every lakehouse
+      # write fails as a logged error while the RPA carries on -- silently losing
+      # the entire evidence layer: winin_process_ledger screenshots, iwcs_ledger
+      # rows, deposit holds, refunds, the phone->account map. The RPA would look
+      # like it was working and record nothing.
+      - WININ_LAKEHOUSE_CAO=/lakehouse/lance/CAO
+    volumes:
+      # Same mount the agents service already has. PII stays local: this is a
+      # host bind-mount, never a network share, and the lakehouse is never
+      # Proton-synced (winin_process_ledger holds full IWCS screenshots with
+      # customer balances).
+      - /mnt/projects/Deathstar-Lakehouse:/lakehouse
     depends_on:
       winin-vpn:
         condition: service_healthy
     restart: unless-stopped
 
 secrets:
+
   # File-based secret. Create it once at the path below (mode 0400, owned
   # by you) and docker mounts it read-only at /run/secrets/winin_vpn_password
   # inside the container. Never appears in `docker inspect` output the way
