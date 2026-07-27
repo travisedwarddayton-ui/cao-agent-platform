@@ -22,6 +22,23 @@ LAKEHOUSE_CAO = os.environ.get("WININ_LAKEHOUSE_CAO", "/mnt/projects/Deathstar-L
 _LEDGER_TABLE = "iwcs_ledger"
 
 
+def _row_shape_from_mirror(r: dict):
+    """Apply the parse-time shape check to a row read back from the mirror.
+
+    Rebuilds the minimal RawLedgerRow the checker needs, so one implementation of
+    "is this field the shape its column promises" serves both the scrape and the
+    read.
+    """
+    from .ledger_parse import RawLedgerRow, row_shape_ok
+    return row_shape_ok(RawLedgerRow(
+        transaction_id=str(r.get("transaction_id") or ""),
+        value_date=r.get("value_date"), tx_type=r.get("tx_type"),
+        reference=r.get("reference"), ext_reference=r.get("ext_reference"),
+        description=r.get("description"), created_by_user=r.get("created_by_user"),
+        ccy=r.get("ccy"), debit_amount=None, credit_amount=None,
+        current_balance=None, withdrawal_balance=None, trading_balance=None))
+
+
 def _is_deposit(tx_type: Optional[str]) -> bool:
     t = (tx_type or "").lower()
     if t.startswith("stake"):
@@ -153,6 +170,24 @@ class IwcsDepositReader:
             if str(r.get("reconciled")) != "clean":
                 log.info("reconcile_reader: %s — skipping txn %s, trust=%s (not clean)",
                          digits, r.get("transaction_id"), r.get("reconciled"))
+                continue
+            # SHAPE CHECK AT READ TIME, so the guard is RETROACTIVE.
+            #
+            # row_shape_ok runs in verify_and_store, which only sees rows as they
+            # are scraped. Measured 2026-07-27: 126 of 3,759 mirror rows fail it,
+            # and 29 of those are stored 'clean' -- rows the matcher trusts today
+            # with a corrupt value_date or ccy. They keep that verdict until their
+            # customer happens to be re-scraped, and a full re-scrape is ~47 hours
+            # of session time.
+            #
+            # Checking here costs nothing and fixes every existing row at once. It
+            # matters because value_date feeds the ATH clock comparison: a row whose
+            # date bled into another column can still carry a plausible time and
+            # match the wrong deposit.
+            _ok, _why = _row_shape_from_mirror(r)
+            if not _ok:
+                log.info("reconcile_reader: %s — skipping txn %s, bad shape (%s)",
+                         digits, r.get("transaction_id"), _why)
                 continue
             out.append({
                 "row_key": r.get("row_key") or f"{r.get('customer_account')}:{r.get('transaction_id')}",
