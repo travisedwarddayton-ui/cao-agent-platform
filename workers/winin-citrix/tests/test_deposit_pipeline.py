@@ -11,6 +11,10 @@ from datetime import datetime
 from winin_worker.deposit_pipeline import (
     route_after_select, route_after_post, post_deposit, persist_posted,
     run_pipeline_once, build_deposit_pipeline, _in_write_window, _should_write,
+    _stale_deposit, _deposit_key,
+)
+from winin_worker.posting_ledger import (
+    InMemoryPostingLedger, LedgerEntry, STATUS_PENDING, STATUS_COMMITTED,
 )
 
 
@@ -38,6 +42,24 @@ def test_should_write_requires_armed_AND_window(monkeypatch):
     monkeypatch.setenv("WININ_EXECUTE_ENABLED", "false")     # not armed
     monkeypatch.setenv("WININ_WRITE_WINDOW_END", "24")
     assert _should_write({}) is False                        # in-window but not armed -> SYNC
+
+
+# ─── L1: aged-deposit guard (no-stale-recovery) ──────────────────────────────
+
+def _pr_now():
+    from zoneinfo import ZoneInfo
+    return datetime(2026, 7, 26, 22, 0, tzinfo=ZoneInfo("America/Puerto_Rico"))
+
+def test_stale_deposit_true_for_a_prior_day():
+    assert _stale_deposit("2026-07-25T18:00:00Z", now_pr=_pr_now()) is True
+
+def test_stale_deposit_false_for_today():
+    # 2026-07-26 05:00 UTC == 2026-07-26 01:00 PR -> same PR day as _pr_now
+    assert _stale_deposit("2026-07-26T05:00:00Z", now_pr=_pr_now()) is False
+
+def test_stale_deposit_false_for_missing_or_unparseable():
+    assert _stale_deposit(None, now_pr=_pr_now()) is False
+    assert _stale_deposit("nonsense", now_pr=_pr_now()) is False
 
 
 class FakeReader:
@@ -75,7 +97,8 @@ def _state(**over):
     st = {"message_id": "m1", "phone": "7875550100", "amount_cents": 2000, "ath_clock": None,
           "expected_name": "Juan", "note": "ATH Movil",
           "reader": FakeReader(), "store": FakeStore(), "email_store": FakeEmailStore(),
-          "deposit_graph": FakeDepositGraph({"ledger_ref": "JO-1"})}
+          "posting_ledger": InMemoryPostingLedger(),   # isolated durable-idempotency store
+          "deposit_graph": FakeDepositGraph({"ledger_ref": "JO-1", "submitted": True})}
     st.update(over)
     return st
 
@@ -178,6 +201,15 @@ def test_e2e_customer_not_found_holds():
     out = run_pipeline_once(st)
     assert out["outcome"] == "needs_review" and dg.calls == []
 
+def test_e2e_aged_item_syncs_never_posts():
+    # Runner forces write_mode=False for a stale (pre-today) item: an unmatched aged
+    # deposit must SYNC (outstanding), never post — even with execute on (no-stale-recovery).
+    dg = FakeDepositGraph({"ledger_ref": "SHOULD-NOT-POST"})
+    st = _state(reader=FakeReader(found=True, candidates=[]),
+                deposit_graph=dg, execute_enabled=True, write_mode=False)
+    out = run_pipeline_once(st)
+    assert out["outcome"] == "outstanding" and dg.calls == []      # no money moved
+
 def test_e2e_deposit_error_does_not_flip_email():
     es = FakeEmailStore()
     st = _state(reader=FakeReader(found=True, candidates=[]), email_store=es,
@@ -204,8 +236,90 @@ def test_e2e_already_reconciled_skips_read_and_write():
 
 def test_compiled_graph_posts_end_to_end():
     es = FakeEmailStore()
-    dg = FakeDepositGraph({"ledger_ref": "JO-777"})
+    dg = FakeDepositGraph({"ledger_ref": "JO-777", "submitted": True})
     st = _state(reader=FakeReader(found=True, candidates=[]), email_store=es,
                 deposit_graph=dg, write_mode=True)
     out = build_deposit_pipeline().invoke(st)
     assert out["outcome"] == "posted" and es.flips == [("m1", "JO-777")]
+
+
+# ─── L1: durable executor idempotency (claim/settle) — the double-post gate ───
+
+def test_stable_key_is_deterministic_not_wallclock():
+    # 2026-07-25 23:30 UTC == 19:30 PR -> PR date 2026-07-25; identical across calls.
+    s = {"message_id": "gmail-abc", "received_at": "2026-07-25T23:30:00Z"}
+    assert _deposit_key(s) == _deposit_key(dict(s)) == "WININ-20260725-gmail-abc"
+    assert _deposit_key({"message_id": "gmail-xyz", "received_at": "2026-07-25T23:30:00Z"}) \
+        == "WININ-20260725-gmail-xyz"                          # keyed to the email, not the clock
+
+
+def test_post_deposit_claims_and_promotes_on_success():
+    key = "WININ-20260726-m1"
+    ledger = InMemoryPostingLedger()
+    st = _state(idempotency_key=key, posting_ledger=ledger,
+                deposit_graph=FakeDepositGraph({"ledger_ref": "JO-9", "submitted": True}))
+    out = post_deposit(st)
+    assert out.get("posted_ref") == "JO-9" and not out.get("error")
+    e = ledger.find_by_key(key)
+    assert e is not None and e.status == STATUS_COMMITTED and e.ledger_ref == "JO-9"
+
+
+def test_duplicate_committed_key_drains_without_reposting():
+    key = "WININ-20260726-m1"
+    ledger = InMemoryPostingLedger([LedgerEntry.make(
+        idempotency_key=key, customer_id="7875550100", amount=20.0, ts=1.0,
+        ledger_ref="JO-PRIOR", status=STATUS_COMMITTED)])
+    dg = FakeDepositGraph({"ledger_ref": "SHOULD-NOT-BE-USED", "submitted": True})
+    st = _state(idempotency_key=key, posting_ledger=ledger, deposit_graph=dg)
+    out = post_deposit(st)
+    assert out.get("posted_ref") == "JO-PRIOR" and out.get("deduped") is True
+    assert dg.calls == []                                      # IWCS never re-driven -> no double-post
+
+
+def test_in_flight_pending_key_holds_without_posting():
+    key = "WININ-20260726-m1"
+    ledger = InMemoryPostingLedger([LedgerEntry.make(
+        idempotency_key=key, customer_id="7875550100", amount=20.0, ts=1.0,
+        status=STATUS_PENDING)])
+    dg = FakeDepositGraph({"ledger_ref": "X", "submitted": True})
+    st = _state(idempotency_key=key, posting_ledger=ledger, deposit_graph=dg)
+    out = post_deposit(st)
+    assert out.get("outcome") == "needs_review" and not out.get("posted_ref")
+    assert dg.calls == []                                      # prior in-flight -> never re-drive
+
+
+def test_store_error_fails_closed_without_posting():
+    class BrokenLedger:
+        def find_by_key(self, k): raise RuntimeError("db locked")
+        def record(self, e): return True
+    dg = FakeDepositGraph({"ledger_ref": "X", "submitted": True})
+    st = _state(posting_ledger=BrokenLedger(), deposit_graph=dg)
+    out = post_deposit(st)
+    assert out.get("outcome") == "needs_review" and dg.calls == []    # STORE_ERROR -> hold
+
+
+def test_crash_keeps_claim_pending_never_auto_retries():
+    key = "WININ-20260726-m1"
+    ledger = InMemoryPostingLedger()
+    class Boom:
+        def __init__(self): self.calls = []
+        def invoke(self, s): self.calls.append(s); raise RuntimeError("xdotool died")
+    st = _state(idempotency_key=key, posting_ledger=ledger, deposit_graph=Boom())
+    out = post_deposit(st)
+    assert out.get("error") and "threw" in out["error"] and not out.get("posted_ref")
+    e = ledger.find_by_key(key)
+    assert e is not None and e.status == STATUS_PENDING       # money may have moved -> stay pending
+
+
+def test_ref_with_needs_review_holds_and_keeps_pending():
+    # money moved (ref) but an over-credit was flagged: HOLD, don't flip the email,
+    # and keep the claim PENDING so a retry can't treat it as clean.
+    key = "WININ-20260726-m1"
+    ledger = InMemoryPostingLedger()
+    dg = FakeDepositGraph({"ledger_ref": "JO-7", "submitted": True,
+                           "needs_review": True, "error": "over-credited"})
+    st = _state(idempotency_key=key, posting_ledger=ledger, deposit_graph=dg)
+    out = post_deposit(st)
+    assert out.get("outcome") == "needs_review" and not out.get("posted_ref")
+    e = ledger.find_by_key(key)
+    assert e is not None and e.status == STATUS_PENDING

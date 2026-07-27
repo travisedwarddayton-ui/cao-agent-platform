@@ -52,9 +52,11 @@ class SportsbookEmailStore:
     def list_outstanding(self, limit: Optional[int] = None,
                          since_iso: Optional[str] = None,
                          until_iso: Optional[str] = None) -> list[dict]:
-        """Outstanding queue rows (parse_ok, reconciled == false), newest-first.
-        DEFAULT SCOPE = the current PR (sysdate) date — the SAME scope the Finance
-        ledger shows. Pass since_iso/until_iso only to override (e.g. a backfill)."""
+        """Outstanding queue rows (parse_ok, reconciled == false), OLDEST-first (FIFO).
+        A deposit queue must serve the longest-waiting request first, so the drain
+        processes in arrival order (the customer who requested at 14:27 goes before
+        one at 20:36). DEFAULT SCOPE = the current PR (sysdate) date. Pass
+        since_iso/until_iso only to override (e.g. a backfill)."""
         if since_iso is None and until_iso is None:
             since_iso, until_iso = _pr_today_utc_window()
         where = "parse_ok = true AND reconciled = false"
@@ -63,12 +65,25 @@ class SportsbookEmailStore:
         if until_iso:
             where += f" AND received_at < '{_san(until_iso)}'"
         rows = self._tbl().search().where(where).limit(100000).to_list()
-        rows.sort(key=lambda r: str(r.get("received_at") or ""), reverse=True)
+        rows.sort(key=lambda r: str(r.get("received_at") or ""))   # FIFO: oldest first
         if limit:
             rows = rows[:limit]
         return [{"message_id": r.get("message_id"), "phone": r.get("phone"),
                  "amount_usd": r.get("amount_usd"), "received_at": r.get("received_at"),
                  "customer_name": r.get("customer_name")} for r in rows]
+
+    def claimed_refs(self, since_iso: Optional[str] = None,
+                     until_iso: Optional[str] = None) -> set:
+        """The set of iwcs_ledger credit references already LINKED by a reconciled
+        email (reconciled == true, reconciled_ref set) — the 1:1 CLAIM ledger. A
+        credit whose reference is in this set has been consumed by one request and
+        must not be matched to another (else two requests both mark 'done' off one
+        credit). This is the durable side of single-link 'done'."""
+        rows = (self._tbl().search()
+                .where("reconciled = true")
+                .limit(100000).to_list())
+        return {str(r.get("reconciled_ref")) for r in rows
+                if r.get("reconciled_ref") not in (None, "")}
 
     def is_reconciled(self, message_id: Optional[str]) -> bool:
         if not message_id:

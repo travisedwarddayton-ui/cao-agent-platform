@@ -59,6 +59,50 @@ def _should_write(state: Optional[dict] = None) -> bool:
     return _armed(state) and _in_write_window()
 
 
+def _pr_date(received_at):
+    """The Puerto-Rico calendar date of a UTC-ISO timestamp, or None if unparseable.
+    A STABLE property of the email (its own received_at) — never the wall clock."""
+    if not received_at:
+        return None
+    from zoneinfo import ZoneInfo
+    try:
+        return datetime.fromisoformat(str(received_at).replace("Z", "+00:00")).astimezone(
+            ZoneInfo("America/Puerto_Rico")).date()
+    except Exception:
+        return None
+
+
+def _stale_deposit(received_at, now_pr=None) -> bool:
+    """True if this deposit email predates TODAY's PR date — an AGED deposit.
+
+    Aged deposits are NEVER auto-posted (no-stale-recovery): when the drain horizon
+    is widened past today, the runner forces write_mode=False for a stale item so it
+    SYNCS / reconciles (safe, no money) and an aged 'not-there' HOLDS for human
+    review instead of posting. Unknown / unparseable timestamp -> not stale (the
+    default today-scoped queue only ever holds current items)."""
+    d = _pr_date(received_at)
+    if d is None:
+        return False
+    from zoneinfo import ZoneInfo
+    today = (now_pr or datetime.now(ZoneInfo("America/Puerto_Rico"))).date()
+    return d < today
+
+
+def _deposit_key(state) -> str:
+    """Deterministic, STABLE idempotency key for one deposit email — identical across
+    retries (message_id + the email's own PR date). claim/settle and the IWCS ext-ref
+    dedup all key on this one token. NEVER wall-clock-derived: a retry that crosses
+    midnight must not mint a new key (that would defeat idempotency and permit a
+    double-post). The YYYYMMDD stays parseable for the _duplicate_hit / confirm_net
+    date windows and now reflects the deposit's TRUE PR date, not the server's."""
+    mid = str(state.get("message_id") or "").strip()
+    day = _pr_date(state.get("received_at"))
+    if day is None:
+        from zoneinfo import ZoneInfo
+        day = datetime.now(ZoneInfo("America/Puerto_Rico")).date()
+    return f"WININ-{day.strftime('%Y%m%d')}-{mid or 'dep'}"
+
+
 class PipelineState(TypedDict, total=False):
     _run_id: Optional[str]
     message_id:    str
@@ -75,13 +119,16 @@ class PipelineState(TypedDict, total=False):
     store:         Any
     email_store:   Any
     deposit_graph: Any
+    posting_ledger: Any               # durable executor idempotency store (claim/settle)
     page:          Any
+    received_at:   Optional[str]      # email timestamp — dates the stable idempotency key
     # derived
     candidates:    list
     customer_found: Optional[bool]
     matched:       bool
     picked_row_key: Optional[str]
     posted_ref:    Optional[str]
+    deduped:       Optional[bool]     # True when a committed key drained the email w/o re-posting
     outcome:       Optional[str]
     error:         Optional[str]
 
@@ -123,19 +170,60 @@ def route_after_select(state: PipelineState) -> str:
 
 def post_deposit(state: PipelineState) -> PipelineState:
     """Invoke the deposit_subgraph (its own pre_post_sync + check_no_duplicate +
-    single click + OCR journal verify + persist run inside). Interpret the result;
-    NEVER claim posted without a journal ref."""
+    single click + OCR journal verify inside), BRACKETED by durable executor
+    idempotency (posting_ledger claim/settle).
+
+    A stable per-email key is CLAIMED before the one irreversible drive and SETTLED
+    after: a verified success PROMOTES to committed; a clean no-op RELEASES the key;
+    a crash / submitted-but-unverified KEEPS it pending (money may have moved — never
+    auto-retry). A key already committed -> DUPLICATE -> drain the email with the prior
+    ref WITHOUT re-driving IWCS (the crash-retry double-post this closes). Any other
+    non-PROCEED claim -> HOLD, never post. NEVER claim posted without a journal ref."""
     if state.get("error") or state.get("outcome"):
         return state
     dg = state.get("deposit_graph")
     if dg is None:
         state["error"] = "pipeline: no deposit_graph injected"
         return state
+
     mid = str(state.get("message_id") or "")
-    idem = state.get("idempotency_key") or f"WININ-{datetime.now().strftime('%Y%m%d')}-{mid[:8] or 'dep'}"
+    idem = (state.get("idempotency_key") or "").strip() or _deposit_key(state)
+    state["idempotency_key"] = idem          # stabilize for the subgraph's date windows
+    amount = (state.get("amount_cents") or 0) / 100.0
+
+    # ── durable CLAIM before the one irreversible drive (executor idempotency) ──
+    try:
+        ledger = state.get("posting_ledger")
+        if ledger is None:
+            from .posting_ledger import get_ledger
+            ledger = get_ledger()
+    except Exception as err:                 # can't even open the store -> fail closed
+        state["outcome"] = "needs_review"
+        state["error"] = (f"pipeline.post: durable idempotency ledger unavailable "
+                          f"({err}) — refusing to post (fail closed)")
+        return state
+
+    from .deposit_idempotency import (
+        claim as _idem_claim, settle as _idem_settle, DUPLICATE as _DUP,
+    )
+    c = _idem_claim(ledger, idem, state["phone"], amount)
+    if c.outcome == _DUP:
+        # Already committed under this exact key — drain the email with the prior
+        # ref; NO money moves. This is the crash-retry double-post being prevented.
+        state["posted_ref"] = c.ledger_ref
+        state["deduped"] = True
+        log.warning("post_deposit: key %s already committed as %s — draining email, "
+                    "NOT re-posting (double-post prevented)", idem, c.ledger_ref)
+        return state
+    if not c.may_execute:
+        # IN_FLIGHT / COLLISION / CONCURRENT / STORE_ERROR -> hold, never post.
+        state["outcome"] = "needs_review"
+        state["error"] = f"pipeline.post: idempotency {c.outcome}: {c.message}"
+        return state
+
     dep_state = {
         "phone": state["phone"],
-        "amount": (state.get("amount_cents") or 0) / 100.0,
+        "amount": amount,
         "note": state.get("note") or "",
         "idempotency_key": idem,
         "external_ref": mid or idem,
@@ -145,17 +233,33 @@ def post_deposit(state: PipelineState) -> PipelineState:
     try:
         r = dg.invoke(dep_state) or {}
     except Exception as err:
+        # Unknown outcome — money MAY have moved. Keep the claim PENDING (never
+        # auto-retry) and surface for reconcile.
+        _idem_settle(ledger, idem, submitted=True, error=str(err),
+                     ledger_ref=None, crashed=True)
         state["error"] = f"pipeline.post: deposit graph threw ({err})"
         return state
+
     ref = r.get("ledger_ref")
-    if ref:
-        state["posted_ref"] = str(ref)
+    err = r.get("error")
+    needs_review = bool(r.get("needs_review"))
+    # A ledger_ref means money moved regardless of whether the graph set 'submitted';
+    # that drives promote (clean) vs keep-pending (submitted+error) vs release (no-op).
+    _idem_settle(ledger, idem, submitted=bool(r.get("submitted") or ref),
+                 error=err, ledger_ref=(str(ref) if ref else None))
+
+    if ref and not err and not needs_review:
+        state["posted_ref"] = str(ref)       # clean, verified post -> drain the email
         return state
-    # No journal ref -> nothing moved (or a safety hold). Distinguish review from error.
-    if r.get("needs_review"):
+    if needs_review or ref or r.get("submitted"):
+        # Money may have moved but something needs review (e.g. over-credit), OR a
+        # hold: do NOT flip the email clean — the claim stays PENDING for a human.
         state["outcome"] = "needs_review"
-    else:
-        state["error"] = f"pipeline.post: no journal ref — refusing to claim posted ({r.get('error') or 'unknown'})"
+        if err:
+            state["error"] = err
+        return state
+    state["error"] = (f"pipeline.post: no journal ref — refusing to claim posted "
+                      f"({err or 'unknown'})")
     return state
 
 
