@@ -176,3 +176,61 @@ class TestDiscoveredShapes:
         h = "Customer detai Transactions search Quick find"
         toks = [Tok(w, 60 + i * 40, 144) for i, w in enumerate(h.split())]
         assert observe_page(None, tokens_fn=lambda _p: toks).screen == "transactions_search"
+
+
+class TestMoneyFormIdentity:
+    """The pre-commit gate must refuse to click money coords on the wrong page.
+
+    verify_form_visible runs many nodes before the click and is a schema-driven
+    OCR read of specific FIELDS. This is an independent assertion from the page's
+    own heading anchor, taken at the last possible moment — and `adjust_balance`
+    was not even a recognised shape until 2026-07-27, so the money form itself
+    read as `unknown` and nothing noticed.
+    """
+
+    def _gate(self, screen, monkeypatch):
+        from winin_worker import deposit_subgraph as ds
+
+        class Obs:
+            def __init__(self, s): self.screen = s
+        monkeypatch.setattr("winin_worker.page_state.observe_page",
+                            lambda _p, **kw: Obs(screen))
+        state = {
+            "page": object(), "amount": 25.0, "idempotency_key": "WININ-X",
+            "coords": {"amount_input": (600, 440), "adjust_account_button": (700, 620)},
+            "_tx_class_verified": ds.TRANSACTION_CLASS,
+            "_tx_type_verified": ds.TRANSACTION_TYPE,
+            "balance_before": 10.0, "_live_grounded": True,
+        }
+        return ds.assert_ready_to_post(state)
+
+    def test_refuses_on_the_wrong_page(self, monkeypatch) -> None:
+        out = self._gate("balance_history", monkeypatch)
+        assert out.get("error"), "must refuse when the page is not the money form"
+        assert "page identity" in out["error"]
+
+    def test_refuses_on_customer_search(self, monkeypatch) -> None:
+        out = self._gate("search", monkeypatch)
+        assert out.get("error") and "adjust_balance" in out["error"]
+
+    def test_allows_the_money_form(self, monkeypatch) -> None:
+        """On the right page the gate must not block on identity grounds."""
+        out = self._gate("adjust_balance", monkeypatch)
+        assert "page identity" not in (out.get("error") or "")
+
+    def test_unreadable_identity_does_not_block(self, monkeypatch) -> None:
+        """Best-effort: this is an ADDITIONAL check, not a replacement for
+        verify_form_visible. An unreadable page must not veto a post whose other
+        gates all pass — only a confident WRONG page does."""
+        from winin_worker import deposit_subgraph as ds
+        monkeypatch.setattr("winin_worker.page_state.observe_page",
+                            lambda _p, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+        state = {
+            "page": object(), "amount": 25.0, "idempotency_key": "WININ-X",
+            "coords": {"amount_input": (600, 440), "adjust_account_button": (700, 620)},
+            "_tx_class_verified": ds.TRANSACTION_CLASS,
+            "_tx_type_verified": ds.TRANSACTION_TYPE,
+            "balance_before": 10.0, "_live_grounded": True,
+        }
+        out = ds.assert_ready_to_post(state)
+        assert "page identity" not in (out.get("error") or "")

@@ -870,7 +870,29 @@ def assert_ready_to_post(state: DepositState) -> DepositState:
     amt = state.get("amount")
     fail: Optional[str] = None
 
-    if coords.get("amount_input") in (None, (0, 0)) or \
+    # PAGE IDENTITY, co-located with the click. verify_form_visible ran many
+    # nodes ago and is a schema-driven OCR read of specific FIELDS; this is an
+    # independent, cheap assertion from the page's own heading anchor, taken at
+    # the last possible moment. If anything navigated between the form fill and
+    # here, the coordinates below point at whatever is on screen now -- and
+    # `adjust_balance` was not even a recognised page shape until 2026-07-27, so
+    # the money form could read as `unknown` and nothing would notice.
+    #
+    # Best-effort by design: a page_state failure must not block a post whose
+    # other gates all pass, because this is an ADDITIONAL check, not a
+    # replacement for verify_form_visible. A confident WRONG page does block.
+    page_now = None
+    if not state.get("observe_only") and state.get("page") is not None:
+        try:
+            from .page_state import observe_page
+            page_now = observe_page(state["page"]).screen
+        except Exception as err:
+            log.warning("assert_ready_to_post: page identity unreadable (%s)", err)
+
+    if page_now is not None and page_now != "adjust_balance":
+        fail = (f"page identity is {page_now!r}, expected 'adjust_balance' — "
+                f"refusing to click money coords on the wrong page")
+    elif coords.get("amount_input") in (None, (0, 0)) or \
        coords.get("adjust_account_button") in (None, (0, 0)):
         fail = "amount_input / adjust_account_button coord not calibrated (would click 0,0)"
     elif isinstance(amt, bool) or not isinstance(amt, (int, float)) or amt <= 0:
