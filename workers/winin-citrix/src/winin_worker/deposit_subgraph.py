@@ -1462,19 +1462,58 @@ def type_amount(state: DepositState) -> DepositState:
         _xdotool("key", "ctrl+a", sleep_after=0.1)   # clear (default OR a bad prior try)
         _type(f"{float(intended):.2f}")
         time.sleep(_AJAX_SETTLE)             # let the input settle / reformat
+        # REGION FIRST. The amount lives as small text INSIDE the input box, and
+        # full-page OCR drops exactly that (the same reason the compliance banner
+        # and the dropdowns needed crop+upscale). read_form_state_from_tokens
+        # therefore returned amount_value=None on a form that was correctly
+        # filled, and this gate refused a live armed post three times over on
+        # 2026-07-28 03:54 PR:
+        #
+        #   pre-click amount check: amount reads None, expected 5.00 after 3
+        #   attempts — refusing to post
+        #
+        # Right refusal on a wrong reading: the form DID say 5.00. Measured on the
+        # real 1920x1080 frame (amount 0.37), the calibrated rect reads it at 0.95
+        # while the page scan sees nothing. Note the rect is deliberately tight —
+        # padding it out to the box border makes read_region_cropped's ink
+        # threshold call the crop blank, which is how "wide" and "padded"
+        # candidates both returned ''.
+        got = None
         try:
-            out = _read(
-                state["page"], "form",
-                goal=(f"Read the numeric value currently shown in the 'Amount to be "
-                      f"credited' input on the IWCS Adjust Balance form. Expected "
-                      f"exactly {float(intended):.2f}."),
-                schema=_FORM_VISIBLE_SCHEMA, max_steps=10,
-            )
-        except DepositReadError as err:
-            last = f"amount: could not re-read the input ({err})"
-            time.sleep(0.5)
-            continue
-        got = out.get("amount_value")
+            from .field_locator import read_region_cropped
+            from .ocr_read import parse_money
+            from .rpa_read import load_regions
+            rect = (load_regions() or {}).get("amount_input_region")
+            if rect and len(rect) == 4:
+                shot = state["page"].screenshot()
+                import tempfile as _tf
+                with _tf.NamedTemporaryFile(suffix=".png", delete=False) as _fh:
+                    _fh.write(shot); _rp = _fh.name
+                try:
+                    _txt, _c, _w = read_region_cropped(tuple(rect), _rp, min_conf=0.0)
+                    got = parse_money(_txt) if _txt else None
+                finally:
+                    try:
+                        _os.unlink(_rp)
+                    except OSError:
+                        pass
+        except Exception as err:                     # region unusable → page scan
+            log.warning("amount: region read unavailable (%s) — falling back", err)
+
+        if got is None:
+            try:
+                out = _read(
+                    state["page"], "form",
+                    goal=(f"Read the numeric value currently shown in the 'Amount to be "
+                          f"credited' input on the IWCS Adjust Balance form. Expected "
+                          f"exactly {float(intended):.2f}."),
+                    schema=_FORM_VISIBLE_SCHEMA, max_steps=10,
+                )
+            except DepositReadError as err:
+                last = f"amount: could not re-read the input ({err})"
+                time.sleep(0.5)
+                continue
+            got = out.get("amount_value")
         if got is not None and abs(float(got) - float(intended)) < 0.005:
             if i:
                 log.info("amount: confirmed %.2f on attempt %d/%d", float(intended), i + 1, attempts)
