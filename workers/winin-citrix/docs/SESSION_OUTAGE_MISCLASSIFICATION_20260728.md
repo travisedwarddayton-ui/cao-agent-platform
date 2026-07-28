@@ -283,6 +283,59 @@ unreadable, anything we could not actually ask — falls through to the existing
 mis-sized-window refusal. A mis-sized window is still a real layout refusal and
 is never reclassified.
 
+## The fifth defect: a call site that never declared which leg it was
+
+With the outage families accounted for, the largest remaining group was 136 runs
+refusing at `verify_match`:
+
+```
+search: customer on screen is 'Johnny Alexz' but the email expected None
+        — refusing to operate on a mismatched customer.
+```
+
+Split by shape: **78 runs where the expected name was `None`**, and 58 real
+name-vs-name mismatches (`'Reinaldo Mar'` vs `'marcis flores rivera'` — correct
+refusals, money safety working).
+
+The 78 are the defect. `verify_match` decides with:
+
+```python
+require_expectation = bool(state.get("require_expectation", True))
+```
+
+so a caller that omits the key silently gets the **strict money-path rule**: no
+expected name → refuse. The ledger settles which caller, without guessing —
+across every `verify_match` row since 12:00 UTC:
+
+| | rows |
+|---|---|
+| `require_expectation=False` present | 234 error + **113 ok** |
+| `require_expectation` **absent** | 82 error + **0 ok** |
+
+Zero successes, ever. That is the signature of a caller that *cannot* pass the
+gate, not one that sometimes fails it. Those 82 runs contain only
+`search_subgraph` nodes — no scrape, no deposit — so they are standalone lookups.
+
+Three call sites invoke the search graph:
+
+| caller | passes `require_expectation` |
+|---|---|
+| `reconcile_reader.read_customer` | `False`, with a comment explaining why |
+| `deposit_subgraph` pre-post sync | `False`, with a comment explaining why |
+| `http_server` `/verify` | **omitted** |
+
+`/verify` is a read-only phone lookup that posts nothing, and it explicitly
+allows `expected_name` to be absent. It was simply missed when the other two
+were relaxed. Fixed by declaring the leg.
+
+**The regression test is source-level on purpose.** Nothing here is behaviourally
+wrong: `verify_match` is right, and so is its strict default. The defect is a call
+site failing to declare itself, which no test of the graph's behaviour can catch
+and which will recur the next time someone adds a caller. So the test asserts
+that every `.invoke({...})` naming `expected_name` also names
+`require_expectation`, plus a second test that fails if the set of callers
+changes at all.
+
 ## What is NOT fixed
 
 **Why the ICA session drops.** Ruled out on this box: no earlyoom or kernel OOM

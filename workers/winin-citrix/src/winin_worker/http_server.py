@@ -648,6 +648,24 @@ def verify(
             final = dict(_get_search_graph().invoke({
                 "phone":         phone,
                 "expected_name": req.expected_name,
+                # DECLARE THE LEG. Omitting this selects the STRICT money-path
+                # rule (verify_match defaults it to True), so a /verify call
+                # with no expected_name — which this endpoint explicitly allows,
+                # and which is the common case for an ATH email carrying
+                # "null null" — could only ever refuse. Measured 2026-07-28:
+                # every verify_match row that reached the gate without this key
+                # was an error, 82 of them, zero successes, while the two call
+                # sites that pass False had 113 successes over the same hours.
+                #
+                # /verify POSTS NOTHING. Refusing to READ buys no safety and
+                # starves the caller that needs the lookup. The other two read
+                # legs (reconcile_reader, deposit_subgraph's pre-post sync) were
+                # relaxed for exactly this reason; this one was missed.
+                #
+                # A name that IS present and DIFFERENT still refuses, in BOTH
+                # modes — that is the check that caught another driver's screen
+                # bleeding into a scrape on 2026-07-27, and it is untouched.
+                "require_expectation": False,
                 "page":          page,
             }))
         except Exception as err:
