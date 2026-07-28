@@ -567,6 +567,30 @@ def assert_on_search_page(state: SearchState) -> SearchState:
         # customer context and guarantees the unshifted form), then the top-nav.
         page = state.get("page")
         if page is not None and not (state.get("reader") or state.get("locate_form_fn")):
+            # THE LABELLED ROUTE FIRST. page_state.ensure_page navigates by an
+            # OCR'd affordance ("Back to search page", atlas (272,269)) and then
+            # VERIFIES it landed — the one thing the blind coordinate clicks
+            # below cannot do.
+            #
+            # They do not merely fail to verify, they navigate nothing: the
+            # capture from run-beb85c9626b6 (2026-07-28 23:06) shows _SEARCH_NAV
+            # landing on the 'Search' menu and OPENING ITS DROPDOWN — 'Customer
+            # search' and 'New customer' rendered and untouched, because a menu
+            # is two clicks and this is one. The page therefore never moves, the
+            # gate refuses, and the deposit is held for a reason that is about
+            # the console rather than the money. 144 of those in the four hours
+            # to 23:00, twice as many as the session outage they were mixed in
+            # with.
+            try:
+                from .page_state import ensure_page
+                ensure_page(page, "search")
+                screen = classify_screen(_windows(state))
+                log.info("search.assert_on_search_page: after ensure_page, screen=%r", screen)
+            except Exception as err:
+                log.warning("search.assert_on_search_page: ensure_page(search) could not "
+                            "land it (%s) — falling back to the click route", err)
+        if screen != "search" and page is not None and not (
+                state.get("reader") or state.get("locate_form_fn")):
             for label, (cx, cy) in (("close-customer", _CLOSE_CUSTOMER),
                                     ("Search-nav", _SEARCH_NAV)):
                 try:

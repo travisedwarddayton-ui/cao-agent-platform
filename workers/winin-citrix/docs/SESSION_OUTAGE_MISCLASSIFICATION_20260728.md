@@ -165,6 +165,44 @@ session_present: True
 classify_screen: details
 ```
 
+## The second defect, found by watching the fix work
+
+Within four minutes of the fix landing, a tick came back `needs_review: 1` with a
+**live** session. The new code was right to leave it a verdict — `session_present`
+was true — but the error was the other variant:
+
+```
+search: could not reach the Customer search page (visible screen is 'details')
+```
+
+Not `None`. `'details'`. The session was up, on a customer's details page, and the
+✕-then-Search-nav recovery could not get back to search.
+
+`winin_process_ledger` stores a screenshot per node, so this one did not need a
+hypothesis. The capture from `run-beb85c9626b6` at 23:06 shows the answer:
+**`_SEARCH_NAV = (50, 128)` lands on the 'Search' menu and opens its DROPDOWN** —
+"Customer search" and "New customer" rendered, and nothing ever clicks the item.
+A menu is two clicks; this is one. The page therefore never moves.
+
+Frequency, from the ledger for the four hours to 23:00:
+
+| error | count |
+|---|---|
+| `assert_on_search_page: screen='details'` | **144** |
+| `assert_on_search_page: screen=None` (the outage above) | 72 |
+| `assert_on_search_page: screen='results'` | 8 |
+| `ledger: WRONG CUSTOMER on details` | 12 |
+
+Twice as many as the outage, mixed into the same undifferentiated `needs_review`
+pile — which is exactly why neither was visible until the two were told apart.
+
+The repo already had the right answer and the search graph was not using it.
+`page_state.ensure_page(page, "search")` navigates by an **OCR-located, labelled**
+affordance — "Back to search page", atlas `(272, 269)`, visible in the capture —
+and then *verifies* it landed. `assert_on_search_page` now tries that first and
+keeps the blind clicks only as a fallback, so a route that cannot land is a
+fallback rather than the primary.
+
 ## What is NOT fixed
 
 **Why the ICA session drops.** Ruled out on this box: no earlyoom or kernel OOM

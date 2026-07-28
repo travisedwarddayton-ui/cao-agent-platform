@@ -145,6 +145,46 @@ def test_preflight_survives_a_display_that_cannot_be_constructed_or_read():
     assert live_session_ready(ExplodingPage()) == (False, [])
 
 
+# ─── 1c. a live session on the wrong screen takes the LABELLED route ─────────
+
+
+def test_details_page_prefers_the_labelled_route_over_blind_clicks(monkeypatch):
+    """run-beb85c9626b6, 2026-07-28 23:06. Session up, screen 'details', and the
+    capture shows _SEARCH_NAV opening the 'Search' DROPDOWN — 'Customer search'
+    rendered and never clicked, so the page never moved and the deposit was held.
+    The atlas-anchored "Back to search page" button is the route that works."""
+    page = FakePage(IWCS_DETAILS)
+
+    def fake_ensure_page(p, want, **kw):
+        assert want == "search"
+        p.titles = ["Integrated Wallet :: Customer search - Google Chrome"]
+        return object()
+
+    import winin_worker.page_state as ps
+    monkeypatch.setattr(ps, "ensure_page", fake_ensure_page)
+
+    out = assert_on_search_page({"page": page, "coords": {}})
+    assert out.get("error") is None                 # landed on search
+    assert page.clicks == 0                         # the blind route never ran
+
+
+def test_blind_click_route_survives_as_the_fallback(monkeypatch):
+    # If the labelled route cannot land it, today's behaviour is unchanged —
+    # a fix that removed the fallback would be a regression, not an improvement.
+    page = FakePage(IWCS_DETAILS)
+
+    def boom(p, want, **kw):
+        raise RuntimeError("no action row found")
+
+    import winin_worker.page_state as ps
+    monkeypatch.setattr(ps, "ensure_page", boom)
+
+    out = assert_on_search_page({"page": page, "coords": {}})
+    assert page.clicks == 2                          # ✕ then Search-nav, as before
+    assert "could not reach the Customer search page" in (out.get("error") or "")
+    assert not out.get("session_unavailable")        # a live session is NOT an outage
+
+
 # ─── 2. the reader carries the fact ──────────────────────────────────────────
 
 
