@@ -145,6 +145,7 @@ class AccessState(TypedDict, total=False):
 
     # ── Terminal markers ──
     session_ready:    bool             # True == authenticated IWCS console is up
+    already_authenticated: bool        # console was warm on arrival; no login submitted
     error:            Optional[str]
 
     # ── Housekeeping ──
@@ -301,6 +302,31 @@ def locate_fields(state: AccessState) -> AccessState:
     # connect and the run was thrown away with the tunnel healthy. So wait for the
     # login window itself, bounded. This only ever WAITS: it types nothing and
     # consumes no login attempt, so the single-submission rule is untouched.
+    # ALREADY AUTHENTICATED is success, not failure. This node waits for the LOGIN
+    # page; when the console is already logged in that page never appears, so the
+    # run died after 90s with "login window absent" on a perfectly good session.
+    #
+    # That cost a real outage on 2026-07-28. ops/warm_session.py only writes
+    # /var/lib/winin-worker/monitor/session_warm.json when session_ready is true,
+    # and the app computes "Connected to IWCS" as tunnel_up AND marker age < 8h.
+    # The session stayed warm all day and therefore never needed a re-login, so
+    # nothing refreshed the marker; the warmkeeper's re-warm at 17:31 hit this very
+    # branch and failed. At 8h the marker went stale and the dashboard reported
+    # "VPN tunnel is up, but there is no logged-in IWCS session" while the console
+    # was sitting on Customer search. The marker was a LOGIN-EVENT timestamp being
+    # read as a liveness signal.
+    #
+    # Same test verify_logged_in uses, so there is one definition of "authenticated".
+    # Types NOTHING and consumes no login attempt, so the single-submission rule and
+    # the 2-strike lockout guard are untouched.
+    titles = [t.strip() for t in (ops.window_titles() or []) if t and t.strip()]
+    if any(WALLET_TITLE_SUBSTR in t.lower() and _LOGIN_WORD not in t.lower()
+           for t in titles):
+        state["already_authenticated"] = True
+        log.info("access: console ALREADY authenticated (titles=%r) — skipping login",
+                 titles)
+        return state
+
     timeout = float(state.get("login_page_timeout", LOGIN_PAGE_TIMEOUT))
     if not _wait_for(ops.on_login_page, timeout, 2.0, _sleep_of(state)):
         state["error"] = (
@@ -330,6 +356,10 @@ def locate_fields(state: AccessState) -> AccessState:
 def iwcs_login(state: AccessState) -> AccessState:
     """SINGLE credentialed submission — no retry regardless of outcome."""
     if state.get("error"):
+        return state
+    if state.get("already_authenticated"):
+        # locate_fields found an authenticated console. Submitting here would spend
+        # a login attempt against a 2-strike account for no reason.
         return state
     user = (state.get("iwcs_username") or "").strip()
     pw = state.get("iwcs_password") or ""

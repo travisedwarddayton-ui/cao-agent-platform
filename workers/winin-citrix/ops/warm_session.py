@@ -67,6 +67,21 @@ def build_warm_graph(start: str):
     return b.compile()
 
 
+def _write_marker() -> None:
+    """Publish the warm-session marker the dashboard reads for "Connected to IWCS".
+    Shared by the already-warm short-circuit and the post-login path so the two
+    cannot drift."""
+    try:
+        import time as _t
+        marker_dir = "/var/lib/winin-worker/monitor"
+        os.makedirs(marker_dir, exist_ok=True)
+        with open(os.path.join(marker_dir, "session_warm.json"), "w") as f:
+            json.dump({"session_ready": True, "ts": int(_t.time()),
+                       "source": "warm_session"}, f)
+    except Exception as err:  # pragma: no cover
+        print(f"WARM_SESSION_MARKER_ERROR {err}", file=sys.stderr)
+
+
 def main() -> int:
     from winin_worker.access_subgraph import build_subprocess_ops
 
@@ -101,6 +116,36 @@ def main() -> int:
         "tunnel_up": True,
         "preflight_ok": True,
     }
+
+    # ── ALREADY WARM? THEN DO NOTHING. ──────────────────────────────────────
+    # This guard must sit BEFORE the graph, not inside a node. ACCESS_ORDER runs
+    # storefront_login -> launch_wfica, and launch_wfica opens with an
+    # UNCONDITIONAL `sudo pkill -f "Xvfb :99"` before starting a fresh display.
+    # The IWCS session lives ON that display, so entering the graph at all
+    # DESTROYS a healthy session before anything checks whether one exists.
+    #
+    # Cost, 2026-07-28: a warm console at 16:37 was killed by a routine re-warm --
+    #     18:58:14 sudo pkill -f 'Xvfb :99'
+    #     18:58:15 sudo Xvfb :99 (restart)
+    #     18:58:18 wfica winin_launch.ica
+    # and the rebuild then failed on the flaky step, "published tile 'PR-ST-IWCS'
+    # did not appear after login". A working session became a hard outage, and the
+    # dashboard correctly reported "no logged-in IWCS session" for the first time
+    # all day. The destructive recovery was more dangerous than the condition.
+    #
+    # Same test verify_logged_in uses, so there is one definition of authenticated.
+    # Touches nothing: no display, no wfica, no StoreFront, no login attempt.
+    try:
+        _titles = [t.strip() for t in (ops.window_titles() or []) if t and t.strip()]
+    except Exception:                                    # probe failed -> fall through
+        _titles = []
+    if any("wallet" in t.lower() and "login" not in t.lower() for t in _titles):
+        print(f"WARM_SESSION_ALREADY_WARM titles={_titles!r}")
+        _write_marker()
+        print(json.dumps({"session_ready": True, "ica_valid": True, "rendered": True,
+                          "eula_present": False, "login_submitted": False,
+                          "logged_in": True, "already_warm": True, "error": None}))
+        return 0
 
     # NO try/finally teardown on purpose -- see module docstring.
     result = dict(build_warm_graph(START_NODE).invoke(state))

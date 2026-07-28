@@ -72,6 +72,7 @@ class MonitorState(TypedDict, total=False):
     expiry_imminent: bool
     storefront_reachable: Optional[bool]
     iwcs_window_present: Optional[bool]   # None = not probed / probe broken
+    iwcs_logged_in: Optional[bool]        # window present AND not the login page
     overall: str
     action: str
     row: Dict[str, Any]
@@ -283,11 +284,55 @@ def probe_iwcs_window(state: Dict[str, Any]) -> Dict[str, Any]:
     if not state.get("tunnel_up"):
         return {"iwcs_window_present": None}
     try:
-        from winin_worker.normalize_window import _window_id
-        return {"iwcs_window_present": bool(_window_id(IWCS_DISPLAY))}
+        from winin_worker.normalize_window import _window_id, _xdo
+        wid = _window_id(IWCS_DISPLAY)
+        present = bool(wid)
+        # An IWCS window is not the same as a LOGGED-IN one: the window signatures
+        # match "Integrated Wallet :: Login" too. Distinguish, because the dashboard
+        # means "logged in" when it says connected.
+        logged_in = False
+        if present:
+            try:
+                title = _xdo(IWCS_DISPLAY, ["getwindowname", wid]) or ""
+            except Exception:
+                title = ""
+            t = title.strip().lower()
+            logged_in = bool(t) and ("wallet" in t or "iwcs" in t) and "login" not in t
+        if logged_in:
+            _refresh_session_warm_marker()
+        return {"iwcs_window_present": present, "iwcs_logged_in": logged_in}
     except Exception as err:                      # probe broken != session down
         log.warning("monitor: IWCS window probe failed (%s) — not degrading", err)
         return {"iwcs_window_present": None}
+
+
+def _refresh_session_warm_marker() -> None:
+    """Keep `session_warm.json` current while an authenticated console is up.
+
+    The dashboard computes "Connected to IWCS" as tunnel_up AND this marker being
+    younger than the ~8h FortiGate ceiling. But ops/warm_session.py only writes it
+    on a successful LOGIN, so the marker is a login-EVENT timestamp being read as a
+    LIVENESS signal. Those diverge exactly when things are going well: a session
+    that stays healthy never needs a re-login, so nothing refreshes the marker, and
+    at 8h the dashboard declares a perfectly good console "cold".
+
+    That happened on 2026-07-28 — marker written 09:42 on a real login, session
+    warm and working all day (two deposits reconciled through it), dashboard
+    reporting "VPN tunnel is up, but there is no logged-in IWCS session" from ~17:42
+    while the console sat on Customer search.
+
+    The monitor already looks at the screen every 5 minutes, so it is the right
+    place to keep the marker honest. Refreshed ONLY when a genuinely authenticated
+    console is observed — never on a login page, never on a bare window — so a dead
+    session still ages out and reads cold, which is the behaviour that matters.
+    """
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (STATE_DIR / "session_warm.json").write_text(
+            json.dumps({"session_ready": True, "ts": int(time.time()),
+                        "source": "monitor.probe_iwcs_window"}))
+    except OSError as err:
+        log.warning("monitor: could not refresh session_warm marker (%s)", err)
 
 
 def classify(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -350,6 +395,7 @@ def record(state: Dict[str, Any]) -> Dict[str, Any]:
         # folded into `overall`, so a later "why did the driver stop" question is
         # answerable from the ledger instead of from correlation guesswork.
         "iwcs_window_present": state.get("iwcs_window_present"),
+        "iwcs_logged_in": state.get("iwcs_logged_in"),
     }
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
