@@ -149,6 +149,19 @@ def drain_full_queue(
                     on_result(item, out)
                 except Exception:                   # a reporter must never break the drain
                     pass
+            # AN OUTAGE IS NOT A PER-ITEM OUTCOME. `stop_after_session_errors`
+            # needs FIVE in a row, and a chunk is often three: on 2026-07-28 the
+            # session died and every tick quietly consumed its whole chunk without
+            # the breaker ever reaching the threshold. There is nothing to learn
+            # from item two when item one could not see the application, so stop
+            # on the FIRST one and leave the queue untouched for the warmkeeper.
+            if out.get("session_unavailable"):
+                summary["stopped_early"] = True
+                summary["stop_reason"] = "session_unavailable"
+                log.warning("drain_full_queue: IWCS session unavailable — stopping, "
+                            "no further items attempted this run")
+                stop = True
+                break
             if oc == "error":
                 consec_err += 1
                 if stop_after_session_errors and consec_err >= stop_after_session_errors:
@@ -296,6 +309,11 @@ def reconcile_queue(
                 on_result(item, out)
             except Exception:  # a reporter must never break the drain
                 pass
+        if out.get("session_unavailable"):      # outage — see drain_full_queue
+            summary["stopped_early"] = True
+            summary["stop_reason"] = "session_unavailable"
+            log.warning("reconcile_queue: IWCS session unavailable — stopping")
+            break
         if oc == "error":
             consec_err += 1
             if stop_after_session_errors and consec_err >= stop_after_session_errors:

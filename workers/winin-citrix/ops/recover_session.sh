@@ -60,7 +60,14 @@ log "launching client"
 sudo -n setsid nsenter --net=/proc/"$VP"/ns/net -- \
   env HOME=/var/lib/winin-worker ICAROOT=/opt/Citrix/ICAClient DISPLAY="$DISP" \
   "/opt/Citrix/ICAClient/$CLIENT" /tmp/winin-ops/winin_launch.ica \
-  >>/tmp/winin-ops/client.log 2>&1 < /dev/null 9>&- &
+  >>/var/lib/winin-worker/ica/client.log 2>&1 < /dev/null 9>&- &
+# ^ NOT /tmp. systemd-tmpfiles can clear /tmp under a session that has been up for
+# hours, taking the only client-side record of that session with it — the same
+# reason the locks moved out of /tmp. The client log is the ONLY place a
+# transport-level disconnect could ever show up, so it has to outlive the session
+# it describes. (Verified 2026-07-28: the log ends at CreateSurface and the client
+# writes nothing on the way out, so a death currently leaves no reason anywhere —
+# see the COLD-detection record in winin_warmkeeper.sh for the other half.)
 
 for i in $(seq 1 24); do [ -n "$(warm_title)" ] && break; sleep 4; done
 [ -n "$(warm_title)" ] || { log "session did not render"; exit 1; }

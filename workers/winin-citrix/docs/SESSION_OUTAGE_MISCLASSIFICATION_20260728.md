@@ -1,0 +1,187 @@
+# A dead session was being recorded as a verdict about the money
+
+**2026-07-28, evening.** Asked whether the reconcile was running. It was — every three
+minutes, exactly as designed, and that was the problem.
+
+## What the surfaces said
+
+The heartbeat said `ran=true, rc=0`. The summary parsed. The monitor said GREEN.
+Every observability surface this system has reported a healthy run at 22:36.
+
+What actually happened at 22:36 is that four deposits were held against an empty
+X display by a process that could not see the application at all.
+
+## Decomposition
+
+### 1. The symptom, and what it is NOT
+
+```
+search: could not reach the Customer search page (visible screen is None)
+        even after clicking the Search nav.
+```
+
+This reads like an OCR failure or a navigation failure. It is neither.
+`classify_screen` (`search_subgraph.py:192-198`) is title-based:
+
+```python
+if "Integrated Wallet" not in joined:
+    return None
+```
+
+`screen is None` therefore means **the string "Integrated Wallet" appeared in no
+window title on :99** — the IWCS application was not on the display. Not
+mis-read. Not on the wrong page. Absent.
+
+### 2. The timeline (Citrix's own log, `citrix-ctxcwalogd`)
+
+| wfica pid | started | died | lifetime |
+|---|---|---|---|
+| 2571780 | 19:54:27 | 22:28:35 | 2h34m |
+| 3094474 | 22:30:16 | 22:45:30 | 15m |
+| 3143645 | 22:46:52 | — | current |
+
+- `22:30:16` recover launches a client. It renders (late — `recover_session.sh`
+  had already given up at its 90s timeout and logged "session did not render").
+- `22:35:08` monitor samples: GREEN, `iwcs_window_present=true`. **Correct at that
+  instant.**
+- Somewhere in the next 57 seconds the window goes.
+- `22:36:01` the reconcile cron fires, reads a 53-second-old GREEN, and proceeds.
+- `22:36:05 → 22:36:40` four deposits driven, four identical failures, 6s apart.
+- `22:36:53` ctxcwalogd shows pid 3094474 cycling sessions — it was coming apart
+  while the pipeline worked it.
+- `22:40:04` monitor finally flips DEGRADED.
+
+The same signature is in the log at 03:11-03:34 (4-5 per tick, DEGRADED at 03:35)
+and at 19:39 (10 items). **The needs_review burst is the leading indicator of a
+dead session; the monitor is the lagging one.**
+
+### 3. The defect chain
+
+```
+no window
+  → classify_screen()          -> None                      search_subgraph.py:192
+  → assert_on_search_page()    -> state["error"]            search_subgraph.py:529
+  → read_customer()            -> {found: False, reason}    reconcile_reader.py:118
+  → route_after_select()       -> "hold_for_review"         deposit_pipeline.py:212
+       because `not customer_found` is checked, and nothing else could be
+  → hold_for_review()          -> outcome "needs_review"    deposit_pipeline.py:437
+       + a DURABLE operator-facing "CUSTOMER NOT RESOLVED for 787…"
+  → drain_full_queue()         -> `else: consec_err = 0`    reconcile_run.py:165
+```
+
+That last line is the root cause. `stop_after_session_errors=5` — the breaker
+named for exactly this scenario, logging *"session likely dead"* — counts only
+`outcome == "error"`. A `needs_review` **resets** it. So the breaker could not
+fire for the most common session failure there is, and the run exited rc=0 with a
+clean summary, and three minutes later it did it again.
+
+The reader had already been taught to carry the reason (2026-07-27, the comment
+at `reconcile_reader.py:112` says it in as many words: *"identical whether the
+customer does not exist, the session died, or the page never rendered"*). The
+router was still throwing that distinction away.
+
+### 4. Why the gate let it through
+
+The cron gates on `monitor/latest.json`, sampled every 5 minutes, and never
+re-checks. Three components hold three different definitions of "warm":
+
+| component | test |
+|---|---|
+| `run_monitor.sh` | window present + logged in, sampled every 5 min |
+| `winin_warmkeeper.sh` | `xdotool search --name 'Integrated Wallet'`, not a login page |
+| the pipeline | `"Integrated Wallet" in <window titles>`, per item |
+
+None of them re-checks during a run, and the fastest of them samples 100x slower
+than a session can die.
+
+## The fix
+
+Five layers, each one testable on its own.
+
+1. **Name it.** `session_present(titles)` — the distinction `classify_screen`
+   could not make: app-on-a-strange-screen (navigable) vs no-app (outage).
+   `assert_on_search_page` sets `session_unavailable` and stops, rather than
+   clicking at fixed coordinates on an empty display.
+2. **Carry it.** `read_customer` returns `session_unavailable`, not just prose.
+3. **Route it as infrastructure.** `route_after_select` checks it *before*
+   `customer_found`, sets `error`, routes to `finalize` → outcome `"error"`.
+   **No hold is written**: an outage is not a finding about a deposit.
+4. **Break on the first one.** `drain_full_queue` stops immediately on
+   `session_unavailable` with `stop_reason="session_unavailable"`. Five-in-a-row
+   was never going to fire when a chunk is three items long.
+5. **Preflight.** `deposit_pipeline_run.py` calls `page.list_windows()` once
+   before the live drain. No session → skip the drain, **0 deposits touched**,
+   report the mirror phase (which needs no UI and is still real work).
+
+Plus two on the ops side:
+
+6. **An honest heartbeat.** `run_reconcile.sh` writes `ran=false` with
+   `session_unavailable` for these runs. A run that never saw the application is
+   not a run.
+7. **A death record.** `winin_warmkeeper.sh` logs, at the moment coldness is
+   first observed, whether the client process is still alive — the one bit that
+   separates "VDA dropped the session" from "the client died". The client log
+   moved out of `/tmp` (systemd-tmpfiles can clear it under a live session, the
+   same lesson the locks learned).
+
+## Verification
+
+Baseline before the change, full suite in a detached worktree at HEAD:
+
+```
+18 failed, 824 passed, 1 skipped
+```
+
+After, same command, same excluded display:
+
+```
+18 failed, 833 passed, 1 skipped
+```
+
+Identical 18 failures (all pre-existing: `test_access_subgraph`,
+`test_http_server`, `test_monitor_*`), +9 = the new tests in
+`tests/test_session_unavailable_classification.py`. No regression.
+
+The new tests pin the behaviour, not the implementation:
+
+- an outage is flagged and does **not** flail at the display
+- a live session on the wrong screen still self-navigates (the 07-23 ✕ recovery)
+- the reader carries the kind, not just the words
+- an outage routes to `error` and writes **no** hold
+- a genuine unresolvable customer **still** holds, with its reason (regression)
+- the drain stops after **one** probe, not four
+- ordinary holds still drain to completion (regression)
+
+Live, read-only, against the running session:
+
+```
+windows        : ['Integrated Wallet :: Customer details - Google Chrome',
+                  'Citrix Workspace', 'PR-ST-IWCS ', 'wfica']
+session_present: True
+classify_screen: details
+```
+
+## What is NOT fixed
+
+**Why the ICA session drops.** Ruled out on this box: no earlyoom or kernel OOM
+kill since 18:00, 41 GB available, no `pkill` in the journal at 22:27, tunnel up
+and StoreFront reachable throughout, and the destructive `pkill -f "Xvfb :99"`
+path (`access_subgraph.py:556,690`) is bypassed by `recover_session.sh`.
+
+Still open: VDA-side idle or disconnect policy, session steal on the shared
+`ATHMOVIL` account, or ICA/CGP drops through the FortiGate that a `ppp0`-route
+check cannot see. The client writes nothing on the way out — `client.log` ends at
+`CreateSurface` — so there is no recorded reason to work from. Fix 7 exists to
+produce that evidence at the next drop.
+
+Until then the money path is protected by classification, not by uptime: a
+session that dies now costs a skipped tick, not a queue of false refusals.
+
+## Blast radius
+
+No money moved and none could have: the cron leaves `WININ_EXECUTE_ENABLED`
+unset (sync-only), and the container executor is separately paused via
+`/monitor/executor.paused`. The damage was to the holds table — deposits carrying
+"CUSTOMER NOT RESOLVED" for customers nobody looked up, in the exact surface
+Carlos asked for on the 07-22 call ("These were just rejected. Why were they
+rejected?"). Those items were re-attempted on later ticks and are not lost.

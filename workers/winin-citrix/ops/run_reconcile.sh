@@ -69,6 +69,19 @@ if ! printf '%s' "$OUT" | grep -q 'SUMMARY'; then
     exit 0
 fi
 SUM="$(printf '%s' "$OUT" | grep -o 'SUMMARY .*' | tail -1)"; SUM="${SUM#SUMMARY }"
+
+# HONEST HEARTBEAT. A run that never saw the application is not a run.
+# Until 2026-07-28 this reported ran=true with rc=0 for exactly those runs, so the
+# 03:11-03:34, 19:39, 22:36 and 22:39 outages looked healthy on every surface we
+# have while each tick was quietly holding deposits it had not looked at. The
+# pipeline now names the condition; this is where it has to stop being invisible.
+case "$SUM" in
+  *'"stop_reason": "session_unavailable"'*|*'"stop_reason": "session_errors"'*)
+    echo "$(stamp) SESSION DOWN rc=$RC $SUM" >> "$LOG"
+    hb false '"session_unavailable"'
+    exit 0
+    ;;
+esac
 echo "$(stamp) ran rc=$RC $SUM" >> "$LOG"
 hb true "$SUM"
 exit 0

@@ -137,6 +137,9 @@ class PipelineState(TypedDict, total=False):
     # derived
     candidates:    list
     customer_found: Optional[bool]
+    session_unavailable: Optional[bool]  # the IWCS session is GONE. An outage, not a
+                                         # verdict: routes to 'error', writes no hold,
+                                         # and stops the drain on the first occurrence.
     matched:       bool
     picked_row_key: Optional[str]
     posted_ref:    Optional[str]
@@ -168,6 +171,8 @@ def pipeline_read(state: PipelineState) -> PipelineState:
         state["candidates"] = list(r.get("candidates") or [])
         if not state["customer_found"]:
             state["not_found_reason"] = str(r.get("reason") or "")[:400]
+            if r.get("session_unavailable"):
+                state["session_unavailable"] = True
     except Exception as err:
         state["error"] = f"pipeline.read: {err}"
     return state
@@ -200,6 +205,17 @@ def route_after_select(state: PipelineState) -> str:
     without moving money."""
     if state.get("error") or state.get("outcome"):
         return "finalize"                      # scrape error, or 'already' from guard
+    # OUTAGE BEFORE VERDICT. A missing IWCS session tells us nothing about this
+    # deposit, so it must not produce a finding about it. Before 2026-07-28 this
+    # fell through to `not customer_found` and wrote "CUSTOMER NOT RESOLVED"
+    # against deposits nobody had looked at — 4 at 22:36, 5 at 22:39, 10 at 19:39
+    # — while `needs_review` reset the very counter meant to stop a dead session.
+    # 'error' is the honest classification AND the one the drain's breaker counts.
+    if state.get("session_unavailable"):
+        state["error"] = (
+            "pipeline: IWCS session unavailable — "
+            f"{(state.get('not_found_reason') or 'no IWCS window on the display')}")
+        return "finalize"
     if state.get("matched"):
         return "mark_reconciled"               # already posted -> sync only
     # REFUNDED? Every other gate asks "has this been paid?"; this one asks

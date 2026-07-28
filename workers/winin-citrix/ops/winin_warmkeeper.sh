@@ -136,6 +136,24 @@ fi
 
 # 3) Tunnel up but session cold (window gone / on login page) → re-login on the live tunnel.
 if ! warm_ok; then
+  # RECORD THE DEATH, not just the recovery.
+  #
+  # A vanished session currently leaves no reason anywhere: the client writes
+  # nothing on the way out (2026-07-28, client.log ends at CreateSurface) and
+  # ctxcwalogd gives timing only. One bit splits the remaining hypotheses at the
+  # moment coldness is FIRST observed, which is the only moment it is cheap:
+  #
+  #   client alive, no window  -> rendering / VDA-side session loss
+  #   client gone,  no window  -> the ICA client itself died or was terminated
+  #
+  # Two deaths on 2026-07-28 (a 2h34m session and a 15m one) could not be told
+  # apart without it, and that is the layer still not isolated.
+  C=$(printf 'wf''ica')          # split so this script's own cmdline never matches
+  if pgrep -x "$C" >/dev/null 2>&1; then
+    log "session COLD, client STILL RUNNING (pid $(pgrep -x "$C" | tr '\n' ' ')) — window lost with a live client"
+  else
+    log "session COLD, client GONE — the ICA client exited"
+  fi
   log "session COLD (no warm Integrated Wallet window) → re-warm"
   rewarm; exit 0
 fi

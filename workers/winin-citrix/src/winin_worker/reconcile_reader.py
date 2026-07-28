@@ -121,6 +121,10 @@ class IwcsDepositReader:
             # operator, and the search graph already knows which one it was.
             return {"found": False, "candidates": [],
                     "reason": s.get("error") or "customer did not resolve in IWCS",
+                    # AND carry the KIND, not just the words. The caller routes on
+                    # this: an outage must never be recorded as a verdict about the
+                    # customer, however well the reason string reads.
+                    "session_unavailable": bool(s.get("session_unavailable")),
                     "landing": s.get("landing")}
         # 2. scrape their Balance history -> upserts into iwcs_ledger (is_reconciled
         #    defaults 'false'; a re-scrape preserves in_progress/finished).

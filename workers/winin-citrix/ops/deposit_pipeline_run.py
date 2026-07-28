@@ -145,6 +145,34 @@ def main() -> int:
     # per-item fail-closed checks, and the stale-deposit hold above. So an unarmed
     # run does the full live scan and settles what it finds, and simply never
     # reaches post_deposit. ──
+    # ── PREFLIGHT: is there anything to read? ──────────────────────────────────
+    # The cron's warmth gate is the monitor's latest.json, sampled every 5 minutes.
+    # On 2026-07-28 a 53-second-old GREEN admitted this run into a session that had
+    # already died, and the drain consumed its whole chunk against an empty display,
+    # writing a false "CUSTOMER NOT RESOLVED" against each deposit. One xwininfo
+    # call closes that window. Read-only, so it needs no display lock: it cannot
+    # disturb another driver, and it costs milliseconds against a ~65s-per-item drain.
+    #
+    # The MIRROR phase above still counts — it never touches the UI, so its
+    # reconciliations are real and are reported even when the session is gone.
+    from winin_worker.search_subgraph import session_present
+    try:
+        titles = page.list_windows()
+    except Exception as err:                      # a dead display reads as no session
+        titles = []
+        print(f"[pipeline] PREFLIGHT could not read the display ({err})", flush=True)
+    if not session_present(titles):
+        summary = {"total": 0, "reconciled": m_summary["reconciled"], "posted": 0,
+                   "outstanding": 0, "needs_review": 0, "already": 0, "error": 0,
+                   "rounds": 0, "stopped_early": True,
+                   "stop_reason": "session_unavailable",
+                   "mirror_reconciled": m_summary["reconciled"],
+                   "mode": "live+write" if execute else "live-sync"}
+        print(f"[pipeline] PREFLIGHT: no IWCS window on the display — skipping the "
+              f"live scan, 0 deposits touched. Windows seen: {titles or '[]'}", flush=True)
+        print("[pipeline] SUMMARY " + json.dumps(summary), flush=True)
+        return 0
+
     summary, _ = drain_full_queue(
         email_store, invoke,
         chunk=chunk, stop_after_session_errors=5,

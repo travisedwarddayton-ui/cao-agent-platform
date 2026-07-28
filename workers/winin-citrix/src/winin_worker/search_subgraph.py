@@ -86,6 +86,9 @@ class SearchState(TypedDict, total=False):
     found:            bool
     on_customer_details: bool
     error:            Optional[str]
+    session_unavailable: bool         # no IWCS window on the display at all: an OUTAGE,
+                                      # not a fact about this customer. Callers must route
+                                      # it as infrastructure — see session_present().
 
     # ── Housekeeping ──
     screenshots:      list[str]
@@ -183,6 +186,24 @@ _SCREEN_TITLES = [
     ("Manage vouchers",         "vouchers"),
     ("Login",                   "login"),
 ]
+
+
+def session_present(titles: list[str]) -> bool:
+    """Is there an IWCS session on the display AT ALL?
+
+    The distinction classify_screen cannot make. It returns None both for "the
+    app is up but on a screen we do not recognise" and for "there is no app",
+    and those need opposite responses: the first is a page-state problem the
+    graph can navigate out of, the second is an outage nothing on this box can
+    fix from inside a deposit.
+
+    Reading them as the same thing is what burned four deposits at 22:36 on
+    2026-07-28 — wfica had died at 22:28, the display was empty, and each
+    deposit was recorded as 'customer not resolved'. A Citrix client mid-launch
+    ('Citrix Workspace', 'Wfica_Splash') is NOT a session: the published app
+    window is the only thing that proves one.
+    """
+    return "Integrated Wallet" in " || ".join(t for t in (titles or []) if t)
 
 
 def classify_screen(titles: list[str]) -> Optional[str]:
@@ -498,8 +519,22 @@ def assert_on_search_page(state: SearchState) -> SearchState:
     batch re-entry navigation is a documented follow-up)."""
     if state.get("error"):
         return state
-    screen = classify_screen(_windows(state))
+    titles = _windows(state)
+    screen = classify_screen(titles)
     log.info("search.assert_on_search_page: visible screen=%r (gate requires 'search')", screen)
+
+    # NO SESSION is not a page state. Say so, and stop — clicking at fixed
+    # coordinates on an empty display navigates nothing and the caller must be
+    # able to tell an outage from a customer that does not exist.
+    if not session_present(titles):
+        state["session_unavailable"] = True
+        state["error"] = (
+            "session: no IWCS window on the display (the Citrix session is gone) "
+            f"— refusing to read. Windows seen: {titles or '[]'}"
+        )
+        log.error("search.assert_on_search_page: %s", state["error"])
+        return state
+
     if screen != "search":
         # Self-navigate back to a CLEAN Customer search page, then re-check. This
         # makes the graph re-entrant for the cron/on-login sync and for BATCH runs
