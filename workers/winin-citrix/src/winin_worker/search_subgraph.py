@@ -562,6 +562,36 @@ def _locate_form_now(state: SearchState) -> Optional[dict]:
             pass
 
 
+def _locate_form_resilient(state: SearchState) -> Optional[dict]:
+    """_locate_form_now plus the one recovery that is known to work on it.
+
+    A stuck Chrome JS alert() ("Please specify at least one search criteria")
+    dims the console and hides the form anchor, so the locate returns None even
+    though the form is right there. Dismissing it and re-locating recovers in-run
+    instead of freezing the queue (proven 2026-07-22).
+
+    BOTH callers need this. enter_phone had it inline and retry_on_home_phone did
+    not, which is exactly backwards: the Home-phone retry runs straight after a
+    Mobile search that found nothing, so it meets the dimmed-console state MORE
+    often, not less. Measured 2026-07-28 — a $40 deposit held on "form not
+    locatable for the Home-phone retry" while the identical condition self-healed
+    on the mobile leg of the same graph.
+    """
+    form = _locate_form_now(state)
+    if form is not None:
+        return form
+    # Tests inject a reader/locator and must never touch the live display.
+    if state.get("reader") or state.get("locate_form_fn"):
+        return None
+    try:
+        from .normalize_window import dismiss_blocking_alerts
+        if dismiss_blocking_alerts(os.environ.get("WININ_DISPLAY", ":99")):
+            return _locate_form_now(state)
+    except Exception as err:
+        log.warning("search: alert-dismiss retry failed (%s)", err)
+    return None
+
+
 def enter_phone(state: SearchState) -> SearchState:
     """Type the phone into the form's 'Mobile phone:' field and click Search.
 
@@ -579,20 +609,7 @@ def enter_phone(state: SearchState) -> SearchState:
         return state
     page = state["page"]
 
-    form = _locate_form_now(state)
-    if form is None:
-        # A stuck Chrome JS alert() ("Please specify at least one search
-        # criteria") dims the console and hides the form anchor — the exact
-        # symptom here. Clear it and retry the locate ONCE before failing, so a
-        # dialog left by a prior empty-criteria Search self-heals in-run rather
-        # than freezing the whole queue (proven 2026-07-22).
-        if not (state.get("reader") or state.get("locate_form_fn")):
-            try:
-                from .normalize_window import dismiss_blocking_alerts
-                if dismiss_blocking_alerts(os.environ.get("WININ_DISPLAY", ":99")):
-                    form = _locate_form_now(state)
-            except Exception as err:
-                log.warning("search.enter_phone: alert-dismiss retry failed (%s)", err)
+    form = _locate_form_resilient(state)
     if form is None:
         state["error"] = (
             "search: could not locate the search form on screen (OCR anchor "
@@ -715,7 +732,7 @@ def retry_on_home_phone(state: SearchState) -> SearchState:
         return state
 
     page = state["page"]
-    form = _locate_form_now(state)
+    form = _locate_form_resilient(state)
     if form is None:
         state["error"] = "search: form not locatable for the Home-phone retry"
         return state
