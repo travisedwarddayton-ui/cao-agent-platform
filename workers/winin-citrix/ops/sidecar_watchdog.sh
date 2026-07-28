@@ -67,9 +67,20 @@ done
 # run_worker.py is the engineered launcher: loads only the worker .env, strips
 # ANTHROPIC_* so the vision path cannot run even if invoked, and pins
 # DISPLAY=:99 / HOME / ICAROOT before exec'ing uvicorn.
+# 9>&- CLOSES the inherited lock descriptor in the child. Without it the sidecar
+# inherits fd 9 and therefore HOLDS the watchdog's flock for its entire lifetime,
+# so every later tick hits `flock -n 9 || exit 0` and exits silently. The watchdog
+# locks itself out the moment it succeeds, which is the worst possible failure
+# mode: it looks installed and healthy while doing nothing at all.
+#
+# Cost it caused on 2026-07-28: the warmkeeper recreated the VPN container at
+# 17:31 (pre-emptive 8h-ceiling cycle), which destroyed the netns the sidecar was
+# nsenter'd into. The sidecar was left orphaned in a dead namespace, nothing was
+# listening on :8130 in the new one, and the app reported "IWCS connection down"
+# for over an hour. The watchdog had last acted at 16:39 and could not act again.
 sudo -n setsid nsenter --net=/proc/"$VPNPID"/ns/net -- sudo -u "$(id -un)" \
   "$ROOT/.venv/bin/python" "$HERE/run_worker.py" \
-  >> /tmp/winin-agent.log 2>&1 < /dev/null &
+  >> /tmp/winin-agent.log 2>&1 < /dev/null 9>&- &
 
 sleep 8
 if sudo -n nsenter --net=/proc/"$VPNPID"/ns/net \
