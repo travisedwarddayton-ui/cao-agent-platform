@@ -250,6 +250,28 @@ def mirror_reconcile(
                     ledger_store.set_reconciled([rk], "finished")    # UI 'Done' agrees
                 except Exception as err:
                     log.warning("mirror_reconcile: set_reconciled(%s) failed (%s)", rk, err)
+            # A SETTLED DEPOSIT IS NOT A REFUSAL. The live path clears the hold
+            # when it reconciles (deposit_pipeline.run_pipeline_once); this path
+            # never did, so a deposit held for an infrastructure failure and
+            # later linked here kept showing "CUSTOMER NOT RESOLVED" on the
+            # operator's view for money that had already landed.
+            #
+            # Measured 2026-07-29: 8 of the 13 open holds were on deposits with
+            # reconciled=true. That is the exact inverse of the question this
+            # table was built to answer on the 2026-07-22 call ("these were just
+            # rejected — why?"), and it is worse than silence: a refusal the
+            # operator cannot act on, attached to money that settled.
+            #
+            # Safe by construction: this only ever clears a hold on a deposit the
+            # mirror has just linked to a real credit. A genuine refusal is by
+            # definition NOT reconciled, so it cannot be cleared here.
+            # Best-effort — visibility must never break the money path.
+            try:
+                from .hold_store import get_hold_store
+                get_hold_store().clear(str(it.get("message_id") or ""))
+            except Exception as err:
+                log.warning("mirror_reconcile: clearing hold for %s failed (%s)",
+                            it.get("message_id"), err)
             claimed.add(ref)                                         # 1:1 within this pass
             out = {"outcome": "reconciled", "ref": ref}
             summary["reconciled"] += 1
