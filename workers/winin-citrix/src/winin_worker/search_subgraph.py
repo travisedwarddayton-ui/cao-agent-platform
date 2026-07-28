@@ -493,6 +493,38 @@ def normalize_layout(state: SearchState) -> SearchState:
         nr = normalize(os.environ.get("WININ_DISPLAY", ":99"))
         state["window_normalized"] = nr.ok
         if not nr.ok:
+            # AN OUTAGE IS NOT A MIS-SIZED WINDOW, and this node sees both.
+            #
+            # normalize() returns ok=False for "window is 931x1053" (a real
+            # layout problem the operator can act on) AND for "IWCS window not
+            # found" (there is no session at all). This is the ENTRY node of the
+            # search graph, two nodes upstream of assert_on_search_page, so
+            # during an outage it fails first and the session-absence never
+            # reaches the gate that knows how to name it. Measured 2026-07-28
+            # over the day's process ledger, by DISTINCT FAILING RUN: 94 runs
+            # died here with "IWCS window not found" against 27 that reached
+            # assert_on_search_page — so 78% of outage-caused holds were
+            # bypassing the classification entirely and still being written
+            # against deposits as "CUSTOMER NOT RESOLVED".
+            #
+            # Same oracle as assert_on_search_page, deliberately: one definition
+            # of "is there a session", asked wherever the answer changes what we
+            # do. See session_present().
+            # Only a POSITIVE read of the window list can justify calling this an
+            # outage. If we could not ask (no page injected, display unreadable),
+            # we do not know, and "I do not know" must fall through to the
+            # existing refusal rather than invent a diagnosis.
+            try:
+                titles = _windows(state)
+            except Exception:
+                titles = None
+            if titles is not None and not session_present(titles):
+                state["session_unavailable"] = True
+                state["error"] = (
+                    "session: no IWCS window on the display (the Citrix session is gone) "
+                    f"— refusing to read. normalize_layout said: {nr.reason}")
+                log.error("search.normalize_layout: %s", state["error"])
+                return state
             # FAIL CLOSED. The search result gates money (the deposit graph trusts
             # this identity read), so a mis-sized window that reflows the page must
             # refuse, not proceed — a 931-wide window put the customer name where

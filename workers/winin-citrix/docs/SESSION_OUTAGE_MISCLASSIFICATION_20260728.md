@@ -248,6 +248,41 @@ equal the expected one, so a disagreement can only change *which* read is
 compared; it can never turn a mismatch into a match unless the labelled field
 itself names the customer we asked for.
 
+## The fourth defect: the fix was in the wrong node, and the counts said so
+
+Re-counting the day's ledger **by distinct failing run** rather than by row
+changed the picture. One failure propagates to every downstream node, so row
+counts overstate everything by roughly 8-10x — and not uniformly, which reorders
+the families:
+
+| family | rows | **distinct runs** |
+|---|---|---|
+| `normalize_layout: IWCS window not found` | ~920 | **94** |
+| `search: name mismatch` (money-safety refusals) | — | 155 |
+| `assert: screen=None` (outage) | 72 | **27** |
+| `assert: screen='details'` (navigation) | 144 | **22** |
+| `search: no customer` | — | 18 |
+| `ledger: WRONG CUSTOMER` | — | 10 |
+
+All 94 `normalize_layout` failures carry one reason: **"IWCS window not found"**.
+That is the outage — the same condition the classification work above was for.
+
+`normalize_layout` is the **entry node** of the search graph, two nodes upstream
+of `assert_on_search_page`. During a real outage it therefore fails *first*, sets
+a plain error, and the deposit becomes "CUSTOMER NOT RESOLVED" exactly as before.
+The session-absence gate had been put at the node that sees 27 runs while the
+node that sees 94 went untaught: **78% of outage-caused holds were bypassing the
+fix entirely.**
+
+`normalize_layout` now asks the same `session_present()` oracle. One definition
+of "is there a session", asked wherever the answer changes what we do.
+
+With one rule attached, learned from the test that caught it: only a **positive**
+read of the window list justifies calling it an outage. No page injected, display
+unreadable, anything we could not actually ask — falls through to the existing
+mis-sized-window refusal. A mis-sized window is still a real layout refusal and
+is never reclassified.
+
 ## What is NOT fixed
 
 **Why the ICA session drops.** Ruled out on this box: no earlyoom or kernel OOM

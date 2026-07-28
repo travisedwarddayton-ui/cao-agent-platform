@@ -27,8 +27,10 @@ The properties below are the fix, stated as behaviour:
 
 No IWCS, no display, no money: every boundary here is an injected fake.
 """
+from types import SimpleNamespace
+
 from winin_worker.search_subgraph import (
-    assert_on_search_page, session_present, live_session_ready,
+    assert_on_search_page, session_present, live_session_ready, normalize_layout,
 )
 from winin_worker.reconcile_reader import IwcsDepositReader
 from winin_worker.deposit_pipeline import (
@@ -111,6 +113,41 @@ def test_assert_on_search_page_still_self_navigates_when_the_session_is_alive():
     out = assert_on_search_page({"page": page, "coords": {}})
     assert not out.get("session_unavailable")
     assert page.clicks > 0
+
+
+# ─── 1a2. the ENTRY node sees the outage first, and must name it ─────────────
+#
+# normalize_layout is the entry point of the search graph, two nodes upstream of
+# assert_on_search_page, and normalize() returns ok=False for BOTH "the window is
+# the wrong size" and "there is no window". Counted by distinct failing run over
+# 2026-07-28: 94 runs died here with "IWCS window not found" against 27 that got
+# as far as assert_on_search_page — so naming the outage only at the later gate
+# left 78% of outage-caused holds still being written against deposits.
+
+
+def _normalize_returning(reason: str):
+    return lambda _disp: SimpleNamespace(ok=False, reason=reason, width=0, height=0,
+                                         banner_dismissed=False)
+
+
+def test_normalize_layout_names_a_missing_session(monkeypatch):
+    import winin_worker.normalize_window as nw
+    monkeypatch.setattr(nw, "normalize", _normalize_returning("IWCS window not found"))
+    out = normalize_layout({"page": FakePage(DEAD_DISPLAY)})
+    assert out.get("session_unavailable") is True
+    assert "session" in (out.get("error") or "").lower()
+
+
+def test_normalize_layout_still_refuses_a_mis_sized_window(monkeypatch):
+    # REGRESSION: a live session at the wrong resolution is a real layout refusal
+    # (a 931-wide window put the customer name where the reader found nothing,
+    # 2026-07-22). It must NOT be reclassified as an outage.
+    import winin_worker.normalize_window as nw
+    monkeypatch.setattr(nw, "normalize",
+                        _normalize_returning("window is 931x1053, expected 1920x1080"))
+    out = normalize_layout({"page": FakePage(IWCS_DETAILS)})
+    assert not out.get("session_unavailable")
+    assert "census resolution" in (out.get("error") or "")
 
 
 # ─── 1b. the batch preflight: ask ONCE, before consuming anything ────────────
