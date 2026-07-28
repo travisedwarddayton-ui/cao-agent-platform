@@ -298,6 +298,48 @@ def _digits(phone: str) -> str:
 
 
 
+def row_value(toks: list, *words: str) -> Optional[str]:
+    """Value from the OCR row anchored by ANY of `words`, or None.
+
+    `toks` are dicts with 'text', 'x' and 'cy'. The anchor only chooses WHICH row
+    to read; the value is still everything after that row's last colon. So
+    accepting more than one word per label costs nothing and removes a single
+    point of failure.
+
+    It was a real one. Measured 2026-07-29 on the live frame for 9393089517: OCR
+    rendered "Can log on: yes" as "'an log on: yes" -- the leading C lost to a
+    stray quote -- so an equality match on "Can" found no anchor, the field came
+    back None, and `can_log_on is None` is a hard refuse. A customer whose page
+    plainly said yes was blocked by one dropped character. The same crop has been
+    seen splitting "Account" into "Accou nt", which loses that field the same way.
+
+    Fallback order: exact token, then the token minus its first character (the
+    observed failure mode), then None -- still fail-closed, as before.
+
+    Module-level and pure so the fallback is testable without a display, an OCR
+    engine, or a stored frame.
+    """
+    cand = [w.lower() for w in words]
+
+    def norm(t):
+        return str(t["text"]).strip().lower().rstrip(":")
+
+    anchors = [t for t in toks if norm(t) in cand]
+    if not anchors:
+        tails = [w[1:] for w in cand if len(w) > 3]
+        anchors = [t for t in toks if tails and norm(t) in tails]
+    if not anchors:
+        return None   # label not read -> gate fail-closes
+    a = anchors[0]
+    row = sorted([t for t in toks if abs(t["cy"] - a["cy"]) <= 6], key=lambda t: t["x"])
+    last_colon = -1
+    for i, t in enumerate(row):
+        if str(t["text"]).rstrip().endswith(":"):
+            last_colon = i
+    return " ".join(str(t["text"]) for t in row[last_colon + 1:]
+                    if str(t["text"]).strip()).strip()
+
+
 def _read_compliance_labeled(path: str) -> dict:
     """Read the 5 G-6 compliance-banner fields by LABEL ANCHOR — robust to the
     banner's horizontal drift between sessions.
@@ -344,24 +386,37 @@ def _read_compliance_labeled(path: str) -> dict:
             continue
         toks.append({"text": f[11], "x": CX + l / S, "cy": CY + (t + h / 2) / S})
 
-    def _value(first_word: str) -> Optional[str]:
-        anchors = [t for t in toks if t["text"].strip().lower().rstrip(":") == first_word.lower()]
-        if not anchors:
-            return None   # label not read -> gate fail-closes
-        a = anchors[0]
-        row = sorted([t for t in toks if abs(t["cy"] - a["cy"]) <= 6], key=lambda t: t["x"])
-        last_colon = -1
-        for i, t in enumerate(row):
-            if t["text"].rstrip().endswith(":"):
-                last_colon = i
-        return " ".join(t["text"] for t in row[last_colon + 1:] if t["text"].strip()).strip()
+    def _value(*words: str) -> Optional[str]:
+        """Anchor the ROW on ANY of `words`, not on one exact token.
 
+        The anchor only selects which row to read; the value is still everything
+        after that row's last colon. So accepting more than one word per label
+        costs nothing and removes a single point of failure.
+
+        It was a real one. Measured 2026-07-29 on the live frame for 9393089517:
+        OCR rendered "Can log on: yes" as "'an log on: yes" — the leading C lost
+        to a stray quote — so an equality match on "Can" found no anchor, the
+        field came back None, and `can_log_on is None` is a hard refuse. A
+        customer whose page plainly said "yes" was blocked by one dropped
+        character. The same crop has been seen splitting "Account" into
+        "Accou nt", which loses that field the same way.
+
+        Fallback order: exact token, then the token minus its first character
+        (the observed failure), then None — still fail-closed, as before.
+        """
+        return row_value(toks, *words)
+
+    # Two anchors per row wherever the row has two distinctive words. Checked for
+    # collisions against every line this crop contains (Account status / Can log
+    # on / Excluded areas / Suspension / Last login / Failed clawbacks): "status",
+    # "areas" and "clawbacks" each appear once, and "log" does not match "login"
+    # because tokens are compared whole.
     return {
-        "account_status":   _value("Account"),
-        "can_log_on":       _value("Can"),
-        "excluded_areas":   _value("Excluded"),
+        "account_status":   _value("Account", "status"),
+        "can_log_on":       _value("Can", "log"),
+        "excluded_areas":   _value("Excluded", "areas"),
         "suspension":       _value("Suspension"),
-        "failed_clawbacks": _value("Failed"),
+        "failed_clawbacks": _value("Failed", "clawbacks"),
     }
 
 
