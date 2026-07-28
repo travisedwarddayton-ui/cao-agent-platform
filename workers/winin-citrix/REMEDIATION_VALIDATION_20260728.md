@@ -105,6 +105,51 @@ Remaining holds are two deposits on phone 7873682380, both blocked on identity,
 plus one on 7872259578 which is the Home-phone retry defect now fixed but not
 yet re-driven.
 
+## The fourth machinery fault, found at 22:43 the same evening
+
+The session went cold again at 22:31 and stayed cold for twelve minutes with a
+healthy tunnel underneath it. The warmkeeper logged `session COLD` every minute
+and did nothing, because `recover_session.sh` was answering
+`another recovery in flight` on every call while no recovery was running.
+
+Root cause is the descriptor leak that `sidecar_watchdog.sh` already carries a
+long comment about, present unfixed in the recovery script. The script takes its
+flock on fd 9 and then launches the Citrix client in the background. The client
+inherits fd 9 and outlives the script by design, so it holds the recovery lock
+for as long as it runs. `fuser` on the lock named the client process as the
+holder. Recovery was therefore disabled from the moment it first succeeded, which
+is the same shape as the watchdog fault: it looks installed and healthy while
+doing nothing at all.
+
+The client holding the lock was itself stranded. A screenshot of :99 showed the
+VDA presenting a Windows domain sign in prompt, `Sign in to: PLAYSHOT`, not the
+IWCS console. Nothing on our side can answer that prompt. So the one process
+capable of blocking recovery was the one that most needed replacing.
+
+Fix is one token, `9>&-` on the client launch and on the conditional Xvfb launch,
+matching the watchdog. Sequence that restored service: kill the stranded client
+(never the display), clear `.rewarm.stamp` so the cooldown did not mask the
+retry, let the warmkeeper cron own the relaunch. The 22:46 tick captured a fresh
+`.ica` and had the console back at 22:47:02 on `Integrated Wallet :: Balance
+history`, logged in as jsemiday. Eight seconds from launch to painted, so the
+earlier 96 second render timeouts were not slowness, they were this.
+
+Second half of the same outage: the sidecar had latched. `auth_failure_latch`
+tripped at 20:30:05Z on `iwcs-full-login: StoreFront phase: subprocess timeout
+after 90s`, taken during the window when recovery was blocked. The latch is
+process local and every Citrix touching endpoint answers 503 while it is set, so
+a warm console still buys nothing. It clears only on restart, which is correct
+for a credential failure but this was a timeout, and the fresh capture at 22:46
+had just proven the StoreFront path healthy. Restarted through the engineered
+path: signal the uvicorn, let the watchdog rebind. Back with the latch clear,
+`session_state` warm, and `execute_enabled` false, which was verified in `.env`
+before the restart rather than after, since the process reads the flag at
+startup.
+
+Standing lesson, now twice: any long lived child launched from a script that
+holds a flock must be given `9>&-`. Both watchdogs and the recovery script now
+do. Anything else added later that backgrounds a survivor needs the same.
+
 ## Still wrong, and not fixed here
 
 **The test suite is red at HEAD and cannot be trusted as a gate.** 16 tests fail

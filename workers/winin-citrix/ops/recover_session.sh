@@ -29,7 +29,9 @@ VP=$(sudo -n docker inspect -f '{{.State.Pid}}' cao-agent-platform-winin-vpn-1 2
 # Display must exist; only create it if genuinely absent (never kill a live one).
 DISPLAY="$DISP" xdpyinfo >/dev/null 2>&1 || {
   log "starting Xvfb $DISP"
-  sudo -n setsid Xvfb "$DISP" -screen 0 1920x1080x24 -ac -extension MIT-SHM >/dev/null 2>&1 < /dev/null &
+  # 9>&- so the long-lived child does not inherit (and therefore hold) the
+  # recovery flock — see the client launch below.
+  sudo -n setsid Xvfb "$DISP" -screen 0 1920x1080x24 -ac -extension MIT-SHM >/dev/null 2>&1 < /dev/null 9>&- &
   sleep 3
 }
 
@@ -50,10 +52,15 @@ log "launching client"
 # rendered in 20s; as deathstar it never painted. The
 # "Home directory not accessible" line is a red herring -- it appears on
 # successful launches too.
+# 9>&- CLOSES the flock fd in the client. Without it the client — which outlives
+# this script by design — inherits fd 9 and keeps the .recover.lock held forever,
+# so every later recovery hits "another recovery in flight" and exits 0. Observed
+# 2026-07-28: a client stranded on the VDA's Windows sign-in screen held the lock
+# from 22:31 onward and the warmkeeper could not rebuild the session at all.
 sudo -n setsid nsenter --net=/proc/"$VP"/ns/net -- \
   env HOME=/var/lib/winin-worker ICAROOT=/opt/Citrix/ICAClient DISPLAY="$DISP" \
   "/opt/Citrix/ICAClient/$CLIENT" /tmp/winin-ops/winin_launch.ica \
-  >>/tmp/winin-ops/client.log 2>&1 < /dev/null &
+  >>/tmp/winin-ops/client.log 2>&1 < /dev/null 9>&- &
 
 for i in $(seq 1 24); do [ -n "$(warm_title)" ] && break; sleep 4; done
 [ -n "$(warm_title)" ] || { log "session did not render"; exit 1; }
