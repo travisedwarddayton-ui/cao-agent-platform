@@ -47,7 +47,7 @@ alive."*
 |---|---|---|---|
 | sidecar `:8130` | `ops/sidecar_watchdog.sh` | 1 min + `@reboot` | flock; waits for graceful drain before rebinding |
 | IWCS session | `ops/winin_warmkeeper.sh` branch 3 | 1 min | 10 min re-warm cooldown |
-| VPN tunnel | `ops/winin_warmkeeper.sh` branches 1–2 | 1 min | 30 min cooldown, **max 6/day**, then stops |
+| VPN tunnel | `ops/winin_warmkeeper.sh` branches 1–2 | 1 min | 30 min cooldown, **max 2 consecutive failures**, then stops |
 | observation | `ops/run_monitor.sh` | 5 min | read-only by hard requirement |
 
 ### The reconnect guards are not optional
@@ -60,8 +60,15 @@ uses**. Locking him out is worse than a cold session.
 
 The warmkeeper may now reconnect unattended because the 8h FortiGate ceiling makes
 a reconnect unavoidable if the session is to survive. The churn that policy could
-cause is therefore bounded in code — cooldown plus a daily cap — rather than left
-to good behaviour. A minute-cadence cron with an unbounded retry is exactly the
+cause is therefore bounded in code — cooldown plus a **2 consecutive-failure cap**
+— rather than left to good behaviour.
+
+The cap counts CONSECUTIVE FAILURES, not attempts per day, and that distinction is
+load-bearing. The ceiling is a hard 8h, so staying up 24/7 needs roughly THREE
+reconnects a day for normal cycling; a flat daily cap of 2 would cap SUCCESS, not
+risk, and guarantee a cold session every day. Lockout comes from hammering a
+gateway that is refusing us, so that is what is counted. A reconnect that works
+resets the counter; two that fail back to back stop and ask for a human. A minute-cadence cron with an unbounded retry is exactly the
 mechanism that reproduces the 07-04 lockout at scale, overnight, unattended.
 
 The same reasoning applies to `rewarm()`: it submits an IWCS login, and that

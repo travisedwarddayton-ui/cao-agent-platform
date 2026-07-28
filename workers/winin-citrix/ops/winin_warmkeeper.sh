@@ -58,15 +58,24 @@ rewarm() {   # kill stale wfica, re-run the deterministic OCR login on the live 
 # connection alive" — the 8h FortiGate ceiling makes a reconnect unavoidable), so
 # the churn it could cause is bounded HERE rather than left to good behaviour:
 #
-#   COOLDOWN  no second attempt within 30 min, however often cron fires
-#   DAILY CAP at most 6 attempts per calendar day, then it stops and asks
+#   COOLDOWN   no second attempt within 30 min, however often cron fires
+#   RETRY CAP  at most 2 CONSECUTIVE FAILED attempts, then it stops and asks
 #
 # A minute-cadence cron with an unbounded retry is precisely the mechanism that
 # reproduces the 07-04 lockout at scale, overnight, with nobody watching.
+#
+# Why the cap counts CONSECUTIVE FAILURES rather than attempts-per-day (Travis,
+# 2026-07-28: "max retries to 2 ... the rule was designed so that we did not lock
+# ourselves out"): the FortiGate ceiling is a hard 8h, so staying up 24/7 needs
+# roughly THREE reconnects a day just for normal cycling. A flat daily cap of 2
+# would therefore guarantee a cold session every day — it would be capping success,
+# not risk. Lockout comes from hammering a gateway that is REFUSING us, so that is
+# what is counted. A reconnect that works resets the counter to zero; two that fail
+# back to back stop the loop and ask for a human.
 COOLDOWN_S="${WININ_RECONNECT_COOLDOWN_S:-1800}"
-DAILY_CAP="${WININ_RECONNECT_DAILY_CAP:-6}"
+RETRY_CAP="${WININ_RECONNECT_RETRY_CAP:-2}"
 STAMP="$MON/.reconnect.stamp"
-COUNT="$MON/.reconnect.count.$(date +%F)"
+FAILS="$MON/.reconnect.fails"
 
 may_reconnect() {
   local now last n
@@ -76,14 +85,13 @@ may_reconnect() {
     log "reconnect SUPPRESSED: last attempt $(( (now-last)/60 ))m ago, cooldown ${COOLDOWN_S}s"
     return 1
   fi
-  n=$(cat "$COUNT" 2>/dev/null || echo 0)
-  if [ "$n" -ge "$DAILY_CAP" ]; then
-    log "reconnect SUPPRESSED: $n attempts today >= cap $DAILY_CAP — NEEDS A HUMAN"
+  n=$(cat "$FAILS" 2>/dev/null || echo 0)
+  if [ "$n" -ge "$RETRY_CAP" ]; then
+    log "reconnect SUPPRESSED: $n consecutive failures >= cap $RETRY_CAP — NEEDS A HUMAN"
     return 1
   fi
   date +%s > "$STAMP"
-  echo $(( n + 1 )) > "$COUNT"
-  log "reconnect attempt $(( n + 1 ))/$DAILY_CAP today"
+  log "reconnect attempt (consecutive failures so far: $n/$RETRY_CAP)"
   return 0
 }
 
@@ -91,6 +99,16 @@ reconnect_tunnel() {   # bring the sidecar tunnel up (ONE attempt) — used on d
   may_reconnect || return 1
   ( cd "$ROOT" && env COMPOSE_BAKE=false docker compose --profile winin up -d --no-build --force-recreate winin-vpn ) >>"$MON/warmkeeper.log" 2>&1
   for i in $(seq 1 30); do tunnel_up && break; sleep 2; done
+  # Judge the attempt by the OUTCOME, not by having made it. A success clears the
+  # budget so normal 8h cycling never walks into the cap; a failure spends one.
+  if tunnel_up; then
+    echo 0 > "$FAILS"
+    log "reconnect OK — consecutive-failure count reset"
+    return 0
+  fi
+  echo $(( $(cat "$FAILS" 2>/dev/null || echo 0) + 1 )) > "$FAILS"
+  log "reconnect FAILED — consecutive failures now $(cat "$FAILS")/$RETRY_CAP"
+  return 1
 }
 
 # 1) Tunnel down (or 8h ceiling already dropped it) → reconnect + re-login.
