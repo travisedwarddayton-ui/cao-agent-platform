@@ -54,6 +54,8 @@ log = logging.getLogger(__name__)
 HEADING_BAND = (134, 156)     # y range holding the page heading
 BANNER_BAND = (170, 244)      # y range holding the account summary
 ACTION_BAND = (256, 286)      # y range holding the details-page action buttons
+ACCOUNT_DATA_BAND = (300, 380)  # the labelled 'Account number:' field, larger type
+                                # than the banner and the one that survives OCR
 
 # Heading text -> canonical screen id. Matched on a normalized, lowercased join
 # of the heading band, so OCR noise around the words does not defeat it.
@@ -99,6 +101,13 @@ class PageObservation:
 
 def _band(tokens, lo: int, hi: int) -> list:
     return [t for t in tokens if lo <= getattr(t, "cy", -1) <= hi]
+
+
+def _first_account(tokens) -> Optional[str]:
+    """The first 6-12 digit run in a band, or None. Kept separate so the two
+    account reads below are provably the same read applied to two regions."""
+    m = _ACCOUNT_RE.search(_join(tokens))
+    return m.group(1) if m else None
 
 
 def _join(tokens) -> str:
@@ -164,10 +173,32 @@ def observe_page(page, *, tokens_fn: Optional[Callable[[Any], list]] = None) -> 
         if any(m in blob for m in _LOGIN_MARKS) and "customer" not in blob:
             screen = "login"
 
-    account = None
-    m = _ACCOUNT_RE.search(_join(_band(tokens, *BANNER_BAND)))
-    if m:
-        account = m.group(1)
+    # ACCOUNT IDENTITY IS READ TWICE, because the banner alone gets it wrong.
+    #
+    # The details page prints the account number in two places: the compressed
+    # one-line banner (y~180) and the labelled "Account number:" field in the
+    # Account data block (y~321). Only the banner was ever read, and at that font
+    # size tesseract drops a digit: measured 2026-07-28 on four independent
+    # process-ledger frames for one customer, the banner read 437915913 while the
+    # page plainly showed 437915918, and the WRONG-CUSTOMER money gate refused a
+    # correctly-loaded customer twelve times in an hour. Their ledger could not
+    # sync at all, so their deposits could not reconcile.
+    #
+    # Measured over 80 frames from that window: where both bands read, 10 agreed
+    # and 3 disagreed — every disagreement the same 8→3 misread, and the labelled
+    # field right every time. Neither band is sufficient alone (37 banner-only,
+    # 19 data-block-only), so both are read and the LABELLED field wins.
+    #
+    # This does not loosen the gate. The caller still requires the resolved
+    # account to equal the expected one, so a disagreement can only ever change
+    # WHICH read is compared — it can never turn a mismatch into a match unless
+    # the labelled field itself says the customer we asked for.
+    banner_acct = _first_account(_band(tokens, *BANNER_BAND))
+    data_acct = _first_account(_band(tokens, *ACCOUNT_DATA_BAND))
+    account = data_acct or banner_acct
+    if banner_acct and data_acct and banner_acct != data_acct:
+        log.warning("page_state: account read DISAGREES — banner=%r, labelled field=%r; "
+                    "trusting the labelled field", banner_acct, data_acct)
 
     log.info("page_state: screen=%r account=%r heading=%r", screen, account, heading[:60])
     return PageObservation(screen=screen, account=account,

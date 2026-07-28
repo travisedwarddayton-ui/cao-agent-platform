@@ -203,6 +203,51 @@ and then *verifies* it landed. `assert_on_search_page` now tries that first and
 keeps the blind clicks only as a fallback, so a route that cannot land is a
 fallback rather than the primary.
 
+## The third defect: the money gate was refusing on a dropped digit
+
+With the navigation fix live, the next thing the ledger showed was this, twelve
+times in an hour:
+
+```
+ledger: page_state: WRONG CUSTOMER on 'details' —
+        expected account 437915918, screen shows 437915913.
+```
+
+The capture from that exact node shows **Account number: 437915918**, twice. So
+the guard refused a correctly-loaded customer, and their ledger could not sync at
+all, which means their deposits could not reconcile.
+
+Running the production OCR path back over that stored frame reproduces it
+deterministically:
+
+```
+BANNER BAND  -> 437915913
+ACCOUNT DATA -> 437915918      (truth: 437915918)
+```
+
+The details page prints the account twice — once in the compressed one-line
+banner (y~180), once as a labelled field in the Account data block (y~321).
+`observe_page` only ever read the banner, and at that font size tesseract turns
+the final 8 into a 3.
+
+Measured over 80 frames from the failing window:
+
+| | count |
+|---|---|
+| both bands read, **agree** | 10 |
+| both bands read, **disagree** | 3 (all `banner=…913` vs `labelled=…918`) |
+| banner only | 37 |
+| labelled field only | 19 |
+
+Every disagreement is the same misread and the labelled field is right every
+time — but neither region is readable on its own often enough to replace the
+other. So `observe_page` now reads **both** and the labelled field wins.
+
+This does not loosen the gate. The caller still requires the resolved account to
+equal the expected one, so a disagreement can only change *which* read is
+compared; it can never turn a mismatch into a match unless the labelled field
+itself names the customer we asked for.
+
 ## What is NOT fixed
 
 **Why the ICA session drops.** Ruled out on this box: no earlyoom or kernel OOM
