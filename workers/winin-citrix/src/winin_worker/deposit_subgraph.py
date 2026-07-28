@@ -1001,8 +1001,30 @@ def _live_customer_ledger_sync(phone: str, page: Any,
     # scrapes whatever customer it lands on and verify_and_store files those rows
     # under the REQUESTED phone. check_no_duplicate then reasons over another
     # customer's history to decide whether this deposit is already paid.
+    # require_expectation=False: this leg READS (it refreshes the mirror), it does
+    # not post. The strict rule -- nothing to compare against, so refuse -- belongs
+    # to the leg that moves money.
+    #
+    # Without this, /deposit could not post AT ALL. DepositRequest carries no
+    # customer name, so expected_name is None on every call; 64d448e then made the
+    # no-expectation case fail closed, and pre_post_sync became default-ON, so from
+    # 2026-07-27 20:29 every armed post died here:
+    #
+    #   pre_post_sync (money gate): live per-customer ledger sync failed
+    #   (search: customer on screen is 'Carlos Zayas' but the email expected None
+    #    -- refusing to operate on a mismatched customer)
+    #
+    # Proven by attempting a real $5.00 post on 2026-07-28 03:47 PR: the gate
+    # refused and no money moved. Failing closed is the right direction, but a gate
+    # that can NEVER pass is not a safety property, it is an outage that only shows
+    # up when someone finally arms the system.
+    #
+    # A name that IS supplied still gets compared, and a mismatch still refuses --
+    # that protection is unchanged, and DepositRequest now accepts expected_name so
+    # callers can hand it over.
     s = build_search_graph().invoke(
-        {"phone": phone, "expected_name": expected_name, "page": page})
+        {"phone": phone, "expected_name": expected_name,
+         "require_expectation": False, "page": page})
     if not s.get("found"):
         raise RuntimeError(
             f"customer {phone} not found for pre-post sync ({s.get('error')})")

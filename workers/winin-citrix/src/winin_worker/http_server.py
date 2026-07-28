@@ -282,6 +282,10 @@ class DepositRequest(BaseModel):
     # key). Accepting the field here keeps the contract explicit and
     # prevents extra=forbid from 422-ing the /deposit call.
     idempotency_key: Optional[str] = None
+    # The email's customer name. Optional, but SUPPLY IT when known: with a
+    # name present the pre-post sync compares it and refuses a mismatch. Absent,
+    # identity on that read leg rests on phone-exact + single result.
+    expected_name:   Optional[str] = None
     # Post-commit CONFIRM gate input: the customer's EXPECTED net ATH-deposit
     # total (cents) for THIS deposit's day, computed TS-side from the deposit
     # emails. The gate compares it to the customer's net IWCS deposits and HOLDS
@@ -1051,6 +1055,8 @@ def deposit(
         "submitted":       False,
         "error":           None,
         "observe_only":    bool(req.observe_only),
+        # feeds pre_post_sync's identity comparison (see _live_customer_ledger_sync)
+        "expected_name":   req.expected_name,
         "expected_net_cents": req.expected_net_cents,
     }
 
