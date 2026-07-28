@@ -49,6 +49,21 @@ echo "$(stamp) :8130 /healthz DOWN — relaunching sidecar" >> "$LOG"
 # its own shell mid-restart (done exactly that on 2026-07-27).
 pkill -f 'winin_worker\.http_server:app' 2>/dev/null || true
 
+# WAIT for it to actually exit before rebinding. uvicorn handles SIGTERM with a
+# GRACEFUL shutdown: it stops accepting new connections but keeps the port bound
+# until in-flight requests finish. A winin request can be a multi-minute Citrix
+# drive, so "killed" and "gone" are far apart here.
+#
+# Relaunching into that window fails to bind, the watchdog reports success, and
+# the sidecar is actually down until the next tick. Observed twice on 2026-07-28:
+# a restart landed mid-/verify, the port stayed held, and a deposit POST hit
+# connection-refused. Bounded wait, then proceed regardless — a stuck process
+# should not stop us from trying.
+for _ in $(seq 1 60); do
+  pgrep -f 'winin_worker\.http_server:app' >/dev/null 2>&1 || break
+  sleep 1
+done
+
 # run_worker.py is the engineered launcher: loads only the worker .env, strips
 # ANTHROPIC_* so the vision path cannot run even if invoked, and pins
 # DISPLAY=:99 / HOME / ICAROOT before exec'ing uvicorn.
