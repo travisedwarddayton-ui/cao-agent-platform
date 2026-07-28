@@ -210,11 +210,11 @@ def login_and_capture_ica(
     doesn't false-fail. These waits are non-mutating (no extra credential
     submission), so a bigger timeout is lockout-safe."""
     login_timeout_ms = login_timeout_ms if login_timeout_ms is not None \
-        else int(os.environ.get("WININ_SF_LOGIN_TIMEOUT_MS", "15000"))
+        else int(os.environ.get("WININ_SF_LOGIN_TIMEOUT_MS", "60000"))
     tile_timeout_ms = tile_timeout_ms if tile_timeout_ms is not None \
-        else int(os.environ.get("WININ_SF_TILE_TIMEOUT_MS", "45000"))
+        else int(os.environ.get("WININ_SF_TILE_TIMEOUT_MS", "120000"))
     ica_timeout_ms = ica_timeout_ms if ica_timeout_ms is not None \
-        else int(os.environ.get("WININ_SF_ICA_TIMEOUT_MS", "45000"))
+        else int(os.environ.get("WININ_SF_ICA_TIMEOUT_MS", "90000"))
     driver.goto(target_url or cfg.target_url)
 
     # Present the credential form only if StoreFront actually shows one. When a
@@ -437,8 +437,22 @@ class PlaywrightDriver:
             pass
 
     def wait_for_tile(self, tile_name: str, timeout_ms: int) -> bool:
+        # ATTACHED, not VISIBLE. StoreFront renders this tile more than once (it
+        # appears under both Favorites and Apps — count was 2 on 2026-07-28), and
+        # when the store is loading slowly the first match can be present in the
+        # DOM while not yet passing Playwright's visibility test. The old
+        # state="visible" then reported the tile ABSENT while it was plainly on
+        # the page, producing
+        #     published tile 'PR-ST-IWCS' did not appear after login
+        #     (wrong operator role, renamed app, or store still loading)
+        # and the third cause was the true one. That turned a slow StoreFront into
+        # a total inability to rebuild the session, unattended, for over an hour.
+        #
+        # A tile in the DOM is enough: open_tile_capture_ica clicks with
+        # force=True, which does not require visibility either.
         try:
-            self._page.wait_for_selector(f"text={tile_name}", state="visible", timeout=timeout_ms)
+            self._page.wait_for_selector(f"text={tile_name}", state="attached",
+                                         timeout=timeout_ms)
             return True
         except Exception:
             return False
@@ -447,14 +461,20 @@ class PlaywrightDriver:
         # The tile label toggles a details panel exposing Open; then Open fires
         # the application/x-ica download (streamed to the download manager, so
         # we use the download event rather than response.body()).
-        self._page.locator(f"text={tile_name}").first.click()
+        # force=True on both clicks: same reasoning as wait_for_tile. The tile
+        # renders more than once and, on a slow store, the match Playwright picks
+        # can fail its actionability check while being perfectly clickable. This
+        # exact sequence (force-click the tile, then force-click Open inside the
+        # download expectation) is what recovered the session by hand on
+        # 2026-07-28 after the unforced path had failed four times running.
+        self._page.locator(f"text={tile_name}").first.click(force=True, timeout=30_000)
         try:
-            self._page.wait_for_selector("text=Open", state="visible", timeout=5_000)
+            self._page.wait_for_selector("text=Open", state="attached", timeout=8_000)
         except Exception:
             pass
         try:
             with self._page.expect_download(timeout=timeout_ms) as dl_info:
-                self._page.locator("text=Open").first.click()
+                self._page.locator("text=Open").first.click(force=True, timeout=30_000)
             dl = dl_info.value
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
             dl.save_as(out_path)
