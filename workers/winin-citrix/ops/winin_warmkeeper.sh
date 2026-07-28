@@ -30,7 +30,7 @@ budget_s() { python3 -c "import json;print(int(json.load(open('$MON/latest.json'
 REWARM_COOLDOWN_S="${WININ_REWARM_COOLDOWN_S:-600}"
 RSTAMP="$MON/.rewarm.stamp"
 
-rewarm() {   # kill stale wfica, re-run the deterministic OCR login on the live tunnel
+rewarm() {   # rebuild the IWCS session NON-destructively
   local now last
   now=$(date +%s); last=$(cat "$RSTAMP" 2>/dev/null || echo 0)
   if [ $(( now - last )) -lt "$REWARM_COOLDOWN_S" ]; then
@@ -38,12 +38,22 @@ rewarm() {   # kill stale wfica, re-run the deterministic OCR login on the live 
     return 1
   fi
   date +%s > "$RSTAMP"
-  local vp; vp=$(vpnpid)
-  pkill -9 -x wfica 2>/dev/null || true
-  DISPLAY=:99 xdpyinfo >/dev/null 2>&1 || systemctl start winin-xvfb.service 2>/dev/null
-  nsenter --net=/proc/"$vp"/ns/net -- runuser -u deathstar -- \
-    env DISPLAY=:99 HOME=/var/lib/winin-worker ICAROOT=/opt/Citrix/ICAClient \
-    bash -c "cd $BASE && ./.venv/bin/python ops/warm_session.py" >>"$MON/warmkeeper.log" 2>&1
+  # Delegate to ops/recover_session.sh. The old body did `pkill -9 -x wfica` and
+  # then ran warm_session.py, which enters ACCESS_ORDER at storefront_login --
+  # immediately upstream of launch_wfica and its unconditional
+  # `pkill -f "Xvfb :99"`. That path DESTROYS the session on entry and its tile
+  # lookup is fragile on a slow store, so a re-warm could take a healthy console
+  # down and fail to rebuild it (2026-07-28, hour-long outage).
+  #
+  # recover_session.sh exits 0 immediately when already warm, never kills a live
+  # display, captures the .ica and launches back-to-back (the ticket is
+  # single-use, ~100s), and starts the app login at locate_fields so the
+  # destructive nodes cannot run.
+  #
+  # Running it from CRON also matters: a Citrix client launched from an
+  # interactive shell is reaped when that shell exits, so the session only
+  # survives when something long-lived (cron) owns the launch.
+  "$BASE/ops/recover_session.sh" >>"$MON/warmkeeper.log" 2>&1
 }
 
 # ── churn guards ────────────────────────────────────────────────────────────
