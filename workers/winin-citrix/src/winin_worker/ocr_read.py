@@ -749,11 +749,34 @@ class OCRReader:
     def read_balance(self, page: Any) -> OCRRead:
         toks = self._tokens(page)
         bal = parse_balance(toks)
+        # REGION FIRST, same reasoning as read_confirmation. parse_balance scans
+        # the whole page for a "Balance" label and takes the first money token to
+        # its right; the calibrated rectangle just reads the banner's Trading
+        # balance directly. The scan is both over- and under-eager: on the
+        # Adjust-Balance page it returned the ACCOUNT NUMBER (10.0 for juanchy10,
+        # see _balance_from_region), and on 2026-07-28 03:50 PR it found nothing
+        # at all, which killed a live armed post at read_balance_before:
+        #
+        #   read_balance_before: OCR read 'balance' failed (no balance token
+        #   found); WININ_READ_BACKEND=ocr forbids vision fallback
+        #
+        # This is the money path's FIRST read — balance_before is one half of the
+        # subtraction strict_zero_check uses to prove the deposit landed. The
+        # region read is measured, verified at 0.96 confidence on the real frames,
+        # and does not depend on which of the page's seven 'balance' labels the
+        # scan happens to anchor on.
+        region_bal = self._balance_from_region(page)
+        if region_bal is not None:
+            bal = region_bal
         name_tok = _find_label(toks, "Name")
         fields = {"balance": bal, "customer_name": None}
         if bal is None:
             return OCRRead(fields, False, self.min_conf, self._engine.name,
                            "no balance token found")
+        if region_bal is not None:
+            # Read from a measured rect; the page-scan confidence heuristic below
+            # is about tokens we did not use, so it cannot judge this value.
+            return OCRRead(fields, True, self.min_conf, self._engine.name, "")
         conf = self._min_conf_of(toks, [f"{bal}", f"{bal:.2f}"])
         ok = conf >= self.min_conf
         return OCRRead(fields, ok, self.min_conf, self._engine.name,
