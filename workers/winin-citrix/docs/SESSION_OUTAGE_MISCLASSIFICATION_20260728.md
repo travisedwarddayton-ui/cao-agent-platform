@@ -109,9 +109,13 @@ Five layers, each one testable on its own.
 4. **Break on the first one.** `drain_full_queue` stops immediately on
    `session_unavailable` with `stop_reason="session_unavailable"`. Five-in-a-row
    was never going to fire when a chunk is three items long.
-5. **Preflight.** `deposit_pipeline_run.py` calls `page.list_windows()` once
-   before the live drain. No session → skip the drain, **0 deposits touched**,
-   report the mirror phase (which needs no UI and is still real work).
+5. **Preflight.** `live_session_ready(page)` — asked ONCE before the live drain.
+   No session → skip the drain, **0 deposits touched**, report the mirror phase
+   (which needs no UI and is still real work). Every way of having no session
+   collapses to one answer, including `page is None`: `XvfbPage` asserts the
+   display *in its constructor*, so a dead :99 used to abort the run before the
+   mirror phase — losing the half of reconciliation that works fine without a
+   display. It now degrades to mirror-only instead of crashing.
 
 Plus two on the ops side:
 
@@ -135,11 +139,11 @@ Baseline before the change, full suite in a detached worktree at HEAD:
 After, same command, same excluded display:
 
 ```
-18 failed, 833 passed, 1 skipped
+18 failed, 837 passed, 1 skipped
 ```
 
 Identical 18 failures (all pre-existing: `test_access_subgraph`,
-`test_http_server`, `test_monitor_*`), +9 = the new tests in
+`test_http_server`, `test_monitor_*`), +13 = the new tests in
 `tests/test_session_unavailable_classification.py`. No regression.
 
 The new tests pin the behaviour, not the implementation:

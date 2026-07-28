@@ -74,7 +74,16 @@ def main() -> int:
     mode = ("WRITE (armed + in PR window)" if (execute and in_win)
             else "SYNC (armed, PR window CLOSED)" if execute
             else "SYNC-ONLY (not armed)")
-    page = XvfbPage(display=os.environ.get("WININ_DISPLAY", ":99"), viewport=(1920, 1080))
+    # XvfbPage asserts the display is alive IN ITS CONSTRUCTOR, so a dead :99 used
+    # to abort the whole run here — before the MIRROR phase, which needs no display
+    # at all and is the half of reconciliation that still works during an outage.
+    # A missing display is a reason to skip the LIVE scan, not a reason to stop
+    # reconciling what the mirror can already settle.
+    try:
+        page = XvfbPage(display=os.environ.get("WININ_DISPLAY", ":99"), viewport=(1920, 1080))
+    except Exception as err:
+        page = None
+        print(f"[pipeline] display unreachable ({err}) — mirror only, no live scan", flush=True)
     store = IwcsLedgerStore()
     email_store = SportsbookEmailStore()
     reader = IwcsDepositReader(page=page)
@@ -155,13 +164,9 @@ def main() -> int:
     #
     # The MIRROR phase above still counts — it never touches the UI, so its
     # reconciliations are real and are reported even when the session is gone.
-    from winin_worker.search_subgraph import session_present
-    try:
-        titles = page.list_windows()
-    except Exception as err:                      # a dead display reads as no session
-        titles = []
-        print(f"[pipeline] PREFLIGHT could not read the display ({err})", flush=True)
-    if not session_present(titles):
+    from winin_worker.search_subgraph import live_session_ready
+    ready, titles = live_session_ready(page)
+    if not ready:
         summary = {"total": 0, "reconciled": m_summary["reconciled"], "posted": 0,
                    "outstanding": 0, "needs_review": 0, "already": 0, "error": 0,
                    "rounds": 0, "stopped_early": True,

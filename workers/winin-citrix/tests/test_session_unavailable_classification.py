@@ -27,7 +27,9 @@ The properties below are the fix, stated as behaviour:
 
 No IWCS, no display, no money: every boundary here is an injected fake.
 """
-from winin_worker.search_subgraph import assert_on_search_page, session_present
+from winin_worker.search_subgraph import (
+    assert_on_search_page, session_present, live_session_ready,
+)
 from winin_worker.reconcile_reader import IwcsDepositReader
 from winin_worker.deposit_pipeline import (
     route_after_select, finalize, pipeline_read, run_pipeline_once,
@@ -109,6 +111,38 @@ def test_assert_on_search_page_still_self_navigates_when_the_session_is_alive():
     out = assert_on_search_page({"page": page, "coords": {}})
     assert not out.get("session_unavailable")
     assert page.clicks > 0
+
+
+# ─── 1b. the batch preflight: ask ONCE, before consuming anything ────────────
+
+
+class ExplodingPage:
+    def list_windows(self):
+        raise RuntimeError("X display ':99' is not reachable")
+
+
+def test_preflight_ready_only_when_the_app_is_actually_up():
+    assert live_session_ready(FakePage(IWCS_DETAILS)) == (True, IWCS_DETAILS)
+
+
+def test_preflight_not_ready_on_an_empty_display():
+    ready, titles = live_session_ready(FakePage(DEAD_DISPLAY))
+    assert ready is False and titles == []
+
+
+def test_preflight_not_ready_while_the_client_is_still_launching():
+    # 22:30-22:35 on 2026-07-28: Citrix up, app not painted yet. Driving here is
+    # what produced the 'visible screen is None' burst.
+    ready, _ = live_session_ready(FakePage(CHROME_ONLY))
+    assert ready is False
+
+
+def test_preflight_survives_a_display_that_cannot_be_constructed_or_read():
+    # XvfbPage asserts the display in its CONSTRUCTOR, so the runner may hold
+    # None. Neither that nor a raising list_windows may take the mirror phase
+    # down with it — the mirror needs no display and still reconciles.
+    assert live_session_ready(None) == (False, [])
+    assert live_session_ready(ExplodingPage()) == (False, [])
 
 
 # ─── 2. the reader carries the fact ──────────────────────────────────────────

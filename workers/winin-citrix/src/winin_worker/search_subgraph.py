@@ -206,6 +206,26 @@ def session_present(titles: list[str]) -> bool:
     return "Integrated Wallet" in " || ".join(t for t in (titles or []) if t)
 
 
+def live_session_ready(page: Any) -> tuple[bool, list[str]]:
+    """(ready, titles) — the preflight a batch runner does ONCE before it starts
+    consuming a queue against the display.
+
+    Every way of having no session collapses to the same answer here, because
+    they have the same consequence for a deposit: `page is None` (the display
+    itself was unreachable, so XvfbPage refused to construct), a window list we
+    cannot read, and a display with no IWCS window on it are all "do not attempt
+    this queue". Kept in the package rather than in ops/ so it is testable
+    without a display.
+    """
+    if page is None:
+        return False, []
+    try:
+        titles = list(page.list_windows() or [])
+    except Exception:                       # dead display reads as no session
+        return False, []
+    return session_present(titles), titles
+
+
 def classify_screen(titles: list[str]) -> Optional[str]:
     """Map the live window titles to a screen id. IWCS paints the Chrome tab as
     'Integrated Wallet :: <screen>'; we match the most specific first. Returns
