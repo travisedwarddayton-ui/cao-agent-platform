@@ -149,7 +149,7 @@ def main() -> int:
 
     custs = customers()
     print(f"ledger-sync: {len(custs)} customer(s)")
-    ok = fail = 0
+    ok = fail = busy = 0
     for c in custs:
         phone = "".join(ch for ch in str(c.get("phone", "")) if ch.isdigit())
         if len(phone) < 7:
@@ -160,9 +160,25 @@ def main() -> int:
                   f"rows={res.get('rows')} clean={res.get('clean')} q={res.get('quarantined')}")
             ok += 1
         except Exception as e:
+            # 503 is the display lock saying "another driver has the screen". That
+            # is CORRECT serialisation, not a failure of this customer — there is
+            # exactly one Citrix session and /verify, /deposit and this sync all
+            # need it. Counting it as a failure made a contended tick report
+            # `ok=0 fail=8`, which reads as a broken sync when nothing is broken,
+            # and buried the real failures in the noise.
+            #
+            # Measured 2026-07-28: 119 x 503 against 45 x 200 on this endpoint,
+            # with 84% of all lock contention owned by app-driven /verify. Nothing
+            # is lost by deferring — the customer is still unreconciled, so the
+            # next tick picks them up. Give the screen up rather than spending the
+            # rest of the batch queueing behind it.
+            if "503" in str(e):
+                print(f"  {phone}: display busy — deferred to next tick")
+                busy += 1
+                break
             print(f"  {phone}: sync failed ({e})")
             fail += 1
-    print(f"ledger-sync done: ok={ok} fail={fail}")
+    print(f"ledger-sync done: ok={ok} fail={fail} deferred={busy}")
     return 0
 
 

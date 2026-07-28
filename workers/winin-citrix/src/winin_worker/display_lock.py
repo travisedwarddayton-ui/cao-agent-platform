@@ -50,7 +50,13 @@ LOCK_PATH = os.environ.get("WININ_DISPLAY_LOCK", "/var/lib/winin-worker/.display
 # A ledger scrape walks up to ~7 pages at roughly 65s per customer, so a caller
 # arriving mid-scrape has to be willing to wait minutes, not seconds. Beyond that
 # the honest answer is "busy, come back", not a longer queue.
-DEFAULT_TIMEOUT_S = float(os.environ.get("WININ_DISPLAY_LOCK_TIMEOUT_S", "180"))
+#
+# 180s was too short and produced avoidable 503s: measured 2026-07-28, a single
+# /verify waited 2m55s just to ACQUIRE (20:03:34 -> 20:06:29), so a waiter queued
+# behind one verify plus one reconcile timed out through no fault of its own. The
+# waiter budget has to exceed a legitimate holder's work, or serialisation reads
+# as failure. 600s covers a full scrape plus a queued verify ahead of it.
+DEFAULT_TIMEOUT_S = float(os.environ.get("WININ_DISPLAY_LOCK_TIMEOUT_S", "600"))
 
 
 class DisplayBusy(RuntimeError):
