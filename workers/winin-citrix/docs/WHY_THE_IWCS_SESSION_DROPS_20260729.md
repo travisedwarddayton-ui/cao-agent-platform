@@ -84,6 +84,31 @@ So the rebuild is spent at the only moment it is guaranteed to fail, and then
 blocked for ten minutes. **That is the outage window**, and it is when deposits
 were being held against an empty display all night.
 
+## The model made a prediction, and the prediction held
+
+The account above says the outage lasts exactly as long as the re-warm cooldown,
+because the rebuild was spent too early and nothing else will retry it. That is
+falsifiable: the cooldown is 600s from 02:46:14, so the first *eligible* re-warm
+is 02:56:14 and the window should return shortly after the next tick.
+
+Watched live, no intervention:
+
+```
+02:56:01  re-warm SUPPRESSED: last attempt 9m ago      <- still inside the cooldown
+02:57:01  session COLD → re-warm                       <- NO suppression line: it RAN
+02:57:41  WINDOW BACK: Integrated Wallet :: Customer details - Google Chrome
+```
+
+Forty seconds after the re-warm was first *allowed* to run, the session was back.
+
+**Measured outage: 02:46:03 → 02:57:41 = 11 min 38 s.** Of which roughly 40
+seconds is the rebuild actually taking place and **~11 minutes is waiting for
+permission to attempt it.**
+
+That is the cost, and it is now a number rather than a suspicion: the tunnel
+cycles on an 8-hour ceiling, so ≈3 times a day, so **≈30 minutes a day of blind
+console** — landing squarely on the deposits that were being falsely held.
+
 ## What this reframes
 
 Six of the eight defects fixed on 2026-07-28 were consequences of this window,
