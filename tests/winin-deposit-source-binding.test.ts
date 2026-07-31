@@ -116,6 +116,42 @@ describe('deposit-source binding — self-heal without a designation', () => {
   });
 });
 
+describe('deposit-source binding — the explicit connect flow (state=add:<user>:winin)', () => {
+  it('honours an explicit connect when nothing is designated (first-time setup must work)', () => {
+    const d = decideDepositSourceBinding({
+      loginEmail: DEPOSIT, persisted: true, currentAddress: null, designated: [], explicitIntent: true,
+    });
+    expect(d.bind).toBe(true);
+    expect(d.reason).toBe('operator_intent');
+  });
+
+  it('REFUSES an explicit connect that contradicts the designation (the 12:44Z mis-pick)', () => {
+    // This is the flow that actually broke it: the Winin setup UI was used and
+    // Google's chooser was already sitting on a personal account.
+    const d = decideDepositSourceBinding({
+      loginEmail: PERSONAL, persisted: true, currentAddress: DEPOSIT, designated: [DEPOSIT], explicitIntent: true,
+    });
+    expect(d.bind).toBe(false);
+    expect(d.reason).toBe('not_designated');
+  });
+
+  it('still refuses an explicit connect with no token behind it', () => {
+    const d = decideDepositSourceBinding({
+      loginEmail: DEPOSIT, persisted: false, currentAddress: null, designated: [], explicitIntent: true,
+    });
+    expect(d.bind).toBe(false);
+    expect(d.reason).toBe('no_gmail_grant');
+  });
+
+  it('a LOGIN gets no such latitude — incidental sign-in never adopts an unbound source', () => {
+    const asLogin = decideDepositSourceBinding({
+      loginEmail: DEPOSIT, persisted: true, currentAddress: null, designated: [],
+    });
+    expect(asLogin.bind).toBe(false);
+    expect(asLogin.reason).toBe('no_designation');
+  });
+});
+
 describe('deposit-source binding — config parsing and idempotency', () => {
   it('reads a comma-separated allowlist, normalized', () => {
     expect(readDesignatedMailboxes({ WININ_DEPOSIT_MAILBOX: ' A@x.com , B@Y.com ' } as any))

@@ -32,7 +32,8 @@
 /** Reasons we WILL rebind. Both name the mailbox, never the person. */
 export type BindReason =
   | 'designated_mailbox'    // the address that signed in is a configured deposit mailbox
-  | 'heal_current_mailbox'; // no designation configured; the address that signed in IS the bound one
+  | 'heal_current_mailbox'  // no designation configured; the address that signed in IS the bound one
+  | 'operator_intent';      // explicit "connect this as the deposit mailbox", nothing designated to contradict it
 
 /** Reasons we WILL NOT rebind. Refusals are values, not silence. */
 export type RefusalReason =
@@ -58,6 +59,17 @@ export interface BindInputs {
   currentAddress: string | null;
   /** Configured deposit mailboxes, already normalized. */
   designated: string[];
+  /** True when the operator explicitly asked for THIS mailbox to become the
+   *  deposit source — the winin connect flow (`state=add:<userId>:winin`),
+   *  where choosing the mailbox IS the point of the click.
+   *
+   *  A login is incidental: someone signs in to use the app and the deposit
+   *  binding is a side effect, so it must be earned. A connect is deliberate,
+   *  so with nothing designated we honour it rather than deadlocking first-time
+   *  setup. A designation, where one exists, still overrules the click — that is
+   *  the half that stops a mis-picked Google account from taking the money path,
+   *  which is exactly what happened on 2026-07-31 12:44Z through this very flow. */
+  explicitIntent?: boolean;
 }
 
 /** Lowercase + trim. Deliberately nothing cleverer: no Gmail dot-folding, no
@@ -133,6 +145,17 @@ export function decideDepositSourceBinding(input: BindInputs): BindDecision {
       bind: true,
       reason: 'heal_current_mailbox',
       detail: `${login} is already the deposit source — refreshing the binding after re-consent`,
+    };
+  }
+
+  // Gate 4 — an explicit connect, with nothing designated to contradict it, is
+  // the operator naming the mailbox by hand. Honour it; refusing here would
+  // leave a fresh deployment with no way to ever set a deposit source.
+  if (input.explicitIntent) {
+    return {
+      bind: true,
+      reason: 'operator_intent',
+      detail: `${login} was connected explicitly as the deposit mailbox and nothing is designated to override that`,
     };
   }
 

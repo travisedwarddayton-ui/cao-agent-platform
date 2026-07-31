@@ -226,6 +226,46 @@ Nothing was cleared and nothing was rebound by hand. The first sweep on the new
 build still reads `fetched=25 quarantined=25 created=0`, which is correct: the
 code changes what a LOGIN does, and no login has happened yet.
 
+## The accounts page was reporting a revoked grant as "Connected"
+
+Found 2026-07-31 15:13Z from a screenshot of `/auth/setup`, which listed
+`accounting@wininpr.com` as green **Connected** at the same moment Google was
+answering `invalid_grant` for it. That screen is why nobody clicked reconnect.
+
+Cause: the server-rendered page asked `hasToken()` alone, which proves only that
+a row exists in `oauth_tokens`. A revoked grant does not delete the row — the
+token-refresher sets `needsReauth` on the ACCOUNT instead. `/api/email/accounts`
+had already been fixed this way (`tokenPresent && !a.needsReauth`); this page
+never was, so the JSON API and the HTML page disagreed about the same account.
+
+Now it renders three states, and a broken one carries the provider's own words,
+when they were first said, and its own reconnect link:
+
+```
+✅ Connected
+⚠️ Reconnect needed   invalid_grant · since 2026-07-31 13:30Z   [Reconnect Gmail]
+❌ No token
+```
+
+## The connect flow that caused this is now gated too
+
+`/auth/google/callback` with `state=add:<userId>:winin` called
+`setWininDepositSource` unconditionally on whatever address came back. That is
+the line that bound the money path to a personal inbox at 12:44Z: the Winin
+setup UI was used, and Google's chooser was already sitting on the wrong
+account.
+
+It now runs the same `decideDepositSourceBinding` as the login path, with
+`explicitIntent: true`. The click is still honoured — an explicit connect IS an
+operator naming the mailbox, and refusing there would deadlock first-time setup
+on a fresh deployment — but `WININ_DEPOSIT_MAILBOX`, where configured, overrules
+it. A refusal logs `[winin-connect] REFUSED to bind the deposit source to …`
+rather than passing silently, because a quiet no-op here is how an operator ends
+up believing the money path moved when it did not. The mailbox still links and
+is still readable; only the deposit binding is withheld.
+
+Deployed in the same pass. 981 tests pass.
+
 ### Composio was checked as an alternative credential and is not one
 
 Worth recording so nobody re-runs it. Composio holds ten Gmail connections for

@@ -69,6 +69,10 @@ import {
   clearWininDepositSource,
 } from './winin/user_config.js';
 import {
+  decideDepositSourceBinding,
+  readDesignatedMailboxes,
+} from './winin/deposit_source_binding.js';
+import {
   fetchWorkerDepositEmails,
   markGmailMessageRead,
 } from './winin/emails.js';
@@ -447,7 +451,31 @@ app.get('/auth/microsoft/callback', async (req, res) => {
   }
 });
 
-app.get('/auth/logout', (req, res) => {
+app.get('/auth/logout', async (req, res) => {
+  // LOGGING OUT LOGS OUT OF THE DEPOSIT MAILBOX TOO (Travis, 2026-07-31).
+  //
+  // The mailbox binding must not outlive the session that created it. On
+  // 2026-07-31 a reconnect was completed while signed into a personal Google
+  // account; the callback re-pointed `winin_deposit_source` at that inbox and
+  // it stayed bound, invisibly, with every surface reporting green while the
+  // poller quarantined all 25 messages it found and ingested nothing for three
+  // days. A binding nobody chose and nobody can see is the problem — so it ends
+  // with the session.
+  //
+  // ⚠️ CONSEQUENCE, deliberate and stated in the UI: the poller has no source
+  // to read after this, so DEPOSIT INGEST STOPS until a mailbox is connected
+  // again. That is safe only because the next visit to the Finance view now
+  // presents the connect screen (renderWininInboxSetup) rather than an empty
+  // ledger. If overnight ingest matters more than session-bound access, this is
+  // the line to change — not the UI.
+  const who = req.session.user?.userId ?? 'unknown';
+  try {
+    await clearWininDepositSource();
+    console.log(`[auth/logout] cleared the winin deposit source on logout (user=${who})`);
+  } catch (err: any) {
+    // Never block a logout on this. A user who wants out gets out.
+    console.error(`[auth/logout] could not clear the winin deposit source: ${err?.message || err}`);
+  }
   req.session.destroy(() => { res.redirect('/'); });
 });
 
@@ -2680,12 +2708,50 @@ app.get('/api/winin/emails/config', async (req, res) => {
     //     connection is ACTIVE (no local oauth_tokens row exists).
     //   • oauth    → confirm the OAuth token row is still in MongoDB; a revoked
     //     grant surfaces as "reauth needed".
-    const tokenPresent = src.backend === 'composio'
-      ? (await composioConnectionStatus(src.userId).catch(() => ({ connected: false }))).connected
-      : await hasToken(src.userId, src.accountId);
+    // A REVOKED GRANT DOES NOT DELETE THE TOKEN ROW.
+    //
+    // hasToken() proves only that a row exists in `oauth_tokens`. When Google
+    // revokes or expires the refresh token the poller starts failing
+    // `invalid_grant` and the token-refresher sets `needsReauth: true` on the
+    // ACCOUNT — the row stays exactly where it was. So this endpoint kept
+    // answering tokenPresent:true, the UI kept showing the deposit mailbox as
+    // connected, and nothing ever offered a reconnect.
+    //
+    // Measured 2026-07-28/29: the ATH deposit ingest died at 20:49Z with
+    // `invalid_grant`, ran 268 consecutive failed sweeps over 13.4 hours, and
+    // the whole time this endpoint reported a healthy source. ~40-60 deposit
+    // emails went uningested behind a green light. A dead login MUST present
+    // itself as a login.
+    //
+    // /api/email/accounts already combines the two flags this way
+    // ("treat needsReauth=true as broken, click to reconnect"); the deposit
+    // source — the one mailbox the money path depends on — did not.
+    let needsReauth = false;
+    let reauthReason: string | undefined;
+    let reauthSince: Date | undefined;
+    let tokenPresent: boolean;
+    if (src.backend === 'composio') {
+      tokenPresent = (await composioConnectionStatus(src.userId)
+        .catch(() => ({ connected: false }))).connected;
+    } else {
+      const rowPresent = await hasToken(src.userId, src.accountId);
+      const accounts = await getUserAccountsMongo(src.userId).catch(() => [] as any[]);
+      const acc = accounts.find((a: any) => a._id === src.accountId);
+      needsReauth = acc?.needsReauth === true;
+      // markAccountNeedsReauth() records the provider's own words and when it
+      // first said them — "invalid_grant" and a timestamp beat "expired".
+      reauthReason = needsReauth ? (acc?.lastRefreshError || 'authorization expired') : undefined;
+      reauthSince  = needsReauth ? acc?.lastRefreshErrorAt : undefined;
+      tokenPresent = rowPresent && !needsReauth;
+    }
     res.json({
       configured:       true,
       tokenPresent,
+      // Explicit, so the UI can say WHY it is asking rather than just showing a
+      // dead "connect" button next to an address that looks configured.
+      needsReauth,
+      reauthReason,
+      reauthSince,
       backend:          src.backend ?? 'oauth',
       composioAvailable,
       address:          src.address,
@@ -3187,18 +3253,48 @@ app.get('/auth/setup', async (req, res) => {
   const user = req.session.user;
   const accounts = await getUserAccounts(user.userId);
 
+  // Computed before the rows so a broken account can render its own reconnect
+  // link rather than making the operator go find the button.
+  const gmailUrlForRows   = getAuthUrl(user.userId);
+  const outlookUrlForRows = microsoftOAuthConfigured() ? getMicrosoftAuthUrl(user.userId) : '';
+
   const rows = (await Promise.all(accounts.map(async a => {
     const isOutlook = a.provider === 'outlook';
-    const authorized = isOutlook
+    const tokenRowPresent = isOutlook
       ? await hasOutlookToken(user.userId, a.id)
       : await hasToken(user.userId, a.id);
-    const icon = authorized ? '\u2705' : '\u274C';
+    // A REVOKED GRANT DOES NOT DELETE THE TOKEN ROW.
+    //
+    // This page asked hasToken() alone, which only proves a row exists in
+    // `oauth_tokens`. When Google revokes or expires the refresh token the row
+    // stays exactly where it is and the token-refresher sets `needsReauth` on
+    // the ACCOUNT instead. So this table printed a green "Connected" next to
+    // accounting@wininpr.com for three days while every fetch failed
+    // `invalid_grant` and deposit ingest sat at zero \u2014 and an operator looking
+    // at this screen had no reason to click anything.
+    //
+    // /api/email/accounts was already fixed this way (hasToken && !needsReauth);
+    // this server-rendered page was not. A dead login MUST present itself as a
+    // login, on every surface that claims to report it.
+    const authorized = tokenRowPresent && !a.needsReauth;
+    const icon = authorized ? '\u2705' : (tokenRowPresent ? '\u26A0\uFE0F' : '\u274C');
     const providerBadge = isOutlook
       ? `<span style="font-size:0.7rem;background:rgba(0,120,212,0.2);color:#4da6ff;padding:2px 7px;border-radius:4px;font-weight:700">OUTLOOK</span>`
       : `<span style="font-size:0.7rem;background:rgba(234,67,53,0.2);color:#f47a7a;padding:2px 7px;border-radius:4px;font-weight:700">GMAIL</span>`;
+    const reconnectUrl = isOutlook ? outlookUrlForRows : gmailUrlForRows;
+    // The provider's own words and when it first said them beat "expired".
+    const brokeAt = a.lastRefreshErrorAt
+      ? ` &middot; since ${new Date(a.lastRefreshErrorAt).toISOString().replace('T', ' ').slice(0, 16)}Z`
+      : '';
+    const why = String(a.lastRefreshError || 'authorization expired')
+      .replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c] as string));
     const status = authorized
       ? `<span style="color:#00b894">Connected</span>`
-      : `<span style="color:#f47a7a">No token</span>`;
+      : tokenRowPresent
+        ? `<span style="color:#f0a500;font-weight:800">Reconnect needed</span>
+           <div style="color:rgba(255,255,255,0.45);font-size:0.75rem;margin-top:2px">${why}${brokeAt}</div>
+           ${reconnectUrl ? `<a href="${reconnectUrl}" style="display:inline-block;margin-top:6px;background:#f0a500;color:#241a05;padding:5px 12px;border-radius:6px;text-decoration:none;font-weight:800;font-size:0.75rem">Reconnect ${isOutlook ? 'Outlook' : 'Gmail'}</a>` : ''}`
+        : `<span style="color:#f47a7a">No token</span>`;
     return `<tr style="border-bottom:1px solid rgba(255,255,255,0.06)">
       <td style="padding:12px 16px">${icon}</td>
       <td style="padding:12px 16px;font-weight:600">${a.label} ${providerBadge}</td>
@@ -3320,13 +3416,40 @@ app.get('/auth/google/callback', async (req, res) => {
     // If the OAuth flow was initiated from the Winin setup UI (state tag
     // "winin"), also designate this newly-linked account as the deposit
     // source so the Sportsbook Finance tile + worker can find it.
+    //
+    // ⚠️ GATED, because this is the flow that broke it. On 2026-07-31 12:44Z a
+    // reconnect was started from the Winin setup UI and completed on a personal
+    // Google account — the chooser was already sitting on it — and this line
+    // bound the money path to that inbox unconditionally. The poller then read
+    // the wrong mailbox for three days, quarantining 25 of every 25.
+    //
+    // The click is honoured (an explicit connect IS an operator naming the
+    // mailbox), but `WININ_DEPOSIT_MAILBOX`, where it is configured, overrules
+    // it. Same decision function as the login path — one place to reason about
+    // what may claim the deposit source.
     if (stateTag === 'winin') {
-      await setWininDepositSource({
-        userId,
-        accountId,
-        address:  actualEmail,
-        provider: 'gmail',
+      const currentSrc = await getWininDepositSource();
+      const decision   = decideDepositSourceBinding({
+        loginEmail:     actualEmail,
+        persisted:      true,          // the token was just written above
+        currentAddress: currentSrc?.address ?? null,
+        designated:     readDesignatedMailboxes(),
+        explicitIntent: true,
       });
+      if (decision.bind) {
+        await setWininDepositSource({
+          userId,
+          accountId,
+          address:  actualEmail,
+          provider: 'gmail',
+        });
+        console.warn(`[winin-connect] deposit source CONNECTED → ${actualEmail} (previous=${currentSrc?.address ?? 'unbound'}, reason=${decision.reason})`);
+      } else {
+        // The mailbox is still linked and readable — only the deposit binding is
+        // refused. Say so loudly; a silent no-op here is how the operator ends up
+        // believing the money path moved when it did not.
+        console.warn(`[winin-connect] REFUSED to bind the deposit source to ${actualEmail} (${decision.reason}): ${decision.detail}`);
+      }
     }
 
     res.send(`<!DOCTYPE html>
