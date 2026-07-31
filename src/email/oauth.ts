@@ -47,7 +47,12 @@ export function getAuthUrl(userId: string, loginHint?: string): string {
   const client = buildOAuthClient();
   return client.generateAuthUrl({
     access_type: 'offline',
-    prompt: 'consent',
+    // `select_account` is not decoration. With `consent` alone Google re-uses
+    // whatever account the browser is already signed into and never shows the
+    // chooser — which is precisely how a reconnect meant for the deposit mailbox
+    // completed on a personal account on 2026-07-31 and captured the money path
+    // for three days. Always make the human name the account.
+    prompt: 'consent select_account',
     scope: GMAIL_SCOPES,
     state: `add:${userId}`,
     login_hint: loginHint,

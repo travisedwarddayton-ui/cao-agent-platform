@@ -2818,7 +2818,11 @@ app.get('/api/winin/emails/connect-url', requireSessionUser, async (req, res) =>
   try {
     const user = req.session.user!;
     // getAuthUrl() sets state=add:<userId>; override with the winin-tagged variant.
-    const u = new URL(getAuthUrl(user.userId));
+    // Hint the designated deposit mailbox so Google opens on the right account —
+    // the binding is refused for any other address anyway, and sending the
+    // operator to a chooser with no hint is what produced the 12:44Z mis-pick.
+    const [designatedHint] = readDesignatedMailboxes();
+    const u = new URL(getAuthUrl(user.userId, designatedHint));
     u.searchParams.set('state', `add:${user.userId}:winin`);
     console.warn(`[winin-connect] FIRST-PARTY OAuth path used (composioEnabled=${composioGmailEnabled()}) — this shows Google's "unverified/testing" screen. If Composio is enabled the browser is likely running a cached app.js.`);
     res.json({ url: u.toString() });
@@ -3281,7 +3285,10 @@ app.get('/auth/setup', async (req, res) => {
     const providerBadge = isOutlook
       ? `<span style="font-size:0.7rem;background:rgba(0,120,212,0.2);color:#4da6ff;padding:2px 7px;border-radius:4px;font-weight:700">OUTLOOK</span>`
       : `<span style="font-size:0.7rem;background:rgba(234,67,53,0.2);color:#f47a7a;padding:2px 7px;border-radius:4px;font-weight:700">GMAIL</span>`;
-    const reconnectUrl = isOutlook ? outlookUrlForRows : gmailUrlForRows;
+    // login_hint pre-selects THIS account at Google, so the reconnect button on
+    // a broken row cannot quietly re-authorise a different mailbox. Paired with
+    // prompt=select_account (email/oauth.ts), the human still confirms it.
+    const reconnectUrl = isOutlook ? outlookUrlForRows : getAuthUrl(user.userId, a.email);
     // The provider's own words and when it first said them beat "expired".
     const brokeAt = a.lastRefreshErrorAt
       ? ` &middot; since ${new Date(a.lastRefreshErrorAt).toISOString().replace('T', ' ').slice(0, 16)}Z`

@@ -21,7 +21,11 @@ export function getLoginUrl(): string {
   const client = buildLoginClient();
   return client.generateAuthUrl({
     access_type: 'offline',
-    prompt: 'consent',
+    // See the same change in email/oauth.ts getAuthUrl: `consent` alone lets
+    // Google silently re-use the account the browser is already on. Signing in
+    // now always shows the chooser, because which account signs in decides which
+    // mailbox the deposit poller can be pointed at.
+    prompt: 'consent select_account',
     scope: LOGIN_SCOPES,
     state: 'login',
   });
