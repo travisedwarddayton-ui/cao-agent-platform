@@ -266,6 +266,53 @@ is still readable; only the deposit binding is withheld.
 
 Deployed in the same pass. 981 tests pass.
 
+## Disconnecting the operator, and what a session does not reach
+
+Asked for at 15:2xZ: force the operator back through a login. Two separate
+things had to happen, and knowing why is the useful part.
+
+**Sessions.** Deleted 3 rows from `cao_platform.sessions` carrying userId
+`115099563998956967825`. Travis's 3 sessions were left alone. That ends browser
+access and nothing else.
+
+**The binding is not in the session.** `winin_deposit_source` is a
+deployment-wide singleton, so killing every session in the database left the
+Finance view still reporting a healthy green connection to
+`cdevarona5@gmail.com`: `/api/winin/emails/config` read `configured: true`, and
+`tokenPresent` was genuinely true because that account's token row exists and its
+`needsReauth` is false. Logging a person out does not disconnect the mailbox the
+poller reads. Cleared it explicitly, with the prior value backed up first:
+
+```json
+{"_id":"source","userId":"115099563998956967825","accountId":"cdevarona5-at-gmail-com",
+ "address":"cdevarona5@gmail.com","provider":"gmail","setAt":"2026-07-31T12:44:11.928Z"}
+```
+
+Consequence, and it is the designed one: the poller now returns `skel('no_source')`
+and logs `sweep skipped (no_source)` instead of `sweep ok`. That is a better line
+than the one it replaced, which claimed success while ingesting nothing. The
+Finance view presents the connect screen rather than an empty ledger.
+
+The IWCS side was deliberately not touched: `winin-vpn` still shows
+`Up 7 hours (healthy)` and the Citrix worker still has its 6h52m of uptime.
+"Connected to IWCS" is a different connection from the deposit mailbox, and
+killing that session is its own outage.
+
+## Google was never asking which account
+
+The last hole, and the one that would have made the forced re-login pointless.
+Both OAuth URLs sent `prompt=consent`, which lets Google silently reuse whatever
+account the browser is already signed into and never show the chooser. That is
+mechanically how the 12:44Z reconnect completed on a personal account. Forcing a
+logout without fixing it would most likely have re-authenticated the same wrong
+account.
+
+Both the login URL (src/auth.ts) and the connect URL (src/email/oauth.ts) now
+send `prompt=consent select_account`, and `login_hint` pre-selects the intended
+address rather than merely permitting it: the reconnect button on a broken row
+hints that row's own address, and the winin connect URL hints the first entry in
+`WININ_DEPOSIT_MAILBOX`.
+
 ### Composio was checked as an alternative credential and is not one
 
 Worth recording so nobody re-runs it. Composio holds ten Gmail connections for
