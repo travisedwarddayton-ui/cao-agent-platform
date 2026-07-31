@@ -377,3 +377,47 @@ a detail.
 - Surface the bound deposit address prominently on the finance view, not only
   behind the config endpoint. A binding nobody can see is how this happened
   twice.
+
+
+## Driven, 2026-07-31 18:29Z: the ledger password is STALE
+
+`scripts/connect-winin-deposit-mailbox.ts` now exists and drives the flow end to
+end: real Chromium on its own X display (`:97` via xvfb-run, never `:99`), through
+`/auth/login`, Google identifier, password, the unverified-app interstitial and
+the consent screen, and it asserts via `/api/me` WHICH account it signed in as
+before reporting anything. Same shape as scripts/login-r365.ts, which is the
+as-built pattern here for a third party with no safe programmatic surface.
+
+One attempt was made with the layer-4 value from the `winin_credentials` ledger.
+Google's answer, on screen at `/tmp/winin-oauth/05-after-password.png`:
+
+```
+Welcome
+accounting@wininpr.com
+Enter your password
+⚠ Your password was changed 3 months ago
+```
+
+So the account exists, the identifier is right, the OAuth client accepts it (the
+flow reached the password challenge carrying the full gmail.readonly/modify/send
+scope set), and `prompt=consent select_account` is confirmed live in the auth
+URL. **Only the password is out of date** — the ledger value predates a change
+made around April 2026 and has been wrong the whole time it was labelled
+authoritative.
+
+STOPPED after one attempt. No second guess was made: this repo already carries
+the record of what blind credential retries cost on the IWCS side, and the rule
+that came out of it is do not guess a fourth password.
+
+What is needed is the CURRENT Google password for `accounting@wininpr.com`, or a
+reset of it. With that value in hand this is one command:
+
+```
+WININ_MAILBOX_EMAIL=accounting@wininpr.com WININ_MAILBOX_PASSWORD='...' \
+  xvfb-run -n 97 -s '-screen 0 1400x1000x24' \
+  npx tsx scripts/connect-winin-deposit-mailbox.ts
+```
+
+That single run writes the token, clears `needsReauth`, and binds the deposit
+source, and the poller picks it up within 180 seconds. None of it needs the
+sidecar, the VPN, or IWCS.
