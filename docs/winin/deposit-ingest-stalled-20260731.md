@@ -116,6 +116,70 @@ There is no shortcut here. Google has revoked the only credential that ever read
 that mailbox, and only an interactive consent as `accounting@wininpr.com`
 restores it.
 
+### But the app login IS a full credential, and that changes the fix
+
+Worth stating plainly because it is counterintuitive: since 839a81e the app login
+is not identity only. `LOGIN_SCOPES = [...GMAIL_SCOPES, userinfo.profile]` and
+`generateAuthUrl` sends `access_type: 'offline'`, `prompt: 'consent'`
+(src/auth.ts). A successful login therefore returns a refresh token with Gmail
+scope, routes to `persistGmailToken`, writes `oauth_tokens`, and calls
+`markAccountHealthy`. So signing into the app AS `accounting@wininpr.com` really
+does restore the mailbox credential in one pass. That is the better recovery
+path, not a separate reconnect.
+
+### It has not happened on this deployment
+
+The absence of a session proves little, since sessions expire. Ownership proves
+it. `registerIdentity` writes `upsertEmailAccount({_id: accountId, userId:
+googleId})`, so a direct login stamps the account with THAT mailbox's own Google
+sub. What is actually stored:
+
+```
+emailAccounts  _id: accounting-at-wininpr-com   userId: 115099563998956967825
+               createdAt: 2026-07-21T20:48:21.026Z
+emailAccounts  _id: cdevarona5-at-gmail-com     userId: 115099563998956967825
+               createdAt: 2026-07-21T20:44:54.704Z
+```
+
+Same userId, and it is Carlos's personal Google sub. Three minutes and 27 seconds
+apart. That is the signature of signing in as yourself and then linking the
+accounting mailbox, which stores under the linking user. A login by
+`accounting@wininpr.com` would have produced a fourth, distinct sub.
+
+`users` confirms it independently: three records, none of them
+`accounting@wininpr.com`, and the collection has no TTL index (only `_id_`), so
+nothing ages out. `registerIdentity` upserts the user row unconditionally, before
+any token branch, so even a login that failed to carry Gmail scope would have
+left a permanent row. There is none.
+
+What is remembered as "logging in with accounting@" was real, but it was the
+Google consent screen for the mailbox LINK. That consent created the token on
+07-21 and last refreshed it on 07-28 at 20:48Z. It is the grant Google has now
+revoked.
+
+### The Cloud Run copy is not the explanation either
+
+`gcloud run services list` shows `cao-agent-platform` in project
+`spring-iris-316216`, so a second place to log in does exist on paper. It is not
+serving: `https://cao-agent-platform-we53kffunq-uc.a.run.app/` answers HTTP 500,
+the `-uk` URL answers 503, the newest revision is `00004-vws` from
+2026-05-17T15:21Z, and the project has billing disabled (Secret Manager refuses
+with `BILLING_DISABLED`, so it cannot even read its own `cao-mongo-uri`). No
+login has landed there.
+
+### So the corrected recovery, in order
+
+1. Sign into the app as `accounting@wininpr.com` and grant Gmail scope. This
+   writes a fresh `oauth_tokens` row and clears `needsReauth`.
+2. Expect the key to CHANGE. `saveToken(googleId, accountId)` writes
+   `_id = ${accounting's own Google sub}:accounting-at-wininpr-com`, not the
+   existing `115099563998956967825:...` row, and `upsertEmailAccount` rebinds the
+   `emailAccounts` row to that new sub.
+3. Repoint the deposit source. Login does NOT touch it. `setWininDepositSource`
+   is only called from the winin email routes in src/server.ts, so
+   `winin_deposit_source` keeps naming Carlos's userId and the personal mailbox
+   until someone changes it. Ingest stays dead until step 3 is done.
+
 ## Cause 3: nothing alarms on a 100 percent quarantine rate
 
 src/winin/poller.ts logs `sweep ok` when `fetched=25, quarantined=25, created=0`.
