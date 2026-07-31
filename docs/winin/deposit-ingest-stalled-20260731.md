@@ -60,6 +60,62 @@ is why presence checks keep looking healthy. Same class of failure as the
 Also carrying `invalid_grant` as of 13:02Z today, unrelated to the money path but
 worth knowing: `travis-dayton-at-realtimedata-ai`.
 
+### Verified against Google, not against our own flag
+
+The `needsReauth` flag could itself be stale, so the refresh token was replayed
+directly to Google:
+
+```
+POST https://oauth2.googleapis.com/token  (grant_type=refresh_token)
+{"error":"invalid_grant","error_description":"Token has been expired or revoked."}
+```
+
+Google's own answer. The row is intact (`refresh_token` present, 103 chars,
+`email: accounting@wininpr.com`) and worthless.
+
+### The 07-28 outage was never actually recovered
+
+`oauth_tokens._id = 115099563998956967825:accounting-at-wininpr-com` has
+`updatedAt: 2026-07-28T20:48:06Z` and has not been written since. The 07-28
+ingest death began at 20:49Z, one minute later. So there has been no successful
+refresh and no successful reauth for the deposit mailbox in three days. Today's
+13:30Z `lastRefreshErrorAt` is just the newest sweep restating a three day old
+fact, not a fresh failure.
+
+Read together with Cause 1, the sequence is one story: the mailbox died on 07-28,
+the reconnect attempted today at 12:44Z landed on the wrong Google account, and
+the poller has been reading a personal inbox ever since.
+
+## The app login cookie does not help
+
+Checked because it is the obvious hope. It does not, for two independent reasons.
+
+**There is no app login for that address.** `cao_platform.sessions` holds 6
+sessions across 3 users, and `users` holds exactly three records:
+`travisedwarddayton@gmail.com`, `travis.dayton@realtimedata.ai`, and
+`cdevarona5@gmail.com`. `accounting@wininpr.com` has never signed into the app.
+Carlos's `users` row shows `lastLoginAt: 2026-07-31T12:43:53.776Z` as
+`cdevarona5@gmail.com`, and `winin_deposit_source.setAt` is
+`2026-07-31T12:44:11.928Z`. Eighteen seconds apart. He signed in personally and
+the connect flow bound the account the session was already on.
+
+**A session cookie is not a mailbox credential anyway.** `connect.sid` resolves
+to a session document carrying `{userId, email, name, picture}` and nothing else.
+Identity only, no Google tokens, no Gmail scope. Reading a mailbox goes through
+the separate grant in `oauth_tokens`, which is why
+`accounting-at-wininpr-com` exists there as its own row under Carlos's userId
+(secondary linked mailbox, per src/winin/user_config.ts). Even a correct app
+login as `accounting@wininpr.com` would grant identity and still not grant
+`gmail.readonly`.
+
+No Gmail cookie is captured anywhere in this deployment. `cao_extension_tokens`
+is empty and the only browser extension in the repo is `cao-uber-bridge`, which
+is the Uber Eats and R365 path, not Gmail.
+
+There is no shortcut here. Google has revoked the only credential that ever read
+that mailbox, and only an interactive consent as `accounting@wininpr.com`
+restores it.
+
 ## Cause 3: nothing alarms on a 100 percent quarantine rate
 
 src/winin/poller.ts logs `sweep ok` when `fetched=25, quarantined=25, created=0`.
