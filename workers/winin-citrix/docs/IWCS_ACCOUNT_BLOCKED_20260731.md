@@ -67,10 +67,37 @@ iwcs_logged_in  False
 
 ## What actually unblocks it
 
-Winin or IGT must unblock the IWCS operator account. Nothing on this box can.
-Once they confirm it, delete
+**Corrected 2026-07-31 after re-grounding in `winin_credentials`.** Not "Winin or
+IGT" in the abstract. The blocked layer is the IWCS APP account `jsemiday`
+(layer 3 of four), and this box has hit this exact wall before: `c.devarona` was
+blocked the same way on 2026-07-14, with IWCS showing the same generic rejection
+it shows for a bad password.
+
+The documented remedy is **Carlos, in Retail Terminals Manager → Operators →
+select the operator → Unblock/Unlock**. The same source carries the same warning
+this incident earned the hard way: *do NOT attempt again; each try can extend the
+lock timer.*
+
+Once he confirms the unblock, delete
 `/var/lib/winin-worker/monitor/iwcs_account_blocked.flag` and the warmkeeper
 re-warms on its next minute tick.
+
+## The four login layers are INDEPENDENT
+
+Recorded because conflating them is what made an earlier version of this write-up
+wrong. Per `winin_credentials`:
+
+| # | Layer | Account | State right now |
+|---|---|---|---|
+| 1 | FortiClient VPN, via the compose sidecar | `cdevarona` | UP, tunnel healthy |
+| 2 | Citrix StoreFront launch | `ATHMOVIL` | WORKING, publishes the tile, session renders |
+| 3 | **IWCS app** | **`jsemiday`** | **BLOCKED — this outage** |
+| 4 | Accounting deposit inbox, Gmail OAuth | `accounting@wininpr.com` | revoked grant, unrelated |
+
+Layers 1 to 3 are the sidecar path. Layer 4 is the app's Gmail OAuth and touches
+none of them. **A blocked IWCS operator does not block email ingest, and a dead
+Gmail grant does not block IWCS.** They are two separate outages that happened to
+land on the same day.
 
 ## Still outstanding
 
