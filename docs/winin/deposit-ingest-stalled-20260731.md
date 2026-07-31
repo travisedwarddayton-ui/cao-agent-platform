@@ -205,11 +205,35 @@ Covered by `tests/winin-deposit-source-binding.test.ts` (the decision) and
 `tests/auth-login-binds-deposit-source.test.ts` (the wiring, real LangGraph, only
 leaf deps mocked). Full suite green: 977 passed, 2 skipped, 56 files.
 
-NOT deployed. The running container is still the 09:02 build, so none of this is
-live until it is rebuilt and recreated, and that restarts the poller on a live
-money path (`WININ_LIVE=true`) outside the agreed window. Nothing was cleared,
-nothing was rebound by hand; the wrong binding is still in place and still
-quarantining.
+### Deployed 2026-07-31 ~15:10Z on explicit instruction
+
+The window concern was raised and overruled, which is the operator's call to
+make. Only the `agents` service was rebuilt and recreated
+(`docker compose up -d --no-deps agents`). `winin-vpn` was deliberately not
+touched and still shows `Up 7 hours (healthy)`, so the live IWCS session and its
+Xvfb display survive; `mongodb` and `neo4j` were likewise left alone at 5 days
+up. Verified after the swap:
+
+```
+WININ_DEPOSIT_MAILBOX=accounting@wininpr.com   (present in the new container)
+/app/dist/winin/deposit_source_binding.js      (present)
+maybe_bind_deposit_source                       (6 hits in dist/auth/login-graph.js)
+[winin-poller] scheduled — every 180s, batch=25
+:3100 → 200,  https://cao.realtimedata.ai/ → 200
+```
+
+Nothing was cleared and nothing was rebound by hand. The first sweep on the new
+build still reads `fetched=25 quarantined=25 created=0`, which is correct: the
+code changes what a LOGIN does, and no login has happened yet.
+
+### Composio was checked as an alternative credential and is not one
+
+Worth recording so nobody re-runs it. Composio holds ten Gmail connections for
+this workspace; exactly one is `ACTIVE`, `ca_5Ex07kSuV_A4`, and `GMAIL_GET_PROFILE`
+resolves it to `travisedwarddayton@gmail.com`. Every other connection is
+`EXPIRED`, and none of them, active or expired, belongs to
+`accounting@wininpr.com`. There is no second credential for the deposit mailbox
+anywhere in this system.
 
 ### So the corrected recovery, in order
 
