@@ -10,6 +10,8 @@
 //                                       ┌────────────────┴───────────────┐
 //                              persist_gmail_token                skip_gmail_persist
 //                                       └────────────────┬───────────────┘
+//                                            maybe_bind_deposit_source
+//                                                        │
 //                                                     finalize → END
 //
 // Design decision (one-step login, chosen 2026-07-25): LOGIN requests the FULL
@@ -19,6 +21,16 @@
 // written to oauth_tokens when the grant actually carries Gmail scope. If a future
 // change ever narrows LOGIN_SCOPES back to identity-only, the graph routes to
 // skip_gmail_persist and the real full-scope token is left intact.
+//
+// Added 2026-07-31 — `maybe_bind_deposit_source`. Because login already delivers
+// the full-scope token, signing in AS the deposit mailbox is a complete reauth of
+// the money path, and until now the last mile was manual: the token landed and
+// `winin_deposit_source` kept pointing somewhere else. It is a node rather than a
+// tail call inside persist_gmail_token because it is a decision with its own
+// refusals, and a decision the money path depends on belongs on the graph where
+// it can be read. BOTH branches route through it, so an identity-only login also
+// produces an explicit "did not bind, here is why" line instead of silence.
+// The decision itself is pure and lives in ../winin/deposit_source_binding.ts.
 
 import { google } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
@@ -31,6 +43,12 @@ import type { StoredToken } from '../email/oauth.js';
 import { write } from '../graph/driver.js';
 import { EMAIL_QUERIES } from '../graph/schemas/email.js';
 import { upsertUser, upsertEmailAccount, markAccountHealthy } from '../db/mongo.js';
+import { getWininDepositSource, setWininDepositSource } from '../winin/user_config.js';
+import {
+  decideDepositSourceBinding,
+  readDesignatedMailboxes,
+  bindingIsCurrent,
+} from '../winin/deposit_source_binding.js';
 
 export interface UserSession {
   userId: string;
@@ -77,6 +95,11 @@ const LoginState = Annotation.Root({
   grantedScopes: Annotation<string[]>(),
   hasGmailScope: Annotation<boolean>(),
   persisted:     Annotation<boolean>(),
+  /** Did this login connect the deposit mailbox, and on what grounds. Kept on
+   *  the state (not just logged) so the callback can tell the operator what the
+   *  sign-in actually did to the money path. */
+  depositBound:      Annotation<boolean>(),
+  depositBindReason: Annotation<string | null>(),
   session:       Annotation<UserSession | null>(),
   error:         Annotation<string | null>(),
 });
@@ -159,6 +182,57 @@ async function skipGmailPersist(state: LoginStateT): Promise<Partial<LoginStateT
   return { persisted: false };
 }
 
+async function maybeBindDepositSource(state: LoginStateT): Promise<Partial<LoginStateT>> {
+  // NEVER fail a login on this. A person who can sign in gets to sign in, and a
+  // binding that could not be written leaves the previous one exactly where it
+  // was — refusing is always the safe direction for the money path.
+  try {
+    const current  = await getWininDepositSource();
+    const decision = decideDepositSourceBinding({
+      loginEmail:     state.email!,
+      persisted:      state.persisted,
+      currentAddress: current?.address ?? null,
+      designated:     readDesignatedMailboxes(),
+    });
+
+    if (!decision.bind) {
+      console.log(`[login-graph] deposit source unchanged (${decision.reason}): ${decision.detail}`);
+      return { depositBound: false, depositBindReason: decision.reason };
+    }
+
+    const next = {
+      userId:    state.googleId!,
+      accountId: state.accountId!,
+      address:   state.email!,
+      provider:  'gmail',
+      // Login tokens are written to oauth_tokens by persist_gmail_token, so the
+      // poller must read them through the first-party OAuth path, not Composio.
+      backend:   'oauth' as const,
+    };
+
+    // Idempotent: signing in as the deposit mailbox twice is not an event.
+    if (bindingIsCurrent(current, next)) {
+      console.log(`[login-graph] deposit source already bound to ${next.address} (${next.accountId}) — no write`);
+      return { depositBound: false, depositBindReason: 'already_bound' };
+    }
+
+    await setWininDepositSource(next);
+    // WARN, not log: the mailbox the money path reads just changed. That belongs
+    // in the same band of the journal as the failure it exists to prevent, and
+    // it names what it replaced so the change is legible after the fact.
+    console.warn(
+      `[login-graph] deposit source CONNECTED → ${next.address} ` +
+      `(user=${next.userId}, account=${next.accountId}, previous=${current?.address ?? 'unbound'}, reason=${decision.reason})`,
+    );
+    return { depositBound: true, depositBindReason: decision.reason };
+  } catch (err: any) {
+    console.error(
+      `[login-graph] deposit-source binding failed — login unaffected, existing binding left in place: ${err?.message || err}`,
+    );
+    return { depositBound: false, depositBindReason: 'error' };
+  }
+}
+
 async function finalize(state: LoginStateT): Promise<Partial<LoginStateT>> {
   if (state.error) return {};
   return {
@@ -188,14 +262,16 @@ function buildLoginGraph() {
     .addNode('register_identity',   registerIdentity)
     .addNode('persist_gmail_token', persistGmailToken)
     .addNode('skip_gmail_persist',  skipGmailPersist)
+    .addNode('maybe_bind_deposit_source', maybeBindDepositSource)
     .addNode('finalize',            finalize)
     .addEdge(START, 'exchange_code')
     .addConditionalEdges('exchange_code',     gate('fetch_identity'),    ['fetch_identity', 'finalize'])
     .addConditionalEdges('fetch_identity',    gate('classify_grant'),    ['classify_grant', 'finalize'])
     .addConditionalEdges('classify_grant',    gate('register_identity'), ['register_identity', 'finalize'])
     .addConditionalEdges('register_identity', routePersist,              ['persist_gmail_token', 'skip_gmail_persist', 'finalize'])
-    .addEdge('persist_gmail_token', 'finalize')
-    .addEdge('skip_gmail_persist',  'finalize')
+    .addEdge('persist_gmail_token', 'maybe_bind_deposit_source')
+    .addEdge('skip_gmail_persist',  'maybe_bind_deposit_source')
+    .addEdge('maybe_bind_deposit_source', 'finalize')
     .addEdge('finalize', END);
 }
 
@@ -209,6 +285,7 @@ export async function runLoginCallbackGraph(code: string): Promise<UserSession> 
   const final = await _compiled.invoke({
     code, tokens: null, email: null, googleId: null, name: null, picture: null,
     accountId: null, grantedScopes: [], hasGmailScope: false, persisted: false,
+    depositBound: false, depositBindReason: null,
     session: null, error: null,
   });
   if (final.error) throw new Error(final.error);

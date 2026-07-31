@@ -53,6 +53,15 @@ vi.mock('../src/db/mongo.js', () => ({
   markAccountHealthy: markHealthySpy,
 }));
 vi.mock('../src/graph/driver.js', () => ({ write: writeSpy }));
+// The graph now ends with maybe_bind_deposit_source. Stub the store so these
+// tests stay about the token branch — and assert the money path is left alone,
+// which is the whole point of a personal address signing in.
+const getDepositSourceSpy = vi.fn(async () => null as any);
+const setDepositSourceSpy = vi.fn(async () => ({}) as any);
+vi.mock('../src/winin/user_config.js', () => ({
+  getWininDepositSource: getDepositSourceSpy,
+  setWininDepositSource: setDepositSourceSpy,
+}));
 vi.mock('../src/graph/schemas/email.js', () => ({ EMAIL_QUERIES: { registerUser: 'RU', registerEmailAccount: 'REA' } }));
 vi.mock('../src/email/outlook-oauth.js', () => ({
   saveOutlookToken: vi.fn(async () => {}),
@@ -65,6 +74,22 @@ describe('Google login LangGraph — one-step Gmail connect + clobber guard', ()
     process.env.GOOGLE_CLIENT_ID = 'test-id';
     process.env.GOOGLE_CLIENT_SECRET = 'test-secret';
     process.env.GOOGLE_LOGIN_REDIRECT_URI = 'https://cao.realtimedata.ai/auth/login/callback';
+    delete process.env.WININ_DEPOSIT_MAILBOX;
+    getDepositSourceSpy.mockResolvedValue(null as any);
+  });
+
+  it('a full-scope login by a NON-deposit address never touches the deposit source', async () => {
+    // The 2026-07-31 incident in one assertion: this identity is a legitimate,
+    // fully-authorised user of the app, and that is still not authorisation to
+    // become the mailbox the money path reads.
+    process.env.WININ_DEPOSIT_MAILBOX = 'accounting@wininpr.com';
+    getDepositSourceSpy.mockResolvedValue({ _id: 'source', userId: 'u1', accountId: 'accounting-at-wininpr-com', address: 'accounting@wininpr.com', provider: 'gmail' } as any);
+    getTokenMock.mockResolvedValue({ tokens: { access_token: 'at', refresh_token: 'rt', expiry_date: 111, token_type: 'Bearer', scope: GMAIL_SCOPE_STR } });
+    const { handleLoginCallback } = await import('../src/auth.js');
+    await handleLoginCallback('code');
+
+    expect(saveTokenSpy).toHaveBeenCalledTimes(1);   // their own mailbox still connects
+    expect(setDepositSourceSpy).not.toHaveBeenCalled();
   });
 
   it('connects Gmail on login when the grant carries Gmail scope (persist_gmail_token branch)', async () => {

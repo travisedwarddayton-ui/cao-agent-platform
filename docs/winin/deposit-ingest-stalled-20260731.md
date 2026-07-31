@@ -167,6 +167,50 @@ the `-uk` URL answers 503, the newest revision is `00004-vws` from
 with `BILLING_DISABLED`, so it cannot even read its own `cao-mongo-uri`). No
 login has landed there.
 
+## What was built (2026-07-31, not yet deployed)
+
+Step 3 below used to be a thing a human had to remember. It is now a node on the
+login graph.
+
+`src/winin/deposit_source_binding.ts` is the decision, pure and testable in the
+same shape as `source-router.ts`, because it decides which mailbox the money path
+reads. `maybe_bind_deposit_source` in `src/auth/login-graph.ts` runs it after the
+token branch and is the only thing that acts on it. Both branches route through
+the node, so an identity-only login also produces an explicit "did not bind, here
+is why" line rather than silence.
+
+Every path is fail-closed. The default answer is "leave the deposit source
+alone"; a rebind needs a positive, configured reason:
+
+| situation | outcome |
+| --- | --- |
+| login carried no full-scope Gmail token | refuse, `no_gmail_grant` |
+| address is in `WININ_DEPOSIT_MAILBOX` | **bind**, `designated_mailbox` |
+| a designation exists, address is not in it | refuse, `not_designated` |
+| no designation, address IS the bound one | **bind**, `heal_current_mailbox` |
+| no designation, anything else | refuse, `no_designation` |
+| binding already identical | no write, `already_bound` |
+| store unreachable | refuse, login unaffected, old binding intact |
+
+Two properties worth stating because they are the load-bearing ones. A
+designation is authoritative in BOTH directions: the listed mailbox can take the
+binding back from a wrong one, and nobody else can take it from a right one. And
+with nothing configured, the only automatic write left is re-stamping the mailbox
+that is already bound, which cannot change which inbox is read.
+
+`WININ_DEPOSIT_MAILBOX` is config, not a Winin literal. Nothing in the module
+knows what wininpr.com is; any tenant sets their own.
+
+Covered by `tests/winin-deposit-source-binding.test.ts` (the decision) and
+`tests/auth-login-binds-deposit-source.test.ts` (the wiring, real LangGraph, only
+leaf deps mocked). Full suite green: 977 passed, 2 skipped, 56 files.
+
+NOT deployed. The running container is still the 09:02 build, so none of this is
+live until it is rebuilt and recreated, and that restarts the poller on a live
+money path (`WININ_LIVE=true`) outside the agreed window. Nothing was cleared,
+nothing was rebound by hand; the wrong binding is still in place and still
+quarantining.
+
 ### So the corrected recovery, in order
 
 1. Sign into the app as `accounting@wininpr.com` and grant Gmail scope. This
