@@ -30,8 +30,18 @@ budget_s() { python3 -c "import json;print(int(json.load(open('$MON/latest.json'
 REWARM_COOLDOWN_S="${WININ_REWARM_COOLDOWN_S:-600}"
 RSTAMP="$MON/.rewarm.stamp"
 
+BLOCKED_FLAG="$MON/iwcs_account_blocked.flag"
+
 rewarm() {   # rebuild the IWCS session NON-destructively
   local now last
+  # A blocked account is the one failure a cooldown cannot help with. The
+  # cooldown below spaces attempts out; this stops them. Without it, a locked
+  # account still gets a login submitted every REWARM_COOLDOWN_S forever, which
+  # is how 2026-07-31 spent nine and a half hours re-submitting into a lock.
+  if [ -f "$BLOCKED_FLAG" ]; then
+    log "re-warm HALTED: IWCS account is BLOCKED ($(head -1 "$BLOCKED_FLAG" 2>/dev/null)) — a human must clear $BLOCKED_FLAG after Winin/IGT unblock it"
+    return 1
+  fi
   now=$(date +%s); last=$(cat "$RSTAMP" 2>/dev/null || echo 0)
   if [ $(( now - last )) -lt "$REWARM_COOLDOWN_S" ]; then
     log "re-warm SUPPRESSED: last attempt $(( (now-last)/60 ))m ago (2-strike IWCS lockout)"

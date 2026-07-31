@@ -98,6 +98,10 @@ IWCS_DISPLAY = os.environ.get("WININ_DISPLAY", ":99")
 STATE_DIR = pathlib.Path(os.environ.get("WININ_MONITOR_DIR", "/var/lib/winin-worker/monitor"))
 LEDGER = STATE_DIR / "state.jsonl"
 LATEST = STATE_DIR / "latest.json"
+# Written by ops/recover_session.sh when IWCS answers a login with "Your account
+# is blocked". A terminal state on purpose: no amount of retrying clears it, and
+# retrying is what produced it. Cleared by a human once the account is unblocked.
+ACCOUNT_BLOCKED_FLAG = STATE_DIR / "iwcs_account_blocked.flag"
 
 
 # ── effects boundary ─────────────────────────────────────────────────────────
@@ -362,6 +366,32 @@ def classify(state: Dict[str, Any]) -> Dict[str, Any]:
             "SESSION_UP_IWCS_WINDOW_GONE: the network path is healthy but the IWCS "
             "window is not on :99, so the RPA cannot drive anything. Re-warm the "
             "session (ops/warm_session.py); do NOT cycle the tunnel, it is fine."
+        )
+    # ── Not authenticated is not OK, and used to read GREEN ──────────────────
+    #
+    # Everything above this line asks whether the plumbing to IWCS is healthy.
+    # `iwcs_logged_in` is the only probe that asks whether anyone is actually
+    # INSIDE IWCS, and until 2026-07-31 the rollup did not consult it at all.
+    #
+    # Measured that day: the session stopped being authenticated at 08:45Z and
+    # this function returned GREEN/OK for nine and a half hours straight, while
+    # a window sat on the login page and the warmkeeper burned a re-warm every
+    # ten minutes against it. Nothing escalated, because nothing was allowed to.
+    # A rollup that can say OK while nobody is logged in is not reporting on the
+    # money path, it is reporting on the network.
+    elif ACCOUNT_BLOCKED_FLAG.exists():
+        overall, action = "DOWN", (
+            "IWCS_ACCOUNT_BLOCKED: IWCS rejected the login with 'Your account is blocked'. "
+            "This is NOT recoverable from this box and retrying makes it worse -- re-warm is "
+            "halted until the flag is cleared. Winin/IGT must unblock the IWCS operator "
+            f"account. Evidence and timestamp: {ACCOUNT_BLOCKED_FLAG}"
+        )
+    elif state.get("iwcs_logged_in") is False:
+        overall, action = "DEGRADED", (
+            "IWCS_WINDOW_PRESENT_NOT_AUTHENTICATED: a window is on :99 but it is the login "
+            "page, so the RPA cannot drive anything. Check recover.log for the last "
+            "WARM_SESSION_RESULT before re-warming again; a repeated failure here is a "
+            "credential or account-state problem, not a session problem."
         )
     elif state.get("expiry_imminent"):
         mins = round((state.get("tunnel_budget_remaining_s") or 0) / 60)

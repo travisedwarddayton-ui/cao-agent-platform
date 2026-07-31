@@ -16,6 +16,23 @@ log(){ echo "$(date '+%F %T') recover: $*"; }
 
 exec 9>"$MON/.recover.lock"; flock -n 9 || { log "another recovery in flight"; exit 0; }
 
+# ── Blocked account is TERMINAL ────────────────────────────────────────────────
+# IWCS locks the operator account after repeated failed logins, and this script
+# is a minute-cadence cron job that submits one on every cold session. On
+# 2026-07-31 that combination locked the account at ~08:45Z and then kept
+# re-submitting into the lock for nine and a half hours, roughly 56 attempts,
+# because a rejected login and an unrenderable session were the same "still not
+# authenticated" outcome to everything upstream.
+#
+# The flag is cleared BY A HUMAN, after the account is unblocked. Nothing here
+# times it out: a self-clearing lock guard is just a slower version of the loop
+# that caused this.
+BLOCKED_FLAG="$MON/iwcs_account_blocked.flag"
+if [ -f "$BLOCKED_FLAG" ]; then
+  log "REFUSING: IWCS account is flagged BLOCKED ($(head -1 "$BLOCKED_FLAG" 2>/dev/null)). Retrying cannot clear it. Clear $BLOCKED_FLAG once Winin/IGT confirm the account is unblocked."
+  exit 3
+fi
+
 warm_title(){ DISPLAY="$DISP" xdotool search --name 'Integrated Wallet' getwindowname %@ 2>/dev/null | head -1; }
 
 T=$(warm_title)
@@ -101,5 +118,25 @@ from winin_worker.normalize_window import normalize; normalize('$DISP')" >/dev/n
 import json,time; json.dump({'session_ready':True,'ts':int(time.time()),'source':'recover_session'},
 open('$MON/session_warm.json','w'))" 2>/dev/null
   log "RECOVERED: $T"; exit 0
+fi
+# Before calling this a session problem, ask IWCS what it actually said. The
+# post-login shot is already on disk; the only reason this looked like a session
+# failure for nine hours is that nobody read the page, only the window titles.
+#
+# OCR is local tesseract (no vision API, per the read-path rule). Full-page OCR
+# drops characters on this small red text — measured, it reads "Your account s
+# blocked" — so the match is on the two words that survive, not on the sentence.
+SHOT=/tmp/winin-ops/iwcs_afterlogin.png
+if [ -s "$SHOT" ] && command -v tesseract >/dev/null 2>&1; then
+  PAGE=$(tesseract "$SHOT" - 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')
+  if echo "$PAGE" | grep -q 'account' && echo "$PAGE" | grep -q 'blocked'; then
+    {
+      echo "$(date '+%F %T %Z') IWCS answered the login with an account-blocked notice"
+      echo "evidence: $SHOT"
+      echo "cleared by: a human, AFTER Winin/IGT confirm the operator account is unblocked"
+    } > "$BLOCKED_FLAG"
+    log "HALT: IWCS says the account is BLOCKED. Wrote $BLOCKED_FLAG — no further re-warm will run until a human clears it."
+    exit 3
+  fi
 fi
 log "still not authenticated ($T)"; exit 1
