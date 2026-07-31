@@ -112,9 +112,17 @@ No Gmail cookie is captured anywhere in this deployment. `cao_extension_tokens`
 is empty and the only browser extension in the repo is `cao-uber-bridge`, which
 is the Uber Eats and R365 path, not Gmail.
 
-There is no shortcut here. Google has revoked the only credential that ever read
-that mailbox, and only an interactive consent as `accounting@wininpr.com`
-restores it.
+Google has revoked the only stored credential, so an interactive consent as
+`accounting@wininpr.com` is required.
+
+**Corrected 2026-07-31 after re-grounding.** An earlier version of this section
+said the password would have to come from Carlos. That was wrong and it cost
+time. The accounting mailbox is layer 4 of the four-login table in the
+`winin_credentials` ledger, and the password is recorded there along with the
+engineered path: raw IMAP is dead because Google turned off basic auth, so the
+route is the app's own Gmail OAuth flow from a logged-in cao session. Anyone with
+a browser and that ledger can complete this; it does not need Carlos and it does
+not need the sidecar.
 
 ### But the app login IS a full credential, and that changes the fix
 
