@@ -457,6 +457,22 @@ def _check_auth(authorization: Optional[str]) -> None:
 # TS graph and the readiness probe can see the latch without touching it.
 # /inspect-login does NOT check the latch (it's pure DOM read, no auth).
 
+# ─── StoreFront timing ────────────────────────────────────────────────────────
+# These were 20s (page.goto) and 90s (the whole storefront_login subprocess), and
+# both are too tight for this link. Measured 2026-07-31 from inside the VPN netns,
+# StoreFront answers in 4.4s / 10.8s / 5.4s on three consecutive plain GETs — and
+# that is just the page, before a browser launch, a login POST, tile enumeration
+# and an .ica download. The 90s cap turned a slow-but-working StoreFront into
+# `503 StoreFront login subprocess timeout`, which then tripped the auth failure
+# latch and disabled the worker.
+#
+# The defaults below are grounded, not guessed: ops/recover_session.sh gives the
+# same StoreFront work `timeout 400` and succeeds through it every time, while the
+# sidecar failed at 90. Env-tunable so a slower day does not need a code change.
+SF_GOTO_TIMEOUT_MS   = int(os.environ.get("WININ_SF_GOTO_TIMEOUT_MS", "60000"))
+SF_SUBPROC_TIMEOUT_S = int(os.environ.get("WININ_SF_SUBPROC_TIMEOUT_S", "300"))
+
+
 class AuthFailureLatch:
     _tripped: bool = False
     _reason:  Optional[str] = None
@@ -1370,7 +1386,7 @@ def inspect_login(
                      "url": cfg.storefront_url},
                 ])
                 page = context.new_page()
-                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+                page.goto(target_url, wait_until="domcontentloaded", timeout=SF_GOTO_TIMEOUT_MS)
                 # Wait for the SPA to render the login form. Either of:
                 #   (a) an input[type=password] appears (classic StoreFront form)
                 #   (b) network goes idle and 5s have passed (Workspace app variant)
@@ -1500,7 +1516,7 @@ def dispatcher_login(
                     {"name": "CtxsHasUpgradeBeenShown", "value": "true", "url": cfg.storefront_url},
                 ])
                 page = context.new_page()
-                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+                page.goto(target_url, wait_until="domcontentloaded", timeout=SF_GOTO_TIMEOUT_MS)
 
                 # Wait for the login form to render. Hard fail (not auth fail) if it doesn't.
                 page.wait_for_selector(
@@ -1731,7 +1747,7 @@ def iwcs_tile_probe(
                 context.on("download", _on_download)
 
                 page = context.new_page()
-                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+                page.goto(target_url, wait_until="domcontentloaded", timeout=SF_GOTO_TIMEOUT_MS)
 
                 # ── StoreFront login (same one-shot as /dispatcher-login) ──
                 page.wait_for_selector("input#username", state="visible", timeout=15_000)
@@ -1999,7 +2015,7 @@ def ica_launch_test(
                 ])
 
                 page = context.new_page()
-                page.goto(target_url, wait_until="domcontentloaded", timeout=20_000)
+                page.goto(target_url, wait_until="domcontentloaded", timeout=SF_GOTO_TIMEOUT_MS)
 
                 # ── StoreFront login (one-shot) ──
                 page.wait_for_selector("input#username", state="visible", timeout=15_000)
@@ -2326,7 +2342,7 @@ def iwcs_full_login(
             [_venv_python, "-m", "winin_worker.storefront_login"],
             env=_sf_env,
             capture_output=True,
-            timeout=90,
+            timeout=SF_SUBPROC_TIMEOUT_S,
             text=True,
         )
         if proc.stderr:
@@ -2346,7 +2362,7 @@ def iwcs_full_login(
         log.info("iwcs-full-login: .ica saved %d bytes", int(sf_out.get("ica_size") or 0))
     except subprocess.TimeoutExpired as err:
         log.exception("iwcs-full-login: StoreFront subprocess timed out")
-        AuthFailureLatch.trip("iwcs-full-login", f"StoreFront phase: subprocess timeout after 90s")
+        AuthFailureLatch.trip("iwcs-full-login", f"StoreFront phase: subprocess timeout after {SF_SUBPROC_TIMEOUT_S}s")
         raise HTTPException(status_code=503, detail="StoreFront login subprocess timeout") from err
     except Exception as err:
         log.exception("iwcs-full-login: StoreFront phase failed")

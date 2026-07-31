@@ -36,9 +36,23 @@ flock -n 9 || exit 0
 VPNPID="$(sudo -n docker inspect -f '{{.State.Pid}}' "$VPN_CONTAINER" 2>/dev/null)" || exit 0
 [ -n "$VPNPID" ] && [ "$VPNPID" != "0" ] || exit 0   # VPN down: not our problem to fix
 
-if sudo -n nsenter --net=/proc/"$VPNPID"/ns/net \
-     curl -fsS -m 5 -o /dev/null http://127.0.0.1:8130/healthz 2>/dev/null; then
-  exit 0                                             # healthy — nothing to do
+# A TRIPPED LATCH IS "DOWN", even though /healthz still answers 200.
+#
+# AuthFailureLatch.trip() logs "Worker disabled until winin-worker.service is
+# restarted" and then every guarded endpoint 503s — but nothing ever restarted
+# it, because /healthz keeps returning 200 and that is all this watchdog looked
+# at. Measured 2026-07-31: one StoreFront subprocess timeout latched the sidecar
+# off and it stayed latched, healthy-looking, until a human noticed. A guard that
+# demands a restart and has nobody to ask is just an outage with a reason
+# attached.
+HEALTH="$(sudo -n nsenter --net=/proc/"$VPNPID"/ns/net \
+            curl -fsS -m 5 http://127.0.0.1:8130/healthz 2>/dev/null)"
+if [ -n "$HEALTH" ]; then
+  if printf '%s' "$HEALTH" | grep -q '"tripped": *true'; then
+    echo "$(stamp) :8130 healthy but auth_failure_latch TRIPPED — relaunching to clear it" >> "$LOG"
+  else
+    exit 0                                           # healthy — nothing to do
+  fi
 fi
 
 echo "$(stamp) :8130 /healthz DOWN — relaunching sidecar" >> "$LOG"
