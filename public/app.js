@@ -3473,6 +3473,12 @@ function renderWininLedger() {
                         RPA works the queue and flips each deposit's reconciliation state.
                     </p>
                     <div id="winin-conn-banner" style="margin-bottom:14px"></div>
+                    <!-- Deposit-inbox source: EITHER the connected chip (with poller
+                         status / force-sweep / preview / disconnect) OR the connect
+                         card. Its own slot so neither one can clobber the ledger —
+                         that coupling is what silently removed the connect button in
+                         84158e0 when the config fetch was dropped from the shell. -->
+                    <div id="winin-inbox-slot" style="margin-bottom:14px"></div>
                     <div id="winin-summary" style="margin-bottom:14px"></div>
                     <div id="winin-table-wrap" style="background:var(--k-25);border:1px solid var(--w-07);border-radius:12px;padding:0;overflow:hidden">
                         <div id="winin-table-inner" style="min-height:120px;display:flex;align-items:center;justify-content:center;padding:28px;color:var(--w-40);font-size:0.85rem">
@@ -3490,6 +3496,8 @@ function renderWininLedger() {
 
     // Immediate first load, then schedule refresh
     loadWininLedger();
+    // Fresh shell → fresh (empty) inbox slot, so bypass the 30s throttle.
+    syncWininInboxBanner(true);
     stopWininRefresh();
     _wininRefreshTimer = setInterval(() => {
         if (currentAgent !== 'sportsbook-finance') {
@@ -3557,6 +3565,7 @@ async function loadWininLedger() {
     const agentId = 'sportsbook-finance';
     if (currentAgent !== agentId) return;
     pollWininConnection();   // refresh the connection banner on every ledger tick
+    syncWininInboxBanner();  // deposit-inbox source chip / connect card (30s TTL)
 
     try {
         // Finance ledger view = today's (PR) gmail deposit QUEUE LEFT JOINed to
@@ -3678,18 +3687,21 @@ function renderWininCfoDashboard(d) {
     `;
 }
 
-// Show the "connect your deposit inbox" setup screen when no Gmail account
-// is yet linked + designated as the Winin source. Clicking the button opens
-// Google's OAuth consent page; on success the backend stores the refresh
-// token and the user returns here to see the ledger.
+// Show the "connect your deposit inbox" card when no Gmail account is yet
+// linked + designated as the Winin source. Clicking the button opens Google's
+// OAuth consent page; on success the backend stores the refresh token and the
+// user returns here to see the ledger.
+//
+// Renders into #winin-inbox-slot, ABOVE the ledger — it no longer takes the
+// page over. The ledger reads the lakehouse (sportsbook_emails), which is a
+// different feed from this OAuth designation, so an unset source must never
+// hide real money data. Setup is a prompt, not a wall.
 function renderWininInboxSetup(cfg) {
-    const host = document.getElementById('winin-table-wrap');
-    const summary = document.getElementById('winin-summary');
+    const host = document.getElementById('winin-inbox-slot');
     if (!host) return;
-    if (summary) summary.innerHTML = '';
     const reason = cfg.configured && !cfg.tokenPresent
         ? `The previously-connected inbox <b>${escapeHtml(cfg.address || '')}</b> lost its authorization token and needs to be reconnected.`
-        : 'No deposit inbox has been connected yet. The Winin automation agent needs Gmail access to the accounting mailbox (typically <code>accounting@winpr.*</code>) so it can read incoming deposit emails and drive the IWCS lookup.';
+        : 'No deposit inbox has been designated yet. The Winin automation agent needs Gmail access to the accounting mailbox (<code>accounting@wininpr.com</code>) so it can read incoming deposit emails and drive the IWCS lookup. Until then the in-app deposit poller skips every sweep with <code>no_source</code>.';
     const connectPath = cfg.connectUrlPath || '/api/winin/emails/connect-url';
     const viaComposio = cfg.composioAvailable === true;
     // Composio uses a Google-verified app → the operator never sees the "this
@@ -3701,11 +3713,11 @@ function renderWininInboxSetup(cfg) {
         ? 'Managed OAuth via Composio (Google-verified app) · no "unverified app" screen · revoke any time at myaccount.google.com/permissions'
         : 'Uses Google OAuth 2.0 · refresh token stored server-side · revoke any time at myaccount.google.com/permissions';
     host.innerHTML = `
-        <div style="padding:32px 36px;max-width:640px;margin:0 auto">
-          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;opacity:.35;margin-bottom:10px">Setup required</div>
-          <h3 style="font-size:1.15rem;font-weight:700;margin:0 0 10px">Connect the Winin deposit inbox</h3>
-          <p style="font-size:0.9rem;opacity:0.75;line-height:1.5;margin-bottom:18px">${reason}</p>
-          <ul style="font-size:0.85rem;opacity:0.7;line-height:1.7;margin-bottom:22px;padding-left:22px">
+        <div style="background:rgba(240,165,0,0.06);border:1px solid rgba(240,165,0,0.28);border-radius:12px;padding:18px 22px">
+          <div style="font-size:0.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;color:#f0a500;margin-bottom:8px">Setup required</div>
+          <h3 style="font-size:1.05rem;font-weight:700;margin:0 0 8px">Connect the Winin deposit inbox</h3>
+          <p style="font-size:0.86rem;opacity:0.75;line-height:1.5;margin-bottom:14px;max-width:78ch">${reason}</p>
+          <ul style="font-size:0.82rem;opacity:0.7;line-height:1.6;margin-bottom:16px;padding-left:22px;max-width:78ch">
             <li>${stepAuth}</li>
             <li>Grant read + modify permissions — the worker marks processed emails as read so they don't reappear.</li>
             <li>Tokens are stored securely and auto-refresh. You won't need to re-consent.</li>
@@ -3714,11 +3726,9 @@ function renderWininInboxSetup(cfg) {
              style="background:#00b894;color:#0c0f14;border:none;border-radius:10px;padding:10px 22px;font-size:0.88rem;font-weight:800;cursor:pointer;letter-spacing:0.02em">
             Connect deposit inbox &rarr;
           </button>
-          <div style="margin-top:16px;font-size:0.72rem;opacity:0.45">${footnote}</div>
+          <div style="margin-top:14px;font-size:0.72rem;opacity:0.45">${footnote}</div>
+          <div style="margin-top:6px;font-size:0.72rem;opacity:0.45">The ledger below is unaffected — it reads the lakehouse directly.</div>
         </div>`;
-    // Clear the ledger footer so "auto-refreshes every 4s" doesn't linger
-    const footer = document.getElementById('winin-footer');
-    if (footer) footer.innerHTML = '';
 }
 
 async function connectWininInbox(connectPath) {
@@ -3747,13 +3757,14 @@ async function connectWininInbox(connectPath) {
 // every 180s on its own (see src/winin/poller.ts). This banner reads
 // /api/winin/poller/status every 4s and surfaces last-sweep outcome inline.
 function renderWininConnectedBanner(cfg) {
-    const summary = document.getElementById('winin-summary');
-    if (!summary || !cfg || !cfg.configured) return;
-    const existing = document.getElementById('winin-source-banner');
-    if (existing) existing.remove();
+    const host = document.getElementById('winin-inbox-slot');
+    if (!host || !cfg || !cfg.configured) return;
+    // Same slot as the connect card, so the two states are mutually exclusive
+    // by construction — no stale "connected" chip can survive a disconnect.
+    host.innerHTML = '';
     const banner = document.createElement('div');
     banner.id = 'winin-source-banner';
-    banner.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:10px;font-size:0.78rem;opacity:0.85;flex-wrap:wrap';
+    banner.style.cssText = 'display:flex;align-items:center;gap:10px;font-size:0.78rem;opacity:0.85;flex-wrap:wrap';
     banner.innerHTML = `
         <span style="padding:3px 10px;border-radius:10px;background:rgba(0,184,148,0.12);color:#00b894;font-weight:600">● connected</span>
         <span style="opacity:0.7">Reading deposit emails from <b>${escapeHtml(cfg.address)}</b></span>
@@ -3771,10 +3782,44 @@ function renderWininConnectedBanner(cfg) {
            style="font-size:0.70rem;color:#7fa9ff;text-decoration:none;opacity:0.7">👁 preview</a>
         <span style="opacity:0.5">· <a href="#" onclick="disconnectWininInbox();return false;" style="color:#ff6b6b;text-decoration:none">disconnect</a></span>
     `;
-    summary.parentNode.insertBefore(banner, summary);
+    host.appendChild(banner);
     // Kick off the live-status updater. refreshWininPollerStatus is idempotent
     // and self-terminating once the banner is removed (e.g. switching agents).
     refreshWininPollerStatus();
+}
+
+// ─── Deposit-inbox source state ──────────────────────────────────────────────
+// Reads /api/winin/emails/config and paints EITHER the connected chip or the
+// connect card into #winin-inbox-slot.
+//
+// Deliberately decoupled from the ledger load. The pre-84158e0 code fetched
+// this config INLINE and ahead of the ledger, so a non-200 threw
+// "Failed to load ledger: emails/config <status>" and killed the whole tab —
+// which is why the fetch (and with it the connect button) was dropped. Here a
+// failure only leaves the slot alone; the ledger never depends on it.
+//
+// Throttled to 30s because the ledger ticks every 4s and the config read costs
+// two Mongo lookups (source doc + token presence) per call.
+let _wininInboxCfgAt = 0;
+const WININ_INBOX_CFG_TTL_MS = 30_000;
+
+async function syncWininInboxBanner(force) {
+    const now = Date.now();
+    if (!force && now - _wininInboxCfgAt < WININ_INBOX_CFG_TTL_MS) return;
+    const host = document.getElementById('winin-inbox-slot');
+    if (!host) return;
+    try {
+        const r = await fetch('/api/winin/emails/config');
+        if (!r.ok) return;                      // 401/500 → leave the slot as-is
+        const cfg = await r.json();
+        if (!document.getElementById('winin-inbox-slot')) return;   // navigated away
+        _wininInboxCfgAt = now;
+        if (cfg.configured && cfg.tokenPresent) renderWininConnectedBanner(cfg);
+        else                                    renderWininInboxSetup(cfg);
+    } catch (err) {
+        // Network blip — keep the last paint; the next tick retries.
+        console.warn('[winin-inbox-cfg]', err);
+    }
 }
 
 let _wininPollerStatusTimer = null;
@@ -4044,6 +4089,7 @@ async function disconnectWininInbox() {
             alert(`Disconnect failed: ${err.error || r.status}`);
             return;
         }
+        await syncWininInboxBanner(true);   // force: repaint the slot as "connect"
         await loadWininLedger();
     } catch (err) {
         alert(`Disconnect failed: ${err.message || err}`);
