@@ -57,10 +57,26 @@ nothing, and returns `skel('no_source')`:
 [winin-poller] sweep skipped (no_source)      × 334 since container start 2026-07-31 19:33
 ```
 
-Every 180 seconds, for as long as the logs go back, and the empty collection predates the
-container. The `POST /api/winin/emails/config` route that sets the designation was never
-removed — but the connect flow and the connected banner were the only two callers of it in
-the entire frontend. Deleting them left the backend intact and unreachable.
+Every 180 seconds, from the container's first sweep onward — the collection was already
+empty when it booted.
+
+The singleton was **not** continuously empty since 84158e0. It was rebound to
+`cdevarona5@gmail.com` at 2026-07-31 12:44Z — the wrong Google account picked at a consent
+screen during that day's reconnect — and cleared again before the container came up at
+19:33Z. Both of those writes had to be made by hand, and that is the point: the three
+routes that write the singleton were all still live.
+
+```
+POST /api/winin/emails/config                    server.ts:2735 (set) / 2710 (clear)
+/auth/google/callback   when stateTag === 'winin'  server.ts:3324
+/auth/composio/callback                          server.ts:3399
+```
+
+The `winin` state tag is minted only by `GET /api/winin/emails/connect-url`, which the
+button called. So paths 2 and 3 were reachable exclusively through the deleted button, and
+path 1 had exactly two frontend callers: the connect card and the connected banner's
+`disconnect` link. Both orphaned by the same commit. The backend stayed intact and, from
+the UI, unreachable — operable only by someone hand-driving the API mid-incident.
 
 `oauth_tokens` still holds a live row for `accounting-at-wininpr-com` (updated 2026-07-28).
 Nothing needs re-consenting. Only the designation is missing.
