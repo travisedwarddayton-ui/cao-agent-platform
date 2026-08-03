@@ -18,26 +18,42 @@
 //
 // The invariant these tests defend: 'unverified' holds, 'mismatch' rejects, and
 // only an affirmative negative (phone not in IWCS) may reject.
+//
+// BOTH NAMED DEFECTS ARE NOW FIXED (2026-08-03, later the same day)
+// ─────────────────────────────────────────────────────────────────
+// The OCR region was widened (81px → 209px; the live read is now a clean
+// "Heriberto Santiago" at conf 0.91), and NICKNAME_GROUPS gained
+// ['heriberto','hery','heri']. So Hery Santiago is no longer an example of a
+// mismatch at all — it is a MATCH, and it auto-approves.
+//
+// That is a deliberate, authorised widening of the safety property below, not a
+// quiet one. It was approved on the evidence already recorded above: exact phone,
+// the SAME email address on the ATH notice and the IWCS record, verified account,
+// login 42 seconds after the payment. Hery keeps its own block asserting the new
+// verdict, and the hold tests move to a case that is still genuinely mismatched:
+// deposit 7873682380, ATH sender "Omar Landor" paying into IWCS account holder
+// "Yadiel Landor Torres" — shared surname, different person, held not rejected.
 
 import { describe, it, expect } from 'vitest';
 import { computeMatch, namesShareEvidence } from '../src/winin/store.js';
 
+// The still-mismatched case: overlapping surname, genuinely different person.
 const extracted = (over: any = {}) => ({
-  customerName: 'Hery Santiago',
-  phone: '7879724417',
-  amount: 25,
+  customerName: 'Omar Landor',
+  phone: '7873682380',
+  amount: 5,
   source: 'ATH-Móvil',
   ...over,
 });
 const wallet = (over: any = {}) => ({
-  customer: 'Heriberto Santiago',
-  balance: 0,
+  customer: 'Yadiel Landor Torres',
+  balance: 0.08,
   verified: true,
   ...over,
 });
 
 describe('name mismatch → held for review, not rejected', () => {
-  it('the real Hery Santiago case no longer auto-rejects', () => {
+  it('the real Omar Landor case does not auto-reject', () => {
     const m = computeMatch(extracted() as any, wallet() as any);
     expect(m.overall).toBe('unverified');
     expect(m.overall).not.toBe('mismatch');
@@ -45,16 +61,16 @@ describe('name mismatch → held for review, not rejected', () => {
   });
 
   it('holds on the TRUNCATED read too — the other defect produces the same verdict', () => {
-    const m = computeMatch(extracted() as any, wallet({ customer: 'Heriberto Sa:' }) as any);
+    const m = computeMatch(extracted() as any, wallet({ customer: 'Yadiel Lando' }) as any);
     expect(m.overall).toBe('unverified');
   });
 
   it('the note names both sides and says plainly it was not rejected', () => {
     const m = computeMatch(extracted() as any, wallet() as any);
     expect(m.notes).toMatch(/NOT rejected/);
-    expect(m.notes).toContain('Hery Santiago');
-    expect(m.notes).toContain('Heriberto Santiago');
-    expect(m.notes).toContain('7879724417');
+    expect(m.notes).toContain('Omar Landor');
+    expect(m.notes).toContain('Yadiel Landor Torres');
+    expect(m.notes).toContain('7873682380');
   });
 
   it('nameMatch stays FALSE — we are not pretending the names agree', () => {
@@ -62,6 +78,36 @@ describe('name mismatch → held for review, not rejected', () => {
     // names differ, or holding would be indistinguishable from matching.
     const m = computeMatch(extracted() as any, wallet() as any);
     expect(m.nameMatch).toBe(false);
+  });
+});
+
+describe('Hery Santiago is now a MATCH, not a hold', () => {
+  // The authorised widening. Kept as its own block so the change is visible at
+  // the point of decision rather than buried in a fixture edit.
+  const hery = (over: any = {}) => ({
+    customerName: 'Hery Santiago', phone: '7879724417', amount: 25,
+    source: 'ATH-Móvil', ...over,
+  });
+  const tiagofer90 = (over: any = {}) => ({
+    customer: 'Heriberto Santiago', balance: 0, verified: true, ...over,
+  });
+
+  it('auto-approves on the full-width read', () => {
+    const m = computeMatch(hery() as any, tiagofer90() as any);
+    expect(m.overall).toBe('match');
+    expect(m.nameMatch).toBe(true);
+  });
+
+  it('auto-approves on the old truncated read as well', () => {
+    // The nickname entry resolves the FIRST name, which the 81px crop never cut.
+    const m = computeMatch(hery() as any, tiagofer90({ customer: 'Heriberto Sa:' }) as any);
+    expect(m.overall).toBe('match');
+  });
+
+  it('a different Santiago is still not Hery', () => {
+    // The surname is shared; the first name must still carry the identity.
+    const m = computeMatch(hery() as any, tiagofer90({ customer: 'Roberto Santiago' }) as any);
+    expect(m.overall).not.toBe('match');
   });
 });
 
@@ -80,7 +126,7 @@ describe('what must still reject, and what must still auto-approve', () => {
 
   it('a genuine name match still auto-approves — the happy path is untouched', () => {
     const m = computeMatch(
-      extracted({ customerName: 'Heriberto Santiago' }) as any,
+      extracted({ customerName: 'Yadiel Landor Torres' }) as any,
       wallet() as any,
     );
     expect(m.overall).toBe('match');
@@ -88,8 +134,10 @@ describe('what must still reject, and what must still auto-approve', () => {
   });
 
   it('identity confirmed by the email address still auto-approves', () => {
+    // The real sender address on this deposit: its local part carries both
+    // surname tokens, which is what corroborates when the name does not.
     const m = computeMatch(
-      extracted({ customerName: null, customerEmail: 'heriberto.santiago@x.com' }) as any,
+      extracted({ customerName: null, customerEmail: 'landortorres1229@gmail.com' }) as any,
       wallet() as any,
     );
     expect(m.overall).toBe('match');
@@ -139,13 +187,18 @@ describe('the discriminator: overlap holds, no overlap still rejects', () => {
 });
 
 describe('the safety property: nothing new is auto-credited', () => {
+  // ONE authorised exception has been taken since this property was written:
+  // Hery Santiago (7879724417), on 2026-08-03, by adding Hery→Heriberto to
+  // NICKNAME_GROUPS. It is asserted explicitly in its own block above, so the
+  // widening is a visible decision and not a silent fixture change. Everything
+  // else must still be unreachable from 'match'.
   it('no input that previously rejected now produces an auto-approve', () => {
     // The only permitted movement is mismatch -> unverified (reject -> hold).
-    // match is reachable ONLY through identityConfirmed, which this change does
-    // not touch. Enumerated so a future edit cannot quietly widen it.
+    // match is reachable ONLY through identityConfirmed. Enumerated so a future
+    // edit cannot quietly widen it.
     const cases = [
       [extracted(), wallet()],
-      [extracted(), wallet({ customer: 'Heriberto Sa:' })],
+      [extracted(), wallet({ customer: 'Yadiel Lando' })],
       [extracted({ customerName: 'Totally Different Person' }), wallet()],
       [extracted({ customerName: null }), wallet()],
       [extracted(), wallet({ customer: null })],
@@ -153,6 +206,24 @@ describe('the safety property: nothing new is auto-credited', () => {
     ] as const;
     for (const [e, w] of cases) {
       expect(computeMatch(e as any, w as any).overall).not.toBe('match');
+    }
+  });
+
+  it('a nickname alone never bridges two different people', () => {
+    // The nickname table resolves spelling of ONE name; it must not let a
+    // deposit land on a different customer who happens to share a surname.
+    const cases = [
+      ['Hery Santiago', 'Roberto Santiago'],
+      ['Hery Santiago', 'Humberto Santiago'],
+      ['Omar Landor', 'Yadiel Landor Torres'],
+      ['Beto Santiago', 'Heriberto Santiago'],
+    ] as const;
+    for (const [name, iwcs] of cases) {
+      const m = computeMatch(
+        { customerName: name, phone: '7879724417', amount: 25, source: 'ATH-Móvil' } as any,
+        { customer: iwcs, balance: 0, verified: true } as any,
+      );
+      expect(m.overall).not.toBe('match');
     }
   });
 });

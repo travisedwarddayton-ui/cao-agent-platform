@@ -79,3 +79,42 @@ describe('identity confirmation — email-address fallback for no-name deposits'
     expect(identityConfirmed('null null', 'Maria Garcia', 'franklin99@gmail.com')).toBe(false);
   });
 });
+
+// ─── 'Hery' / 'Heriberto' (2026-08-03) ──────────────────────────────────────
+//
+// Deposit 7879724417, $25.00, held since 11:20 AM. IWCS holds the account as
+// 'Heriberto Santiago'; the ATH-Móvil sender name is 'Hery Santiago'. Surname
+// and phone agree exactly, but the gate refused the account's OWN holder:
+// 'hery' is not a prefix of 'heriberto' (4th char 'y' vs 'i') and the edit
+// distance is 6, so neither tolerance branch fires. The email cannot
+// corroborate either — hsf7171@outlook.com folds to 'hsf', 3 letters, under
+// emailLocalMatchesName's 4-letter floor.
+//
+// Not an OCR fault: the read is a clean, full-width 'Heriberto Santiago' at
+// conf 0.91 (verified live after the name-region widening).
+describe('winin name matcher — Hery/Heriberto', () => {
+  it('treats Hery as Heriberto', () => {
+    expect(firstNamesMatch('Heriberto', 'Hery')).toBe(true);
+    expect(namesMatch('Heriberto Santiago', 'Hery Santiago')).toBe(true);
+    expect(namesMatch('Hery Santiago', 'Heriberto Santiago')).toBe(true);
+  });
+
+  it('clears the held deposit end to end', () => {
+    // The email local part 'hsf' is too short to corroborate, so this passes
+    // on the name alone or not at all.
+    expect(emailLocalMatchesName('hsf7171@outlook.com', 'Heriberto Santiago')).toBe(false);
+    expect(identityConfirmed('Hery Santiago', 'Heriberto Santiago',
+                             'hsf7171@outlook.com')).toBe(true);
+  });
+
+  it('does not widen the beto family', () => {
+    expect(firstNamesMatch('Heriberto', 'Roberto')).toBe(false);
+    expect(firstNamesMatch('Heriberto', 'Humberto')).toBe(false);
+    expect(namesMatch('Heriberto Santiago', 'Roberto Santiago')).toBe(false);
+  });
+
+  it('still refuses the OTHER held deposit (genuinely different first name)', () => {
+    // 7873682380: IWCS holds 'Yadiel Landor Torres', ATH sender is 'Omar Landor'.
+    expect(namesMatch('Yadiel Landor Torres', 'Omar Landor')).toBe(false);
+  });
+});

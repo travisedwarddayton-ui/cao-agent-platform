@@ -35,6 +35,12 @@ NICKNAME_GROUPS: List[List[str]] = [
     ["roberto", "beto", "rober"],
     ["alberto", "beto", "tito", "albert"],
     ["humberto", "beto"],
+    # 'Hery' is the everyday short form of 'Heriberto' in PR. Not derivable by
+    # prefix (heriberto[3]='i', hery[3]='y') nor by edit distance (6), so
+    # without this entry the gate reads the deposit's own account holder as a
+    # different person. Deliberately WITHOUT 'beto': that token already links
+    # roberto/alberto/humberto, and a fourth member would widen those matches.
+    ["heriberto", "hery", "heri"],
     ["antonio", "tono", "tony", "anton"],
     ["manuel", "manolo", "manu", "lolo", "manny", "mane"],
     ["eduardo", "lalo", "edu", "eddy", "eddie"],
