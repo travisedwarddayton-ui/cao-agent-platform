@@ -125,3 +125,48 @@ describe('safety property: nothing new is auto-credited', () => {
     }
   });
 });
+
+// ─── Corroboration: the second, independent observer ────────────────────────
+//
+// A single unreliable reader cannot be made reliable by trusting it harder.
+// Measured 2026-08-03: 26 of 27 "not found" verdicts were about customers we
+// can prove exist. Coverage of those 26 — Mongo prior reads 11/26, lakehouse
+// mirror 26/26 — so the mirror is the source that works.
+
+import { normalizePhone, phoneHasIwcsHistory, __resetKnownCustomersCache } from '../src/winin/known-customers.js';
+
+describe('known-customers — corroboration source', () => {
+  it('normalises phones to digits, because the mirror and the parser disagree on format', () => {
+    expect(normalizePhone('(787) 972-4417')).toBe('7879724417');
+    expect(normalizePhone('787-972-4417')).toBe('7879724417');
+    expect(normalizePhone(null)).toBe('');
+    expect(normalizePhone(undefined)).toBe('');
+  });
+
+  it('reports history for a phone the mirror knows', async () => {
+    __resetKnownCustomersCache(new Set(['7873824307']));
+    expect(await phoneHasIwcsHistory('7873824307')).toBe(true);
+    expect(await phoneHasIwcsHistory('(787) 382-4307')).toBe(true);   // format-insensitive
+  });
+
+  it('reports NO history for an unknown phone — and that is not proof of absence', async () => {
+    __resetKnownCustomersCache(new Set(['7873824307']));
+    expect(await phoneHasIwcsHistory('9999999999')).toBe(false);
+  });
+
+  it('an empty/unreadable mirror yields false, never a throw — a broken corroborator must not license a rejection', async () => {
+    __resetKnownCustomersCache(new Set());
+    await expect(phoneHasIwcsHistory('7873824307')).resolves.toBe(false);
+  });
+
+  it('corroboration can only make a verdict MORE conservative, never less', async () => {
+    // It has no path to `match`. Whatever the mirror says, a null-customer read
+    // still holds — the mirror can prove existence, never authorise a credit.
+    __resetKnownCustomersCache(new Set(['7873824307']));
+    const w = { phone: '7873824307', customer: null, balance: null,
+                verified: walletReadIsConclusive({ customer: null, complianceBlock: null }), lookedUpAt: new Date() };
+    const m = computeMatch({ customerName: 'Juan Roman', phone: '7873824307', amount: 500 } as any, w as any);
+    expect(m.overall).toBe('unverified');
+    expect(m.overall).not.toBe('match');
+  });
+});

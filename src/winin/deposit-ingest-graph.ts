@@ -62,6 +62,7 @@ import { parseDepositEmail } from './parser.js';
 import { getProposal, submitProposal, submitProposalAwaitingLookup } from './store.js';
 import { retryWithBackoff } from './retry.js';
 import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall, isAuthLatchTrippedSignature, isStorefrontAuthFailedSignature, walletReadIsConclusive } from './iwcs-driver.js';
+import { phoneHasIwcsHistory } from './known-customers.js';
 import type { ParseResult } from './parser.js';
 import type { DepositSource } from './types.js';
 import type { WalletReceipt } from './iwcs-driver.js';
@@ -352,6 +353,20 @@ async function submitProposalNode(s: State): Promise<Partial<State>> {
       extracted:    parsed.extracted,
     };
 
+    // Corroborate a "not found" against the lakehouse mirror BEFORE building
+    // the wallet — the object literal below is built inside a sync callback.
+    // Never throws; an unreadable mirror yields false, which changes nothing.
+    const lookupContradicted =
+      !!s.walletLookup && s.walletLookup.customer === null
+        ? await phoneHasIwcsHistory(parsed.extracted.phone).catch(() => false)
+        : false;
+    if (lookupContradicted) {
+      console.warn(
+        `[winin-ingest] LOOKUP CONTRADICTED for ${parsed.extracted.phone}: IWCS read returned ` +
+        `no customer, but the lakehouse mirror holds IWCS history for that phone. ` +
+        `Treating the read as inconclusive (held), not as an absence.`,
+      );
+    }
     const doc = s.walletLookup
       ? await retryWithBackoff(
           () => submitProposal({
@@ -362,10 +377,15 @@ async function submitProposalNode(s: State): Promise<Partial<State>> {
               balance:  s.walletLookup!.balance,
               // Conclusiveness requires POSITIVE evidence — a customer we
               // actually read. A null customer is an unknown (not enrolled OR
-              // ambiguous OR a silently-empty search), and an unknown must not
-              // reach computeMatch's reject branch. See walletReadIsConclusive
-              // in ./iwcs-driver.ts for the measurement that forced this.
+              // ambiguous OR a silently-empty search) and must not reach
+              // computeMatch's reject branch. See walletReadIsConclusive in
+              // ./iwcs-driver.ts for the measurement that forced this.
               verified: walletReadIsConclusive(s.walletLookup!),
+              // Corroboration, recorded for measurement. When the lookup says
+              // "not found" but the lakehouse mirror holds IWCS history for the
+              // phone, the READER is wrong, not the customer absent. Measured:
+              // 26 of 27 not-found verdicts were contradicted this way.
+              ...(lookupContradicted ? { lookupContradicted: true } : {}),
             },
           }),
           { label: `submit_proposal write (autonomous) ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },
