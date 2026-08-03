@@ -268,12 +268,92 @@ export function computeMatch(extracted: WininExtractedFields, wallet: WininWalle
       notes:      `no name in the ATH email and the email address did not confirm — held for review, NOT rejected (phone matches ${wallet.customer})`,
     };
   }
+  // NOT ALL NAME MISMATCHES ARE THE SAME STRENGTH (2026-08-03).
+  //
+  // Two names that share nothing ("Maria Garcia" vs "Pedro Alamo") are an
+  // affirmative negative and still auto-reject — that contract predates this
+  // change and is deliberately kept.
+  //
+  // Two names that OVERLAP are a weak signal, and weak is not enough to burn a
+  // deposit. Real, measured overlap cases:
+  //   • "Hery Santiago" vs "Heriberto Santiago" — same surname, Spanish
+  //     diminutive the matcher has no entry for. It returns false even on a
+  //     PERFECT read, so this is NOT the OCR truncation defect.
+  //   • "Hery Santiago" vs "Heriberto Sa:"      — the SAME customer via the
+  //     truncated OCR read; "Sa" is a prefix of "Santiago".
+  //
+  // We only reach here with the phone found and a SINGLE IWCS customer, so the
+  // phone — a unique key — already establishes identity. Overlapping names are
+  // corroboration that fell slightly short, not refutation.
+  //
+  // The costs are asymmetric: auto-reject means the customer paid, gets nothing,
+  // and NOTHING retries (the ingest graph short-circuits on idempotency for an
+  // email it has already dispositioned), so the money is abandoned silently and
+  // permanently. Hold means a human looks once. Held NEVER auto-credits.
+  if (namesShareEvidence(extracted.customerName, wallet.customer)) {
+    return {
+      overall:    'unverified',
+      nameMatch:  false,
+      phoneFound: true,
+      notes:      `name differs but overlaps — held for review, NOT rejected: ATH says "${extracted.customerName}" but IWCS says "${wallet.customer}" (phone ${extracted.phone} matched a single IWCS customer)`,
+    };
+  }
+
+  // A NAME MISMATCH IS NOT STRONG ENOUGH TO BURN A DEPOSIT (2026-08-03).
+  //
+  // We reach here only when the phone was found and returned a SINGLE IWCS
+  // customer. Phone is a unique key, so that hit IS the identity; a differing
+  // display name is weak counter-evidence, not a refutation. Observed causes of
+  // a "mismatch" on a genuine customer:
+  //
+  //   • Spanish diminutives the matcher has no entry for. Measured:
+  //     names_match("Hery Santiago", "Heriberto Santiago") === false — and it
+  //     stays false with a PERFECT OCR read, so this is not a truncation bug.
+  //   • OCR truncation of the IWCS name region ("Heriberto Sa:", trailing colon,
+  //     cut mid-word) — a separate defect that produces the same verdict.
+  //   • Married/second surnames, data-entry variants, initials.
+  //
+  // And the costs are wildly asymmetric. Auto-reject means the customer paid,
+  // gets nothing, and NOTHING retries — the ingest graph short-circuits on
+  // idempotency for an email it has already dispositioned, so the money is
+  // abandoned silently and permanently. Hold means a human looks once.
+  //
+  // Note what auto-rejecting on a name never protected against anyway: someone
+  // paying from a phone registered to a different person. There the ATH name and
+  // the IWCS name AGREE (both the payer), so the gate passes. It was blocking
+  // legitimate customers while blind to the case it appears to guard.
+  //
+  // No overlap at all — an affirmative negative. Unchanged behaviour.
   return {
     overall:    'mismatch',
     nameMatch:  false,
     phoneFound: true,
     notes:      `name mismatch: email says "${extracted.customerName}" but IWCS says "${wallet.customer}"`,
   };
+}
+
+/** Do two names share ANY evidence of being the same person?
+ *
+ *  Deliberately generous, because the two outcomes are not symmetric: a false
+ *  "shares evidence" costs a human glance, a false "shares nothing" costs a
+ *  customer their deposit with no retry. So this errs toward HOLDING.
+ *
+ *  Evidence is an exact shared token, or one token being a prefix of another —
+ *  the prefix rule is what catches IWCS display truncation ("Sa" of
+ *  "Santiago"). Single characters are ignored: an initial is not evidence.
+ *
+ *  Exported for tests; this is a gate on money and must be inspectable. */
+export function namesShareEvidence(a: string | null | undefined, b: string | null | undefined): boolean {
+  const toks = (s: string | null | undefined): string[] =>
+    String(s ?? '')
+      .toLowerCase()
+      .normalize('NFD').replace(/[̀-ͯ]/g, '')   // strip accents
+      .replace(/[^a-z0-9\s]/g, ' ')                        // drop the stray ':' a truncated read leaves
+      .split(/\s+/)
+      .filter(t => t.length >= 2);
+  const A = toks(a), B = toks(b);
+  if (!A.length || !B.length) return false;
+  return A.some(x => B.some(y => x === y || x.startsWith(y) || y.startsWith(x)));
 }
 
 // ─── Write operations ────────────────────────────────────────────────────────
