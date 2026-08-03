@@ -36,7 +36,15 @@ import {
   markRead as composioMarkRead,
 } from '../integrations/composio/gmail.js';
 
-const POLL_INTERVAL_MS = Number(process.env.WININ_POLL_INTERVAL_MS) || 180_000;
+// 45s, was 180s. Grounded, not guessed: the live IWCS verify inside a sweep has
+// a 22s median (818 timed node execs, 2026-08-03), so the interval — not the
+// work — was the dominant term in a 7-11 minute end-to-end. A sweep with nothing
+// new costs one Gmail list call and then short-circuits on idempotency.
+// Override with WININ_POLL_INTERVAL_MS; the env knob is unchanged.
+const POLL_INTERVAL_MS = Number(process.env.WININ_POLL_INTERVAL_MS) || 45_000;
+// One extra sweep this soon after a sweep that ingested something, to drain a
+// burst without waiting a whole interval per batch.
+const FAST_FOLLOWUP_MS = Number(process.env.WININ_POLL_FAST_FOLLOWUP_MS) || 10_000;
 const BATCH_LIMIT      = Number(process.env.WININ_POLL_BATCH_LIMIT) || 25;
 const FIRST_RUN_DELAY_MS = 30_000;
 
@@ -201,15 +209,63 @@ async function safeSweep(): Promise<SweepResult> {
   }
 }
 
-/** Start the autonomous poller. Idempotent — calling twice is a no-op. */
+/** Did the last sweep actually ingest something new? Drives the fast follow-up
+ *  below. Kept separate from `_lastResult` so the scheduling decision is a
+ *  single, testable predicate rather than a reach into the result shape. */
+export function sweepCreatedWork(r: SweepResult | null): boolean {
+  if (!r || r.skipped || r.errorMessage) return false;
+  const o = r.byOutcome;
+  return (o.created + o.updated + o.saved_unread + o.refund_recognized) > 0;
+}
+
+/** Start the autonomous poller. Idempotent — calling twice is a no-op.
+ *
+ *  WHY A FAST FOLLOW-UP (measured 2026-08-03)
+ *  ──────────────────────────────────────────
+ *  End-to-end latency for a deposit is dominated by WAITING, not working. From
+ *  818 timed node executions in CAO.winin_process_ledger that day, the live IWCS
+ *  customer verify has a median of 22s. The wall clock was 7-11 minutes. The
+ *  difference is tick latency: a deposit that lands one second after a sweep
+ *  waits a full interval before anything looks at it.
+ *
+ *  So the interval is the lever, and it is safe to shorten because a sweep with
+ *  nothing new is cheap — one Gmail list call, then `check_idempotency`
+ *  short-circuits every already-seen message before any IWCS work happens. The
+ *  expensive path only runs when there is genuinely a new deposit.
+ *
+ *  On top of the shorter interval, a sweep that DID ingest something schedules
+ *  one extra sweep sooner: deposits arrive in bursts (12 landed inside 105
+ *  minutes on 2026-08-02), and the batch is capped at BATCH_LIMIT, so draining
+ *  a burst otherwise costs one full interval per batch.
+ *
+ *  What this does NOT change: single-flight is still enforced by `_inFlight`, so
+ *  a shorter interval can never overlap two sweeps; every skip/outcome path and
+ *  every fail-closed gate in the ingest graph is untouched. This only decides
+ *  WHEN to look, never WHAT to do with what it finds. */
 export function startWininPoller(): void {
   if (_timer) return;     // already running
-  console.log(`[winin-poller] scheduled — every ${POLL_INTERVAL_MS / 1000}s, batch=${BATCH_LIMIT}, first run in ${FIRST_RUN_DELAY_MS / 1000}s`);
+  console.log(
+    `[winin-poller] scheduled — every ${POLL_INTERVAL_MS / 1000}s ` +
+    `(fast follow-up ${FAST_FOLLOWUP_MS / 1000}s after a productive sweep), ` +
+    `batch=${BATCH_LIMIT}, first run in ${FIRST_RUN_DELAY_MS / 1000}s`,
+  );
   setTimeout(() => {
     safeSweep().catch(err => console.error(`[winin-poller] initial sweep error: ${err.message}`));
   }, FIRST_RUN_DELAY_MS);
   _timer = setInterval(() => {
-    safeSweep().catch(err => console.error(`[winin-poller] tick error: ${err.message}`));
+    safeSweep()
+      .then(r => {
+        // Burst drain. `safeSweep` is single-flight, so if the follow-up lands
+        // while a sweep is still running it returns the in-flight promise
+        // instead of starting a second one — the guard, not the timing, is what
+        // makes this safe.
+        if (sweepCreatedWork(r)) {
+          setTimeout(() => {
+            safeSweep().catch(err => console.error(`[winin-poller] follow-up sweep error: ${err.message}`));
+          }, FAST_FOLLOWUP_MS);
+        }
+      })
+      .catch(err => console.error(`[winin-poller] tick error: ${err.message}`));
   }, POLL_INTERVAL_MS);
 }
 
@@ -224,6 +280,7 @@ export function getWininPollerStatus() {
   return {
     running:        _timer != null,
     intervalMs:     POLL_INTERVAL_MS,
+    fastFollowupMs: FAST_FOLLOWUP_MS,
     batchLimit:     BATCH_LIMIT,
     inFlight:       _inFlight != null,
     lastResult:     _lastResult,
