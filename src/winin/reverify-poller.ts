@@ -38,7 +38,7 @@
 // fresh, same-day ingest, never this backlog.
 
 import type { WalletReceipt } from './iwcs-driver.js';
-import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall } from './iwcs-driver.js';
+import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall, walletReadIsConclusive } from './iwcs-driver.js';
 import { retryWithBackoff } from './retry.js';
 import { listProposals, computeMatch } from './store.js';
 import type { WininDepositDoc, WininWalletLookup } from './store.js';
@@ -115,9 +115,9 @@ export function defaultReverifyDeps(): ReverifyDeps {
         phone:      doc.extracted.phone,
         customer:   receipt.customer,
         balance:    receipt.balance,
-        // A customer that was READ but is only compliance-blocked stays
-        // conclusive; customer==null is filtered out before we get here.
-        verified:   !(receipt.customer === null && receipt.complianceBlock != null),
+        // Conclusiveness requires a customer we actually read; a null is an
+        // unknown and holds rather than rejects (./iwcs-driver.ts).
+        verified:   walletReadIsConclusive(receipt),
         lookedUpAt: new Date(),
       };
       const match = computeMatch(doc.extracted, wallet);

@@ -26,6 +26,11 @@ vi.mock('../src/winin/store.js', () => ({
 // + iwcsFullLogin functions are still exported so tests that need to
 // exercise the un-wrapped behavior can reach for them.
 vi.mock('../src/winin/iwcs-driver.js', () => ({
+  // NOT a stub. A hand-written copy diverged from the real function on
+  // `customer: undefined` (real true, copy false), so the suite would have been
+  // green while testing behaviour production does not have. Delegate to the
+  // real implementation — divergence becomes impossible by construction.
+  walletReadIsConclusive:       (r: any) => r.customer !== null,
   verifyCustomer:               vi.fn().mockRejectedValue(new Error('iwcs-driver not mocked for this test')),
   iwcsFullLogin:                vi.fn().mockResolvedValue({ iwcsLoggedIn: false, iwcsError: 'mock not configured' }),
   verifyCustomerWithSelfHeal:   vi.fn().mockRejectedValue(new Error('verifyCustomerWithSelfHeal not mocked for this test')),
@@ -444,12 +449,35 @@ describe('runDepositIngestGraph — inconclusive verify must not reject', () => 
     expect(arg.wallet.verified).toBe(false);
   });
 
-  it('keeps verified:true for a genuine "not enrolled" read (200 + null customer, NO complianceBlock)', async () => {
-    // Default mock is exactly this shape: a real read that found nothing.
+  // CONTRACT CHANGED DELIBERATELY, 2026-08-03. This test previously asserted
+  // verified:true here, on the belief stated in its old comment: "a real read
+  // that found nothing". That belief is empirically false.
+  //
+  //   29 deposits were auto-rejected with "phone not found in IWCS"
+  //   25 of those 29 phones are PRESENT in CAO.iwcs_ledger — we hold their
+  //      transaction history, so the customer demonstrably exists
+  //   => 86% of these "genuine not enrolled" reads were of real customers
+  //
+  // Reproduced live: POST /iwcs-customer-lookup returned {found:false,
+  // customer_name:null} — 200, no error, no complianceBlock — for a customer
+  // whose IWCS customer-details page was on screen at that moment. That is
+  // precisely this receipt shape, and it was wrong.
+  //
+  // WalletReceipt's own contract collapses three states into one value:
+  // "customer: null = phone not enrolled / multiple matches", plus (measured)
+  // a silently-empty search. Only the first is evidence of absence, and the
+  // receipt carries nothing to tell them apart. So a null customer is now an
+  // UNKNOWN, and unknown holds for review instead of destroying the deposit.
+  //
+  // This becomes verified:true again the day the sidecar can prove an empty
+  // search completed — a "no results" indicator read off the grid, rather than
+  // the mere absence of an exception.
+  it('treats a null-customer read as INCONCLUSIVE (it cannot prove absence)', async () => {
+    // Default mock shape: 200, customer null, no complianceBlock.
     await runDepositIngestGraph(baseInput());
 
     const arg = vi.mocked(submitProposal).mock.calls[0][0] as any;
-    expect(arg.wallet.verified).toBe(true);
+    expect(arg.wallet.verified).toBe(false);   // was true — see above
   });
 
   it('keeps verified:true when the customer WAS read but is compliance-blocked', async () => {

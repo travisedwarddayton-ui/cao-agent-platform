@@ -63,6 +63,47 @@ export interface WalletReceipt {
   complianceBlock:    string | null;
 }
 
+/** Is this receipt strong enough to call the IWCS read CONCLUSIVE?
+ *
+ *  `computeMatch` treats `verified === true` with `customer === null` as an
+ *  affirmative "not enrolled" and AUTO-REJECTS the deposit. That is correct
+ *  logic — but only if `verified` means what it claims.
+ *
+ *  It did not. The derivation used to be:
+ *      verified = !(customer === null && complianceBlock)
+ *  which asserts conclusiveness for ANY null customer that arrives without a
+ *  compliance block. Look at what `customer: null` actually means, from this
+ *  file's own contract: "null = phone not enrolled / multiple matches". Three
+ *  distinct states are collapsed into one value — a genuine absence, an
+ *  AMBIGUOUS result set, and (measured) a search that silently returned
+ *  nothing. Only the first is evidence of absence.
+ *
+ *  MEASURED 2026-08-03. 29 deposits were auto-rejected with "phone not found
+ *  in IWCS". 25 of those 29 phones are present in CAO.iwcs_ledger — we hold
+ *  their transaction history, so the customer demonstrably exists. An 86%
+ *  false-negative rate on the largest rejection class. Reproduced live and
+ *  independent of the stored data: POST /iwcs-customer-lookup returned
+ *  {found:false, customer_name:null} — no error, no compliance block — for a
+ *  customer whose IWCS customer-details page was rendered on screen at that
+ *  moment. That receipt would have been called conclusive.
+ *
+ *  So: conclusiveness requires POSITIVE evidence, and the only positive
+ *  evidence this receipt carries is a customer we actually read. A null is an
+ *  unknown, and an unknown must not destroy money — it routes to `unverified`,
+ *  which HOLDS the deposit pending for a human instead of rejecting it.
+ *
+ *  This deliberately leaves computeMatch's reject branch unreachable from the
+ *  live ingest path. The branch stays because it is correct; it becomes
+ *  reachable again the day the sidecar can prove an empty search completed
+ *  (a "no results" indicator read off the grid, rather than the mere absence
+ *  of an exception). Adding that signal is the real fix; this is the safe
+ *  default until it exists. */
+export function walletReadIsConclusive(
+  receipt: Pick<WalletReceipt, 'customer' | 'complianceBlock'>,
+): boolean {
+  return receipt.customer !== null;
+}
+
 /** Returned by executeDeposit. The Python side already enforces the internal
  *  strict-zero check (balance_after - balance_before vs the asked amount);
  *  the TS graph layers a SECOND strict-zero against the email-stated amount

@@ -61,7 +61,7 @@ import { routeDepositEmail } from './source-router.js';
 import { parseDepositEmail } from './parser.js';
 import { getProposal, submitProposal, submitProposalAwaitingLookup } from './store.js';
 import { retryWithBackoff } from './retry.js';
-import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall, isAuthLatchTrippedSignature, isStorefrontAuthFailedSignature } from './iwcs-driver.js';
+import { verifyCustomerWithSelfHeal, shouldRetryIwcsCall, isAuthLatchTrippedSignature, isStorefrontAuthFailedSignature, walletReadIsConclusive } from './iwcs-driver.js';
 import type { ParseResult } from './parser.js';
 import type { DepositSource } from './types.js';
 import type { WalletReceipt } from './iwcs-driver.js';
@@ -360,14 +360,12 @@ async function submitProposalNode(s: State): Promise<Partial<State>> {
               phone:    parsed.extracted.phone,
               customer: s.walletLookup!.customer,
               balance:  s.walletLookup!.balance,
-              // The sidecar returns HTTP 200 with customer=null AND a
-              // complianceBlock when its search graph fail-closed (session not
-              // warm, uncalibrated region, ambiguous result set). That is NOT
-              // evidence the phone is absent from IWCS, so it must not reach
-              // computeMatch's reject branch. A customer that WAS read and is
-              // merely compliance-blocked keeps customer non-null and stays
-              // conclusive.
-              verified: !(s.walletLookup!.customer === null && s.walletLookup!.complianceBlock),
+              // Conclusiveness requires POSITIVE evidence — a customer we
+              // actually read. A null customer is an unknown (not enrolled OR
+              // ambiguous OR a silently-empty search), and an unknown must not
+              // reach computeMatch's reject branch. See walletReadIsConclusive
+              // in ./iwcs-driver.ts for the measurement that forced this.
+              verified: walletReadIsConclusive(s.walletLookup!),
             },
           }),
           { label: `submit_proposal write (autonomous) ${s.input.messageId}`, shouldRetry: (err) => !isValidationError(err) },
