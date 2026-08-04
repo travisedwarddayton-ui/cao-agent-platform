@@ -93,3 +93,88 @@ def test_nickname_groups_mirror_the_typescript_module():
     ts_groups = ast.literal_eval(body.replace("'", '"'))
     assert [sorted(g) for g in ts_groups] == [sorted(g) for g in NICKNAME_GROUPS], (
         "NICKNAME_GROUPS drifted between name_match.py and name-match.ts")
+
+
+# ─── Surname contradiction (2026-08-04) ──────────────────────────────────────
+#
+# names_match decides on the FIRST NAME only. Measured over the full
+# 104-customer book (10,712 ordered pairs) that let 134 wrong customers through
+# — 98.749% refused, short of the >99% this gate is supposed to guarantee.
+# Reading the surname too reaches 99.795% with ZERO same-customer regressions.
+
+from winin_worker.name_match import (identity_confirmed, surname_conflict,
+                                     _looks_truncated)
+
+
+def test_same_first_name_different_surname_is_now_refused():
+    """The 134-pair leak class. Both are real customers in the book."""
+    assert names_match("Anthony Rivera", "Anthony Pagan") is True      # old verdict
+    assert identity_confirmed("Anthony Rivera", "Anthony Pagan") is False
+    assert identity_confirmed("Bryan Arce", "Brian Ortiz") is False
+    assert identity_confirmed("Jose Burgos", "Jose Yandel") is False
+
+
+def test_the_real_customers_verified_live_still_pass():
+    """Full-width reads taken off the live session on 2026-08-04."""
+    assert identity_confirmed("Julio Rodriguez", "Julio Rodríguez") is True
+    assert identity_confirmed("Heriberto Santiago", "Hery Santiago") is True
+
+
+def test_omar_landor_still_refuses():
+    assert identity_confirmed("Yadiel Landor Torres", "Omar Landor") is False
+
+
+def test_a_shared_surname_is_never_a_conflict():
+    """Different first name + SAME surname must stay a first-name decision, so
+    this rule cannot start refusing family members it has no business judging."""
+    assert surname_conflict("Maria Santiago", "Hery Santiago") is False
+    assert surname_conflict("Julio Rodriguez", "Ana Rodriguez") is False
+
+
+def test_a_truncated_read_disables_the_rule():
+    """A surname can only be judged from a surname you can SEE.
+
+    Pre-crop-fix reads arrived clipped with the last glyph MANGLED, not dropped:
+    'Richard Mendez' read as 'Richard Menc' ('c' = the left half of a sliced 'd',
+    same artefact as the ':' in 'Heriberto Sa:'). Applied blind, this rule refused
+    18 of the 90 historical reads; skipping on a clipped read cuts that to 6.
+    """
+    assert _looks_truncated("Richard Menc", "Richard Mendez") is True
+    assert surname_conflict("Richard Menc", "Richard Mendez") is False
+    assert identity_confirmed("Richard Menc", "Richard Mendez") is True
+    for read, exp in (("Jonathan Roc", "Jonathan Rodriguez"),
+                      ("Alexander Ne", "Alexander Negron"),
+                      ("Rhanyers Ens", "Rhanyers Encarnacion"),
+                      ("Fernando Ro", "Fernando Rodríguez Rivera")):
+        assert identity_confirmed(read, exp) is True, (read, exp)
+
+
+def test_a_missing_surname_on_either_side_is_not_a_conflict():
+    assert surname_conflict("Yadiel", "Omar Landor") is False
+    assert surname_conflict("Omar Landor", "Yadiel") is False
+    assert surname_conflict("", "Omar Landor") is False
+
+
+def test_it_can_only_ADD_refusals_never_create_an_approval():
+    """The safety property: identity_confirmed is names_match AND NOT conflict,
+    so anything it accepts, names_match already accepted."""
+    cases = [("Anthony Rivera", "Anthony Pagan"), ("Julio Rodriguez", "Julio Rodríguez"),
+             ("Heriberto Santiago", "Hery Santiago"), ("Richard Menc", "Richard Mendez"),
+             ("Yadiel Landor Torres", "Omar Landor"), ("Maria Garcia", "Pedro Alamo"),
+             ("Jose Burgos", "Jose Yandel"), ("", "Omar Landor")]
+    for a, b in cases:
+        if identity_confirmed(a, b):
+            assert names_match(a, b), f"invented an approval for {a!r} vs {b!r}"
+
+
+def test_the_same_tokens_reordered_are_never_a_conflict():
+    """Regression: positional surname extraction (tokens[1:]) read
+    'Customer Sample' vs 'Sample Customer' as surname 'sample' contradicting
+    'customer'. Same person, reordered. Caught by test_name_matches_gate, which
+    has asserted order-insensitivity since long before this rule existed."""
+    assert surname_conflict("Customer Sample", "Sample Customer") is False
+    assert identity_confirmed("Customer Sample", "Sample Customer") is True
+    assert identity_confirmed("Sample Luis Customer", "Sample Customer") is True
+    # ...and the genuine conflicts are untouched by that exemption.
+    assert identity_confirmed("Anthony Rivera", "Anthony Pagan") is False
+    assert identity_confirmed("Yadiel Landor Torres", "Omar Landor") is False

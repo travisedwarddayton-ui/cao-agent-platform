@@ -281,12 +281,20 @@ def name_matches(read_name: Optional[str], expected: Optional[str],
     explicitly, which makes the exemption visible at the call site instead of implicit
     in the comparator.
     """
-    from winin_worker.name_match import names_match as _canonical
+    from winin_worker.name_match import identity_confirmed as _canonical
 
     if not _norm_name(expected):
         return not require_expectation
     if not _norm_name(read_name):
         return False
+    # identity_confirmed = the tolerant first-name match AND no surname
+    # contradiction. names_match alone consults only the FIRST name, which over
+    # the 104-customer book let 134 wrong customers through (98.749% refused):
+    # 'Anthony Rivera' passed for a deposit expecting 'Anthony Pagan', 'Bryan
+    # Arce' for 'Brian Ortiz'. Reading the surname too takes it to 99.795% with
+    # ZERO same-customer regressions. Strictly additive — surname_conflict is
+    # conservative on every uncertainty (and skips itself entirely on a read that
+    # looks OCR-clipped), so it can only ADD refusals, never create an approval.
     return _canonical(read_name, expected)
 
 
