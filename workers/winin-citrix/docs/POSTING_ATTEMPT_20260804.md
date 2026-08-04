@@ -93,14 +93,48 @@ an active hazard for this batch.
    Not re-warmed: re-login carries account-lockout risk on the shared AD account
    and needs an explicit go-ahead.
 
-## Display-lock starvation
+## Display-lock contention — and a correction
 
-292 of 772 `/verify` calls returned 503 today. The agents container polls
-`/verify` roughly every 3 minutes and holds the display lock; the ledger sync
-logged 232× 404 and 76× 503 and repeatedly deferred. An armed pipeline run has to
-contend for the same single Citrix session, which is why a 2-item run takes
-10+ minutes. Workaround used here: take BOTH `winin-reconcile.lock` and the
-shared `.sync.lock` with a blocking `flock` so the 3-minute cron backs off.
+An earlier draft of this document claimed "292 of 772 `/verify` calls returned
+503 today" and blamed display-lock starvation by the agents container. **That was
+wrong on every count**, and is recorded here so nobody spends effort on it:
+
+- 292 was over the **whole log** (since ~07-27), not today.
+- **Zero** 503s today before my own runs began at 10:02 CEST.
+- The 503s are not `DisplayBusy` at all. They are `AuthFailureLatch.check()`,
+  which raises 503 on **every** money and sync endpoint once tripped.
+
+Contention is real but modest, and during this session most of it was my own
+armed pipeline racing the 3-minute reconcile cron for the one session. The
+correct handling is what run_reconcile.sh already does, and what I ended up doing
+by hand: take BOTH `winin-reconcile.lock` and the shared `.sync.lock` with a
+blocking `flock` so the cron (which uses `-n`) backs off.
+
+The re-verify sweep was also suspected and is **exonerated**: both of today's
+customers sit at `reverify_attempts=6`, exactly `WININ_REVERIFY_MAX_ATTEMPTS`,
+so the bound is working and the sweep has stopped re-driving them.
+
+## The real silent killer: the auth-failure latch
+
+`AuthFailureLatch` has tripped **7 times** across this log, twice today alone
+(01:59 and 08:38 CEST), each time on `iwcs-full-login: StoreFront phase:
+subprocess timeout after 90s`.
+
+Once tripped it 503s **every money and sync endpoint** and stays that way until
+the worker process is restarted — deliberately, to avoid hammering the shared AD
+account into a lockout. But nothing surfaces it. The monitor stays GREEN, the
+health endpoint returns `ok: true`, and the only evidence is a field buried in
+`/healthz`. Today it sat tripped from 08:38 until I happened to read the health
+payload and bounce the sidecar.
+
+This is the same class as the email-ingest silent death: a component that fails
+closed, correctly, and then tells nobody. A tripped latch means the deposit path
+is dead, and it should page as loudly as a disk-space alert.
+
+Worth noting the two are linked: the latch trips on a StoreFront re-login
+timeout, and a re-login is attempted precisely when the session has dropped —
+which is what the VPN cycle causes. So one VPN cycle produces both a dead session
+and a latched worker.
 
 ## My own error
 
@@ -119,14 +153,18 @@ Released only after external verification, through the `settle()` contract
 
 ## What is needed before posting can be reliable
 
-1. Bounded retry on the wallet → Adjust Balance navigation (safe: no money).
-2. Guarantee the search form is clean per lookup — assert the fields are empty
-   after Clear rather than assuming the click landed.
-3. Fix display-lock starvation so a posting run is not competing with a 3-minute
-   `/verify` poll for one session.
-4. Session-liveness that does not report GREEN when the Citrix session is dead.
+1. ~~Bounded retry on the wallet → Adjust Balance navigation~~ — **done**, `8b2ff55`.
+2. ~~Guarantee the search form is clean per lookup~~ — **done**, `a78cd3b`
+   (detect-and-repair, gated on a trusted readback frame).
+3. **Alert on a tripped auth latch.** It silently 503s the whole money path and
+   only a process restart clears it. Highest remaining leverage, because it makes
+   every other failure look like something else.
+4. **Session liveness that cannot report GREEN on a dead session.** The monitor
+   said GREEN with storefront reachable and tunnel up while the Citrix session
+   was showing "Network is unreachable" and no Integrated Wallet window existed.
 5. Only then: the identity work (surname-contradiction matcher, nickname sweep,
    and the single-matcher cleanup for the TS/Python asymmetry).
 
 Committed this session: `5070244` (Hery/Heriberto), `862623f` (locator upscale
-retry), `11bbfc3` (athTimestamp restored to the storage whitelists).
+retry), `11bbfc3` (athTimestamp restored to the storage whitelists), `8b2ff55`
+(wallet-nav retry), `a78cd3b` (stale search criteria).
