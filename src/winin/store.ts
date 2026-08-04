@@ -451,6 +451,12 @@ export async function submitProposal(input: WininProposalInput): Promise<WininDe
     rawMessage:      input.extracted.rawMessage ?? '',
     ...(input.extracted.source        ? { source:        input.extracted.source        } : {}),
     ...(input.extracted.defaultReason ? { defaultReason: input.extracted.defaultReason } : {}),
+    // The ATH payment instant. WITHOUT it computeIdempotencyKey returns null and
+    // the caller falls back to the Gmail message-id, which changes on a resend —
+    // the exact double-credit this field was added to prevent. Measured
+    // 2026-08-04: 0 of 179 stored deposits carried a resend-stable key, because
+    // this whitelist dropped the field on the way in. See extractAthTimestamp.
+    ...(input.extracted.athTimestamp ? { athTimestamp: input.extracted.athTimestamp } : {}),
   };
 
   const wallet: WininWalletLookup = {
@@ -581,6 +587,9 @@ export async function submitProposalAwaitingLookup(input: WininProposalInput): P
     rawMessage:      input.extracted.rawMessage ?? '',
     ...(input.extracted.source        ? { source:        input.extracted.source        } : {}),
     ...(input.extracted.defaultReason ? { defaultReason: input.extracted.defaultReason } : {}),
+    // Same reason as submitProposal: dropping this mints a message-id key, which
+    // is not stable across an ATH resend. See the note there.
+    ...(input.extracted.athTimestamp ? { athTimestamp: input.extracted.athTimestamp } : {}),
   };
 
   const wallet: WininWalletLookup = {
