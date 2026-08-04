@@ -2316,6 +2316,10 @@ def iwcs_full_login(
     _sf_env["STOREFRONT_INSECURE"]   = "true" if cfg.storefront_insecure else "false"
     _sf_env["CITRIX_HEADLESS"]       = "true" if cfg.citrix_headless else "false"
     _sf_env["ICA_OUTPUT_PATH"]       = ica_path
+    from .storefront_rpa import subprocess_timeout_seconds as _sf_budget
+    _sf_timeout = _sf_budget()
+    log.info("iwcs-full-login: StoreFront subprocess budget %ds (derived from the "
+             "child's own waits)", _sf_timeout)
     try:
         proc = subprocess.run(
             # Run as a module, not a bare script path: storefront_login.py uses
@@ -2326,7 +2330,12 @@ def iwcs_full_login(
             [_venv_python, "-m", "winin_worker.storefront_login"],
             env=_sf_env,
             capture_output=True,
-            timeout=90,
+            # DERIVED from the child's own waits — never a literal here again.
+            # This was `timeout=90` while the child's waits total 450s, so a cold
+            # login was always killed before it could succeed OR report a real
+            # error. Every auth-latch trip in the log traces to that one line.
+            # See storefront_rpa.subprocess_timeout_seconds.
+            timeout=_sf_timeout,
             text=True,
         )
         if proc.stderr:
@@ -2345,8 +2354,13 @@ def iwcs_full_login(
             raise RuntimeError(sf_out.get("error") or f"storefront_login failed (rc={proc.returncode})")
         log.info("iwcs-full-login: .ica saved %d bytes", int(sf_out.get("ica_size") or 0))
     except subprocess.TimeoutExpired as err:
-        log.exception("iwcs-full-login: StoreFront subprocess timed out")
-        AuthFailureLatch.trip("iwcs-full-login", f"StoreFront phase: subprocess timeout after 90s")
+        from .storefront_rpa import child_budget_seconds as _sf_child
+        log.exception("iwcs-full-login: StoreFront subprocess timed out after %ds "
+                      "(child's own waits total %ds) — the parent budget now "
+                      "EXCEEDS the child's, so this is a real failure to "
+                      "diagnose, not the old budget contradiction",
+                      _sf_timeout, _sf_child())
+        AuthFailureLatch.trip("iwcs-full-login", f"StoreFront phase: subprocess timeout after {_sf_timeout}s")
         raise HTTPException(status_code=503, detail="StoreFront login subprocess timeout") from err
     except Exception as err:
         log.exception("iwcs-full-login: StoreFront phase failed")

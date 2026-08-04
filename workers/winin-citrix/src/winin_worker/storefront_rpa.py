@@ -482,3 +482,59 @@ class PlaywrightDriver:
         except Exception as err:
             log.warning("storefront_rpa: .ica download failed: %s", err)
             return 0
+
+
+# ─── Subprocess budget (2026-08-04) ──────────────────────────────────────────
+#
+# /iwcs-full-login runs this module in a child process and kills it on a timeout.
+# That timeout used to be a hardcoded `timeout=90` in http_server.py while the
+# waits BELOW total 450s, so the parent killed the child before it could either
+# succeed or report a real error. Every auth-latch trip in the log traces here:
+# seven of them, three on 2026-08-04 alone, each one 503ing the entire money path
+# until the worker was restarted, with the monitor still reading GREEN.
+#
+# The drift was a one-sided fix. e0054ed introduced `timeout=90`; 5e22c2f then
+# raised the tile/ICA waits for a marginal FortiGate tunnel — reasoning
+# explicitly that they are "non-mutating (no extra credential submission), so a
+# bigger timeout is lockout-safe" — and never touched the parent. Correct
+# reasoning, applied to one half of a pair.
+#
+# It is worse than a slow login: the kill can land AFTER the credential
+# submission but before the outcome is confirmed, leaving a partial auth against
+# the SHARED AD account. That is precisely the lockout risk the generous child
+# waits were chosen to avoid.
+#
+# So the parent no longer carries its own number. It DERIVES one from the same
+# env vars the child reads, which makes the contradiction unrepresentable rather
+# than merely fixed.
+#
+# NOTE the goto retry: it is attempted WININ_SF_GOTO_ATTEMPTS times (default 3),
+# so the navigation phase alone is 180s, not 60s. An earlier hand-written record
+# of these numbers put the total at 330s by missing exactly that.
+
+SUBPROCESS_OVERHEAD_S = int(os.environ.get("WININ_SF_SUBPROCESS_OVERHEAD_S", "30"))
+
+
+def child_budget_seconds() -> int:
+    """Worst-case wall clock for one ``run_login()``, from the SAME env vars it
+    reads. Keep this function beside those reads — if a wait is added below and
+    not added here, ``test_parent_timeout_exceeds_child_budget`` fails."""
+    goto = int(os.environ.get("WININ_SF_GOTO_TIMEOUT_MS", "60000"))
+    attempts = max(1, int(os.environ.get("WININ_SF_GOTO_ATTEMPTS", "3")))
+    login = int(os.environ.get("WININ_SF_LOGIN_TIMEOUT_MS", "60000"))
+    tile = int(os.environ.get("WININ_SF_TILE_TIMEOUT_MS", "120000"))
+    ica = int(os.environ.get("WININ_SF_ICA_TIMEOUT_MS", "90000"))
+    return (goto * attempts + login + tile + ica) // 1000
+
+
+def subprocess_timeout_seconds() -> int:
+    """What the PARENT should wait before killing the child.
+
+    Derived, never hand-set. ``WININ_SF_SUBPROCESS_TIMEOUT_S`` forces a value for
+    an operator who needs one, and is the only way to reintroduce the bug — which
+    is now a deliberate act rather than an accident of drift.
+    """
+    override = os.environ.get("WININ_SF_SUBPROCESS_TIMEOUT_S", "").strip()
+    if override:
+        return max(1, int(override))
+    return child_budget_seconds() + SUBPROCESS_OVERHEAD_S

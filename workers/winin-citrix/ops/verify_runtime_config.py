@@ -129,40 +129,49 @@ def main() -> int:
     # ── timeouts: the contradiction that started all this ──
     t = cfg["timeouts"]
     rpa = _read(str(ROOT / "src" / "winin_worker" / "storefront_rpa.py"))
-    child_total = 0
     for var, recorded in t["storefront_login_child"].items():
-        if var == "worst_case_seconds":
-            continue
+        if not isinstance(recorded, int) or var == "worst_case_seconds":
+            continue                     # prose keys (notes/corrections) are not values
         m = re.search(rf'{var}",\s*"(\d+)"', rpa)
         live = int(m.group(1)) if m else None
-        child_total += (live if live is not None else recorded)
         check(f"timeouts.{var}", OK if live == recorded else DRIFT,
               f"recorded {recorded}, live {live}")
-    recorded_worst = t["storefront_login_child"]["worst_case_seconds"]
-    check("timeouts.child_worst_case", OK if child_total // 1000 == recorded_worst else DRIFT,
-          f"recorded {recorded_worst}s, computed {child_total // 1000}s")
 
+    # Ask the CODE for both budgets rather than re-deriving them here. A checker
+    # that reimplements the arithmetic can agree with a stale yaml while
+    # disagreeing with production — the failure mode it exists to catch.
+    try:
+        sys.path.insert(0, str(ROOT / "src"))
+        from winin_worker.storefront_rpa import (child_budget_seconds,
+                                                 subprocess_timeout_seconds)
+        child_s, parent_s = child_budget_seconds(), subprocess_timeout_seconds()
+    except Exception as err:
+        check("timeouts.budgets", SKIP, f"cannot import storefront_rpa ({err})")
+        child_s = parent_s = None
+
+    if child_s is not None:
+        check("timeouts.child_worst_case",
+              OK if child_s == t["storefront_login_child"]["worst_case_seconds"] else DRIFT,
+              f"recorded {t['storefront_login_child']['worst_case_seconds']}s, live {child_s}s")
+        check("timeouts.parent",
+              OK if parent_s == t["storefront_login_parent"]["seconds"] else DRIFT,
+              f"recorded {t['storefront_login_parent']['seconds']}s, live {parent_s}s")
+        # THE INVARIANT. Root cause of every auth-latch trip; must never regress.
+        check("timeouts.parent_exceeds_child",
+              OK if parent_s > child_s else DRIFT,
+              f"parent {parent_s}s {'>' if parent_s > child_s else '<='} child {child_s}s"
+              + ("" if parent_s > child_s else "  ← the cold-login kill is BACK"))
+
+    # And the literal must not come back in the caller.
     srv = _read(str(ROOT / "src" / "winin_worker" / "http_server.py"))
-    m = re.search(r"^\s*timeout=(\d+),\s*$", srv, re.M)
-    parent = int(m.group(1)) if m else None
-    check("timeouts.parent", OK if parent == t["storefront_login_parent"]["seconds"] else DRIFT,
-          f"recorded {t['storefront_login_parent']['seconds']}s, live {parent}s")
-
-    # THE INVARIANT. Recorded as CONTRADICTORY today; this is what must flip to
-    # OK when the parent budget is fixed, and must never regress afterwards.
-    if parent is not None:
-        holds = parent > child_total // 1000
-        declared = t["storefront_login_parent"].get("status")
-        if holds:
-            check("timeouts.parent_exceeds_child", OK,
-                  f"{parent}s > {child_total // 1000}s"
-                  + ("  ← FIXED: update status in the yaml" if declared == "CONTRADICTORY" else ""))
-        else:
-            check("timeouts.parent_exceeds_child",
-                  OK if declared == "CONTRADICTORY" else DRIFT,
-                  f"parent {parent}s < child {child_total // 1000}s"
-                  + ("  (known, recorded as CONTRADICTORY)" if declared == "CONTRADICTORY"
-                     else "  ← UNRECORDED contradiction"))
+    call = re.search(r"winin_worker\.storefront_login[\s\S]{0,600}?\)", srv)
+    if call:
+        body = "\n".join(l.split("#")[0] for l in call.group(0).splitlines())
+        check("timeouts.parent_is_derived",
+              OK if ("timeout=_sf_timeout" in body and not re.search(r"timeout=\d", body))
+              else DRIFT,
+              "subprocess timeout is derived" if "timeout=_sf_timeout" in body
+              else "a LITERAL timeout is back in the StoreFront subprocess call")
 
     # ── storage paths ──
     st = cfg["storage"]

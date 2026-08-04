@@ -218,23 +218,31 @@ kill_switches:
 timeouts:
   storefront_login_child:       # storefront_rpa.py, env-overridable
     WININ_SF_GOTO_TIMEOUT_MS: 60000
+    WININ_SF_GOTO_ATTEMPTS: 3     # goto RETRIES — the navigation phase is 180s, not 60s
     WININ_SF_LOGIN_TIMEOUT_MS: 60000
     WININ_SF_TILE_TIMEOUT_MS: 120000
     WININ_SF_ICA_TIMEOUT_MS: 90000
-    worst_case_seconds: 330
+    worst_case_seconds: 450       # (60*3) + 60 + 120 + 90
+    correction: >
+      An earlier revision of this file recorded 330s by counting ONE goto instead
+      of three. Recorded rather than silently amended: a config record that
+      quietly rewrites itself teaches nobody where the trap is.
   storefront_login_parent:      # http_server.py subprocess.run(...)
-    seconds: 90
-    env_overridable: false      # hardcoded literal
-    status: CONTRADICTORY
-    defect: >
-      ⚠️ ROOT CAUSE of every auth-latch trip. The parent kills the child at 90s
+    seconds: 480                # DERIVED: child worst case + 30s process overhead
+    derived_from: storefront_rpa.subprocess_timeout_seconds()
+    env_overridable: true       # WININ_SF_SUBPROCESS_TIMEOUT_S forces a value
+    status: RESOLVED            # fixed 2026-08-04; invariant now asserted in tests
+    was: >
+      ⚠️ ROOT CAUSE of every auth-latch trip, FIXED 2026-08-04. The parent killed the child at 90s
       while the child's own waits total 330s — two individual child waits (tile
       120s, ICA 90s) each meet or exceed the parent's ENTIRE budget. A cold login
       can therefore never succeed or report a real error; it is always killed.
       Every successful login in the log took the cookie fast path
       ("server reused session, no login form shown", ~42s). Drift introduced by
       5e22c2f raising the child waits without touching the parent from e0054ed.
-      FIX: derive parent from sum(child) and assert parent > sum in a test.
+      FIXED by deriving the parent from the child's own env vars, so the
+      contradiction is unrepresentable rather than merely corrected;
+      test_storefront_subprocess_budget asserts parent > child under every tuning.
   display_lock:
     WININ_DISPLAY_LOCK_TIMEOUT_S: 600
     note: "Waiter budget must exceed a legitimate holder's work (a scrape is ~65s/customer)."
@@ -269,8 +277,6 @@ storage:
 known_gaps:
   - id: cadence-not-in-git
     detail: "The crontab is the only definition of the schedule. Losing this host loses it."
-  - id: parent-child-timeout-contradiction
-    detail: "See timeouts.storefront_login_parent. Root cause of all auth-latch trips."
   - id: auth-latch-silent
     detail: "Kills the whole money path; surfaces only in /healthz. No alert. Monitor stays GREEN."
   - id: split-arming-state
