@@ -130,6 +130,8 @@ class DepositState(TypedDict, total=False):
     _tx_type_verified:  Optional[str]
     _tx_class_value:    Optional[str]
     _tx_type_value:     Optional[str]
+    _nav_attempts:      Optional[int]     # wallet→Adjust-Balance navigation tries (hover race)
+    _form_confirmed:    Optional[bool]    # Adjust Balance form PROVEN on screen (verify → router)
     _amount_readback:   Optional[float]   # pre-click typed-amount read-back (type_amount → gate)
     _live_ground_ok:    Optional[bool]    # live IWCS balance grounded the save decision (ground node → gate)
     _live_balance:      Optional[float]   # the live on-form Trading balance the decision was grounded in
@@ -1211,11 +1213,35 @@ def read_balance_before(state: DepositState) -> DepositState:
     return state
 
 
+# How many times to re-open the Wallet dropdown and re-click 'Adjust balance'
+# before giving up. The navigation is a PURE READ — it opens a form, types
+# nothing and saves nothing — so retrying it cannot move money, while NOT
+# retrying it throws away a fully-gated deposit on a coin flip.
+#
+# Measured 2026-08-04 on the live session: an armed run refused with "Adjust
+# Balance form did not render ... page_title='Balance history'", yet the
+# configured coord is exact (OCR of the open menu: 'Adjust balance' centre_y=204
+# vs configured [215, 204]; 'Balance history' sits one 26px row above at 177),
+# and replaying the identical sequence landed correctly on
+# /iwcs/jsps/cs/wallet/adjustaccount.faces. So the miss is an intermittent
+# :hover race, not geometry — exactly the recoverable-condition-with-no-recovery
+# shape already fixed once for the Home-phone leg (test_home_phone_retry_recovery).
+_NAV_MAX_ATTEMPTS = int(os.environ.get("WININ_NAV_MAX_ATTEMPTS", "3"))
+
+
 def open_wallet_dropdown(state: DepositState) -> DepositState:
     """Move cursor to the Wallet sub-nav tab and dwell so the :hover dropdown
-    renders. Deterministic — no LLM call."""
+    renders. Deterministic — no LLM call.
+
+    Re-entrant: this is the retry target for a hover-race miss, so it first
+    parks the cursor OFF the sub-nav and lets the menu collapse. Without that a
+    second pass starts with the dropdown already open in an unknown state and
+    the move-to-tab is a no-op that re-arms nothing."""
     if state.get("error"):
         return state
+    attempt = int(state.get("_nav_attempts") or 0)
+    if attempt:                                  # a retry, not the first pass
+        _mouse_move(900, 600, dwell=0.6)         # off-menu: let :hover collapse
     x, y = state["coords"]["wallet_tab"]
     _mouse_move(x, y, dwell=0.5)
     return state
@@ -1234,6 +1260,35 @@ def click_adjust_balance(state: DepositState) -> DepositState:
     x, y = state["coords"]["adjust_balance_item"]
     _mouse_move(x, y, dwell=0.25)   # cursor still inside :hover region
     _xdotool("click", "1", sleep_after=0.8)
+    return state
+
+
+def _nav_missed(state: DepositState, why: str) -> DepositState:
+    """We are not on the Adjust Balance form. Retry the navigation, or fail closed.
+
+    Retrying is safe by construction: the only thing between here and the retry
+    is re-opening a :hover menu and clicking a menu item — no field is typed and
+    no Save is clicked, so a repeat cannot move money. `_nav_attempts` bounds it
+    so a genuinely wrong page (or a dead session) still terminates.
+
+    On the LAST attempt this sets `error`, which every downstream node
+    short-circuits on, so the fail-closed behaviour is unchanged — only the
+    number of chances is."""
+    attempts = int(state.get("_nav_attempts") or 0) + 1
+    state["_nav_attempts"] = attempts                # type: ignore[typeddict-unknown-key]
+    if attempts < _NAV_MAX_ATTEMPTS:
+        log.warning("verify_form_visible: navigation missed (attempt %d/%d) — "
+                    "re-opening the Wallet dropdown. %s",
+                    attempts, _NAV_MAX_ATTEMPTS, why)
+        return state                                  # no error set -> router retries
+    state["error"] = (
+        f"{why} Retried the wallet → Adjust Balance navigation "
+        f"{attempts}x and never reached the form. NOTE: before re-calibrating "
+        f"adjust_balance_item, verify it against the OPEN menu — on 2026-08-04 "
+        f"the configured coord was measured EXACT (Adjust balance centre_y=204) "
+        f"and the same click succeeded on replay, i.e. this is an intermittent "
+        f":hover race, not geometry."
+    )
     return state
 
 
@@ -1286,35 +1341,39 @@ def verify_form_visible(state: DepositState) -> DepositState:
         amt_empty   = bool(out.get("amount_field_empty"))
 
         if not out.get("form_visible"):
-            state["error"] = (
+            return _nav_missed(
+                state,
                 f"Adjust Balance form did not render after wallet → adjust "
                 f"balance navigation. Observed page_title={page_title!r} "
                 f"submit_button={submit_btn!r}. The hover-dropdown click "
                 f"likely landed on a sibling page (Transactions search / "
                 f"Balance history) because IWCS :hover dismissed before the "
-                f"click registered, OR the click missed entirely. Re-calibrate "
-                f"adjust_balance_item coord with iwcs_calibrate."
+                f"click registered, OR the click missed entirely."
             )
-            return state
 
         # Belt-and-suspenders: even if vision said form_visible=true, refuse
         # if the discriminators don't match — guards against the agent being
         # too generous (e.g. seeing 'Transaction class' dropdowns and assuming
         # form is visible).
         if "Adjust" not in page_title:
-            state["error"] = (
+            return _nav_missed(
+                state,
                 f"verify_form_visible discriminator: page_title={page_title!r} "
-                f"does not contain 'Adjust'. Refusing — graph likely landed on "
-                f"wrong wallet sub-page."
+                f"does not contain 'Adjust'. Graph landed on a wrong wallet "
+                f"sub-page."
             )
-            return state
         if submit_btn and submit_btn.lower() == "search":
-            state["error"] = (
+            return _nav_missed(
+                state,
                 f"verify_form_visible discriminator: submit_button={submit_btn!r} "
                 f"means we're on a filter/search form (Transactions search or "
-                f"Balance history), NOT the Adjust Balance form. Refusing."
+                f"Balance history), NOT the Adjust Balance form."
             )
-            return state
+
+        # Every discriminator passed: we ARE on the Adjust Balance form. This is
+        # the only place it gets set, so the retry router cannot mistake a missed
+        # navigation for a confirmed one.
+        state["_form_confirmed"] = True                                 # type: ignore[typeddict-unknown-key]
 
         # Stash so ensure_dropdowns can skip work when already correct.
         state["_tx_class_value"] = out.get("transaction_class_value")   # type: ignore[typeddict-unknown-key]
@@ -1927,7 +1986,26 @@ def build_deposit_graph():
     builder.add_edge("read_balance_before",   "open_wallet_dropdown")
     builder.add_edge("open_wallet_dropdown",  "click_adjust_balance")
     builder.add_edge("click_adjust_balance",      "verify_form_visible")
-    builder.add_edge("verify_form_visible",       "select_transaction_class")
+
+    # Hover-race recovery. verify_form_visible reports a missed navigation by
+    # bumping `_nav_attempts` WITHOUT setting `error` while retries remain; this
+    # router is what turns that into another pass. Only the menu re-opens — no
+    # field is typed and no Save is clicked on this path — so a retry cannot move
+    # money. On the final attempt `_nav_missed` sets `error` and we fall through
+    # to the normal chain, where every downstream node short-circuits: the
+    # fail-closed shape is unchanged, only the number of chances.
+    def _after_verify_form(state: DepositState) -> str:
+        if state.get("error"):
+            return "select_transaction_class"     # fail closed downstream, as before
+        if state.get("_form_confirmed"):
+            return "select_transaction_class"
+        return "open_wallet_dropdown"             # missed, retries remain
+
+    builder.add_conditional_edges(
+        "verify_form_visible", _after_verify_form,
+        {"select_transaction_class": "select_transaction_class",
+         "open_wallet_dropdown": "open_wallet_dropdown"},
+    )
     builder.add_edge("select_transaction_class",  "select_transaction_type")
     builder.add_edge("select_transaction_type",   "type_amount")
     builder.add_edge("type_amount",           "type_reason")
