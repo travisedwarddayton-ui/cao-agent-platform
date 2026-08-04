@@ -1,8 +1,23 @@
-# Armed posting attempt, 2026-08-04 overnight window
+# Armed posting attempt, 2026-08-04
 
-Outcome: **nothing posted. No money moved — verified from five independent
-sources after every attempt.** Two defects fixed and committed; three more
-isolated; one process error of mine recorded below.
+**FINAL OUTCOME (10:58 UTC): deposit 7874503261 $20.00 POSTED, IWCS journal ref
+99087.** First deposit posted since 2026-07-28. Verified independently: the
+executor ledger shows `committed ref=99087`, and IWCS itself reads
+`balance 20.00` against a pre-post balance of 0.00. It cleared
+`validate_posted_once`, `strict_zero_check` and `confirm_net_reconciled` on the
+way through, and `sportsbook_emails.reconciled` flipped to true with the ref, so
+it left the Finance view's outstanding list.
+
+It posted only because five defects were fixed first (listed at the end). The
+overnight window itself produced nothing; the post landed at 06:56 PR under an
+explicit window override authorised by Travis, the window having closed at 06:00.
+
+Still outstanding: 7876886948 $5.00 (yan torres) — held on identity, and
+currently **unpostable by any path**; see "The override that was never wired up".
+
+The rest of this document is the failure chain that had to be cleared first. No
+money moved during any of the earlier attempts — verified from five independent
+sources after each one.
 
 ## What was attempted
 
@@ -168,3 +183,113 @@ Released only after external verification, through the `settle()` contract
 Committed this session: `5070244` (Hery/Heriberto), `862623f` (locator upscale
 retry), `11bbfc3` (athTimestamp restored to the storage whitelists), `8b2ff55`
 (wallet-nav retry), `a78cd3b` (stale search criteria).
+
+---
+
+## Root cause of the auth latch (asked for explicitly, 2026-08-04)
+
+**Our own timeout budget contradicts itself: the parent kills the child before
+the child's own waits can possibly complete.**
+
+| | budget |
+|---|---|
+| parent, `http_server.py:2329` | `subprocess.run(..., timeout=90)` — hardcoded literal, no env override |
+| child `goto` | `WININ_SF_GOTO_TIMEOUT_MS` 60s |
+| child `wait_password_cleared` | `WININ_SF_LOGIN_TIMEOUT_MS` 60s |
+| child `wait_for_tile` | `WININ_SF_TILE_TIMEOUT_MS` **120s** |
+| child `open_tile_capture_ica` | `WININ_SF_ICA_TIMEOUT_MS` **90s** |
+| child worst case | **330s** |
+
+Two individual child waits (tile 120s, ICA 90s) each meet or exceed the parent's
+*entire* budget. On any cold login the parent SIGKILLs the child before it can
+either succeed or report a real error.
+
+Evidence:
+
+- **Every** successful `/iwcs-full-login` in the log took the cookie fast path —
+  `server reused session, no login form shown` — finishing in ~42s. Anything that
+  has to fill the form never returns in time.
+- Every cold login dies at exactly 90s: `12:37:11` verify 503 → `12:38:41`
+  "StoreFront subprocess timed out". Ninety seconds to the second. That is our
+  timer, not the remote system.
+- The one time a genuine error ever surfaced (07-31, `published tile
+  'PR-ST-IWCS' did not appear after login`) was a fail-*fast*.
+
+How the drift happened — a one-sided fix:
+
+- `e0054ed` "subprocess-isolate /iwcs-full-login StoreFront phase" introduced
+  `timeout=90`.
+- `5e22c2f` "harden Citrix access over a marginal tunnel" **raised the child's
+  tile/ICA waits** and never touched the parent. Its own comment explains the
+  intent: *"over a freshly-established FortiGate tunnel the StoreFront apps grid
+  + .ica issue can be slow... These waits are non-mutating (no extra credential
+  submission), so a bigger timeout is lockout-safe."* Correct reasoning, applied
+  to one side only.
+
+Why it is worse than a failed login: the child can be killed *after* submitting
+credentials but before confirming the outcome, leaving a partial authentication
+against the shared AD account — precisely the lockout risk the child's generous
+timeouts were written to avoid.
+
+The latch message (`StoreFront phase: subprocess timeout after 90s`) reads like
+the remote side is slow and sends you to the tunnel. The 90 is ours.
+
+**Fix:** derive the parent budget from the child's configured waits so the two
+cannot drift, make it env-tunable, and add a test asserting
+`parent > sum(child waits)`.
+
+## The override that was never wired up
+
+yan torres ($5, 7876886948) cannot be posted by any existing path.
+
+IWCS holds the account as `Jose Yandel`; the ATH sender is `yan torres`. Same
+email on both sides (`yandeltorres50@icloud.com`), IWCS username `yantorres` — he
+is Jose **Yandel Torres**, IWCS showing first+middle and ATH showing
+middle+surname. The identity gate refuses, correctly: different first names, no
+shared token, no nickname link.
+
+The system anticipated exactly this. `types.ts` documents
+`operatorOverrides.nameVariant`, unlocked by an audit entry with
+`reasonCode='manual_override_name_variant'`, and `approve-and-execute.ts` honours
+it for "the rare case the tolerant matcher still can't reconcile two legitimate
+variants of the same person."
+
+**Nothing writes it.** Grep across all TS/JS and the dashboard returns three
+hits: a type comment, an explanatory comment, and the read. No endpoint, no UI
+control, no code path produces it. The consumer has been waiting since it was
+written for a producer that does not exist — so it has never fired.
+
+And the Python pipeline, which is what actually posts, has no override concept at
+all, so even a correctly-written audit entry would not reach it.
+
+Net: an operator's approval of a legitimate name variant has no route to the
+money path. Not policy, not a bug — a missing half of a feature.
+
+## Where "outstanding" actually comes from
+
+Recorded because I got this wrong mid-session and it wasted time. The Finance
+view (`/api/sportsbook/finance-today` → `analytics.finance_today()`) reads the
+lakehouse table **`sportsbook_emails`** and derives status from its `reconciled`
+boolean, joined to `winin_deposit_holds` for the needs_review third state.
+
+It does **not** read Mongo `winin_customers`. So `execution: null` on the Mongo
+transaction doc does NOT mean the dashboard shows the deposit as outstanding —
+Julio's row flipped to `reconciled=True ref='99087'` and left the list while his
+Mongo doc still said `status=approved, execution=null`. That Mongo/executor
+inconsistency is real but secondary; do not diagnose "shows as unprocessed" from
+it.
+
+## The pattern worth naming
+
+Four defects this session share one shape — a correct idea applied to one side of
+a pair:
+
+| gate | hardened side | unhardened side |
+|---|---|---|
+| search re-entrancy | retry leg blanks Mobile | mobile leg never blanked Home |
+| StoreFront timeout | child waits raised to 330s | parent kill left at 90s |
+| menu navigation | Home-phone leg got a retry | wallet-nav leg got none |
+| operator override | reader implemented | writer never built |
+
+It predicts where the next one will be: look for the sibling that did not get the
+fix.
