@@ -1129,6 +1129,41 @@ def verify_match(state: SearchState) -> SearchState:
     # read 'Mobile phone' off the details page and compare it to state['digits'].
     require_expectation = bool(state.get("require_expectation", True))
     if not name_matches(name, expected, require_expectation=require_expectation):
+        # LAST CHANCE: an operator may have confirmed, for THIS ACCOUNT ONLY,
+        # that the name IWCS renders belongs to the same person. Both systems can
+        # be right and still disagree — 7876886948 holds `Jose Yandel` in IWCS
+        # while ATH sends `yan torres`, because ATH uses his middle name and IWCS
+        # his first. That is not a nickname (same name, short form); it is two
+        # different given names of one person, which no first-name comparison can
+        # bridge. See customer_alias_store for why the nickname table is the wrong
+        # container and what widening the matcher instead cost when measured.
+        #
+        # Scoped by PHONE, so it cannot relax identity for any other customer.
+        # Written only by an operator, with attribution and a reason — nothing in
+        # the automated path may add one, or the gate would approve its own
+        # mismatch on the next attempt. Fails CLOSED: an unreadable store yields
+        # no aliases and we refuse exactly as before.
+        hit = None
+        try:
+            from .customer_alias_store import alias_matches
+            hit = alias_matches(state.get("digits") or "", name,
+                                store=state.get("alias_store"))
+        except Exception as err:            # never let a lookup break the gate
+            log.warning("verify_match: alias lookup failed (%s) — refusing", err)
+        if hit is not None:
+            log.warning(
+                "verify_match: IDENTITY ACCEPTED ON OPERATOR ALIAS — screen=%r "
+                "expected=%r matched alias=%r for phone=%s, approved_by=%r on %s "
+                "(reason: %s)",
+                name, expected, hit.get("alias"), state.get("digits"),
+                hit.get("approved_by"), hit.get("at"), hit.get("reason"))
+            state["identity_via_alias"] = {
+                "alias": hit.get("alias"), "approved_by": hit.get("approved_by"),
+                "at": hit.get("at"), "reason": hit.get("reason"),
+            }
+            state["customer"] = name
+            state["found"] = True
+            return state
         state["error"] = (
             f"search: customer on screen is {name!r} but the email expected "
             f"{expected!r} — refusing to operate on a mismatched customer."
