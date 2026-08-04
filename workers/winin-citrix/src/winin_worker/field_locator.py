@@ -51,6 +51,28 @@ _INK_THRESHOLD = int(os.environ.get("WININ_REGION_INK_THRESHOLD", "40"))
 # A label must be read at least this confidently to be trusted as an anchor.
 MIN_LABEL_CONF = float(os.environ.get("WININ_FIELD_MIN_CONF", "0.60"))
 
+# Upscale factors to retry a MISSING label at, in order, before failing closed.
+# Full-page OCR at native scale silently drops small labels — the same failure
+# read_region_cropped already documents for 'Open'/'yes' in the compliance
+# column, and the reason that function crops+upscales instead of reading the
+# page. locate_field never got the same treatment, so a label the engine failed
+# to SEGMENT was indistinguishable from a label that is genuinely absent.
+#
+# Measured 2026-08-04 on a live 1920x1080 IWCS frame, same image, same engine,
+# varying ONLY the scale:
+#     1x   'Mobile phone' MISS      (357 tokens)
+#     2x   'Mobile phone' conf 0.95 (344 tokens)
+#     3x   'Mobile phone' conf 0.95 (359 tokens)
+# In the worker log that miss is 222 of 1,096 locate_form calls (20.3%), each
+# one aborting a customer lookup with "anchor 'Mobile phone' not found".
+#
+# Retry only on a MISS. A label found at 1x is used as-is, so this cannot move
+# an existing hit, and it never invents one: every retry runs the same
+# confidence gate. Set WININ_FIELD_RETRY_SCALES="" to disable.
+_RETRY_SCALES = tuple(
+    int(s) for s in os.environ.get("WININ_FIELD_RETRY_SCALES", "2").split(",") if s.strip()
+)
+
 
 @dataclass(frozen=True)
 class FieldHit:
@@ -75,6 +97,39 @@ def _tokens_from_screenshot(shot_path: str) -> Sequence:
         return engine.tokens(fh.read())
 
 
+def _tokens_upscaled(shot_path: str, scale: int) -> Sequence:
+    """Tokens from the page rendered ``scale``x, in THAT pass's coordinates.
+
+    Deliberately NOT mapped back to native pixels here. ``_find_label`` groups
+    tokens into text lines with a fixed 12px bucket (``round(cy / 12)``), and
+    dividing each token's box first pushes the two halves of a label across a
+    bucket boundary — measured: the mapped-down tokens still contain 'Mobile'
+    and 'phone:' yet the phrase no longer matches, while the same tokens
+    unmapped match at 0.95. Geometry stays self-consistent within one pass, so
+    the caller does the whole location at this scale and converts only the
+    final point. Returns [] on any failure, so a missing Pillow or an
+    unreadable file degrades to today's fail-closed behaviour.
+    """
+    import io
+
+    try:
+        from PIL import Image
+
+        from .ocr_read import _select_engine
+
+        engine = _select_engine(os.environ.get("WININ_OCR_ENGINE", "auto"))
+        if not engine.available():
+            return []
+        img = Image.open(shot_path)
+        big = img.resize((img.width * scale, img.height * scale), Image.LANCZOS)
+        buf = io.BytesIO()
+        big.save(buf, format="PNG")
+        return engine.tokens(buf.getvalue())
+    except Exception as err:                # pragma: no cover - env dependent
+        log.warning("field_locator: %dx retry failed (%s)", scale, err)
+        return []
+
+
 def locate_field(
     label: str,
     shot_path: str,
@@ -96,7 +151,23 @@ def locate_field(
         log.warning("field_locator: no OCR tokens for %r", label)
         return None
 
+    scale = 1
     hit = _find_label(tokens, label)
+    if hit is None and tokens_fn is None:
+        # A miss here is more often a SEGMENTATION failure than an absent label
+        # (see _RETRY_SCALES). Re-read the page larger before failing closed.
+        # Only for the real token source: an injected tokens_fn is the test's
+        # fixture and must be the sole authority on what is on screen.
+        for factor in _RETRY_SCALES:
+            retry = _tokens_upscaled(shot_path, factor)
+            if not retry:
+                continue
+            found = _find_label(retry, label)
+            if found is not None:
+                log.info("field_locator: label %r found only at %dx (conf %.2f) "
+                         "— native-scale OCR dropped it", label, factor, found.conf)
+                hit, tokens, scale = found, retry, factor
+                break
     if hit is None:
         log.warning("field_locator: label %r not found on screen", label)
         return None
@@ -119,12 +190,16 @@ def locate_field(
             if t.text.rstrip().endswith(":"):
                 break
 
+    # Back to root-display pixels. Everything above is in the pass's own
+    # coordinates (scale=1 for the normal path, so this is a no-op there);
+    # click_dx is a native-space constant and is added AFTER the conversion.
     return FieldHit(
         label=label,
-        x=right_edge + click_dx,
-        y=hit.cy,
+        x=right_edge // scale + click_dx,
+        y=hit.cy // scale,
         conf=hit.conf,
-        label_box=(hit.x, hit.y, hit.w, hit.h),
+        label_box=(hit.x // scale, hit.y // scale,
+                   max(1, hit.w // scale), max(1, hit.h // scale)),
     )
 
 
