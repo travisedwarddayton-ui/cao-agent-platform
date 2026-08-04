@@ -1,0 +1,289 @@
+# winin / IWCS runtime configuration — RECORD OF CURRENT STATE
+#
+# Captured 2026-08-04T17:15+0200 from the live box, by inspection of the running
+# crontab, systemd units, .env, /etc/winin-worker, and code defaults.
+#
+# ⚠️ THIS FILE IS A RECORD, NOT A SOURCE OF TRUTH. Nothing reads it yet. Editing
+#    it changes NOTHING. It exists because the real configuration is spread over
+#    six places (crontab, .env, /etc/winin-worker/env, code defaults, systemd
+#    units, a flag file) with no single declaration of what the system needs to
+#    run — which is how the parent/child timeout contradiction below survived
+#    long enough to take the deposit path down three times in one day.
+#
+#    Next step is a checker that fails when the live box disagrees with this
+#    file. Until that exists, treat drift as expected and re-verify before
+#    relying on any value here.
+#
+# ⚠️ NO SECRETS. Credential VALUES never appear here — only the names of the
+#    variables and the files that hold them.
+
+meta:
+  captured_at: "2026-08-04T17:15:00+02:00"
+  captured_from: "live host (deathstar), by inspection"
+  host_role: "sole winin/IWCS driver — one Citrix session, one Xvfb display"
+  authoritative: false          # nothing consumes this file yet
+  repo_path: workers/winin-citrix/ops/winin-runtime.yaml
+
+# ── 1. RUN CADENCE ────────────────────────────────────────────────────────────
+# Source of truth today: the `deathstar` user crontab. NOT in git anywhere else.
+# If this host is lost, the schedule is lost with it.
+cadence:
+  source_of_truth: "crontab -l (user: deathstar)"
+  in_version_control: false     # ⚠️ known gap
+  jobs:
+    - name: reconcile_and_post
+      schedule: "*/3 * * * *"
+      command: ops/run_reconcile.sh
+      log: ~/.local/state/winin-reconcile/cron.log
+      state: ~/.local/state/winin-reconcile/{reconcile.log,heartbeat.json}
+      armed: true               # ⚠️ POSTS MONEY — see kill_switches.execute_enabled
+      env_prefix:
+        WININ_EXECUTE_ENABLED: "true"
+        WININ_WRITE_WINDOW_START: "0"
+        WININ_WRITE_WINDOW_END: "24"
+      note: >
+        Armed 2026-08-04 on Travis's instruction ("fix it now. the window concept
+        is removed"). Disarmed and sync-only from 2026-07-26 to 2026-08-04 —
+        2,675 consecutive ticks in mode=live-sync, zero posts. That, not any RPA
+        defect, is why deposits accumulated for nine days. CHECK THIS FIRST when
+        deposits are not being processed.
+      guards:
+        - "flock -n winin-reconcile.lock  (skip, never queue)"
+        - "monitor overall==GREEN and tunnel_up  (else skip)"
+        - "flock -n ledger/.sync.lock  (shared with ledger_sync)"
+
+    - name: ledger_sync
+      schedule: "1-59/3 * * * *"     # offset from reconcile to reduce lock contention
+      command: ops/run_ledger_sync.sh
+      log: /var/lib/winin-worker/ledger/sync.log
+      armed: false                    # read-only mirror; moves no money
+      note: "Scrapes IWCS balance history into CAO.iwcs_ledger. ~65s/customer."
+
+    - name: monitor
+      schedule: "*/5 * * * *"
+      command: ops/run_monitor.sh
+      writes: /var/lib/winin-worker/monitor/latest.json
+
+    - name: sidecar_watchdog
+      schedule: "* * * * *"
+      command: ops/sidecar_watchdog.sh
+      note: >
+        Relaunches the :8130 sidecar if /healthz fails. ALSO the only way a
+        tripped auth latch clears — the latch is process state.
+
+    - name: sidecar_watchdog_boot
+      schedule: "@reboot"
+      command: "sleep 90 && ops/sidecar_watchdog.sh"
+
+    - name: warmkeeper
+      schedule: "* * * * *"
+      command: "sudo -n ops/winin_warmkeeper.sh"
+      log: /var/lib/winin-worker/monitor/warmkeeper.cron.log
+      note: "Pre-emptively cycles the VPN before the tunnel's 8h ceiling."
+
+  systemd:
+    - unit: winin-reconnect.path
+      enabled: true
+      triggers_on: /var/lib/docker/volumes/cao-agent-platform_tokens_data/_data/winin/reconnect.request
+      activates: winin-reconnect.service
+      note: "Dashboard-driven reconnect: ONE attempt on an explicit go-ahead flag."
+
+# ── 2. IWCS ACCESS — A HARD DEPENDENCY ────────────────────────────────────────
+iwcs:
+  mandatory: true
+  rationale: >
+    IWCS is the authoritative wallet. It is reachable ONLY inside the Citrix HDX
+    session — no HTTP route to the app host, no DOM, no CSV export, and Citrix
+    does not mirror its clipboard on this deployment. Every read is OCR off the
+    rendered screen and every write is synthetic input. With no session there is
+    no verify, no ledger scrape and no posting: the pipeline reports
+    stop_reason=session_unavailable and touches zero deposits (correctly).
+
+  dependency_chain:                 # each link is required by the one below
+    - FortiGate SSL-VPN container (cao-agent-platform-winin-vpn-1)
+    - StoreFront web login -> .ica file
+    - Citrix ICA client (wfica) -> HDX session on Xvfb :99
+    - IWCS web app inside that session
+    - sidecar :8130, bound INSIDE the VPN container's netns
+
+  how_to_find_it:
+    display: ":99"                  # Xvfb, 1920x1080x24
+    sidecar_url: "http://127.0.0.1:8130"
+    sidecar_reachability: >
+      The sidecar binds inside the VPN container's network namespace, so it NEVER
+      listens on the host. `ss -ltn | grep 8130` on the host is ALWAYS empty and
+      that is not evidence of failure. Probe it with:
+        VPNPID=$(sudo docker inspect -f '{{.State.Pid}}' cao-agent-platform-winin-vpn-1)
+        sudo nsenter --net=/proc/$VPNPID/ns/net curl -fsS http://127.0.0.1:8130/healthz
+    storefront_url: "http://10.101.116.41"
+    storefront_store_path: "/Citrix/PR-STWeb"
+    iwcs_app_host: "10.101.114.34:8080"     # observed in-session; not configured anywhere
+    citrix_resource: "10.101.116.42 - PR-ST-IWCS"
+
+  credentials:                      # NAMES ONLY — values live in the files listed
+    storefront:
+      vars: [STOREFRONT_USERNAME, STOREFRONT_PASSWORD, STOREFRONT_URL,
+             STOREFRONT_STORE_PATH, STOREFRONT_INSECURE]
+      file: workers/winin-citrix/.env
+    iwcs_app:
+      vars: [WININ_IWCS_USERNAME, WININ_IWCS_PASSWORD, IWCS_USERNAME, IWCS_PASSWORD]
+      file: workers/winin-citrix/.env
+      warning: >
+        ⚠️ TWO apparently-duplicate credential pairs. Which pair is authoritative
+        is NOT determinable from configuration alone. Resolve before rotating.
+    vpn:
+      vars: [WININ_VPN_GATEWAY, WININ_VPN_USERNAME, WININ_VPN_TRUSTED_CERT]
+      files: [docker-compose.yml, "docker secret: winin_vpn_password"]
+    deployed_runtime:
+      dir: /etc/winin-worker/
+      files: [env, creds.enc, master.key, vpn.conf, iwcs-coords.json]
+      note: "creds.enc is AES-GCM under master.key. iwcs-coords.json is the deployed RPA geometry."
+    shared_account_warning: >
+      ⚠️ The StoreFront/AD account is SHARED. Repeated failed logins risk locking
+      it for everyone. This is why re-login is latched after one failure and why
+      reconnect requires an explicit go-ahead rather than automatic retry.
+
+  health:
+    monitor_artifact: /var/lib/winin-worker/monitor/latest.json
+    refresh_interval: "5m (cron: monitor)"
+    fields: [overall, action, app_running, vpn_container_running, tunnel_up,
+             tunnel_age_s, tunnel_budget_remaining_s, expiry_imminent,
+             storefront_reachable, iwcs_window_present, iwcs_logged_in]
+    caveat: >
+      ⚠️ overall==GREEN does NOT mean the Citrix session is alive. Observed
+      2026-08-04: GREEN with storefront_reachable=true and tunnel_up=true while
+      the session showed "Network is unreachable" and no Integrated Wallet window
+      existed. Trust iwcs_window_present / iwcs_logged_in, and READ THE PAGE —
+      never window titles — before concluding a session is usable.
+
+  refresh:
+    preferred_order:
+      - step: "Probe first. Never kill Xvfb :99 — that destroys a live session."
+        command: "DISPLAY=:99 import -window root /tmp/probe.png  # then READ it"
+      - step: "Bounce the sidecar. Clears a tripped auth latch and reloads code."
+        command: "pkill -f 'winin_worker\\.http_server:app'   # watchdog relaunches <=60s"
+        note: "Xvfb and the warm Citrix session survive this."
+      - step: "Full re-login (LAST resort — lockout risk on the shared account)."
+        endpoint: "POST /iwcs-full-login"
+        scripts: [ops/warm_session.py, ops/recover_session.sh, ops/winin_reconnect.sh]
+        policy: "ONE attempt, on an explicit human go-ahead. Never in a retry loop."
+
+  auth_failure_latch:
+    behaviour: "Once tripped, 503s EVERY money and sync endpoint until the worker process restarts."
+    visible_at: "/healthz -> auth_failure_latch.{tripped,reason,at}"
+    clears_by: "sidecar restart only (it is in-process class state)"
+    alerting: none              # ⚠️ known gap: silent. Monitor stays GREEN.
+    tripped_count_observed: 7   # in the current log; 3 on 2026-08-04 alone
+
+# ── 3. KILL SWITCHES — there is more than one ─────────────────────────────────
+kill_switches:
+  execute_enabled:
+    var: WININ_EXECUTE_ENABLED
+    code_default: false
+    dotenv_value: false         # workers/winin-citrix/.env:51 — manual runs stay disarmed
+    cron_value: true            # set as an env prefix on the reconcile line ONLY
+    effect: "Master money gate. False => /deposit fail-closes before any form fill."
+    warning: >
+      ⚠️ SPLIT STATE BY DESIGN: .env says false, the cron line says true. An
+      ad-hoc `python ops/deposit_pipeline_run.py` is therefore NOT armed, while
+      the every-3-minute cron IS. Check both before concluding anything.
+
+  write_window:
+    vars: [WININ_WRITE_WINDOW_START, WININ_WRITE_WINDOW_END]
+    code_default: "20 -> 6 (PR, wraps midnight)"
+    cron_value: "0 -> 24 (always open)"
+    status: REMOVED
+    removed_on: "2026-08-04"
+    removed_by: "Travis — 'the window concept is removed'"
+    note: "Supersedes the prior 8PM-6AM PR restriction. _in_write_window() is now always True."
+
+  executor_paused:
+    flag_file_host: /var/lib/winin-worker/monitor/executor.paused
+    flag_file_in_container: /monitor/executor.paused
+    read_by: [src/winin/executor.ts, src/winin/executor-safety.ts]
+    present: true               # zero-byte, created 2026-07-22
+    effect: "Pauses the TypeScript executor. Delete the file to resume."
+    warning: >
+      ⚠️ This flag is CURRENTLY SET and has been since 2026-07-22. It is a
+      SEPARATE pause from WININ_EXECUTE_ENABLED and gates the TS executor, not
+      the Python pipeline. Arming the cron did not clear it. Anyone reasoning
+      about "is posting on?" must check all three: this flag, .env, and the cron.
+
+  no_stale_recovery:
+    implemented_in: "deposit_pipeline._stale_deposit()"
+    rule: "A deposit whose PR date precedes today is NEVER auto-posted; it syncs only."
+    note: "Not a toggle. Deliberate policy — see feedback_winin_no_stale_recovery."
+
+# ── 4. TIMEOUTS ───────────────────────────────────────────────────────────────
+timeouts:
+  storefront_login_child:       # storefront_rpa.py, env-overridable
+    WININ_SF_GOTO_TIMEOUT_MS: 60000
+    WININ_SF_LOGIN_TIMEOUT_MS: 60000
+    WININ_SF_TILE_TIMEOUT_MS: 120000
+    WININ_SF_ICA_TIMEOUT_MS: 90000
+    worst_case_seconds: 330
+  storefront_login_parent:      # http_server.py subprocess.run(...)
+    seconds: 90
+    env_overridable: false      # hardcoded literal
+    status: CONTRADICTORY
+    defect: >
+      ⚠️ ROOT CAUSE of every auth-latch trip. The parent kills the child at 90s
+      while the child's own waits total 330s — two individual child waits (tile
+      120s, ICA 90s) each meet or exceed the parent's ENTIRE budget. A cold login
+      can therefore never succeed or report a real error; it is always killed.
+      Every successful login in the log took the cookie fast path
+      ("server reused session, no login form shown", ~42s). Drift introduced by
+      5e22c2f raising the child waits without touching the parent from e0054ed.
+      FIX: derive parent from sum(child) and assert parent > sum in a test.
+  display_lock:
+    WININ_DISPLAY_LOCK_TIMEOUT_S: 600
+    note: "Waiter budget must exceed a legitimate holder's work (a scrape is ~65s/customer)."
+
+# ── 5. STORAGE ────────────────────────────────────────────────────────────────
+storage:
+  lakehouse:
+    path: /mnt/projects/Deathstar-Lakehouse/lance/CAO
+    env: WININ_LAKEHOUSE_CAO
+    tables: [iwcs_ledger, iwcs_ledger_scrapes, sportsbook_emails,
+             winin_deposit_holds, winin_process_ledger, winin_customer_accounts]
+  posting_ledger:
+    warning: >
+      ⚠️ TWO FILES. posting_ledger.py defaults to ~/.local/state/... and the
+      worker .env overrides it to /var/lib/... , so the sidecar and the pipeline
+      use DIFFERENT idempotency stores. A stranded claim is invisible in the
+      other file and reads as a phantom. Check both.
+    sidecar: /var/lib/winin-worker/posting_ledger.sqlite3    # WININ_LEDGER_PATH in .env
+    pipeline: ~/.local/state/winin-citrix/posting_ledger.sqlite3  # code default; cron does not set the var
+  mongo:
+    db: cao_platform
+    collections: [winin_customers, winin_deposit_events, winin_customer_locks]
+    note: >
+      The Finance view does NOT read Mongo. /api/sportsbook/finance-today reads
+      the lakehouse `sportsbook_emails.reconciled` flag. A Mongo doc showing
+      execution=null does not mean the dashboard shows the deposit outstanding.
+  dead_remnant:
+    path: /var/lib/winin-worker/iwcs_ledger.sqlite3
+    note: "⚠️ Frozen 2026-07-22 at 10 rows. Pre-migration remnant. Do not read."
+
+# ── 6. KNOWN GAPS ─────────────────────────────────────────────────────────────
+known_gaps:
+  - id: cadence-not-in-git
+    detail: "The crontab is the only definition of the schedule. Losing this host loses it."
+  - id: parent-child-timeout-contradiction
+    detail: "See timeouts.storefront_login_parent. Root cause of all auth-latch trips."
+  - id: auth-latch-silent
+    detail: "Kills the whole money path; surfaces only in /healthz. No alert. Monitor stays GREEN."
+  - id: split-arming-state
+    detail: "Three independent switches: .env, cron env prefix, executor.paused flag file."
+  - id: two-posting-ledgers
+    detail: "Sidecar and pipeline claim idempotency in different SQLite files."
+  - id: duplicate-iwcs-credentials
+    detail: "WININ_IWCS_* and IWCS_* both present; authority undetermined."
+  - id: operator-override-has-no-writer
+    detail: >
+      operatorOverrides.nameVariant is read by approve-and-execute.ts but nothing
+      writes reasonCode='manual_override_name_variant' — no endpoint, no UI. The
+      Python pipeline has no override at all. An operator-approved name variant
+      therefore has no route to the money path.
+  - id: this-file-is-not-read
+    detail: "Descriptive only. A checker must land before it can be trusted."
