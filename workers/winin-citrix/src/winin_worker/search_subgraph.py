@@ -864,13 +864,67 @@ def enter_phone(state: SearchState) -> SearchState:
         _near = [t.text.strip() for t in _toks
                  if abs(t.cy - fy) <= 12 and t.cx >= fx - 10 and t.text.strip()]
         _typed = "".join(ch for ch in " ".join(_near) if ch.isdigit())
-        log.info("search.enter_phone: first_name=%r digits=%s readback_near_field=%r",
-                 first_name, state["digits"], _typed or "(none)")
+
+        # ASSERT the OTHER criteria are empty — do not merely trust that Clear
+        # worked. IWCS ANDs every populated field, so a survivor does not corrupt
+        # the result, it silently EMPTIES it: "No records found" then looks
+        # identical to "customer not enrolled". That is exactly how a real,
+        # resolvable customer gets recorded as CUSTOMER NOT RESOLVED.
+        #
+        # Observed live 2026-08-04: the search page held `Home phone: 7876886948`
+        # (the PREVIOUS customer) while Mobile was empty, and deposit 7874503261
+        # was held as "did not resolve to a customer (landed on 'search')" for a
+        # customer who resolves fine on the phone alone. retry_on_home_phone is
+        # what leaves it dirty — on a Mobile miss it types the number into Home
+        # phone, and that value survives into the NEXT customer's lookup. Note
+        # that leg already blanks Mobile for this exact reason ("or the two
+        # criteria AND together to nothing"); the hardening was simply never
+        # applied in the other direction.
+        #
+        # Detect-and-REPAIR rather than always blanking: the happy path stays a
+        # single click sequence, and a dirty field is recovered instead of
+        # refused. Only an UNREPAIRABLE form fails closed.
+        def _stale() -> list:
+            out = []
+            for _label in ("Home phone", "First name"):
+                _pt = form.get(_label)
+                if not _pt:
+                    continue
+                _vals = [t.text.strip() for t in _toks
+                         if abs(t.cy - _pt[1]) <= 12 and t.cx >= _pt[0] - 10
+                         and t.text.strip()]
+                _left = "".join(ch for ch in " ".join(_vals) if ch.isalnum())
+                if _left:
+                    out.append((_label, _pt, _left))
+            return out
+
+        # Only trust the REST of this screenshot once it has proven it shows the
+        # form we just typed into — i.e. our own digits read back from the Mobile
+        # field. Without that anchor the frame may be a stale/unrelated screen
+        # (or, under test, whatever the shared :99 display happens to show), and
+        # "stale criteria" read off it would be fiction. Cheap, and it keeps this
+        # check from ever inventing work.
+        _frame_trusted = bool(_typed) and state["digits"] in _typed
+        _dirty = _stale() if _frame_trusted else []
+        log.info("search.enter_phone: first_name=%r digits=%s readback_near_field=%r "
+                 "frame_trusted=%s stale_criteria=%s",
+                 first_name, state["digits"], _typed or "(none)", _frame_trusted,
+                 [f"{l}={v!r}" for l, _p, v in _dirty] or "none")
+
         if _typed and state["digits"] not in _typed:
             state["error"] = (
                 f"search: Mobile-phone readback {_typed!r} != typed {state['digits']!r} "
                 f"(Citrix input lost) — refusing to search a mangled value")
             return state
+
+        if _dirty:
+            log.warning("search.enter_phone: stale criteria survived the form reset "
+                        "(%s) — blanking and re-checking",
+                        ", ".join(f"{l}={v!r}" for l, _p, v in _dirty))
+            for _label, _pt, _ in _dirty:
+                _fill(_pt[0], _pt[1], "")
+            _fill(fx, fy, state["digits"])        # re-assert our own criterion
+            state["stale_criteria_repaired"] = [l for l, _p, _v in _dirty]
     except Exception as _e:
         log.warning("search.enter_phone: readback skipped (%s)", _e)
 
