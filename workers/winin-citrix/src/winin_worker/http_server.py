@@ -48,6 +48,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import pathlib
 import queue
 import subprocess
 import sys
@@ -2257,11 +2258,103 @@ def _iwcs_login_goal(username: str, password: str) -> str:
     )
 
 
+class IwcsReloginResponse(BaseModel):
+    already_authenticated: bool
+    login_submitted:       bool
+    logged_in:             bool
+    error:                 Optional[str]
+    window_titles:         list[str]
+
+
+@app.post("/iwcs-relogin", response_model=IwcsReloginResponse)
+@_serialised_display
+def iwcs_relogin(
+    authorization: Optional[str] = Header(default=None),
+) -> IwcsReloginResponse:
+    """Re-authenticate IWCS IN PLACE, on the session that is already running.
+
+    THE GAP THIS FILLS (2026-08-05). IWCS idles out to login.faces while the
+    Citrix session underneath stays perfectly healthy. Until now the only
+    recovery was /iwcs-full-login, which opens by `pkill -f wfica` and rebuilds
+    everything through StoreFront. That is a session-destroying, shared-AD-account
+    remedy for a condition whose entire fix is typing into a form already on
+    screen — and when the StoreFront tile failed to publish, it left NOTHING:
+    a working session destroyed, the latch tripped, every deposit blocked.
+
+    This endpoint touches neither wfica nor StoreFront. It drives the same
+    access_subgraph nodes warm_session uses from `locate_fields` onward, against
+    the live display.
+
+    ONE credentialed submission, no retry — the IWCS operator account is
+    TWO-STRIKE and `iwcs_login` fails closed rather than spend an attempt it
+    cannot verify. Already-authenticated is a no-op success, so a caller that
+    polls cannot burn attempts."""
+    _check_auth(authorization)
+    AuthFailureLatch.check()
+
+    if not _iwcs_window_present():
+        raise HTTPException(
+            status_code=409,
+            detail=("no IWCS window on the display — there is no session to "
+                    "re-authenticate. Use /iwcs-full-login (it rebuilds from "
+                    "StoreFront); this endpoint deliberately never does that."),
+        )
+
+    user = os.environ.get("WININ_IWCS_USERNAME") or os.environ.get("IWCS_USERNAME") or ""
+    pw   = os.environ.get("WININ_IWCS_PASSWORD") or os.environ.get("IWCS_PASSWORD") or ""
+    if not user or not pw:
+        raise HTTPException(status_code=503,
+                            detail="no IWCS credentials in env — refusing to submit")
+
+    from .access_subgraph import (build_subprocess_ops, locate_fields,
+                                  iwcs_login, verify_logged_in)
+    display = os.environ.get("WININ_DISPLAY", ":99")
+    work = "/var/lib/winin-worker/ica"
+    ops = build_subprocess_ops(
+        str(pathlib.Path(__file__).resolve().parent.parent.parent),
+        display=display,
+        vpn_conf=os.environ.get("WININ_VPN_CONF", "/etc/winin-worker/vpn.conf"),
+        storefront_ip=os.environ.get("WININ_STOREFRONT_IP", "10.101.116.41"),
+        work_dir=work,
+    )
+    state: dict = {"ops": ops, "iwcs_username": user, "iwcs_password": pw,
+                   "work_dir": work, "tunnel_up": True, "preflight_ok": True}
+
+    for node in (locate_fields, iwcs_login, verify_logged_in):
+        state = node(state) or state
+
+    titles = []
+    try:
+        titles = [t for t in ops.window_titles() if t and t.strip()]
+    except Exception:
+        pass
+    err = state.get("error")
+    if err:
+        log.warning("iwcs-relogin: %s", err)
+    else:
+        log.warning("iwcs-relogin: re-authenticated IN PLACE (submitted=%s, "
+                    "already_authenticated=%s) — wfica and StoreFront untouched",
+                    bool(state.get("login_submitted")),
+                    bool(state.get("already_authenticated")))
+    return IwcsReloginResponse(
+        already_authenticated=bool(state.get("already_authenticated")),
+        login_submitted=bool(state.get("login_submitted")),
+        logged_in=bool(state.get("session_ready") or state.get("logged_in")),
+        error=err,
+        window_titles=titles,
+    )
+
+
 @app.post("/iwcs-full-login", response_model=IwcsFullLoginResponse)
 def iwcs_full_login(
     authorization: Optional[str] = Header(default=None),
+    force: bool = False,
 ) -> IwcsFullLoginResponse:
-    """ONE-SHOT end-to-end: StoreFront → wfica on Xvfb → IWCS login via vision."""
+    """ONE-SHOT end-to-end: StoreFront → wfica on Xvfb → IWCS login via vision.
+
+    DESTRUCTIVE: kills wfica and rebuilds the Citrix session from StoreFront.
+    Refuses when an IWCS window is already present unless ``force=true`` — for a
+    merely logged-out IWCS use ``/iwcs-relogin`` instead."""
     _check_auth(authorization)
     AuthFailureLatch.check()
     cfg = _get_config()
@@ -2285,6 +2378,33 @@ def iwcs_full_login(
     ica_path     = f"{stage_dir}/launch.ica"
     wfica_stderr = f"{stage_dir}/wfica.stderr"
     wfica_stdout = f"{stage_dir}/wfica.stdout"
+
+    # ── DO NOT DESTROY A HEALTHY SESSION TO FIX A LOGGED-OUT APP ──────────────
+    #
+    # The pkill below tears down the live Citrix session, and everything after it
+    # rebuilds one from scratch through StoreFront. That is right when there is no
+    # session. It is catastrophic when the Citrix session is FINE and only the
+    # IWCS *application* has logged itself out — a condition whose entire remedy
+    # is typing into a form that is already on screen.
+    #
+    # Observed 2026-08-05: IWCS idled out to login.faces. The self-heal called
+    # this endpoint, which killed a perfectly good wfica, went to StoreFront, and
+    # failed with "published tile 'PR-ST-IWCS' did not appear after login". Net
+    # result: a working session destroyed, a shared-AD login spent, the latch
+    # tripped, and every deposit blocked — to recover from a form fill.
+    #
+    # So: refuse. The caller is told to use /iwcs-relogin, which re-authenticates
+    # IN PLACE without touching wfica or StoreFront. `force=true` remains for the
+    # genuine case where the session must be rebuilt despite a window existing.
+    if _iwcs_window_present() and not force:
+        raise HTTPException(
+            status_code=409,
+            detail=("an IWCS window is already present on the display — refusing to "
+                    "pkill wfica and rebuild the session through StoreFront. If IWCS "
+                    "is merely logged out, POST /iwcs-relogin (re-authenticates in "
+                    "place, no StoreFront, no session teardown). Pass force=true only "
+                    "to deliberately destroy and rebuild the live session."),
+        )
 
     # Fresh start: kill any old wfica + ancillaries
     subprocess.run(["pkill", "-f", "wfica"], check=False, capture_output=True)
