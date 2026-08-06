@@ -108,19 +108,45 @@ Fixed with `os.makedirs(exist_ok=True)` so the capture self heals regardless of
 who calls it or what cleared `/tmp`. Same reasoning that already moved
 `client.log` and the locks out of `/tmp`. The `.ica` path was simply missed.
 
-## Still open
+## Host fix applied 2026-08-06 23:0x
 
-The host ceiling itself is unchanged. The leak fix removes 7.6 GiB of pressure
-but does not raise the limit, and the trend above was rising before this freeze.
-Recommended, in order:
+The brief was max RAM availability and stability, so the ceilings were loosened
+rather than re-tuned, and the killer was left to earlyoom.
 
-1. `MemoryHigh` on the heavy children of `user-1000.slice` (the Terminal slice
-   holding Xvfb :99, the winin RPA stack and Claude Code sessions) so pressure
-   lands there instead of on gnome-shell.
-2. A `systemd-oomd` `ManagedOOMMemoryPressure` rule on user.slice. Unlike the
-   kernel cgroup OOM killer it selects by PSI rather than `oom_score`, so it does
-   not take the desktop out first. That was the objection that removed
-   `MemoryMax` on 2026-07-31 and it does not apply to oomd.
-3. Raise `MemorySwapMax`. zram is 24.2 GiB with 293 MB in use and the 8 GiB
-   `/swap.img` is untouched. 31 GiB of swap sat free while the slice was being
-   refused swap-out at 12 GiB.
+| | before | after |
+|---|---|---|
+| `user.slice` MemoryHigh | 20 GiB | 44 GiB |
+| `user.slice` MemorySwapMax | 12 GiB | 32 GiB |
+| `/swap.img` | 8 GiB, 0 B used | 32 GiB |
+| total swap | 32 GiB | 56 GiB |
+
+The zram correction is the substantive part. The 2026-07-31 note assumed
+overflow past zram "lands on the unused 8G /swap.img". It could not: swap in use
+at freeze was 27.9 GiB against a 24.2 GiB zram device, so zram was effectively
+full and only ~3.7 GiB ever reached disk. **zram does not free RAM, it
+compresses pages in place**, so roughly 24 GiB of "swapped out" data was still
+occupying 10 to 12 GiB of physical RAM. Past a full zram a reclaimed page had
+nowhere to go, which is why MemAvailable flatlined at 17.6 to 18.0 GiB for six
+minutes regardless of how hard the kernel reclaimed. Real disk swap is the only
+swap on this box that returns RAM, and there was 8 GiB of it.
+
+Applied by editing `50-oom-hardening.conf` (persistent, `.bak-2026-08-06` kept)
+and writing `memory.high` / `memory.swap.max` directly into the live cgroup.
+Deliberately NOT via `systemctl daemon-reload`, which revokes `--gpus` from
+running containers. Verified afterwards: container uptimes unchanged, vLLM still
+holding the card.
+
+`MemoryHigh` throttles rather than caps, so 44 + 30 intentionally exceeds the
+60.44 GiB MemTotal. Global exhaustion stays earlyoom's job: enabled at boot,
+fires at 10%/5% MemAvailable, `--avoid` already covers gnome-shell, Xorg, Xvfb,
+wfica and dockerd while `--prefer` targets browsers first. That is the correct
+killer for this box.
+
+`systemd-oomd` was NOT armed. It is currently `active` but `disabled`, with no
+`ManagedOOM` properties anywhere, so `oomctl` shows it watching only
+`user@1000.service` at 269.7 MB while the real weight sits in `session-c4.scope`.
+Pointing it at `user-1000.slice` would make `session-c4.scope` a kill candidate,
+and that scope IS the desktop session. It is a viable future layer, but only
+after measuring under load which cgroup actually carries the weight. Arming a
+PSI killer that might select the desktop was not worth it while earlyoom already
+covers the runaway case.
