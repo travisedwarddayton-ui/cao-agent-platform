@@ -1518,7 +1518,21 @@ def type_amount(state: DepositState) -> DepositState:
     for i in range(attempts):
         _activate_iwcs_window()              # keystrokes must land in the page
         _click(x, y)
-        _xdotool("key", "ctrl+a", sleep_after=0.1)   # clear (default OR a bad prior try)
+        # ctrl+a SELECTS; it does not clear. Typing over a selection replaces it
+        # only while the selection survives — and in this Citrix/JSF field it does
+        # not reliably, so the new text APPENDS to whatever was there.
+        #
+        # Measured live 2026-08-06: a leftover "1" (from an earlier $1.00 deposit)
+        # turned 21.67 into 121.67 and 22.84 into 122.84 — a consistent leading
+        # digit, three attempts each, both deposits refused. The read-back gate
+        # did its job and stopped a 100x over-credit, but the deposits were dead.
+        #
+        # search_subgraph._fill has done select-all + DELETE since the 2026-07-23
+        # stale-value bug, with the note that "the Clear button can miss". That
+        # hardening was never applied here. Same one-sided fix as the Home-phone
+        # leg, the StoreFront parent timeout, and the wallet-nav retry.
+        _xdotool("key", "ctrl+a", sleep_after=0.1)
+        _xdotool("key", "Delete", sleep_after=0.1)   # ACTUALLY empty the field
         _type(f"{float(intended):.2f}")
         time.sleep(_AJAX_SETTLE)             # let the input settle / reformat
         # REGION FIRST. The amount lives as small text INSIDE the input box, and
@@ -1600,7 +1614,12 @@ def type_reason(state: DepositState) -> DepositState:
         return state
     x, y = state["coords"]["reason_input"]
     _click(x, y)
+    # ctrl+a SELECTS, it does not clear — see type_amount. Without the Delete
+    # a surviving prior value is APPENDED to, not replaced. Harmless-looking
+    # here, but Reason is the only free-text audit signal IWCS records, so a
+    # concatenated one corrupts the audit trail for both deposits involved.
     _xdotool("key", "ctrl+a", sleep_after=0.1)
+    _xdotool("key", "Delete", sleep_after=0.1)
     _type(note.strip())
     return state
 
@@ -1616,7 +1635,13 @@ def type_external_ref(state: DepositState) -> DepositState:
         return state
     x, y = state["coords"]["external_ref_input"]
     _click(x, y)
+    # ctrl+a SELECTS, it does not clear — see type_amount. This field matters
+    # MORE than it looks: external_ref is the IWCS-side dedup key, so a value
+    # appended to a leftover would key this deposit under a reference that
+    # matches nothing, silently defeating duplicate detection on the one
+    # surface an operator can actually see.
     _xdotool("key", "ctrl+a", sleep_after=0.1)
+    _xdotool("key", "Delete", sleep_after=0.1)
     _type(str(ref).strip())
     return state
 
