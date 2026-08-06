@@ -1593,6 +1593,31 @@ def type_amount(state: DepositState) -> DepositState:
             state["_amount_readback"] = float(got)   # type: ignore[typeddict-unknown-key]
             return state
         last = f"amount reads {got!r}, expected {float(intended):.2f}"
+        # KEEP THE FRAME. This refusal is unfixable from the log line alone: it
+        # cannot distinguish "the field really holds 121.67" from "the field holds
+        # 21.67 and the region read a stray glyph". Measured on the atlas frame,
+        # amount_input_region's left edge sits over the bank-account dropdown,
+        # whose text begins "1/USD (IGT's bank)" and which parse_money reads as
+        # 1.0 — the exact constant prefix seen live (21.67->121.67, 22.84->122.84,
+        # 10.10->110.1). But that frame is the PAYMENT layout; the live form is
+        # Financial adjustment, which drops the bank row and shifts ~25px, so the
+        # artefact's true position is inferred rather than measured. Adjusting the
+        # rect on an inference risks clipping the leading digit instead, turning a
+        # loud refusal into a plausible wrong number — strictly worse.
+        #
+        # The screenshot is ALREADY taken above for the region read; this only
+        # writes it somewhere durable. No extra capture, no behaviour change.
+        try:
+            _dbg = _os.environ.get("WININ_AMOUNT_DEBUG_DIR",
+                                   "/var/lib/winin-worker/amount-mismatch")
+            _os.makedirs(_dbg, exist_ok=True)
+            _dst = _os.path.join(
+                _dbg, f"{state.get('phone','?')}-{float(intended):.2f}-a{i+1}.png")
+            with open(_dst, "wb") as _out:
+                _out.write(state["page"].screenshot())
+            log.warning("amount: mismatch frame saved -> %s", _dst)
+        except Exception as _err:            # diagnostics must never break the gate
+            log.warning("amount: could not save the mismatch frame (%s)", _err)
         log.warning("amount attempt %d/%d: %s — clearing + retyping", i + 1, attempts, last)
         time.sleep(0.5)
     state["error"] = (
