@@ -1552,6 +1552,7 @@ def type_amount(state: DepositState) -> DepositState:
         # threshold call the crop blank, which is how "wide" and "padded"
         # candidates both returned ''.
         got = None
+        _frame = None            # the EXACT bytes the region read saw — see below
         try:
             from .field_locator import read_region_cropped
             from .ocr_read import parse_money
@@ -1559,6 +1560,7 @@ def type_amount(state: DepositState) -> DepositState:
             rect = (load_regions() or {}).get("amount_input_region")
             if rect and len(rect) == 4:
                 shot = state["page"].screenshot()
+                _frame = shot
                 import tempfile as _tf
                 with _tf.NamedTemporaryFile(suffix=".png", delete=False) as _fh:
                     _fh.write(shot); _rp = _fh.name
@@ -1607,15 +1609,27 @@ def type_amount(state: DepositState) -> DepositState:
         #
         # The screenshot is ALREADY taken above for the region read; this only
         # writes it somewhere durable. No extra capture, no behaviour change.
+        # Save the frame the REGION READ ACTUALLY SAW, not a fresh capture. The
+        # first version of this called page.screenshot() again here and wrote
+        # THREE ZERO-BYTE FILES (939-243-8366-5.00-a1..a3.png, 2026-08-06 16:19):
+        # by the time the mismatch branch runs the second capture comes back
+        # empty. A re-capture would also be the wrong evidence even when it
+        # works — the form can have moved on, so it would not show the pixels
+        # that produced this reading.
         try:
-            _dbg = _os.environ.get("WININ_AMOUNT_DEBUG_DIR",
-                                   "/var/lib/winin-worker/amount-mismatch")
-            _os.makedirs(_dbg, exist_ok=True)
-            _dst = _os.path.join(
-                _dbg, f"{state.get('phone','?')}-{float(intended):.2f}-a{i+1}.png")
-            with open(_dst, "wb") as _out:
-                _out.write(state["page"].screenshot())
-            log.warning("amount: mismatch frame saved -> %s", _dst)
+            if _frame:
+                _dbg = _os.environ.get("WININ_AMOUNT_DEBUG_DIR",
+                                       "/var/lib/winin-worker/amount-mismatch")
+                _os.makedirs(_dbg, exist_ok=True)
+                _ph = "".join(c for c in str(state.get("phone", "x")) if c.isdigit())
+                _dst = _os.path.join(
+                    _dbg, f"{_ph}-{float(intended):.2f}-a{i+1}.png")
+                with open(_dst, "wb") as _out:
+                    _out.write(_frame)
+                log.warning("amount: mismatch frame saved -> %s (%d bytes)",
+                            _dst, len(_frame))
+            else:
+                log.warning("amount: no frame to save (region read did not run)")
         except Exception as _err:            # diagnostics must never break the gate
             log.warning("amount: could not save the mismatch frame (%s)", _err)
         log.warning("amount attempt %d/%d: %s — clearing + retyping", i + 1, attempts, last)
