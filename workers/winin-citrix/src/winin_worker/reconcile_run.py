@@ -194,6 +194,20 @@ def _credit_ref(c: dict) -> str:
     return str(c.get("row_key") or c.get("ext_reference") or "")
 
 
+def _email_date(item):
+    """The deposit email's calendar date, for the balance-delta date window."""
+    from datetime import datetime
+    for k in ("received_at", "ath_timestamp"):
+        v = item.get(k)
+        if not v:
+            continue
+        try:
+            return datetime.fromisoformat(str(v).replace("Z", "+00:00")).date()
+        except Exception:
+            continue
+    return None
+
+
 def mirror_reconcile(
     email_store: Any,
     ledger_store: Any,
@@ -235,12 +249,18 @@ def mirror_reconcile(
         phone = it.get("phone") or ""
         if phone not in cache:
             try:
-                cache[phone] = list(ledger_store.ledger_for(phone=phone) or [])
+                # Annotate BEFORE filtering: the balance delta is computed from
+                # the row immediately before, so dropping claimed rows first
+                # would break adjacency and make a delta span two transactions.
+                from .reconcile_subgraph import annotate_balance_delta
+                cache[phone] = annotate_balance_delta(
+                    list(ledger_store.ledger_for(phone=phone) or []))
             except Exception as err:
                 log.warning("mirror_reconcile: ledger_for(%s) failed (%s)", phone, err)
                 cache[phone] = []
         avail = [c for c in cache[phone] if _credit_ref(c) not in claimed]
-        picked = select_match(avail, it.get("amount_cents"), it.get("ath_clock"))
+        picked = select_match(avail, it.get("amount_cents"), it.get("ath_clock"),
+                              email_date=_email_date(it))
         if picked is not None:
             ref = _credit_ref(picked)
             email_store.mark_reconciled(it.get("message_id"), ref)   # LINK (source of truth)

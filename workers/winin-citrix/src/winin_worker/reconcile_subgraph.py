@@ -67,7 +67,103 @@ def _cand_clock(desc: Optional[str]):
     return parse_clock_positions(desc or "")
 
 
-def select_match(candidates: list, amount_cents: int, ath_clock: Optional[int]):
+# ─── Balance-delta corroboration (2026-08-06) ────────────────────────────────
+#
+# The credit COLUMN can be misread. Measured live: a $11.11 deposit landed
+# correctly (balance 0.00 -> 11.11, tx 1325037) while the column OCR'd as 21.11.
+# select_match compares credit_cents to the email amount exactly, so a misread
+# column can never match and the deposit shows outstanding FOREVER even though
+# the money is in the customer's wallet. That is the dangerous direction: a paid
+# deposit that reads unpaid invites a second payment.
+#
+# The scraper already catches these — the row is flagged reconciled=
+# 'quarantined_math' precisely because credit-debit contradicts the balance
+# delta. 221 of 8,010 comparable pairs across the whole ledger are flagged, and
+# the remaining 97.24% agree, so the guard is neither missing nor noisy. What was
+# missing is any way to USE a quarantined row.
+#
+# We do not try to DERIVE the true amount from the delta — measured, that
+# reproduces the email only 78% of the time, because scraped rows are not always
+# adjacent and the gap silently spans two transactions. Instead we VERIFY a value
+# we already know: the ATH email says $11.11, and we ask whether the ledger's own
+# arithmetic corroborates exactly that. No threshold, no approximation, and the
+# corrupted column is never read.
+#
+# Guarded three ways, because a delta can coincide (a bet return of the same
+# size): exact cent equality, a date window, and a REFUSAL when more than one row
+# qualifies. Dropping the date window takes candidates from 20 to 362 — nearly
+# all of them coincidences across unrelated history — which is what the window is
+# for.
+
+_DELTA_KEY = "_balance_delta_cents"
+_DELTA_DATE_TOL_DAYS = 3
+
+
+def annotate_balance_delta(rows: list) -> list:
+    """Attach each row's balance delta, computed from the row BEFORE it.
+
+    Returns the list in its ORIGINAL order — the dicts are annotated in place.
+
+    Must run on the FULL per-customer ledger, before any filtering: dropping
+    already-claimed rows would break adjacency and silently make a delta span two
+    transactions. Only pairs scraped in the SAME pass are comparable — across
+    passes the intervening rows may simply not have been captured.
+    """
+    # ANNOTATE IN PLACE AND RETURN THE ORIGINAL ORDER. Returning the sorted list
+    # is a REGRESSION, measured: select_match picks same_amt[0], and
+    # mirror_reconcile documents "FIFO order preserved", so re-ordering silently
+    # changes WHICH credit a deposit links to. Two already-reconciled emails
+    # switched rows before this was corrected.
+    ordered = sorted((r for r in rows if r.get("transaction_id") is not None),
+                     key=lambda r: int(r["transaction_id"]))
+    prev = None
+    for r in ordered:
+        r.pop(_DELTA_KEY, None)
+        if prev is not None and prev.get("scraped_at") == r.get("scraped_at"):
+            pa, pb = prev.get("current_balance_cents"), r.get("current_balance_cents")
+            if pa is not None and pb is not None:
+                r[_DELTA_KEY] = int(pb) - int(pa)
+        prev = r
+    return rows
+
+
+def _value_date(row) -> Optional[str]:
+    from datetime import datetime
+    s = str(row.get("value_date") or "")[:10]
+    try:
+        return datetime.strptime(s, "%m/%d/%Y").date()
+    except Exception:
+        return None
+
+
+def _delta_corroborated(candidates: list, amount_cents: int, email_date=None):
+    """A quarantined row whose BALANCE DELTA is exactly the email amount.
+
+    Returns the row only when EXACTLY ONE qualifies. More than one is ambiguous
+    and is refused — never guessed. Returns None when the column-based match
+    should stand on its own.
+    """
+    # The date window is MANDATORY, not optional. Without it the same rule finds
+    # 362 candidates across the ledger instead of 20 — nearly all coincidental
+    # deltas from unrelated history. A caller that cannot supply the deposit's
+    # date cannot use this path at all.
+    if email_date is None:
+        return None
+    hits = []
+    for c in candidates:
+        if str(c.get("reconciled")) != "quarantined_math":
+            continue
+        if c.get(_DELTA_KEY) is None or int(c[_DELTA_KEY]) != int(amount_cents):
+            continue
+        vd = _value_date(c)
+        if vd is None or abs((vd - email_date).days) > _DELTA_DATE_TOL_DAYS:
+            continue
+        hits.append(c)
+    return hits[0] if len(hits) == 1 else None
+
+
+def select_match(candidates: list, amount_cents: int, ath_clock: Optional[int],
+                 email_date=None):
     """The reconciliation test (task 4). Return the single best-matching candidate
     or None. Exact amount is required; among same-amount candidates the ATH time
     breaks ties (and rejects a confidently-different-time same-amount deposit).
@@ -77,7 +173,11 @@ def select_match(candidates: list, amount_cents: int, ath_clock: Optional[int]):
     from .iwcs_ledger_store import clock_distance
     same_amt = [c for c in candidates if int(c.get("credit_cents") or 0) == int(amount_cents)]
     if not same_amt:
-        return None
+        # The column says nothing matches. Before concluding the deposit is
+        # unpaid, ask the ledger's ARITHMETIC — a quarantined row whose balance
+        # delta is exactly this amount is the same money with a misread column.
+        # Strictly additive: only reached when the normal path already failed.
+        return _delta_corroborated(candidates, amount_cents, email_date)
     # No ATH time on the email side -> can't discriminate; amount-only match.
     if ath_clock is None:
         return same_amt[0]
