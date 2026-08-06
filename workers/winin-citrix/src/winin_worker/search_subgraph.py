@@ -44,6 +44,7 @@ from __future__ import annotations
 import difflib
 import logging
 import os
+import pathlib
 from typing import Any, Optional, TypedDict
 
 from .ocr_read import classify_name_read   # import-light shared data layer
@@ -627,6 +628,66 @@ def init_search(state: SearchState) -> SearchState:
     return state
 
 
+# ── In-place IWCS re-auth (2026-08-06) ───────────────────────────────────────
+# Rate limit for the TWO-STRIKE IWCS operator account. PROCESS-WIDE and
+# time-based, because a pipeline run processes many deposits: a per-deposit
+# attempt would spend both strikes inside a single 3-minute tick and lock the
+# account for everyone. Generous by default — a logged-out console stays broken
+# for at most one cooldown, and that is far cheaper than a lockout.
+_RELOGIN_COOLDOWN_S = int(os.environ.get("WININ_RELOGIN_COOLDOWN_S", "600"))
+_LAST_RELOGIN_AT = 0.0
+
+
+def _relogin_allowed() -> bool:
+    """True at most once per cooldown, process-wide. Records the attempt up-front
+    so a crash mid-login cannot let the next caller straight through."""
+    global _LAST_RELOGIN_AT
+    import time as _t
+    now = _t.monotonic()
+    if now - _LAST_RELOGIN_AT < _RELOGIN_COOLDOWN_S:
+        return False
+    _LAST_RELOGIN_AT = now
+    return True
+
+
+def _relogin_in_place() -> bool:
+    """Drive access_subgraph's login nodes against the LIVE display.
+
+    Never touches wfica or StoreFront — see http_server.iwcs_relogin for why
+    rebuilding is the wrong remedy for a logged-out app. Returns True if a login
+    was submitted without error. Any failure returns False and is logged; the
+    caller then fails closed exactly as it did before this existed."""
+    try:
+        from .access_subgraph import (build_subprocess_ops, locate_fields,
+                                      iwcs_login, verify_logged_in)
+        user = os.environ.get("WININ_IWCS_USERNAME") or os.environ.get("IWCS_USERNAME") or ""
+        pw = os.environ.get("WININ_IWCS_PASSWORD") or os.environ.get("IWCS_PASSWORD") or ""
+        if not user or not pw:
+            log.warning("search: no IWCS credentials in env — cannot re-auth")
+            return False
+        root = str(pathlib.Path(__file__).resolve().parent.parent.parent)
+        ops = build_subprocess_ops(
+            root, display=os.environ.get("WININ_DISPLAY", ":99"),
+            vpn_conf=os.environ.get("WININ_VPN_CONF", "/etc/winin-worker/vpn.conf"),
+            storefront_ip=os.environ.get("WININ_STOREFRONT_IP", "10.101.116.41"),
+            work_dir="/var/lib/winin-worker/ica")
+        st = {"ops": ops, "iwcs_username": user, "iwcs_password": pw,
+              "work_dir": "/var/lib/winin-worker/ica",
+              "tunnel_up": True, "preflight_ok": True}
+        for node in (locate_fields, iwcs_login, verify_logged_in):
+            st = node(st) or st
+        if st.get("error"):
+            log.warning("search: in-place re-auth failed: %s", st["error"])
+            return False
+        log.warning("search: in-place re-auth OK (submitted=%s already=%s)",
+                    bool(st.get("login_submitted")),
+                    bool(st.get("already_authenticated")))
+        return True
+    except Exception as err:
+        log.warning("search: in-place re-auth raised (%s)", err)
+        return False
+
+
 def assert_on_search_page(state: SearchState) -> SearchState:
     """Precondition: we must be on the Customer search page (access_subgraph
     lands here post-login). Fail closed otherwise — we do NOT guess-navigate
@@ -699,10 +760,45 @@ def assert_on_search_page(state: SearchState) -> SearchState:
                                 label, err)
                 if screen == "search":
                     break
+    # ── IWCS logged itself out: re-authenticate IN PLACE, once ────────────────
+    #
+    # 'login' is not "the console is somewhere else" — it is IWCS having idled
+    # out. Clicking nav can never fix it, so every retry above is wasted and the
+    # deposit is held for a reason that is about the console, not the money.
+    #
+    # Observed 2026-08-05 and again 2026-08-06: overnight traffic keeps the
+    # session alive, morning traffic drops, IWCS logs out, and every deposit
+    # after that is held with "visible screen is 'login'" until a human notices.
+    # 08-06 lost the 07:10 ($21.67) and 07:45 ($22.84) deposits that way.
+    #
+    # /iwcs-relogin was built for exactly this and NOTHING CALLED IT — the same
+    # reader-with-no-writer shape as the operator override. This is the writer.
+    #
+    # ⚠️ THE IWCS OPERATOR ACCOUNT IS TWO-STRIKE. A pipeline run processes many
+    # deposits, so a per-deposit attempt would lock the account within one tick.
+    # The cooldown below is PROCESS-WIDE and time-based, so at most one
+    # submission can occur per interval no matter how many deposits are in
+    # flight. iwcs_login itself submits once and fails closed rather than spend
+    # an attempt it cannot verify; this adds the rate limit around it.
+    if screen == "login" and page is not None and not (
+            state.get("reader") or state.get("locate_form_fn")):
+        if _relogin_allowed():
+            log.warning("search: IWCS is LOGGED OUT — attempting ONE in-place "
+                        "re-authentication (no StoreFront, no session teardown)")
+            if _relogin_in_place():
+                screen = classify_screen(_windows(state))
+                log.warning("search: after in-place re-auth, screen=%r", screen)
+        else:
+            log.warning("search: IWCS logged out but a re-auth was attempted "
+                        "within the last %ds — NOT submitting again (the operator "
+                        "account is two-strike)", _RELOGIN_COOLDOWN_S)
+
     if screen != "search":
         state["error"] = (
             f"search: could not reach the Customer search page (visible screen "
             f"is {screen!r}) even after clicking the Search nav."
+            + (" IWCS is logged out; an in-place re-auth was attempted or is in "
+               "cooldown — see the warnings above." if screen == "login" else "")
         )
     return state
 
