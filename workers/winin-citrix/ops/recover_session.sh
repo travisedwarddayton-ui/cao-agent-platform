@@ -61,6 +61,7 @@ sudo -n setsid nsenter --net=/proc/"$VP"/ns/net -- \
   env HOME=/var/lib/winin-worker ICAROOT=/opt/Citrix/ICAClient DISPLAY="$DISP" \
   "/opt/Citrix/ICAClient/$CLIENT" /tmp/winin-ops/winin_launch.ica \
   >>/var/lib/winin-worker/ica/client.log 2>&1 < /dev/null 9>&- &
+LAUNCH_PID=$!   # the sudo wrapper; the real client is its wfica descendant (see below)
 # ^ NOT /tmp. systemd-tmpfiles can clear /tmp under a session that has been up for
 # hours, taking the only client-side record of that session with it — the same
 # reason the locks moved out of /tmp. The client log is the ONLY place a
@@ -72,6 +73,23 @@ sudo -n setsid nsenter --net=/proc/"$VP"/ns/net -- \
 for i in $(seq 1 24); do [ -n "$(warm_title)" ] && break; sleep 4; done
 [ -n "$(warm_title)" ] || { log "session did not render"; exit 1; }
 log "rendered: $(warm_title)"
+
+# Record WHICH client is serving this session, so the reaper can tell the live one
+# from the corpses without guessing. This has to be recorded here because nothing
+# else can recover it later: the client does NOT set _NET_WM_PID (verified
+# 2026-08-06 against a live session -- xdotool getwindowpid on the Integrated
+# Wallet window returns empty), every client shares one cmdline, and setsid gives
+# each launch its own session so there is no ancestry path back to a launcher.
+# A failed launch leaves its client resident behind a Wfica_ErrorOrInfo dialog, so
+# without this file "which wfica is real" is unanswerable and the only options are
+# a blanket pkill (took the desktop down for an hour on 2026-07-28) or nothing.
+LIVE_PID=$(pgrep -P "$LAUNCH_PID" -x "$CLIENT" 2>/dev/null | head -1)
+[ -n "$LIVE_PID" ] || LIVE_PID=$(pgrep -x "$CLIENT" 2>/dev/null | tail -1)
+if [ -n "$LIVE_PID" ]; then
+  printf '%s %s %s\n' "$LIVE_PID" "$(ps -o pgid= -p "$LIVE_PID" 2>/dev/null | tr -d ' ')" \
+    "$(date +%s)" > "$MON/.live_client"
+  log "live client pid=$LIVE_PID pgid=$(ps -o pgid= -p "$LIVE_PID" 2>/dev/null | tr -d ' ')"
+fi
 
 DISPLAY="$DISP" "$BASE/.venv/bin/python" -c "
 from winin_worker.normalize_window import normalize; print(normalize('$DISP').ok)" >/dev/null 2>&1
