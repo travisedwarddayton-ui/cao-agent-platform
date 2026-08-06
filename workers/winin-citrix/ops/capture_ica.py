@@ -22,6 +22,15 @@ try:
             pass
     path = dl.value.path()
     data = open(path, "rb").read()
+    # OUT lives under /tmp, which does not survive a reboot and which
+    # systemd-tmpfiles ages out from under a long-lived session. Without this the
+    # write raises FileNotFoundError AFTER StoreFront auth has already succeeded,
+    # so recover_session.sh reports "no .ica captured -- StoreFront problem" and
+    # burns a re-warm attempt against a store that was never at fault. Observed
+    # 2026-08-06: the hard reset cleared /tmp/winin-ops and every warmkeeper tick
+    # failed here for 15 minutes while the monitor blamed StoreFront, holding
+    # reconcile at "session not warm" the whole time.
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
     open(OUT, "wb").write(data)
     print(f"ICA_BYTES={len(data)} head={data[:40]!r}")
 finally:
