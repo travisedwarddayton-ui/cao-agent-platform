@@ -28,7 +28,11 @@ is time-travel/rollback to states older than the horizon, nothing else.
 
 SAFETY PROPERTIES
 -----------------
-* Serialised against the live writers with flock on the winin sync lock.
+* Serialised against the live writers with flock on the winin sync lock, waited
+  for over a bounded window rather than grabbed non-blocking. A non-blocking grab
+  silently starves against a lock that is held nearly continuously, which is how
+  this job did nothing at all for 133 straight hours. Bounded, so a stuck writer
+  still cannot make maintenance hang holding a money-path lock.
 * `delete_unverified` is NEVER set: pylance warns it can corrupt a dataset while
   another process is working on it, and writers land here every 3 minutes.
 * Asserts `rows_after >= rows_before`, NOT equality. Row count legitimately
@@ -49,6 +53,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from datetime import timedelta
 
 import lancedb
@@ -58,6 +63,16 @@ LOCK_PATH = os.environ.get("WININ_LEDGER_LOCK", "/var/lib/winin-worker/ledger/.s
 
 # Compaction needs room to write new fragments before old versions are pruned.
 MIN_FREE_GB = float(os.environ.get("MAINT_MIN_FREE_GB", "12"))
+
+# How long to keep trying for the sync lock before giving up for this hour.
+# A bare non-blocking grab is NOT enough: run_ledger_sync.sh takes this same lock
+# on a */3 min cron and a Citrix sync routinely outlives its own 3 min gap, so the
+# lock is held very nearly continuously. Measured 2026-08-10: 133 consecutive
+# hourly runs skipped with "sync lock held" and NOT ONE succeeded after 2026-08-04,
+# which let _versions regrow to 134 GB over 9.5 GB of data and filled the volume
+# to 98%. The window has to span several sync cycles to land in a gap between them.
+LOCK_WAIT_S = float(os.environ.get("MAINT_LOCK_WAIT_S", "600"))
+LOCK_POLL_S = 2.0
 
 # Per-table retention horizon. Keep this a LIST -- cloning the script per table is
 # how the winin ledger went uncovered for two weeks.
@@ -134,6 +149,25 @@ def maintain(db, spec: dict) -> dict:
     return result
 
 
+def _acquire(lock, wait_s: float):
+    """Poll for the exclusive lock until wait_s elapses.
+
+    Returns seconds spent waiting, or None if it stayed contended throughout.
+    Polling LOCK_NB rather than a blocking flock keeps the timeout explicit and
+    avoids putting a signal handler around the lancedb call that follows.
+    """
+    deadline = time.monotonic() + wait_s
+    started = time.monotonic()
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return round(time.monotonic() - started, 1)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(LOCK_POLL_S)
+
+
 def main() -> int:
     free_gb = shutil.disk_usage(LAKE).free / 1024**3
     if free_gb < MIN_FREE_GB:
@@ -149,12 +183,15 @@ def main() -> int:
         os.makedirs(lock_dir, exist_ok=True)
 
     with open(LOCK_PATH, "a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            # A sync holds the lock. Next hour's run picks it up; never queue behind
-            # a live writer holding a money-path lock.
-            print(json.dumps({"skipped": "sync lock held", "lock": LOCK_PATH}))
+        waited = _acquire(lock, LOCK_WAIT_S)
+        if waited is None:
+            # Still contended after the whole wait window. Skip rather than queue
+            # forever behind a money-path writer; next hour's run tries again.
+            print(json.dumps({
+                "skipped": "sync lock held",
+                "lock": LOCK_PATH,
+                "waited_s": LOCK_WAIT_S,
+            }))
             return 0
 
         db = lancedb.connect(LAKE)
@@ -169,6 +206,7 @@ def main() -> int:
     print(json.dumps({
         "free_gb_before": round(free_gb, 1),
         "free_gb_after": round(shutil.disk_usage(LAKE).free / 1024**3, 1),
+        "lock_waited_s": waited,
         "results": results,
         "ok": ok,
     }))
