@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Root cause analysis, deposit automation, 5 August 2026</title>
+<style>
+  @page {
+    size: A4;
+    margin: 20mm 18mm 18mm 18mm;
+    @bottom-left {
+      content: "Deposit automation, root cause analysis";
+      font-family: "Noto Sans", sans-serif; font-size: 7.5pt; color: #8a8983;
+    }
+    @bottom-right {
+      content: counter(page) " of " counter(pages);
+      font-family: "Noto Sans", sans-serif; font-size: 7.5pt; color: #8a8983;
+    }
+  }
+  @page :first { margin-top: 32mm; @bottom-left { content: ""; } @bottom-right { content: ""; } }
+
+  :root {
+    --ink:        #16161a;
+    --ink-2:      #45454b;
+    --ink-3:      #75757d;
+    --rule:       #d9d9d4;
+    --rule-soft:  #ececE7;
+    --surface:    #fcfcfb;
+    --accent:     #2a78d6;
+    --accent-dim: #cfe0f6;
+    --critical:   #c22f2e;
+    --panel:      #f5f5f2;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Liberation Serif", "DejaVu Serif", serif;
+    font-size: 10.2pt; line-height: 1.52;
+    color: var(--ink); background: var(--surface);
+    margin: 0;
+  }
+  h1, h2, h3, h4, .sans { font-family: "Noto Sans", "Liberation Sans", sans-serif; }
+
+  /* cover */
+  .cover { page-break-after: always; }
+  .eyebrow {
+    font-family: "Noto Sans", sans-serif; font-size: 8.2pt; letter-spacing: .16em;
+    text-transform: uppercase; color: var(--accent); font-weight: 600;
+  }
+  .cover h1 {
+    font-size: 27pt; line-height: 1.14; font-weight: 700; letter-spacing: -.015em;
+    margin: 14px 0 0; max-width: 15em;
+  }
+  .cover .standfirst {
+    font-size: 12.4pt; line-height: 1.5; color: var(--ink-2);
+    margin: 18px 0 0; max-width: 32em;
+  }
+  .cover .rule { height: 3px; background: var(--accent); width: 64px; margin: 26px 0 0; }
+  .meta { margin-top: 30px; font-family: "Noto Sans", sans-serif; font-size: 9pt; color: var(--ink-2); }
+  .meta div { margin-bottom: 3px; }
+  .meta b { color: var(--ink); font-weight: 600; }
+
+  .verdict {
+    margin-top: 34px; padding: 18px 20px;
+    background: var(--panel); border-left: 3px solid var(--accent);
+  }
+  .verdict p { margin: 0; font-size: 10.6pt; line-height: 1.55; }
+  .verdict p + p { margin-top: 9px; }
+
+  /* sections */
+  h2 {
+    font-size: 14pt; font-weight: 700; letter-spacing: -.01em;
+    margin: 30px 0 4px; padding-bottom: 6px; border-bottom: 1px solid var(--rule);
+    page-break-after: avoid;
+  }
+  h2 .num { color: var(--accent); font-variant-numeric: tabular-nums; margin-right: .5em; }
+  h3 {
+    font-size: 10.6pt; font-weight: 600; margin: 20px 0 3px; page-break-after: avoid;
+  }
+  p { margin: 7px 0; }
+  .lead { color: var(--ink-2); }
+  code, .mono {
+    font-family: "DejaVu Sans Mono", monospace; font-size: 8.6pt;
+    background: var(--panel); padding: 1px 4px; border-radius: 3px;
+  }
+  pre {
+    font-family: "DejaVu Sans Mono", monospace; font-size: 8pt; line-height: 1.45;
+    background: var(--panel); padding: 10px 12px; margin: 10px 0;
+    border-left: 2px solid var(--rule); white-space: pre-wrap; color: var(--ink-2);
+  }
+
+  /* stat tiles */
+  .tiles { display: flex; gap: 10px; margin: 16px 0 4px; }
+  .tile {
+    flex: 1; background: var(--panel); padding: 12px 13px 13px;
+    border-top: 2px solid var(--accent);
+  }
+  .tile.bad { border-top-color: var(--critical); }
+  .tile .fig {
+    font-family: "Noto Sans", sans-serif; font-size: 20pt; font-weight: 700;
+    letter-spacing: -.02em; line-height: 1; color: var(--ink);
+  }
+  .tile.bad .fig { color: var(--critical); }
+  .tile .cap {
+    font-family: "Noto Sans", sans-serif; font-size: 7.8pt; line-height: 1.35;
+    color: var(--ink-2); margin-top: 7px;
+  }
+
+  /* tables */
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 9.2pt; }
+  caption {
+    caption-side: top; text-align: left;
+    font-family: "Noto Sans", sans-serif; font-size: 8pt; font-weight: 600;
+    letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3);
+    padding-bottom: 6px;
+  }
+  th {
+    font-family: "Noto Sans", sans-serif; font-size: 8pt; font-weight: 600;
+    text-align: left; color: var(--ink-2); text-transform: uppercase; letter-spacing: .04em;
+    border-bottom: 1.5px solid var(--ink); padding: 5px 8px 5px 0;
+  }
+  td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--rule-soft); vertical-align: top; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; padding-right: 14px; }
+  tr { page-break-inside: avoid; }
+
+  /* cause blocks */
+  .cause { page-break-inside: avoid; margin-top: 20px; }
+  .cause-head { display: flex; align-items: baseline; gap: 10px; }
+  .cause-id {
+    font-family: "Noto Sans", sans-serif; font-size: 8pt; font-weight: 700;
+    color: #fff; background: var(--accent); padding: 2px 7px; border-radius: 3px;
+    letter-spacing: .05em; white-space: nowrap; flex: 0 0 auto;
+  }
+  .cause h3 { margin: 0; font-size: 11.4pt; }
+  .cause .evidence {
+    margin: 8px 0 0; padding: 9px 12px; background: var(--panel);
+    font-size: 9.2pt; color: var(--ink-2);
+  }
+  .cause .evidence b { color: var(--ink); font-weight: 600; }
+  .cause .caused {
+    margin-top: 7px; font-family: "Noto Sans", sans-serif; font-size: 8.6pt;
+    color: var(--critical); font-weight: 600;
+  }
+  figure { margin: 16px 0 6px; page-break-inside: avoid; }
+  figcaption {
+    font-family: "Noto Sans", sans-serif; font-size: 8pt; color: var(--ink-3);
+    margin-top: 8px; line-height: 1.4;
+  }
+  .fignote { font-family: "Noto Sans", sans-serif; font-size: 8.6pt; color: var(--ink-2); margin-bottom: 10px; }
+  ol.actions { margin: 10px 0 0; padding-left: 0; list-style: none; counter-reset: act; }
+  ol.actions li {
+    counter-increment: act; position: relative; padding-left: 30px;
+    margin-bottom: 12px; page-break-inside: avoid;
+  }
+  ol.actions li::before {
+    content: counter(act); position: absolute; left: 0; top: 1px;
+    font-family: "Noto Sans", sans-serif; font-size: 8.5pt; font-weight: 700;
+    color: #fff; background: var(--ink); width: 19px; height: 19px;
+    border-radius: 50%; text-align: center; line-height: 19px;
+  }
+  ol.actions .test {
+    display: block; margin-top: 3px; font-size: 9pt; color: var(--ink-3);
+  }
+  .footnote { font-size: 8.6pt; color: var(--ink-3); margin-top: 26px; border-top: 1px solid var(--rule); padding-top: 10px; }
+</style>
+</head>
+<body>
+
+<section class="cover">
+  <div class="eyebrow">Root cause analysis</div>
+  <h1>Why the deposit automation credited 19 of 123, and doubled 5 of them</h1>
+  <p class="standfirst">A reading of 5 August 2026 at 5th World, reconstructed from the process ledger,
+  the IWCS balance history and the mail feed, and checked line by line against the count kept by hand on the floor.</p>
+  <div class="rule"></div>
+  <div class="meta">
+    <div><b>Prepared</b> 11 August 2026</div>
+    <div><b>Period examined</b> 3 August to 11 August 2026</div>
+    <div><b>Status of the system</b> paused, 11 August 12:45. No credit can be posted.</div>
+    <div><b>Evidence</b> 21,792 mail records, 142,781 process ledger entries, 10,707 IWCS ledger rows, 2,070 balance history reads</div>
+  </div>
+
+  <div class="verdict">
+    <p><b>The system is not behaving erratically.</b> Five faults, each with a single
+    identifiable cause, account for every symptom reported: the volume it missed,
+    the deposits it repeated, the ones it credited hours late, and the fact that
+    nobody was told.</p>
+    <p>Three of the five cost money. One costs volume. The fifth is the reason the
+    other four ran for days without being seen.</p>
+  </div>
+</section>
+
+<h2><span class="num">1</span>What happened on 5 August</h2>
+
+<p class="lead">Two records were kept that day, one by the floor and one by the machine.
+They were produced independently and they agree at every line, including both
+duplicated credits by name and by cent, and the delay in minutes on each deposit.
+The figures below can therefore be treated as fact rather than as an estimate.</p>
+
+<figure>
+  <svg width="100%" viewBox="0 0 640 268" role="img" aria-label="Funnel: 123 deposits received, 36 reached the deposit logic, 19 credited, 15 credited on time">
+    <g font-family="Noto Sans, sans-serif">
+      <!-- stage 1 -->
+      <text x="0" y="16" font-size="10.5" fill="#45454b">Deposits received by mail</text>
+      <path d="M 0 24 H 516 A 4 4 0 0 1 520 28 V 50 A 4 4 0 0 1 516 54 H 0 Z" fill="#2a78d6"/>
+      <text x="532" y="44" font-size="17" font-weight="700" fill="#16161a">123</text>
+
+      <!-- stage 2 -->
+      <text x="0" y="86" font-size="10.5" fill="#45454b">Reached the deposit logic at all</text>
+      <path d="M 0 94 H 148 A 4 4 0 0 1 152 98 V 120 A 4 4 0 0 1 148 124 H 0 Z" fill="#2a78d6"/>
+      <text x="164" y="114" font-size="17" font-weight="700" fill="#16161a">36</text>
+      <text x="200" y="114" font-size="9.5" fill="#c22f2e">87 lost before any decision was taken</text>
+
+      <!-- stage 3 -->
+      <text x="0" y="156" font-size="10.5" fill="#45454b">Credited</text>
+      <path d="M 0 164 H 76 A 4 4 0 0 1 80 168 V 190 A 4 4 0 0 1 76 194 H 0 Z" fill="#2a78d6"/>
+      <text x="92" y="184" font-size="17" font-weight="700" fill="#16161a">19</text>
+      <text x="128" y="184" font-size="9.5" fill="#45454b">of which 5 were duplicates</text>
+
+      <!-- stage 4 -->
+      <text x="0" y="226" font-size="10.5" fill="#45454b">Credited on time, within the hour</text>
+      <path d="M 0 234 H 59 A 4 4 0 0 1 63 238 V 260 A 4 4 0 0 1 59 264 H 0 Z" fill="#2a78d6"/>
+      <text x="75" y="254" font-size="17" font-weight="700" fill="#16161a">15</text>
+      <text x="111" y="254" font-size="9.5" fill="#45454b">4 more landed 3 to 6 hours later</text>
+    </g>
+  </svg>
+  <figcaption>Where the volume went on 5 August 2026. Bar length is proportional to count.
+  The largest single loss happens before the system makes any decision about a deposit.</figcaption>
+</figure>
+
+<div class="tiles">
+  <div class="tile bad">
+    <div class="fig">$107</div>
+    <div class="cap">Credited twice and never recovered. Two customers, $93 and $14.</div>
+  </div>
+  <div class="tile">
+    <div class="fig">87</div>
+    <div class="cap">Of 123 deposits, never reached the logic that decides whether to credit.</div>
+  </div>
+  <div class="tile bad">
+    <div class="fig">57 of 66</div>
+    <div class="cap">Credits approved by a duplicate check that held no data for the day it was posting into.</div>
+  </div>
+  <div class="tile">
+    <div class="fig">145</div>
+    <div class="cap">Times in six days the console was found sitting on a login screen mid task.</div>
+  </div>
+</div>
+
+<table>
+  <caption>5 August 2026, Puerto Rico time</caption>
+  <tr><th>Stage</th><th class="n">Count</th><th>Measured from</th></tr>
+  <tr><td>ATH deposit notifications received</td><td class="n">123</td><td>mail store, all parsed successfully</td></tr>
+  <tr><td>Reached the deposit logic</td><td class="n">36</td><td>distinct deposit keys in the process ledger</td></tr>
+  <tr><td>Credited</td><td class="n">19</td><td>successful adjust account actions</td></tr>
+  <tr><td>Credited within the hour of the notification</td><td class="n">15</td><td>post time less notification time</td></tr>
+  <tr><td>Credited 3 to 6 hours late</td><td class="n">4</td><td>217, 245, 361 and 375 minutes</td></tr>
+  <tr><td>Duplicates created</td><td class="n">5</td><td>floor count, confirmed in the IWCS ledger</td></tr>
+  <tr><td>Duplicates reversed by staff</td><td class="n">3</td><td>ledger rows annotated as a double</td></tr>
+  <tr><td>Duplicates awarded and lost</td><td class="n">2</td><td>$93 and $14, never reversed</td></tr>
+</table>
+
+<h2><span class="num">2</span>The five causes</h2>
+
+<p class="lead">Each is stated with the single measurement that establishes it. Where a
+symptom had two plausible explanations, both were tested against the record and the
+losing one is named, so the conclusion can be checked rather than trusted.</p>
+
+<div class="cause">
+  <div class="cause-head"><span class="cause-id">CAUSE 1</span><h3>The duplicate check runs against data that does not include today</h3></div>
+  <p>Immediately before any credit, the system re reads that customer's balance
+  history from the live console, then asks whether the deposit is already there.
+  The read is accepted as proof of freshness merely because it completed. Nothing
+  requires it to have returned a single transaction from the day being posted into.</p>
+  <div class="evidence">
+    <b>Test.</b> The console lists newest first, so the newest row a read returns is
+    the limit of what the check could possibly see. On the $93 duplicate, the read
+    taken four minutes before the credit returned 20 rows whose newest was dated
+    <b>4 August</b>, and a second read returned 63 rows whose newest was dated
+    <b>3 August</b>. Every transaction that customer made on 5 August, the staff
+    credit and ours alike, first appears in our records at 19:29, seven hours after
+    we posted. On the $14 duplicate the two reads returned no new rows at all.
+    Across all 66 credits between 3 and 11 August, the read returned a transaction
+    from that same day for <b>9</b>, and nothing at all from that day for <b>57</b>.
+  </div>
+  <div class="caused">Cost: both unrecovered duplicates, $107.</div>
+</div>
+
+<div class="cause">
+  <div class="cause-head"><span class="cause-id">CAUSE 2</span><h3>Neither the staff nor the system can tell which credits the system made</h3></div>
+  <p>Credits are entered under the same shared console login a person uses, carry no
+  reliable mark, and the reference the system writes to identify its own work is
+  looked for in a field it never lands in. A member of staff opening the account
+  cannot see that the deposit was already handled, so they handle it again.</p>
+  <div class="evidence">
+    <b>Test.</b> Of 10,707 ledger rows, <b>6</b> are flagged as ours. Of 66 credits,
+    <b>0</b> can be found by the reference the system searches on. Looking in the
+    field the reference actually reaches, 19 are exact, 3 are misread by the screen
+    reader, and 44 are absent altogether. The reversals the floor entered, each
+    annotated as a double, are the visible consequence.
+  </div>
+  <div class="caused">Cost: the reason every one of the 5 duplicates was entered a second time.</div>
+</div>
+
+<div class="cause">
+  <div class="cause-head"><span class="cause-id">CAUSE 3</span><h3>A deposit never expires within the day</h3></div>
+  <p>The only freshness rule on the money path refuses deposits from a <i>previous
+  day</i>. A deposit that arrives at 14:02 is therefore still eligible to be credited
+  at 20:17 the same evening, by which time the floor has certainly handled it by hand.
+  A queue that drains after an interruption will always post work somebody else has
+  already done.</p>
+  <div class="evidence">
+    <b>Test.</b> Four credits on 5 August ran 217, 245, 361 and 375 minutes behind the
+    notification. On 7 August every credit made that day ran between 135 and 314
+    minutes behind, and nothing at all was credited on time. Both of the duplicates
+    the floor had to reverse on 5 August come from this group.
+  </div>
+  <div class="caused">Cost: 2 of the 3 reversed duplicates, and the delay customers felt.</div>
+</div>
+
+<div class="cause">
+  <div class="cause-head"><span class="cause-id">CAUSE 4</span><h3>The routine that keeps the session alive is what destroys it</h3></div>
+  <p>The network tunnel is refreshed before it reaches its eight hour limit. Refreshing
+  it replaces the container's network, which severs every connection running through
+  it, including the one carrying the console session. The single attempt to rebuild
+  the session is then spent fourteen seconds later, while the tunnel is still
+  settling, so it cannot succeed, and a ten minute lockout guard suppresses every
+  attempt after it.</p>
+  <div class="evidence">
+    <b>Test.</b> This was traced and written up on 29 July 2026, with a measured
+    outage of 11 minutes 38 seconds per cycle and roughly three cycles a day. The
+    remedy was drafted and deliberately held back for a supervised first run. It was
+    never applied, and the log carries the same signature today:
+    <code>session COLD, client STILL RUNNING</code> followed by
+    <code>re-warm SUPPRESSED</code>.
+  </div>
+  <div class="caused">Cost: the volume. 87 of 123 deposits never reached a decision.</div>
+</div>
+
+<div class="cause">
+  <div class="cause-head"><span class="cause-id">CAUSE 5</span><h3>Monitoring watches the parts, not the deposits</h3></div>
+  <p>Health is reported green while the console is signed out. Nothing measures the
+  two numbers that matter, which are how many deposits were credited within a few
+  minutes, and how many were credited twice. There is also no control the floor can
+  reach: stopping the system requires access to the server, which is why changing a
+  password and disconnecting a mailbox did not stop it.</p>
+  <div class="evidence">
+    <b>Test.</b> Health reads <code>GREEN</code> while the signed in flag reads false.
+    The mail feed stopped on 10 August at 08:10 with an expired authorisation. The
+    feed runs at 80 to 123 notifications a day; it took 102 on 9 August, 2 on
+    10 August and none since. The health file recorded the failure within the minute.
+    Nobody was told, and it was found three days later by inspection.
+  </div>
+  <div class="caused">Cost: none directly. It is why the other four ran unobserved.</div>
+</div>
+
+<h2><span class="num">3</span>What we are changing</h2>
+
+<p class="lead">Ordered by money at risk removed against effort. Each carries a test that
+would have failed on 5 August, so completion is demonstrable rather than asserted.</p>
+
+<ol class="actions">
+  <li><b>Require the check before a credit to prove it is current.</b> The read must
+  contain at least one transaction from the deposit's own day, or prove the account
+  had none, otherwise it refuses to credit.
+  <span class="test">Passes when: replaying 5 August refuses both the $93 and the $14 credit.</span></li>
+
+  <li><b>Expire a deposit by age, not by date.</b> Nothing older than twenty minutes
+  is credited automatically. It is held for a person instead.
+  <span class="test">Passes when: replaying 5 and 7 August refuses all eight late credits and still allows all fifteen timely ones.</span></li>
+
+  <li><b>Mark what the system does.</b> A dedicated console login and a fixed prefix on
+  every entry, so a person and a machine can both recognise an automated credit at a glance.
+  <span class="test">Passes when: every credit is identifiable in the next read of the account.</span></li>
+
+  <li><b>Search the field the reference actually reaches</b>, and match it loosely
+  enough to survive a misread character.
+  <span class="test">Passes when: all credits that carried a reference are found, including the three misread ones.</span></li>
+
+  <li><b>Apply the session remedy written on 29 July.</b> Wait for the console window
+  to return before spending the one rebuild attempt, and treat a planned rebuild
+  differently from a retry after a failure.
+  <span class="test">Passes when: the outage after a tunnel refresh falls below two minutes on a supervised cycle.</span></li>
+
+  <li><b>Alarm on outcomes.</b> No deposit notifications for an hour against an 80 to
+  123 a day baseline; any credit older than the age limit; any credit whose
+  confirmation could not be read; a signed out console whatever the tunnel says.
+  And a stop the floor can operate without us.
+  <span class="test">Passes when: the 10 August feed failure would have been raised within the hour.</span></li>
+</ol>
+
+<h2><span class="num">4</span>Two questions left open</h2>
+
+<p>Both are recorded rather than guessed at, because acting on a guess is what turns a
+known fault into a new one.</p>
+
+<h3>Why does a live read of the balance history return yesterday as its newest row?</h3>
+<p>The read taken four minutes before the $93 credit stopped after 2 of 9 available
+pages and returned nothing newer than the previous day, on an account with five
+transactions that day. The candidates are a default date filter that excludes today,
+a screen still showing an earlier query, and a misread date. Across the period,
+<b>53 per cent</b> of successful reads stopped short of the pages on offer, so this is
+not a rare edge. One controlled read against an account with a known transaction from
+today will settle it. Until then, change 1 is a guard rather than a cure.</p>
+
+<h3>An expected amount that does not match the amount credited</h3>
+<p>On one account, two credits of $11.00 and $14.00 both carried an expected figure of
+$55.00, and no expected name. The relationship between the two is not understood and
+no other account shows it.</p>
+
+<div class="footnote">
+  Sources, all primary: the mail store, the process ledger, the IWCS balance history
+  mirror and its read log, the reconcile and session logs, and the worker source at the
+  commit running on the day. The floor's own count for 5 August and its handwritten
+  sheet for 8 August were used as an independent check and agree throughout.
+  The full technical record, with file and line references for every claim, is held in
+  the project repository as the root cause analysis of 11 August 2026.
+</div>
+
+</body>
+</html>
