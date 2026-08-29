@@ -14,7 +14,7 @@
     "read_backend_note": "coords resolved here at calibration; prod drives blind (no OCR/vision) via WININ_READ_BACKEND=rpa_clipboard",
     "deploy_to": "/etc/winin-worker/iwcs-coords.json",
     "safety": "NEVER click any element with \"mutating\": true during atlas/calibration",
-    "quick_search_box_note": "quick box matches ACCOUNT NUMBER / USERNAME only \u2014 a phone typed here returns 'No records found' for existing customers. Phone lookups MUST use mobile_phone_field + search_button (verified 2026-07-21, Test Customer 5555550100).",
+    "quick_search_box_note": "quick box matches ACCOUNT NUMBER / USERNAME only — a phone typed here returns 'No records found' for existing customers. Phone lookups MUST use mobile_phone_field + search_button (verified 2026-07-21, Test Customer 5555550100).",
     "regions_note_20260722": "Read regions re-measured live against Test Customer's Customer details page. Read via OCR crop+upscale (field_locator.read_region_cropped), NOT the clipboard: Citrix does not mirror the HDX clipboard to the local X selection on this deployment.",
     "regions_note_normalized": "Read regions measured on the NORMALIZED (maximized 1920x1080 + banner-dismissed) layout matching the atlas census; normalize_window runs at bring-up. Test Customer 5555550100, 2026-07-22.",
     "regions_note_compliance_20260722b": "Compliance-banner value regions (account_status/can_log_on/excluded_areas/suspension/failed_clawbacks) re-measured on the LIVE Customer details top banner: labels right-align to a colon at x~1441 and VALUES start at x~1447. The prior regions started at x=1444 and clipped, reading the label tail ('count :', 'cks (R') and fail-closing every OPEN account. New regions validated with field_locator.read_region_cropped on Xavier Ortiz details page: Open/yes/blank/blank/0/0 all read cleanly. Fail-safe by construction: any misread -> None/garbled -> gate refuses (never a false clear)."
@@ -579,7 +579,7 @@
         "then": "amount=<deposit>; value_date=today; external_reference=<ATH ref>; reason=<note>; click adjust_account (confirm; expect follow-on confirmation dialog)"
       },
       "deposit_layout": {
-        "_note": "Financial-adjustment class DROPS the bank_account row; every field below it sits ~25px higher than `fields` (which is the Payment/bank-present layout). THESE are the coords the RPA deposit path drives \u2014 verified vs 13-finadj-form.png (Amount label y~321, External y~376, (Adjust account) button y~513) and locked by test_coords_contract.py.",
+        "_note": "Financial-adjustment class DROPS the bank_account row; every field below it sits ~25px higher than `fields` (which is the Payment/bank-present layout). THESE are the coords the RPA deposit path drives — verified vs 13-finadj-form.png (Amount label y~321, External y~376, (Adjust account) button y~513) and locked by test_coords_contract.py.",
         "transaction_class": [
           405,
           275
@@ -752,13 +752,13 @@
   "customer_name_region": [
     211,
     643,
-    292,
+    420,
     655
   ],
   "voucher_customer_name_region": [
     211,
     643,
-    292,
+    420,
     655
   ],
   "balance_region": [

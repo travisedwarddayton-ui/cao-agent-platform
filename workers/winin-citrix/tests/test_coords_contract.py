@@ -156,3 +156,79 @@ def test_any_future_region_rect_is_well_formed(coords):
         assert isinstance(v, list) and len(v) == 4, f"{k!r} is not an [x1,y1,x2,y2] rect: {v!r}"
         x1, y1, x2, y2 = v
         assert 0 <= x1 < x2 <= 1920 and 0 <= y1 < y2 <= 1080, f"{k!r}={v} not an ordered in-viewport rect"
+
+
+# ─── Name-region width, and WHICH file ships (2026-08-03) ────────────────────
+#
+# The deployed region was [211, 643, 292, 655] — 81px, roughly 12 characters.
+# All 46 IWCS name reads ever stored in winin_customers are <= 13 chars, none
+# above 14. Human names do not distribute like that; that is the shape of a
+# fixed-width crop. It made the OCR emit "Heriberto Sa:" for "Heriberto
+# Santiago" — the trailing colon is the left half of an 'n' sliced by the crop
+# edge, not OCR noise.
+#
+# Measured on a live capture, same image and tesseract, varying ONLY the rect:
+#     x2=292  ( 81px)  "Heriberto Sa!"                 truncated
+#     x2=331  (120px)  "Heriberto Santiago"            first clean
+#     x2=451  (240px)  "Heriberto Santiago"            last clean
+#     x2=491  (280px)  "Heriberto Santiago qT"         bleed begins
+#     x2=611  (400px)  "... Taxpayer Identification"   next field
+# Safe window x2 in [331, 451]; 420 sits mid-band with margin on both sides.
+#
+# WHY IT SURVIVED BEING WRITTEN DOWN. OPERATING_STATE_20260728.md already
+# recorded "the calibrated name region truncated it to Johnny Alexander Cancel"
+# and it was never fixed — because this contract file only ever validated
+# iwcs-coords.prod.json, while the RUNTIME reads
+# /etc/winin-worker/iwcs-coords.json, deployed from iwcs-coords.json. Two files,
+# two different rects, and the suite guarded the one that does not ship. These
+# tests cover the shipping file.
+#
+# NO IMAGE FIXTURE. The capture carries a real customer's name, DOB, address,
+# email and taxpayer id; unredacted IWCS frames are local-only and must not
+# reach the repo. This asserts the geometry the measurement established.
+
+SHIPPING = ROOT / "docs" / "sportsbook" / "iwcs-coords.json"
+NAME_REGION_KEYS = {"customer_name_region", "voucher_customer_name_region"}
+NAME_REGION_MIN_WIDTH = 120   # below this, real names truncate (measured)
+NAME_REGION_MAX_X2    = 460   # beyond this, the Taxpayer field bleeds in
+
+
+def _regions(path, keys):
+    """Every (key, rect) under `keys`, at any nesting depth."""
+    found = {}
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k in keys and isinstance(v, list) and len(v) == 4:
+                    found[k] = v
+                else:
+                    walk(v)
+        elif isinstance(o, list):
+            for i in o:
+                walk(i)
+    walk(json.loads(pathlib.Path(path).read_text()))
+    return found
+
+
+def test_shipping_coords_file_exists():
+    # The file the runtime actually uses, via /etc/winin-worker/iwcs-coords.json.
+    assert SHIPPING.exists(), f"shipping coords missing: {SHIPPING}"
+
+
+def test_shipping_name_regions_are_wide_enough_for_real_names():
+    regions = _regions(SHIPPING, NAME_REGION_KEYS)
+    assert regions, "no name regions found in the shipping coords"
+    for key, rect in regions.items():
+        width = rect[2] - rect[0]
+        assert width >= NAME_REGION_MIN_WIDTH, (
+            f"{key} is {width}px {rect}; names over ~12 chars truncate. "
+            "Measured: 81px gave 'Heriberto Sa!' for 'Heriberto Santiago'."
+        )
+
+
+def test_shipping_name_regions_do_not_reach_the_next_field():
+    for key, rect in _regions(SHIPPING, NAME_REGION_KEYS).items():
+        assert rect[2] <= NAME_REGION_MAX_X2, (
+            f"{key} extends to x2={rect[2]}; at x2>=491 the Taxpayer "
+            "Identification field bleeds in ('Heriberto Santiago qT')."
+        )

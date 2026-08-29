@@ -11,11 +11,40 @@ actually transact with), so we mirror the ledgers that matter for reconciliation
 and double-post detection — not the whole IWCS book.
 """
 import json, os, subprocess, sys, time
+import urllib.error
 import urllib.request
 
 WORKER = os.environ.get("WININ_SIDECAR_URL", "http://127.0.0.1:8130")
 TOKEN = os.environ.get("WININ_SIDECAR_TOKEN", "")
 MONGO_HELPER = os.environ.get("WININ_CUSTOMER_LIST_CMD", "")
+
+
+def _http_detail(exc: Exception) -> str:
+    """The `detail` FastAPI put in the body of a 4xx/5xx.
+
+    `str(HTTPError)` is only "HTTP Error 404: Not Found", and the body is
+    discarded when the exception is formatted. That body is the whole diagnosis:
+    /ledger/sync raises 404 solely when the search graph did not land on the
+    customer, and its detail carries the search error that says whether the
+    account is genuinely absent from IWCS or the search box was left dirty by
+    the previous customer. Logging the status alone made those two look
+    identical, which is how a search-re-entrancy failure reads as "no such
+    customer" for hours.
+    """
+    if not isinstance(exc, urllib.error.HTTPError):
+        return ""
+    try:
+        body = exc.read().decode("utf-8", "replace").strip()[:500]
+    except Exception:
+        return ""
+    if not body:
+        return ""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return body
+    detail = parsed.get("detail") if isinstance(parsed, dict) else None
+    return str(detail) if detail else body
 
 
 def _post(path, body):
